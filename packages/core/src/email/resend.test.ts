@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { formatEmailFromHeader } from "@owneverything/contracts";
 import {
   createResendTransactionalOutbound,
   ResendTransactionalFailure,
@@ -53,6 +54,63 @@ test("createResendTransactionalOutbound sends POST /emails and returns receipt",
   assert.deepEqual(body["to"], ["reader@example.test"]);
   assert.equal(body["reply_to"], "hello@example.test");
   assert.equal(body["subject"], "Confirm your subscription");
+});
+
+test("createResendTransactionalOutbound formats valid fromName as RFC 5322 quoted display name and rejects unsafe fromName", async () => {
+  assert.equal(
+    formatEmailFromHeader("briefs@updates.example.test", "Acme Updates"),
+    '"Acme Updates" <briefs@updates.example.test>',
+  );
+  assert.equal(
+    formatEmailFromHeader("briefs@updates.example.test", 'Acme "Daily" \\ News'),
+    '"Acme \\"Daily\\" \\\\ News" <briefs@updates.example.test>',
+  );
+  assert.equal(
+    formatEmailFromHeader("briefs@updates.example.test", null),
+    "briefs@updates.example.test",
+  );
+  assert.equal(
+    formatEmailFromHeader("briefs@updates.example.test", "Bad <evil@example.test>"),
+    "briefs@updates.example.test",
+  );
+
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const adapter = createResendTransactionalOutbound({
+    baseUrl: "https://resend.example.test",
+    fetch: async (_input, init) => {
+      seenBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response(JSON.stringify({ id: "re_msg_named" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const sent = await adapter.send({
+    credentials: { apiKey: "re_test_key" },
+    message: { ...baseMessage, fromName: "Acme Updates" },
+  });
+  assert.equal(sent.status, "sent");
+  assert.equal(
+    seenBodies[0]?.["from"],
+    '"Acme Updates" <briefs@updates.example.test>',
+  );
+
+  assert.deepEqual(
+    await adapter.send({
+      credentials: { apiKey: "re_test_key" },
+      message: { ...baseMessage, fromName: "Line1\r\nBcc: evil@example.test" },
+    }),
+    { status: "rejected", code: "invalid_request" },
+  );
+  assert.deepEqual(
+    await adapter.send({
+      credentials: { apiKey: "re_test_key" },
+      message: { ...baseMessage, fromName: "Spoof <evil@example.test>" },
+    }),
+    { status: "rejected", code: "invalid_request" },
+  );
+  assert.equal(seenBodies.length, 1);
 });
 
 test("createResendTransactionalOutbound rejects missing/invalid keys and 4xx refusals without leaking bodies", async () => {

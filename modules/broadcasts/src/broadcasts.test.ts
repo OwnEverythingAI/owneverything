@@ -885,6 +885,9 @@ function createPlatform(
               credentials,
               message: {
                 from: message.from,
+                ...(message.fromName !== undefined
+                  ? { fromName: message.fromName }
+                  : {}),
                 to: recipient.to,
                 ...(message.replyTo !== undefined
                   ? { replyTo: message.replyTo }
@@ -1411,7 +1414,10 @@ test(
         "workspace.app.configure",
         {
           appId: "broadcasts",
-          config: { defaultFromEmail: "news@mail.example.test" },
+          config: {
+            defaultFromEmail: "news@mail.example.test",
+            defaultFromName: "Launch Team",
+          },
           secrets: { emailApiKey: "mail-key-123" },
         },
         ownerPrincipal,
@@ -1558,6 +1564,7 @@ test(
         sentEmails[0]!.message.headers?.["List-Unsubscribe-Post"],
         "List-Unsubscribe=One-Click",
       );
+      assert.equal(sentEmails[0]!.message.fromName, "Launch Team");
 
       // Mid-flight re-suppression of remaining recipient before second worker tick!
       const deliveriesMid = BroadcastDeliveryPage.parse(

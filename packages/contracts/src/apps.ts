@@ -552,6 +552,15 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         placeholder: "noreply@example.com",
       },
       {
+        key: "defaultConfirmationFromName",
+        label: "Default confirmation sender name",
+        type: "string",
+        safeDefault: true,
+        description:
+          "Optional display name for double opt-in confirmation emails. When blank, falls back to Broadcasts' default sender name.",
+        placeholder: "Acme Team",
+      },
+      {
         key: "emailApiKey",
         label: "Transactional email API key (Resend)",
         type: "secret",

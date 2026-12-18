@@ -15704,6 +15704,18 @@
                     "minLength": 1,
                     "type": "string"
                   },
+                  "fromName": {
+                    "anyOf": [
+                      {
+                        "maxLength": 120,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "headers": {
                     "additionalProperties": false,
                     "properties": {
@@ -26223,6 +26235,18 @@
                     "minLength": 1,
                     "type": "string"
                   },
+                  "fromName": {
+                    "anyOf": [
+                      {
+                        "maxLength": 120,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "headers": {
                     "additionalProperties": false,
                     "properties": {
@@ -26605,6 +26629,18 @@
                   },
                   "fromEmail": {
                     "type": "string"
+                  },
+                  "fromName": {
+                    "anyOf": [
+                      {
+                        "maxLength": 120,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "previewText": {
                     "type": [
@@ -32339,6 +32375,18 @@
                     "minLength": 2,
                     "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])$",
                     "type": "string"
+                  },
+                  "fromName": {
+                    "anyOf": [
+                      {
+                        "maxLength": 120,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "senderAddress": {
                     "format": "email",
@@ -107603,6 +107651,18 @@
                 "maxLength": 320,
                 "minLength": 1,
                 "type": "string"
+              },
+              "fromName": {
+                "anyOf": [
+                  {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "headers": {
                 "additionalProperties": false,

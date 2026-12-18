@@ -13,6 +13,34 @@ export const EmailAddress = z
   .email()
   .max(254)
   .refine((value) => !/[\r\n]/.test(value), "Use one address on one line");
+/** Single-line RFC 5322 sender display name without control characters, angle brackets, or "@". */
+export const EmailDisplayName = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .refine(
+    (value) => !/[\x00-\x1f\x7f<>@]/.test(value),
+    'Display name must be a single line without control characters, angle brackets, or "@"',
+  );
+export type EmailDisplayName = z.infer<typeof EmailDisplayName>;
+
+/**
+ * Formats an RFC 5322 `From` header value (`"Display Name" <addr>`) when a
+ * valid display name is provided for a bare email address, escaping quotes and
+ * backslashes. Falls back to the bare `from` value if `fromName` is omitted,
+ * invalid, or `from` already contains angle brackets.
+ */
+export function formatEmailFromHeader(
+  from: string,
+  fromName?: string | null,
+): string {
+  if (!fromName || /[<>]/.test(from)) return from;
+  const parsed = EmailDisplayName.safeParse(fromName);
+  if (!parsed.success) return from;
+  const escaped = parsed.data.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return `"${escaped}" <${from}>`;
+}
 /** An RFC 5322 Message-ID or a provider's own message ID. */
 export const MessageId = z
   .string()
@@ -72,6 +100,8 @@ export type OutboundEmailHeaders = z.infer<typeof OutboundEmailHeaders>;
 export const OutboundEmail = z.strictObject({
   /** The provider-side sending identity: an inbox or sender ID. */
   from: z.string().min(1).max(320),
+  /** Optional RFC 5322 sender display name; adapters format `"Display Name" <from>`. */
+  fromName: EmailDisplayName.nullable().optional(),
   to: EmailAddress,
   replyTo: EmailAddress.nullable().optional(),
   subject: z.string().max(998).regex(/^[^\r\n]*$/, "Use a single line"),
@@ -388,6 +418,8 @@ export type BulkEmailRecipient = z.infer<typeof BulkEmailRecipient>;
 
 export const BulkEmailMessage = z.strictObject({
   from: z.string().min(1).max(320),
+  /** Optional RFC 5322 sender display name; adapters format `"Display Name" <from>`. */
+  fromName: EmailDisplayName.nullable().optional(),
   replyTo: EmailAddress.nullable().optional(),
   subject: z.string().max(998).regex(/^[^\r\n]*$/, "Use a single line"),
   text: z.string().min(1).max(20000),

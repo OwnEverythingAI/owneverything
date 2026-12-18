@@ -460,7 +460,7 @@ test(
           organizationId: orgBroadcasts,
           appId: "broadcasts",
           enabled: true,
-          configJson: {},
+          configJson: { defaultFromName: "Acme Updates" },
           encryptedSecrets: sealAppSecrets(
             { emailApiKey: "re_from_broadcasts" },
             appKeyBuf,
@@ -485,6 +485,10 @@ test(
       });
       assert.equal(r1.status, "sent");
       assert.equal(received.at(-1)?.authorization, "Bearer re_from_broadcasts");
+      assert.equal(
+        received.at(-1)?.body["from"],
+        '"Acme Updates" <briefs@updates.example.test>',
+      );
 
       // Unconfigured sender address still fails closed with sender_not_configured.
       const rUnconfigured = await dispatchPort.dispatchTransactional(db, {
@@ -498,10 +502,14 @@ test(
       assert.equal(rUnconfigured.status, "rejected");
       assert.equal(rUnconfigured.code, "sender_not_configured");
 
-      // 2) Capture emailApiKey takes precedence over Broadcasts emailApiKey.
+      // 2) Capture emailApiKey and defaultConfirmationFromName take precedence over Broadcasts.
       await db
         .update(workspaceApps)
         .set({
+          configJson: {
+            defaultConfirmationFrom: "briefs@updates.example.test",
+            defaultConfirmationFromName: "Acme Confirmations",
+          },
           encryptedSecrets: sealAppSecrets(
             { emailApiKey: "re_from_capture" },
             appKeyBuf,
@@ -529,6 +537,26 @@ test(
       });
       assert.equal(r2.status, "sent");
       assert.equal(received.at(-1)?.authorization, "Bearer re_from_capture");
+      assert.equal(
+        received.at(-1)?.body["from"],
+        '"Acme Confirmations" <briefs@updates.example.test>',
+      );
+
+      // Explicit per-call fromName overrides workspace defaults.
+      const r2Explicit = await dispatchPort.dispatchTransactional(db, {
+        organizationId: orgBroadcasts,
+        senderAddress: "briefs@updates.example.test",
+        fromName: "Custom Desk",
+        to: "two-b@example.test",
+        subject: "Confirm 2b",
+        text: "Confirm link 2b",
+        idempotencyKey: `doi-test-${randomUUID()}`,
+      });
+      assert.equal(r2Explicit.status, "sent");
+      assert.equal(
+        received.at(-1)?.body["from"],
+        '"Custom Desk" <briefs@updates.example.test>',
+      );
 
       // 3) Disabled Broadcasts app does NOT supply its Resend key; falls back to EmailOutboundPort.
       const orgDisabled = `workspace-${randomUUID()}`;

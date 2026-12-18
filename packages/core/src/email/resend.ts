@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   OutboundEmail,
+  formatEmailFromHeader,
   type EmailOutbound,
 } from "@owneverything/contracts";
 
@@ -143,7 +144,7 @@ export function createResendTransactionalOutbound(
           : {}),
       };
       const body: Record<string, unknown> = {
-        from: message.from,
+        from: formatEmailFromHeader(message.from, message.fromName),
         to: [message.to],
         subject: message.subject,
         text: message.text,
