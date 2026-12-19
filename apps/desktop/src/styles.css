@@ -590,8 +590,13 @@ p:last-child {
   white-space: nowrap;
 }
 
-.pi:hover {
+.pi:hover:not(:disabled) {
   background: var(--hover);
+}
+
+.pi[aria-checked="true"] .nm {
+  font-weight: 500;
+  color: var(--text);
 }
 
 .pi .nm {
@@ -3720,6 +3725,21 @@ input[type="password"] {
 }
 
 .ck.on svg {
+  opacity: 1;
+}
+
+.pi .ck {
+  width: auto;
+  height: auto;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pi .ck svg {
   opacity: 1;
 }
 
