@@ -227,8 +227,7 @@ export function Sidebar({
               </div>
             ) : (
               visibleThreads.map((thread) => {
-                const isRunning =
-                  thread.status === "running" || thread.status === "accepted";
+                const isRunning = thread.status === "running";
                 const isWaiting =
                   thread.status === "waiting_interaction" ||
                   thread.pendingInteractionCount > 0;
@@ -236,10 +235,16 @@ export function Sidebar({
                   thread.status === "unknown_outcome" ||
                   thread.status === "failed";
                 const isUnread =
+                  activeThreadId !== thread.id &&
                   !isRunning &&
                   !isWaiting &&
                   !isUncertain &&
                   thread.unreadCount > 0;
+                const displayProviderId =
+                  typeof thread.environmentConfig["providerId"] === "string" &&
+                  thread.environmentConfig["providerId"].trim()
+                    ? thread.environmentConfig["providerId"]
+                    : thread.providerId;
 
                 return (
                   <div
@@ -255,7 +260,7 @@ export function Sidebar({
                     >
                       <span className="gl">
                         <CockpitIcon
-                          name={providerIconName(thread.providerId)}
+                          name={providerIconName(displayProviderId)}
                           size={15}
                         />
                       </span>

@@ -8,38 +8,52 @@ import type {
   ExecutionPolicy,
   ThreadAttachment,
 } from "../providers/types.ts";
-import type {
-  ChildProcessRecord,
-  DeviceExecutionGrant,
-  InteractionKind,
-  InteractionStatus,
-  MessageRole,
-  PausedCheckpointEntry,
-  ProviderSession,
-  ProviderSessionStatus,
-  QueuedInput,
-  QueuedInputStatus,
-  ThreadEvent,
-  ThreadInteraction,
-  ThreadMessage,
-  ThreadMessageContent,
-  ThreadRecord,
-  ThreadSearchHit,
-  ThreadSearchMatchKind,
-  ThreadSnapshot,
-  ThreadSummary,
-  ThreadSummaryStatus,
-  ThreadTurn,
-  ThreadViewState,
-  ThreadWorkspaceBinding,
-  ToolExecution,
-  ToolExecutionStatus,
-  TurnStatus,
-  WorkspaceConnection,
+import {
+  ATTENTION_EVENT_KINDS,
+  deriveTitleFallback,
+  type ChildProcessRecord,
+  type DeviceExecutionGrant,
+  type InteractionKind,
+  type InteractionStatus,
+  type MessageContentBlock,
+  type MessageRole,
+  type PausedCheckpointEntry,
+  type ProviderSession,
+  type ProviderSessionStatus,
+  type QueuedInput,
+  type QueuedInputStatus,
+  type ThreadEvent,
+  type ThreadInteraction,
+  type ThreadMessage,
+  type ThreadMessageContent,
+  type ThreadRecord,
+  type ThreadSearchHit,
+  type ThreadSearchMatchKind,
+  type ThreadSnapshot,
+  type ThreadSummary,
+  type ThreadSummaryStatus,
+  type ThreadToolCallRecord,
+  type ThreadTurn,
+  type ThreadViewState,
+  type ThreadWorkspaceBinding,
+  type ToolExecution,
+  type ToolExecutionStatus,
+  type TurnStatus,
+  type WorkspaceConnection,
 } from "../types.ts";
 
 export const BLOB_SPILL_THRESHOLD_BYTES = 32 * 1024;
 export const BLOB_PREVIEW_MAX_BYTES = 4 * 1024;
+export const DEFAULT_EVENT_PAGE_LIMIT = 200;
+export const MAX_EVENT_PAGE_LIMIT = 500;
+export const DEFAULT_MESSAGE_PAGE_LIMIT = 200;
+export const MAX_MESSAGE_PAGE_LIMIT = 500;
+export const MAX_SNAPSHOT_MESSAGES_BYTES = 3 * 1024 * 1024;
+export const MAX_SNAPSHOT_SERIALIZED_BYTES = 4 * 1024 * 1024;
+export const MAX_EVENTS_PAGE_BYTES = Math.floor(3.5 * 1024 * 1024);
+export const MAX_MESSAGES_PAGE_BYTES = Math.floor(3.5 * 1024 * 1024);
+
+const ATTENTION_EVENT_SQL_LIST = ATTENTION_EVENT_KINDS.map((k) => `'${k}'`).join(",");
 
 interface WorkerInitData {
   readonly dbPath: string;
@@ -452,6 +466,29 @@ const MIGRATIONS: ReadonlyArray<{
         ON threads(workspace_connection_id, agent_run_id);
     `,
   },
+  {
+    version: 6,
+    sql: `
+      ALTER TABLE messages ADD COLUMN event_seq INTEGER;
+      ALTER TABLE turns ADD COLUMN client_request_id TEXT;
+      ALTER TABLE queued_inputs ADD COLUMN client_request_id TEXT;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_client_request
+        ON turns(thread_id, client_request_id)
+        WHERE client_request_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_queued_inputs_client_request
+        ON queued_inputs(thread_id, client_request_id)
+        WHERE client_request_id IS NOT NULL;
+    `,
+  },
+  {
+    version: 7,
+    sql: `
+      ALTER TABLE queued_inputs ADD COLUMN execution_policy_json TEXT;
+      ALTER TABLE queued_inputs ADD COLUMN provider_id TEXT;
+      ALTER TABLE queued_inputs ADD COLUMN effort TEXT;
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -636,6 +673,85 @@ function mapTurn(row: Record<string, unknown>): ThreadTurn {
   };
 }
 
+function safeLiveBlobId(messageId: string): string {
+  const cleaned = messageId.replace(/[^A-Za-z0-9._-]/g, "_");
+  return cleaned || "msg";
+}
+
+function liveBlobPath(
+  blobsDir: string,
+  messageId: string,
+  suffix = "",
+): string {
+  return path.join(blobsDir, `live-${safeLiveBlobId(messageId)}${suffix}.txt`);
+}
+
+function unlinkIfExists(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // Ignore cleanup race
+  }
+}
+
+function spillLiveOrFinalText(
+  blobsDir: string,
+  messageId: string,
+  text: string,
+  finalized: boolean,
+  suffix = "",
+): {
+  readonly spilled: boolean;
+  readonly blobPath: string | null;
+  readonly byteLen: number;
+  readonly preview: string;
+} {
+  const tempPath = liveBlobPath(blobsDir, messageId, suffix);
+  if (finalized) {
+    const res = spillTextToBlob(blobsDir, text);
+    unlinkIfExists(tempPath);
+    return res;
+  }
+  const byteLen = Buffer.byteLength(text, "utf8");
+  if (byteLen <= BLOB_SPILL_THRESHOLD_BYTES) {
+    unlinkIfExists(tempPath);
+    return {
+      spilled: false,
+      blobPath: null,
+      byteLen,
+      preview: text,
+    };
+  }
+  ensureSecureDir(blobsDir);
+  fs.writeFileSync(tempPath, text, { encoding: "utf8", mode: 0o600 });
+  enforceSecureFileMode(tempPath);
+  return {
+    spilled: true,
+    blobPath: tempPath,
+    byteLen,
+    preview: truncateUtf8(text, BLOB_PREVIEW_MAX_BYTES),
+  };
+}
+
+function capBlocksForSpill(
+  blocks: readonly MessageContentBlock[] | undefined,
+  spilledText: boolean,
+  spilledReasoning: boolean,
+): readonly MessageContentBlock[] | undefined {
+  if (!blocks || (!spilledText && !spilledReasoning)) return blocks;
+  return blocks.map((b) => {
+    if (b.kind === "answer" && spilledText) {
+      return { ...b, text: truncateUtf8(b.text, BLOB_PREVIEW_MAX_BYTES) };
+    }
+    if (b.kind === "reasoning" && spilledReasoning) {
+      return { ...b, text: truncateUtf8(b.text, BLOB_PREVIEW_MAX_BYTES) };
+    }
+    return b;
+  });
+}
+
 function mapMessage(row: Record<string, unknown>): ThreadMessage {
   return {
     id: String(row["id"]),
@@ -652,6 +768,7 @@ function mapMessage(row: Record<string, unknown>): ThreadMessage {
     ),
     blobPath: row["blob_path"] != null ? String(row["blob_path"]) : null,
     seq: Number(row["seq"]),
+    eventSeq: row["event_seq"] != null ? Number(row["event_seq"]) : null,
     finalized: Number(row["finalized"]) === 1,
     createdAt: String(row["created_at"]),
     updatedAt: String(row["updated_at"]),
@@ -674,7 +791,91 @@ function mapThreadEvent(row: Record<string, unknown>): ThreadEvent {
       {},
     ),
     createdAt: String(row["created_at"]),
-  };
+  } as unknown as ThreadEvent;
+}
+
+function reduceToolCallEvents(
+  rows: ReadonlyArray<Record<string, unknown>>,
+): ThreadToolCallRecord[] {
+  const orderedKeys: string[] = [];
+  const byKey = new Map<string, ThreadToolCallRecord>();
+  for (const row of rows) {
+    const ev = mapThreadEvent(row);
+    if (ev.kind !== "tool_call") continue;
+    const p = ev.payload;
+    const key = `${ev.turnId ?? ""}::${p.toolCallId}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      orderedKeys.push(key);
+      byKey.set(key, {
+        toolCallId: p.toolCallId,
+        turnId: ev.turnId,
+        providerSessionId: ev.providerSessionId,
+        toolName: p.toolName,
+        canonicalAction: p.canonicalAction ?? null,
+        riskTier: p.riskTier ?? null,
+        inputSummary: p.inputSummary ?? {},
+        status: p.status,
+        ...(p.output !== undefined ? { output: p.output } : {}),
+        ...(p.outputBlobPath !== undefined
+          ? { outputBlobPath: p.outputBlobPath }
+          : {}),
+        ...(p.outputByteLen !== undefined
+          ? { outputByteLen: p.outputByteLen }
+          : {}),
+        ...(p.outputTruncated !== undefined
+          ? { outputTruncated: p.outputTruncated }
+          : {}),
+        ...(p.error !== undefined ? { error: p.error } : {}),
+        seq: ev.seq,
+        createdAt: ev.createdAt,
+        updatedAt: ev.createdAt,
+      });
+    } else {
+      const merged: ThreadToolCallRecord = {
+        ...existing,
+        providerSessionId:
+          ev.providerSessionId ?? existing.providerSessionId,
+        toolName: p.toolName || existing.toolName,
+        canonicalAction: p.canonicalAction ?? existing.canonicalAction,
+        riskTier: p.riskTier ?? existing.riskTier,
+        inputSummary:
+          p.inputSummary && Object.keys(p.inputSummary).length > 0
+            ? p.inputSummary
+            : existing.inputSummary,
+        status: p.status,
+        ...(p.output !== undefined
+          ? { output: p.output }
+          : existing.output !== undefined
+            ? { output: existing.output }
+            : {}),
+        ...(p.outputBlobPath !== undefined
+          ? { outputBlobPath: p.outputBlobPath }
+          : existing.outputBlobPath !== undefined
+            ? { outputBlobPath: existing.outputBlobPath }
+            : {}),
+        ...(p.outputByteLen !== undefined
+          ? { outputByteLen: p.outputByteLen }
+          : existing.outputByteLen !== undefined
+            ? { outputByteLen: existing.outputByteLen }
+            : {}),
+        ...(p.outputTruncated !== undefined
+          ? { outputTruncated: p.outputTruncated }
+          : existing.outputTruncated !== undefined
+            ? { outputTruncated: existing.outputTruncated }
+            : {}),
+        ...(p.error !== undefined
+          ? { error: p.error }
+          : existing.error !== undefined
+            ? { error: existing.error }
+            : {}),
+        seq: ev.seq,
+        updatedAt: ev.createdAt,
+      };
+      byKey.set(key, merged);
+    }
+  }
+  return orderedKeys.map((k) => byKey.get(k)!);
 }
 
 function mapInteraction(row: Record<string, unknown>): ThreadInteraction {
@@ -702,6 +903,13 @@ function mapInteraction(row: Record<string, unknown>): ThreadInteraction {
 }
 
 function mapQueuedInput(row: Record<string, unknown>): QueuedInput {
+  const parsedPolicy =
+    row["execution_policy_json"] != null
+      ? safeJsonParse<ExecutionPolicy | null>(
+          String(row["execution_policy_json"]),
+          null,
+        )
+      : null;
   return {
     id: String(row["id"]),
     threadId: String(row["thread_id"]),
@@ -713,6 +921,10 @@ function mapQueuedInput(row: Record<string, unknown>): QueuedInput {
     ),
     modelOverride:
       row["model_override"] != null ? String(row["model_override"]) : null,
+    providerId:
+      row["provider_id"] != null ? String(row["provider_id"]) : null,
+    effort: row["effort"] != null ? String(row["effort"]) : null,
+    executionPolicy: parsedPolicy,
     status: String(row["status"]) as QueuedInputStatus,
     createdAt: String(row["created_at"]),
     updatedAt: String(row["updated_at"]),
@@ -922,7 +1134,7 @@ class SqliteWorkerEngine {
       kind: params.kind,
       payload: params.payload,
       createdAt,
-    };
+    } as unknown as ThreadEvent;
   }
 
   #buildThreadSummary(row: Record<string, unknown>): ThreadSummary {
@@ -955,7 +1167,7 @@ class SqliteWorkerEngine {
       .prepare(
         `SELECT COUNT(*) AS cnt FROM thread_events
          WHERE thread_id = ? AND seq > ?
-         AND kind IN ('turn_completed','turn_failed','turn_interrupted','turn_unknown_outcome','interaction_requested')`,
+         AND kind IN (${ATTENTION_EVENT_SQL_LIST})`,
       )
       .get(threadId, lastReadSeq) as { cnt: number };
 
@@ -1186,6 +1398,10 @@ class SqliteWorkerEngine {
               );
           }
 
+          const threadRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          const threadSummary = this.#buildThreadSummary(threadRow);
           const event = this.#appendEventInTx({
             threadId: p.id,
             kind: "thread_created",
@@ -1194,15 +1410,16 @@ class SqliteWorkerEngine {
               workspaceConnectionId: p.workspaceConnectionId,
               environmentKind: p.environmentKind,
               capabilityProfile: p.executionPolicy.capabilityProfile,
+              thread: threadSummary,
             },
             createdAt: ts,
           });
 
-          const threadRow = this.#db
+          const refreshedRow = this.#db
             .prepare("SELECT * FROM threads WHERE id = ?")
             .get(p.id) as Record<string, unknown>;
           return {
-            thread: this.#buildThreadSummary(threadRow),
+            thread: this.#buildThreadSummary(refreshedRow),
             event,
           };
         });
@@ -1399,8 +1616,163 @@ class SqliteWorkerEngine {
         return row ? this.#buildThreadSummary(row) : null;
       }
 
+      case "get_turn_lifecycle_state": {
+        const threadId = String(params["threadId"]);
+        const turnId =
+          typeof params["turnId"] === "string" && params["turnId"].trim()
+            ? params["turnId"].trim()
+            : null;
+        const interactionId =
+          typeof params["interactionId"] === "string" &&
+          params["interactionId"].trim()
+            ? params["interactionId"].trim()
+            : null;
+        const includeQueued = params["includeQueued"] !== false;
+        const includeSessions = params["includeSessions"] === true;
+        const includeResumeMessages = params["includeResumeMessages"] === true;
+        const includeActiveAttachments =
+          params["includeActiveAttachments"] === true;
+
+        const threadRow = this.#db
+          .prepare("SELECT * FROM threads WHERE id = ?")
+          .get(threadId) as Record<string, unknown> | undefined;
+        if (!threadRow) {
+          throw new Error(`Thread not found: ${threadId}`);
+        }
+        const thread = this.#buildThreadSummary(threadRow);
+        const turnRows = this.#db
+          .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY turn_seq ASC")
+          .all(threadId) as Array<Record<string, unknown>>;
+        const turns = turnRows.map(mapTurn);
+        const turn = turnId ? (turns.find((t) => t.id === turnId) ?? null) : null;
+
+        const interactionRows = (
+          turnId && interactionId
+            ? this.#db
+                .prepare(
+                  "SELECT * FROM interactions WHERE thread_id = ? AND (turn_id = ? OR id = ? OR status = 'pending') ORDER BY created_at ASC",
+                )
+                .all(threadId, turnId, interactionId)
+            : turnId
+              ? this.#db
+                  .prepare(
+                    "SELECT * FROM interactions WHERE thread_id = ? AND (turn_id = ? OR status = 'pending') ORDER BY created_at ASC",
+                  )
+                  .all(threadId, turnId)
+              : interactionId
+                ? this.#db
+                    .prepare(
+                      "SELECT * FROM interactions WHERE thread_id = ? AND (id = ? OR status = 'pending') ORDER BY created_at ASC",
+                    )
+                    .all(threadId, interactionId)
+                : this.#db
+                    .prepare(
+                      "SELECT * FROM interactions WHERE thread_id = ? ORDER BY created_at ASC",
+                    )
+                    .all(threadId)
+        ) as Array<Record<string, unknown>>;
+
+        const toolExecRows = (
+          turnId
+            ? this.#db
+                .prepare(
+                  "SELECT * FROM tool_executions WHERE thread_id = ? AND turn_id = ? ORDER BY created_at ASC",
+                )
+                .all(threadId, turnId)
+            : this.#db
+                .prepare(
+                  "SELECT * FROM tool_executions WHERE thread_id = ? ORDER BY created_at ASC",
+                )
+                .all(threadId)
+        ) as Array<Record<string, unknown>>;
+
+        const queuedInputs = includeQueued
+          ? (
+              this.#db
+                .prepare(
+                  "SELECT * FROM queued_inputs WHERE thread_id = ? AND status = 'queued' ORDER BY position ASC, created_at ASC",
+                )
+                .all(threadId) as Array<Record<string, unknown>>
+            ).map(mapQueuedInput)
+          : [];
+
+        const providerSessions = includeSessions
+          ? (
+              this.#db
+                .prepare(
+                  "SELECT * FROM provider_sessions WHERE thread_id = ? ORDER BY created_at ASC",
+                )
+                .all(threadId) as Array<Record<string, unknown>>
+            ).map(mapProviderSession)
+          : [];
+
+        let assistantMessageForTurn: ThreadMessage | null = null;
+        if (turnId) {
+          const msgRow = this.#db
+            .prepare(
+              "SELECT * FROM messages WHERE thread_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY seq DESC, created_at DESC LIMIT 1",
+            )
+            .get(threadId, turnId) as Record<string, unknown> | undefined;
+          if (msgRow) {
+            assistantMessageForTurn = mapMessage(msgRow);
+          }
+        }
+
+        const resumeMessages = includeResumeMessages
+          ? (
+              this.#db
+                .prepare(
+                  `SELECT * FROM messages
+                   WHERE thread_id = ? AND finalized = 1 AND role IN ('user', 'assistant')
+                   ORDER BY seq DESC, created_at DESC
+                   LIMIT 8`,
+                )
+                .all(threadId) as Array<Record<string, unknown>>
+            )
+              .reverse()
+              .map(mapMessage)
+          : [];
+
+        let activeTurnAttachments: ThreadAttachment[] = [];
+        if (includeActiveAttachments) {
+          const attRows = this.#db
+            .prepare(
+              `SELECT m.attachments_json FROM messages m
+               INNER JOIN turns t ON t.id = m.turn_id
+               WHERE m.thread_id = ? AND t.status IN ('accepted', 'running', 'waiting_interaction')`,
+            )
+            .all(threadId) as Array<{ attachments_json: string }>;
+          for (const r of attRows) {
+            const parsed = safeJsonParse<ThreadAttachment[]>(
+              String(r.attachments_json),
+              [],
+            );
+            activeTurnAttachments = activeTurnAttachments.concat(parsed);
+          }
+        }
+
+        return {
+          thread,
+          turns,
+          turn,
+          interactions: interactionRows.map(mapInteraction),
+          toolExecutions: toolExecRows.map(mapToolExecution),
+          queuedInputs,
+          providerSessions,
+          assistantMessageForTurn,
+          resumeMessages,
+          activeTurnAttachments,
+        };
+      }
+
       case "get_thread_snapshot": {
         const threadId = String(params["threadId"]);
+        const rawMsgLimit = Number(
+          params["messageLimit"] ?? DEFAULT_MESSAGE_PAGE_LIMIT,
+        );
+        const messageLimit = Number.isFinite(rawMsgLimit)
+          ? Math.max(1, Math.min(MAX_MESSAGE_PAGE_LIMIT, Math.floor(rawMsgLimit)))
+          : DEFAULT_MESSAGE_PAGE_LIMIT;
         const threadRow = this.#db
           .prepare("SELECT * FROM threads WHERE id = ?")
           .get(threadId) as Record<string, unknown> | undefined;
@@ -1411,9 +1783,45 @@ class SqliteWorkerEngine {
         const viewStateRow = this.#db
           .prepare("SELECT * FROM thread_view_state WHERE thread_id = ?")
           .get(threadId) as Record<string, unknown> | undefined;
-        const messageRows = this.#db
-          .prepare("SELECT * FROM messages WHERE thread_id = ? ORDER BY seq ASC, created_at ASC")
-          .all(threadId) as Array<Record<string, unknown>>;
+        const descMessageRows = this.#db
+          .prepare(
+            "SELECT * FROM messages WHERE thread_id = ? ORDER BY seq DESC, created_at DESC LIMIT ?",
+          )
+          .all(threadId, messageLimit + 1) as Array<Record<string, unknown>>;
+        const hasMoreByLimit = descMessageRows.length > messageLimit;
+        const boundedCandidateRows = hasMoreByLimit
+          ? descMessageRows.slice(0, messageLimit)
+          : descMessageRows;
+
+        const latestTurnId =
+          boundedCandidateRows.length > 0 &&
+          boundedCandidateRows[0]!["turn_id"] != null
+            ? String(boundedCandidateRows[0]!["turn_id"])
+            : null;
+        const keptDescMessages: ThreadMessage[] = [];
+        let totalMsgBytes = 0;
+        let droppedByBudget = false;
+        for (let i = 0; i < boundedCandidateRows.length; i++) {
+          const mapped = mapMessage(boundedCandidateRows[i]!);
+          const msgBytes = Buffer.byteLength(JSON.stringify(mapped), "utf8");
+          const isLatestTurn =
+            i === 0 ||
+            (latestTurnId !== null && mapped.turnId === latestTurnId);
+          if (
+            !isLatestTurn &&
+            totalMsgBytes + msgBytes > MAX_SNAPSHOT_MESSAGES_BYTES
+          ) {
+            droppedByBudget = true;
+            break;
+          }
+          totalMsgBytes += msgBytes;
+          keptDescMessages.push(mapped);
+        }
+        const messages = keptDescMessages.reverse();
+        const hasMoreMessages = hasMoreByLimit || droppedByBudget;
+        const oldestMessageSeq =
+          messages.length > 0 ? messages[0]!.seq : null;
+
         const turnRows = this.#db
           .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY turn_seq ASC")
           .all(threadId) as Array<Record<string, unknown>>;
@@ -1434,20 +1842,300 @@ class SqliteWorkerEngine {
         const sessionRows = this.#db
           .prepare("SELECT * FROM provider_sessions WHERE thread_id = ? ORDER BY created_at ASC")
           .all(threadId) as Array<Record<string, unknown>>;
+        const toolCallEventRows = this.#db
+          .prepare(
+            "SELECT * FROM thread_events WHERE thread_id = ? AND kind = 'tool_call' ORDER BY seq ASC",
+          )
+          .all(threadId) as Array<Record<string, unknown>>;
+        let filteredToolCallRows = toolCallEventRows;
+        if (hasMoreMessages) {
+          const includedTurnIds = new Set<string>();
+          for (const m of messages) {
+            if (m.turnId) includedTurnIds.add(m.turnId);
+          }
+          if (thread.activeTurnId) {
+            includedTurnIds.add(thread.activeTurnId);
+          }
+          filteredToolCallRows = toolCallEventRows.filter(
+            (r) =>
+              r["turn_id"] != null &&
+              includedTurnIds.has(String(r["turn_id"])),
+          );
+        }
 
-        const snapshot: ThreadSnapshot = {
+        const turns = turnRows.map(mapTurn);
+        const interactions = interactionRows.map(mapInteraction);
+        const queuedInputs = queuedRows.map(mapQueuedInput);
+        const records = recordRows.map(mapThreadRecord);
+        const toolExecutions = toolRows.map(mapToolExecution);
+        const toolCalls = reduceToolCallEvents(filteredToolCallRows);
+        const providerSessions = sessionRows.map(mapProviderSession);
+
+        const protectedTurnIds = new Set<string>();
+        if (turns.length > 0) {
+          protectedTurnIds.add(turns[turns.length - 1]!.id);
+        }
+        if (thread.activeTurnId) {
+          protectedTurnIds.add(thread.activeTurnId);
+        }
+        for (const t of turns) {
+          if (
+            t.status === "accepted" ||
+            t.status === "running" ||
+            t.status === "waiting_interaction"
+          ) {
+            protectedTurnIds.add(t.id);
+          }
+        }
+
+        const viewState = mapViewState(threadId, viewStateRow);
+        const msgs = [...messages];
+        const turnsArr = [...turns];
+        const inters = [...interactions];
+        const recs = [...records];
+        const execs = [...toolExecutions];
+        const tCalls = [...toolCalls];
+        const sessions = [...providerSessions];
+        let boundedHasMoreMessages = hasMoreMessages;
+
+        const buildSnapshot = (): ThreadSnapshot => ({
           thread,
-          viewState: mapViewState(threadId, viewStateRow),
-          messages: messageRows.map(mapMessage),
-          turns: turnRows.map(mapTurn),
-          interactions: interactionRows.map(mapInteraction),
-          queuedInputs: queuedRows.map(mapQueuedInput),
-          records: recordRows.map(mapThreadRecord),
-          toolExecutions: toolRows.map(mapToolExecution),
-          providerSessions: sessionRows.map(mapProviderSession),
+          viewState,
+          messages: msgs,
+          turns: turnsArr,
+          interactions: inters,
+          queuedInputs,
+          records: recs,
+          toolExecutions: execs,
+          toolCalls: tCalls,
+          providerSessions: sessions,
           lastSeq: thread.lastSeq,
-        };
+          hasMoreMessages: boundedHasMoreMessages,
+          oldestMessageSeq: msgs.length > 0 ? msgs[0]!.seq : null,
+        });
+
+        let snapshot = buildSnapshot();
+        while (
+          Buffer.byteLength(JSON.stringify(snapshot), "utf8") >
+          MAX_SNAPSHOT_SERIALIZED_BYTES
+        ) {
+          let trimmed = false;
+
+          const tcIdx = tCalls.findIndex(
+            (tc) => !tc.turnId || !protectedTurnIds.has(tc.turnId),
+          );
+          if (tcIdx !== -1) {
+            tCalls.splice(tcIdx, 1);
+            trimmed = true;
+          } else {
+            const teIdx = execs.findIndex(
+              (te) => !protectedTurnIds.has(te.turnId),
+            );
+            if (teIdx !== -1) {
+              execs.splice(teIdx, 1);
+              trimmed = true;
+            } else {
+              const intIdx = inters.findIndex(
+                (i) =>
+                  i.status !== "pending" &&
+                  (!i.turnId || !protectedTurnIds.has(i.turnId)),
+              );
+              if (intIdx !== -1) {
+                inters.splice(intIdx, 1);
+                trimmed = true;
+              } else {
+                const turnIdx = turnsArr.findIndex(
+                  (t) => !protectedTurnIds.has(t.id),
+                );
+                if (turnIdx !== -1) {
+                  turnsArr.splice(turnIdx, 1);
+                  trimmed = true;
+                } else if (msgs.length > 1) {
+                  const removableMsgIdx = msgs.findIndex(
+                    (m) => !m.turnId || !protectedTurnIds.has(m.turnId),
+                  );
+                  if (removableMsgIdx !== -1) {
+                    msgs.splice(removableMsgIdx, 1);
+                  } else {
+                    msgs.shift();
+                  }
+                  boundedHasMoreMessages = true;
+                  trimmed = true;
+                } else if (sessions.length > 1) {
+                  sessions.shift();
+                  trimmed = true;
+                } else if (recs.length > 0) {
+                  recs.shift();
+                  trimmed = true;
+                }
+              }
+            }
+          }
+
+          if (!trimmed) break;
+          snapshot = buildSnapshot();
+        }
+
+        while (
+          Buffer.byteLength(JSON.stringify(snapshot), "utf8") >
+          MAX_SNAPSHOT_SERIALIZED_BYTES
+        ) {
+          let trimmed = false;
+          if (tCalls.length > 0) {
+            tCalls.shift();
+            trimmed = true;
+          } else {
+            const safeExecIdx = execs.findIndex(
+              (te) =>
+                te.status === "succeeded" ||
+                te.status === "failed" ||
+                te.status === "denied",
+            );
+            if (safeExecIdx !== -1) {
+              execs.splice(safeExecIdx, 1);
+              trimmed = true;
+            } else {
+              const safeInterIdx = inters.findIndex(
+                (i) => i.status !== "pending",
+              );
+              if (safeInterIdx !== -1) {
+                inters.splice(safeInterIdx, 1);
+                trimmed = true;
+              } else if (msgs.length > 0) {
+                msgs.shift();
+                boundedHasMoreMessages = true;
+                trimmed = true;
+              } else if (turnsArr.length > 1) {
+                turnsArr.shift();
+                trimmed = true;
+              } else if (sessions.length > 0) {
+                sessions.shift();
+                trimmed = true;
+              } else if (recs.length > 0) {
+                recs.shift();
+                trimmed = true;
+              }
+            }
+          }
+          if (!trimmed) break;
+          snapshot = buildSnapshot();
+        }
+
+        const finalSnapBytes = Buffer.byteLength(
+          JSON.stringify(snapshot),
+          "utf8",
+        );
+        if (finalSnapBytes > MAX_SNAPSHOT_SERIALIZED_BYTES) {
+          throw new Error(
+            `PAYLOAD_TOO_LARGE: Thread snapshot (${finalSnapBytes} bytes) exceeds ${MAX_SNAPSHOT_SERIALIZED_BYTES} byte NDJSON cap`,
+          );
+        }
         return snapshot;
+      }
+
+      case "get_messages": {
+        const threadId = String(params["threadId"]);
+        const beforeSeq = Number(params["beforeSeq"]);
+        const rawLimit = Number(params["limit"] ?? 100);
+        const limit = Number.isFinite(rawLimit)
+          ? Math.max(1, Math.min(MAX_MESSAGE_PAGE_LIMIT, Math.floor(rawLimit)))
+          : 100;
+        const threadRow = this.#db
+          .prepare("SELECT id FROM threads WHERE id = ?")
+          .get(threadId) as Record<string, unknown> | undefined;
+        if (!threadRow) {
+          throw new Error(`Thread not found: ${threadId}`);
+        }
+        const descRows = this.#db
+          .prepare(
+            "SELECT * FROM messages WHERE thread_id = ? AND seq < ? ORDER BY seq DESC, created_at DESC LIMIT ?",
+          )
+          .all(threadId, beforeSeq, limit + 1) as Array<Record<string, unknown>>;
+        const hasMoreByLimit = descRows.length > limit;
+        const candidateRows = hasMoreByLimit ? descRows.slice(0, limit) : descRows;
+
+        const candidateTurnIds = new Set<string>();
+        for (const r of candidateRows) {
+          if (r["turn_id"] != null) {
+            candidateTurnIds.add(String(r["turn_id"]));
+          }
+        }
+        const allReducedToolCalls =
+          candidateTurnIds.size > 0
+            ? reduceToolCallEvents(
+                (
+                  this.#db
+                    .prepare(
+                      "SELECT * FROM thread_events WHERE thread_id = ? AND kind = 'tool_call' ORDER BY seq ASC",
+                    )
+                    .all(threadId) as Array<Record<string, unknown>>
+                ).filter(
+                  (r) =>
+                    r["turn_id"] != null &&
+                    candidateTurnIds.has(String(r["turn_id"])),
+                ),
+              )
+            : [];
+
+        const keptDesc: ThreadMessage[] = [];
+        let keptToolCalls: ThreadToolCallRecord[] = [];
+        let droppedByBudget = false;
+
+        for (let i = 0; i < candidateRows.length; i++) {
+          const mapped = mapMessage(candidateRows[i]!);
+          const nextDesc = [...keptDesc, mapped];
+          const nextMessages = [...nextDesc].reverse();
+          const nextTurnIds = new Set<string>();
+          for (const m of nextMessages) {
+            if (m.turnId) nextTurnIds.add(m.turnId);
+          }
+          const nextToolCalls = allReducedToolCalls.filter(
+            (tc) => tc.turnId !== null && nextTurnIds.has(tc.turnId),
+          );
+          const candidateResponse = {
+            messages: nextMessages,
+            toolCalls: nextToolCalls,
+            hasMore: false,
+            oldestSeq: nextMessages[0]!.seq,
+          };
+          const serializedBytes = Buffer.byteLength(
+            JSON.stringify(candidateResponse),
+            "utf8",
+          );
+          if (serializedBytes > MAX_MESSAGES_PAGE_BYTES) {
+            if (i === 0) {
+              throw new Error(
+                `PAYLOAD_TOO_LARGE: Message seq ${mapped.seq} and its tool calls (${serializedBytes} bytes) exceed ${MAX_MESSAGES_PAGE_BYTES} byte NDJSON cap`,
+              );
+            }
+            droppedByBudget = true;
+            break;
+          }
+          keptDesc.push(mapped);
+          keptToolCalls = nextToolCalls;
+        }
+
+        const messages = keptDesc.reverse();
+        const hasMore = hasMoreByLimit || droppedByBudget;
+        const oldestSeq = messages.length > 0 ? messages[0]!.seq : null;
+
+        return {
+          messages,
+          toolCalls: keptToolCalls,
+          hasMore,
+          oldestSeq,
+        };
+      }
+
+      case "get_message": {
+        const threadId = String(params["threadId"]);
+        const messageId = String(params["messageId"]);
+        const row = this.#db
+          .prepare(
+            "SELECT * FROM messages WHERE id = ? AND thread_id = ? LIMIT 1",
+          )
+          .get(messageId, threadId) as Record<string, unknown> | undefined;
+        return row ? mapMessage(row) : null;
       }
 
       case "archive_thread": {
@@ -1505,6 +2193,10 @@ class SqliteWorkerEngine {
               p.threadId,
             );
           const envCfg = p.environmentConfig ?? {};
+          const updatedRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown>;
+          const updatedSummary = this.#buildThreadSummary(updatedRow);
           const event = this.#appendEventInTx({
             threadId: p.threadId,
             kind: "environment_updated",
@@ -1516,6 +2208,7 @@ class SqliteWorkerEngine {
               ...(typeof envCfg["worktreeRemovedAt"] === "string"
                 ? { worktreeRemovedAt: envCfg["worktreeRemovedAt"] }
                 : {}),
+              thread: updatedSummary,
             },
             createdAt: ts,
           });
@@ -1572,6 +2265,464 @@ class SqliteWorkerEngine {
           )
           .all(threadId) as Array<Record<string, unknown>>;
         return rows.map(mapProviderSession);
+      }
+
+      case "peek_head_queued_input": {
+        const threadId = String(params["threadId"]);
+        const head = this.#db
+          .prepare(
+            "SELECT * FROM queued_inputs WHERE thread_id = ? AND status = 'queued' ORDER BY position ASC, created_at ASC LIMIT 1",
+          )
+          .get(threadId) as Record<string, unknown> | undefined;
+        return head ? mapQueuedInput(head) : null;
+      }
+
+      case "accept_or_enqueue_turn": {
+        const p = params as {
+          threadId: string;
+          turnId: string;
+          userMessageId: string;
+          queuedInputIdForEnqueue?: string;
+          queuedInputId?: string;
+          text: string;
+          attachments: ThreadAttachment[];
+          providerSessionId: string | null;
+          principalKind: string;
+          triggerKind: string;
+          providerId?: string;
+          model?: string | null;
+          modelOverride?: string | null;
+          effort?: string | null;
+          executionPolicy?: ExecutionPolicy;
+          clientRequestId?: string;
+          mode?: "normal" | "drain_queued";
+        };
+        const ts = nowIso();
+        const clientRequestId =
+          typeof p.clientRequestId === "string" && p.clientRequestId.trim()
+            ? p.clientRequestId.trim()
+            : null;
+        return this.#withTx(() => {
+          const threadRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown> | undefined;
+          if (!threadRow) {
+            throw new Error(`Thread not found: ${p.threadId}`);
+          }
+
+          if (clientRequestId) {
+            const existingTurn = this.#db
+              .prepare(
+                "SELECT * FROM turns WHERE thread_id = ? AND client_request_id = ? LIMIT 1",
+              )
+              .get(p.threadId, clientRequestId) as
+              | Record<string, unknown>
+              | undefined;
+            if (existingTurn) {
+              const turn = mapTurn(existingTurn);
+              const existingMsg = this.#db
+                .prepare(
+                  "SELECT * FROM messages WHERE thread_id = ? AND turn_id = ? AND role = 'user' ORDER BY seq ASC LIMIT 1",
+                )
+                .get(p.threadId, turn.id) as Record<string, unknown> | undefined;
+              const existingEv = this.#db
+                .prepare(
+                  "SELECT * FROM thread_events WHERE thread_id = ? AND turn_id = ? AND kind = 'turn_accepted' ORDER BY seq ASC LIMIT 1",
+                )
+                .get(p.threadId, turn.id) as Record<string, unknown> | undefined;
+              const threadSummary = this.#buildThreadSummary(threadRow);
+              const userMessage = existingMsg
+                ? mapMessage(existingMsg)
+                : {
+                    id: `msg-idempotent-${turn.id}`,
+                    threadId: p.threadId,
+                    turnId: turn.id,
+                    role: "user" as const,
+                    content: { text: p.text },
+                    attachments: p.attachments ?? [],
+                    blobPath: null,
+                    seq: 0,
+                    eventSeq: existingEv ? Number(existingEv["seq"]) : 0,
+                    finalized: true,
+                    createdAt: turn.startedAt,
+                    updatedAt: turn.startedAt,
+                  };
+              const event = existingEv
+                ? mapThreadEvent(existingEv)
+                : ({
+                    threadId: p.threadId,
+                    seq: userMessage.eventSeq ?? threadSummary.lastSeq,
+                    eventId: `ev-idempotent-${turn.id}`,
+                    turnId: turn.id,
+                    providerSessionId: turn.providerSessionId,
+                    kind: "turn_accepted",
+                    payload: {
+                      turnId: turn.id,
+                      turnSeq: turn.turnSeq,
+                      userMessageId: userMessage.id,
+                      text: userMessage.content.text ?? p.text,
+                      turn,
+                      userMessage,
+                      clientRequestId,
+                    },
+                    createdAt: turn.startedAt,
+                  } as unknown as ThreadEvent);
+              return {
+                queued: false as const,
+                idempotentHit: true,
+                turn,
+                userMessage,
+                event,
+                updatedThreadEvents: [] as ThreadEvent[],
+                thread: threadSummary,
+                clientRequestId,
+              };
+            }
+
+            const existingQueued = this.#db
+              .prepare(
+                "SELECT * FROM queued_inputs WHERE thread_id = ? AND client_request_id = ? LIMIT 1",
+              )
+              .get(p.threadId, clientRequestId) as
+              | Record<string, unknown>
+              | undefined;
+            if (existingQueued) {
+              const qi = mapQueuedInput(existingQueued);
+              const existingEv = this.#db
+                .prepare(
+                  `SELECT * FROM thread_events
+                   WHERE thread_id = ? AND kind = 'queued_input_added'
+                     AND json_valid(payload_json)
+                     AND json_extract(payload_json, '$.inputId') = ?
+                   ORDER BY seq DESC LIMIT 1`,
+                )
+                .get(p.threadId, qi.id) as Record<string, unknown> | undefined;
+              const threadSummary = this.#buildThreadSummary(threadRow);
+              const event = existingEv
+                ? mapThreadEvent(existingEv)
+                : ({
+                    threadId: p.threadId,
+                    seq: threadSummary.lastSeq,
+                    eventId: `ev-idempotent-${qi.id}`,
+                    turnId: null,
+                    providerSessionId: null,
+                    kind: "queued_input_added",
+                    payload: {
+                      inputId: qi.id,
+                      position: qi.position,
+                      text: qi.text,
+                      queuedInput: qi,
+                      clientRequestId,
+                    },
+                    createdAt: qi.createdAt,
+                  } as unknown as ThreadEvent);
+              return {
+                queued: true as const,
+                idempotentHit: true,
+                queuedInput: qi,
+                event,
+                updatedThreadEvents: [] as ThreadEvent[],
+                thread: threadSummary,
+                clientRequestId,
+              };
+            }
+          }
+
+          const activeTurnRow = this.#db
+            .prepare(
+              "SELECT id FROM turns WHERE thread_id = ? AND status IN ('accepted','running','waiting_interaction') LIMIT 1",
+            )
+            .get(p.threadId) as { id: string } | undefined;
+
+          if (activeTurnRow) {
+            if (p.mode === "drain_queued") {
+              throw new Error(
+                `Cannot drain queued input while turn '${activeTurnRow.id}' is active`,
+              );
+            }
+            const qiId = p.queuedInputIdForEnqueue ?? `qi-${randomUUID()}`;
+            const posRow = this.#db
+              .prepare(
+                "SELECT COALESCE(MAX(position), 0) + 1 AS next_pos FROM queued_inputs WHERE thread_id = ? AND status = 'queued'",
+              )
+              .get(p.threadId) as { next_pos: number };
+            const position = Number(posRow.next_pos);
+            this.#db
+              .prepare(
+                `INSERT INTO queued_inputs
+                 (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, client_request_id, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+              )
+              .run(
+                qiId,
+                p.threadId,
+                position,
+                p.text,
+                JSON.stringify(p.attachments ?? []),
+                p.modelOverride ?? p.model ?? null,
+                p.providerId ?? null,
+                p.effort ?? null,
+                p.executionPolicy ? JSON.stringify(p.executionPolicy) : null,
+                clientRequestId,
+                ts,
+                ts,
+              );
+            this.#db
+              .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
+              .run(ts, p.threadId);
+            const qiRow = this.#db
+              .prepare("SELECT * FROM queued_inputs WHERE id = ?")
+              .get(qiId) as Record<string, unknown>;
+            const queuedInput = mapQueuedInput(qiRow);
+            const event = this.#appendEventInTx({
+              threadId: p.threadId,
+              kind: "queued_input_added",
+              payload: {
+                inputId: qiId,
+                position,
+                text: p.text,
+                queuedInput,
+                ...(clientRequestId ? { clientRequestId } : {}),
+              },
+              createdAt: ts,
+            });
+            const updatedThreadRow = this.#db
+              .prepare("SELECT * FROM threads WHERE id = ?")
+              .get(p.threadId) as Record<string, unknown>;
+            return {
+              queued: true as const,
+              idempotentHit: false,
+              queuedInput,
+              event,
+              updatedThreadEvents: [] as ThreadEvent[],
+              thread: this.#buildThreadSummary(updatedThreadRow),
+              ...(clientRequestId ? { clientRequestId } : {}),
+            };
+          }
+
+          let effectiveClientRequestId = clientRequestId;
+          const updatedThreadEvents: ThreadEvent[] = [];
+
+          if (p.queuedInputId) {
+            const qExisting = this.#db
+              .prepare(
+                "SELECT * FROM queued_inputs WHERE id = ? AND thread_id = ? AND status = 'queued'",
+              )
+              .get(p.queuedInputId, p.threadId) as
+              | Record<string, unknown>
+              | undefined;
+            if (!qExisting) {
+              throw new Error(
+                `Queued input not found or no longer queued: ${p.queuedInputId}`,
+              );
+            }
+            if (
+              !effectiveClientRequestId &&
+              typeof qExisting["client_request_id"] === "string" &&
+              qExisting["client_request_id"].trim()
+            ) {
+              effectiveClientRequestId = qExisting["client_request_id"].trim();
+            }
+            this.#db
+              .prepare(
+                "UPDATE queued_inputs SET status = 'dispatched', updated_at = ? WHERE id = ?",
+              )
+              .run(ts, p.queuedInputId);
+            const dispatchedRow = this.#db
+              .prepare("SELECT * FROM queued_inputs WHERE id = ?")
+              .get(p.queuedInputId) as Record<string, unknown>;
+            const dispatchedQi = mapQueuedInput(dispatchedRow);
+            const dispatchedEv = this.#appendEventInTx({
+              threadId: p.threadId,
+              kind: "queued_input_dispatched",
+              payload: {
+                inputId: p.queuedInputId,
+                queuedInput: dispatchedQi,
+              },
+              createdAt: ts,
+            });
+            updatedThreadEvents.push(dispatchedEv);
+          }
+
+          const turnSeqRow = this.#db
+            .prepare(
+              "SELECT COALESCE(MAX(turn_seq), 0) + 1 AS next_turn_seq FROM turns WHERE thread_id = ?",
+            )
+            .get(p.threadId) as { next_turn_seq: number };
+          const turnSeq = Number(turnSeqRow.next_turn_seq);
+
+          this.#db
+            .prepare(
+              `INSERT INTO turns
+               (id, thread_id, provider_session_id, turn_seq, status, principal_kind, trigger_kind, client_request_id, started_at)
+               VALUES (?, ?, ?, ?, 'accepted', ?, ?, ?, ?)`,
+            )
+            .run(
+              p.turnId,
+              p.threadId,
+              p.providerSessionId,
+              turnSeq,
+              p.principalKind,
+              p.triggerKind,
+              effectiveClientRequestId,
+              ts,
+            );
+
+          let titleUpdated = false;
+          let metadataUpdated = false;
+          let nextTitle = String(threadRow["title"]);
+          if (
+            nextTitle === "New thread" &&
+            p.principalKind === "human" &&
+            p.text.trim().length > 0
+          ) {
+            const derived = deriveTitleFallback(p.text);
+            if (derived && derived !== "New thread") {
+              nextTitle = derived;
+              titleUpdated = true;
+            }
+          }
+
+          const envConfig = safeJsonParse<Record<string, unknown>>(
+            String(threadRow["environment_config_json"]),
+            {},
+          );
+          const nextEnvConfig: Record<string, unknown> = { ...envConfig };
+          if (
+            p.providerId !== undefined &&
+            p.providerId !== envConfig["providerId"]
+          ) {
+            nextEnvConfig["providerId"] = p.providerId;
+            metadataUpdated = true;
+          }
+          if (p.model !== undefined && p.model !== envConfig["model"]) {
+            nextEnvConfig["model"] = p.model;
+            metadataUpdated = true;
+          }
+
+          this.#db
+            .prepare(
+              `UPDATE threads
+               SET title = ?,
+                   environment_config_json = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(
+              nextTitle,
+              JSON.stringify(nextEnvConfig),
+              ts,
+              p.threadId,
+            );
+
+          if (titleUpdated || metadataUpdated) {
+            const updatedSummaryRow = this.#db
+              .prepare("SELECT * FROM threads WHERE id = ?")
+              .get(p.threadId) as Record<string, unknown>;
+            const updatedSummary = this.#buildThreadSummary(updatedSummaryRow);
+            const updatedEv = this.#appendEventInTx({
+              threadId: p.threadId,
+              turnId: p.turnId,
+              providerSessionId: p.providerSessionId,
+              kind: "thread_updated",
+              payload: {
+                thread: updatedSummary,
+                reason: titleUpdated ? "title" : "metadata",
+              },
+              createdAt: ts,
+            });
+            updatedThreadEvents.push(updatedEv);
+          }
+
+          const msgSeqRow = this.#db
+            .prepare(
+              "SELECT COALESCE(MAX(seq), 0) + 1 AS next_msg_seq FROM messages WHERE thread_id = ?",
+            )
+            .get(p.threadId) as { next_msg_seq: number };
+          const msgSeq = Number(msgSeqRow.next_msg_seq);
+
+          const nextEventSeqRow = this.#db
+            .prepare(
+              "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM thread_events WHERE thread_id = ?",
+            )
+            .get(p.threadId) as { next_seq: number };
+          const turnAcceptedEventSeq = Number(nextEventSeqRow.next_seq);
+
+          const spill = spillTextToBlob(this.#blobsDir, p.text);
+          const contentJson: ThreadMessageContent = spill.spilled
+            ? {
+                text: spill.preview,
+                preview: spill.preview,
+                byteLen: spill.byteLen,
+                truncated: true,
+              }
+            : { text: p.text };
+
+          this.#db
+            .prepare(
+              `INSERT INTO messages
+               (id, thread_id, turn_id, role, content_json, attachments_json, blob_path, seq, event_seq, finalized, created_at, updated_at)
+               VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?, 1, ?, ?)`,
+            )
+            .run(
+              p.userMessageId,
+              p.threadId,
+              p.turnId,
+              JSON.stringify(contentJson),
+              JSON.stringify(p.attachments ?? []),
+              spill.blobPath,
+              msgSeq,
+              turnAcceptedEventSeq,
+              ts,
+              ts,
+            );
+
+          const turnRow = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ?")
+            .get(p.turnId) as Record<string, unknown>;
+          const msgRow = this.#db
+            .prepare("SELECT * FROM messages WHERE id = ?")
+            .get(p.userMessageId) as Record<string, unknown>;
+          const turn = mapTurn(turnRow);
+          const userMessage = mapMessage(msgRow);
+
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            turnId: p.turnId,
+            providerSessionId: p.providerSessionId,
+            kind: "turn_accepted",
+            payload: {
+              turnId: p.turnId,
+              turnSeq,
+              userMessageId: p.userMessageId,
+              text: contentJson.text ?? "",
+              turn,
+              userMessage,
+              ...(p.queuedInputId ? { queuedInputId: p.queuedInputId } : {}),
+              ...(effectiveClientRequestId
+                ? { clientRequestId: effectiveClientRequestId }
+                : {}),
+            },
+            createdAt: ts,
+          });
+
+          const finalThreadRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown>;
+
+          return {
+            queued: false as const,
+            idempotentHit: false,
+            turn,
+            userMessage,
+            event,
+            updatedThreadEvents,
+            thread: this.#buildThreadSummary(finalThreadRow),
+            ...(effectiveClientRequestId
+              ? { clientRequestId: effectiveClientRequestId }
+              : {}),
+          };
+        });
       }
 
       case "accept_turn": {
@@ -1632,6 +2783,13 @@ class SqliteWorkerEngine {
             .get(p.threadId) as { next_msg_seq: number };
           const msgSeq = Number(msgSeqRow.next_msg_seq);
 
+          const nextEventSeqRow = this.#db
+            .prepare(
+              "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM thread_events WHERE thread_id = ?",
+            )
+            .get(p.threadId) as { next_seq: number };
+          const turnAcceptedEventSeq = Number(nextEventSeqRow.next_seq);
+
           const spill = spillTextToBlob(this.#blobsDir, p.text);
           const contentJson: ThreadMessageContent = spill.spilled
             ? {
@@ -1645,8 +2803,8 @@ class SqliteWorkerEngine {
           this.#db
             .prepare(
               `INSERT INTO messages
-               (id, thread_id, turn_id, role, content_json, attachments_json, blob_path, seq, finalized, created_at, updated_at)
-               VALUES (?, ?, ?, 'user', ?, ?, ?, ?, 1, ?, ?)`,
+               (id, thread_id, turn_id, role, content_json, attachments_json, blob_path, seq, event_seq, finalized, created_at, updated_at)
+               VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?, 1, ?, ?)`,
             )
             .run(
               p.userMessageId,
@@ -1656,6 +2814,7 @@ class SqliteWorkerEngine {
               JSON.stringify(p.attachments ?? []),
               spill.blobPath,
               msgSeq,
+              turnAcceptedEventSeq,
               ts,
               ts,
             );
@@ -1663,6 +2822,15 @@ class SqliteWorkerEngine {
           this.#db
             .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
             .run(ts, p.threadId);
+
+          const turnRow = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ?")
+            .get(p.turnId) as Record<string, unknown>;
+          const msgRow = this.#db
+            .prepare("SELECT * FROM messages WHERE id = ?")
+            .get(p.userMessageId) as Record<string, unknown>;
+          const turn = mapTurn(turnRow);
+          const userMessage = mapMessage(msgRow);
 
           const event = this.#appendEventInTx({
             threadId: p.threadId,
@@ -1673,22 +2841,17 @@ class SqliteWorkerEngine {
               turnId: p.turnId,
               turnSeq,
               userMessageId: p.userMessageId,
-              text: contentJson.text,
+              text: contentJson.text ?? "",
+              turn,
+              userMessage,
               ...(p.queuedInputId ? { queuedInputId: p.queuedInputId } : {}),
             },
             createdAt: ts,
           });
 
-          const turnRow = this.#db
-            .prepare("SELECT * FROM turns WHERE id = ?")
-            .get(p.turnId) as Record<string, unknown>;
-          const msgRow = this.#db
-            .prepare("SELECT * FROM messages WHERE id = ?")
-            .get(p.userMessageId) as Record<string, unknown>;
-
           return {
-            turn: mapTurn(turnRow),
-            userMessage: mapMessage(msgRow),
+            turn,
+            userMessage,
             event,
           };
         });
@@ -1704,6 +2867,7 @@ class SqliteWorkerEngine {
           errorMessage?: string | null;
           rateLimitResetAt?: string | null;
           finishedAt?: string | null;
+          assistantMessageId?: string | null;
           eventKind?: string;
           eventPayload?: Record<string, unknown>;
         };
@@ -1742,22 +2906,56 @@ class SqliteWorkerEngine {
             .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
             .run(ts, p.threadId);
 
+          const row = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ?")
+            .get(p.turnId) as Record<string, unknown>;
+          const turn = mapTurn(row);
+
           let event: ThreadEvent | null = null;
+          let message: ThreadMessage | undefined;
           if (p.eventKind) {
+            if (p.assistantMessageId) {
+              const nextSeqRow = this.#db
+                .prepare(
+                  "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM thread_events WHERE thread_id = ?",
+                )
+                .get(p.threadId) as { next_seq: number };
+              const nextSeq = Number(nextSeqRow.next_seq);
+              this.#db
+                .prepare(
+                  "UPDATE messages SET event_seq = ? WHERE id = ? AND thread_id = ?",
+                )
+                .run(nextSeq, p.assistantMessageId, p.threadId);
+              const msgRow = this.#db
+                .prepare(
+                  "SELECT * FROM messages WHERE id = ? AND thread_id = ?",
+                )
+                .get(p.assistantMessageId, p.threadId) as
+                | Record<string, unknown>
+                | undefined;
+              if (msgRow) {
+                message = mapMessage(msgRow);
+              }
+            }
+            const basePayload = p.eventPayload ?? {
+              turnId: p.turnId,
+              status: p.status,
+            };
             event = this.#appendEventInTx({
               threadId: p.threadId,
               turnId: p.turnId,
               providerSessionId: p.providerSessionId ?? null,
               kind: p.eventKind,
-              payload: p.eventPayload ?? { turnId: p.turnId, status: p.status },
+              payload: {
+                ...basePayload,
+                turn,
+                ...(message ? { message } : {}),
+              },
               createdAt: ts,
             });
           }
 
-          const row = this.#db
-            .prepare("SELECT * FROM turns WHERE id = ?")
-            .get(p.turnId) as Record<string, unknown>;
-          return { turn: mapTurn(row), event };
+          return { turn, event, ...(message ? { message } : {}) };
         });
       }
 
@@ -1769,32 +2967,76 @@ class SqliteWorkerEngine {
           role: MessageRole;
           content: ThreadMessageContent;
           attachments?: ThreadAttachment[];
+          eventSeq?: number | null;
           finalized: boolean;
         };
         const ts = nowIso();
         return this.#withTx(() => {
           const existing = this.#db
-            .prepare("SELECT seq, created_at FROM messages WHERE id = ?")
-            .get(p.id) as { seq: number; created_at: string } | undefined;
+            .prepare("SELECT seq, event_seq, created_at FROM messages WHERE id = ?")
+            .get(p.id) as
+            | { seq: number; event_seq: number | null; created_at: string }
+            | undefined;
 
-          const spill = spillTextToBlob(this.#blobsDir, p.content.text ?? "");
-          const storedContent: ThreadMessageContent = spill.spilled
-            ? {
-                ...p.content,
-                text: spill.preview,
-                preview: spill.preview,
-                byteLen: spill.byteLen,
-                truncated: true,
-              }
-            : p.content;
+          const spill = spillLiveOrFinalText(
+            this.#blobsDir,
+            p.id,
+            p.content.text ?? "",
+            p.finalized,
+          );
+          const reasoningStr =
+            typeof p.content.reasoning === "string" ? p.content.reasoning : "";
+          const reasoningSpill = reasoningStr
+            ? spillLiveOrFinalText(
+                this.#blobsDir,
+                p.id,
+                reasoningStr,
+                p.finalized,
+                "-reasoning",
+              )
+            : null;
+          const cappedBlocks = capBlocksForSpill(
+            p.content.blocks,
+            spill.spilled,
+            Boolean(reasoningSpill?.spilled),
+          );
+
+          let storedContent: ThreadMessageContent = {
+            ...p.content,
+            ...(cappedBlocks !== undefined ? { blocks: cappedBlocks } : {}),
+          };
+          if (spill.spilled) {
+            storedContent = {
+              ...storedContent,
+              text: spill.preview,
+              preview: spill.preview,
+              byteLen: spill.byteLen,
+              truncated: true,
+            };
+          }
+          if (reasoningSpill?.spilled) {
+            storedContent = {
+              ...storedContent,
+              reasoning: reasoningSpill.preview,
+              reasoningPreview: reasoningSpill.preview,
+              reasoningByteLen: reasoningSpill.byteLen,
+              reasoningTruncated: true,
+              ...(reasoningSpill.blobPath
+                ? { reasoningBlobPath: reasoningSpill.blobPath }
+                : {}),
+            };
+          }
 
           if (existing) {
+            const nextEventSeq =
+              p.eventSeq !== undefined ? p.eventSeq : existing.event_seq;
             this.#db
               .prepare(
                 `UPDATE messages SET
                    content_json = ?,
                    attachments_json = ?,
                    blob_path = ?,
+                   event_seq = ?,
                    finalized = ?,
                    updated_at = ?
                  WHERE id = ?`,
@@ -1803,6 +3045,7 @@ class SqliteWorkerEngine {
                 JSON.stringify(storedContent),
                 JSON.stringify(p.attachments ?? []),
                 spill.blobPath,
+                nextEventSeq ?? null,
                 p.finalized ? 1 : 0,
                 ts,
                 p.id,
@@ -1813,11 +3056,20 @@ class SqliteWorkerEngine {
                 "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM messages WHERE thread_id = ?",
               )
               .get(p.threadId) as { next_seq: number };
+            let resolvedEventSeq = p.eventSeq;
+            if (resolvedEventSeq === undefined) {
+              const maxEvRow = this.#db
+                .prepare(
+                  "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM thread_events WHERE thread_id = ?",
+                )
+                .get(p.threadId) as { max_seq: number };
+              resolvedEventSeq = Number(maxEvRow.max_seq);
+            }
             this.#db
               .prepare(
                 `INSERT INTO messages
-                 (id, thread_id, turn_id, role, content_json, attachments_json, blob_path, seq, finalized, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 (id, thread_id, turn_id, role, content_json, attachments_json, blob_path, seq, event_seq, finalized, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               )
               .run(
                 p.id,
@@ -1828,6 +3080,7 @@ class SqliteWorkerEngine {
                 JSON.stringify(p.attachments ?? []),
                 spill.blobPath,
                 Number(seqRow.next_seq),
+                resolvedEventSeq ?? null,
                 p.finalized ? 1 : 0,
                 ts,
                 ts,
@@ -1855,21 +3108,92 @@ class SqliteWorkerEngine {
       case "list_thread_events_after": {
         const threadId = String(params["threadId"]);
         const afterSeq = Number(params["afterSeq"] ?? 0);
+        const rawLimit = Number(params["limit"] ?? DEFAULT_EVENT_PAGE_LIMIT);
+        const limit = Number.isFinite(rawLimit)
+          ? Math.max(1, Math.min(MAX_EVENT_PAGE_LIMIT, Math.floor(rawLimit)))
+          : DEFAULT_EVENT_PAGE_LIMIT;
         const rows = this.#db
           .prepare(
-            "SELECT * FROM thread_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC",
+            "SELECT * FROM thread_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
           )
-          .all(threadId, afterSeq) as Array<Record<string, unknown>>;
+          .all(threadId, afterSeq, limit + 1) as Array<Record<string, unknown>>;
+        const hasMoreByLimit = rows.length > limit;
+        const candidateRows = hasMoreByLimit ? rows.slice(0, limit) : rows;
+        const events: ThreadEvent[] = [];
+        let totalBytes = 0;
+        let hitByteCap = false;
+        for (let i = 0; i < candidateRows.length; i++) {
+          let ev = mapThreadEvent(candidateRows[i]!);
+          let evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+          if (evBytes > MAX_EVENTS_PAGE_BYTES) {
+            if (
+              ev.kind === "tool_call" &&
+              typeof ev.payload.output === "string"
+            ) {
+              const spill = spillTextToBlob(this.#blobsDir, ev.payload.output);
+              const cappedPayload = {
+                ...ev.payload,
+                output: spill.preview,
+                outputBlobPath: spill.blobPath,
+                outputByteLen: spill.byteLen,
+                outputTruncated: true,
+              };
+              ev = { ...ev, payload: cappedPayload } as unknown as ThreadEvent;
+              evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+            }
+            if (evBytes > MAX_EVENTS_PAGE_BYTES) {
+              if (i === 0) {
+                throw new Error(
+                  `PAYLOAD_TOO_LARGE: Thread event seq ${ev.seq} (${evBytes} bytes) exceeds ${MAX_EVENTS_PAGE_BYTES} byte NDJSON cap`,
+                );
+              }
+              hitByteCap = true;
+              break;
+            }
+          }
+          if (i > 0 && totalBytes + evBytes > MAX_EVENTS_PAGE_BYTES) {
+            hitByteCap = true;
+            break;
+          }
+          totalBytes += evBytes;
+          events.push(ev);
+        }
+        let hasMore = hasMoreByLimit || hitByteCap;
         const minRow = this.#db
           .prepare(
             "SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM thread_events WHERE thread_id = ?",
           )
           .get(threadId) as { min_seq: number | null; max_seq: number | null };
-        return {
-          events: rows.map(mapThreadEvent),
-          minSeq: minRow.min_seq != null ? Number(minRow.min_seq) : 0,
-          maxSeq: minRow.max_seq != null ? Number(minRow.max_seq) : 0,
-        };
+        const minSeq = minRow.min_seq != null ? Number(minRow.min_seq) : 0;
+        const maxSeq = minRow.max_seq != null ? Number(minRow.max_seq) : 0;
+        const buildEventsResult = () => ({
+          events,
+          hasMore,
+          nextAfterSeq:
+            events.length > 0 ? events[events.length - 1]!.seq : afterSeq,
+          minSeq,
+          maxSeq,
+        });
+        let pageResult = buildEventsResult();
+        while (
+          events.length > 1 &&
+          Buffer.byteLength(JSON.stringify(pageResult), "utf8") >
+            MAX_EVENTS_PAGE_BYTES
+        ) {
+          events.pop();
+          hasMore = true;
+          pageResult = buildEventsResult();
+        }
+        const finalPageBytes = Buffer.byteLength(
+          JSON.stringify(pageResult),
+          "utf8",
+        );
+        if (finalPageBytes > MAX_EVENTS_PAGE_BYTES) {
+          throw new Error(
+            `PAYLOAD_TOO_LARGE: Thread events page (${finalPageBytes} bytes) exceeds ${MAX_EVENTS_PAGE_BYTES} byte NDJSON cap`,
+          );
+        }
+        return pageResult;
       }
 
       case "create_interaction": {
@@ -1906,6 +3230,10 @@ class SqliteWorkerEngine {
               )
               .run(p.turnId);
           }
+          const row = this.#db
+            .prepare("SELECT * FROM interactions WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          const interaction = mapInteraction(row);
           const event = this.#appendEventInTx({
             threadId: p.threadId,
             turnId: p.turnId,
@@ -1915,13 +3243,11 @@ class SqliteWorkerEngine {
               kind: p.kind,
               title: p.title,
               payload: p.payload ?? {},
+              interaction,
             },
             createdAt: ts,
           });
-          const row = this.#db
-            .prepare("SELECT * FROM interactions WHERE id = ?")
-            .get(p.id) as Record<string, unknown>;
-          return { interaction: mapInteraction(row), event };
+          return { interaction, event };
         });
       }
 
@@ -1965,6 +3291,10 @@ class SqliteWorkerEngine {
               )
               .run(turnId);
           }
+          const row = this.#db
+            .prepare("SELECT * FROM interactions WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          const interaction = mapInteraction(row);
           const eventKind =
             p.status === "expired"
               ? "interaction_expired"
@@ -1977,13 +3307,11 @@ class SqliteWorkerEngine {
               interactionId: p.id,
               status: p.status,
               resolution: p.resolution,
+              interaction,
             },
             createdAt: ts,
           });
-          const row = this.#db
-            .prepare("SELECT * FROM interactions WHERE id = ?")
-            .get(p.id) as Record<string, unknown>;
-          return { interaction: mapInteraction(row), event };
+          return { interaction, event };
         });
       }
 
@@ -1994,6 +3322,10 @@ class SqliteWorkerEngine {
           text: string;
           attachments?: ThreadAttachment[];
           modelOverride?: string | null;
+          providerId?: string | null;
+          effort?: string | null;
+          executionPolicy?: ExecutionPolicy | null;
+          clientRequestId?: string;
         };
         const ts = nowIso();
         return this.#withTx(() => {
@@ -2006,8 +3338,8 @@ class SqliteWorkerEngine {
           this.#db
             .prepare(
               `INSERT INTO queued_inputs
-               (id, thread_id, position, text, attachments_json, model_override, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+               (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, client_request_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
             )
             .run(
               p.id,
@@ -2016,19 +3348,32 @@ class SqliteWorkerEngine {
               p.text,
               JSON.stringify(p.attachments ?? []),
               p.modelOverride ?? null,
+              p.providerId ?? null,
+              p.effort ?? null,
+              p.executionPolicy ? JSON.stringify(p.executionPolicy) : null,
+              p.clientRequestId ?? null,
               ts,
               ts,
             );
-          const event = this.#appendEventInTx({
-            threadId: p.threadId,
-            kind: "queued_input_added",
-            payload: { inputId: p.id, position, text: p.text },
-            createdAt: ts,
-          });
           const row = this.#db
             .prepare("SELECT * FROM queued_inputs WHERE id = ?")
             .get(p.id) as Record<string, unknown>;
-          return { queuedInput: mapQueuedInput(row), event };
+          const queuedInput = mapQueuedInput(row);
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "queued_input_added",
+            payload: {
+              inputId: p.id,
+              position,
+              text: p.text,
+              queuedInput,
+              ...(p.clientRequestId
+                ? { clientRequestId: p.clientRequestId }
+                : {}),
+            },
+            createdAt: ts,
+          });
+          return { queuedInput, event };
         });
       }
 
@@ -2044,16 +3389,17 @@ class SqliteWorkerEngine {
           if (res.changes === 0) {
             throw new Error(`Queued input not found or not queued: ${p.inputId}`);
           }
-          const event = this.#appendEventInTx({
-            threadId: p.threadId,
-            kind: "queued_input_updated",
-            payload: { inputId: p.inputId, text: p.text },
-            createdAt: ts,
-          });
           const row = this.#db
             .prepare("SELECT * FROM queued_inputs WHERE id = ?")
             .get(p.inputId) as Record<string, unknown>;
-          return { queuedInput: mapQueuedInput(row), event };
+          const queuedInput = mapQueuedInput(row);
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "queued_input_updated",
+            payload: { inputId: p.inputId, text: p.text, queuedInput },
+            createdAt: ts,
+          });
+          return { queuedInput, event };
         });
       }
 
@@ -2084,23 +3430,30 @@ class SqliteWorkerEngine {
           for (let i = 0; i < ordered.length; i++) {
             stmt.run(i + 1, ts, ordered[i]!, p.threadId);
           }
-          const event = this.#appendEventInTx({
-            threadId: p.threadId,
-            kind: "queued_inputs_reordered",
-            payload: { orderedIds: ordered },
-            createdAt: ts,
-          });
           const rows = this.#db
             .prepare(
               "SELECT * FROM queued_inputs WHERE thread_id = ? AND status = 'queued' ORDER BY position ASC",
             )
             .all(p.threadId) as Array<Record<string, unknown>>;
-          return { queuedInputs: rows.map(mapQueuedInput), event };
+          const queuedInputs = rows.map(mapQueuedInput);
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "queued_inputs_reordered",
+            payload: { orderedIds: ordered, queuedInputs },
+            createdAt: ts,
+          });
+          return { queuedInputs, event };
         });
       }
 
       case "cancel_queued_input": {
-        const p = params as { threadId: string; inputId: string };
+        const p = params as {
+          threadId: string;
+          inputId: string;
+          reason?: string;
+          errorCode?: string;
+          errorMessage?: string;
+        };
         const ts = nowIso();
         return this.#withTx(() => {
           const res = this.#db
@@ -2111,10 +3464,22 @@ class SqliteWorkerEngine {
           if (res.changes === 0) {
             throw new Error(`Queued input not found or not queued: ${p.inputId}`);
           }
+          const row = this.#db
+            .prepare("SELECT * FROM queued_inputs WHERE id = ?")
+            .get(p.inputId) as Record<string, unknown>;
+          const queuedInput = mapQueuedInput(row);
           const event = this.#appendEventInTx({
             threadId: p.threadId,
             kind: "queued_input_cancelled",
-            payload: { inputId: p.inputId },
+            payload: {
+              inputId: p.inputId,
+              queuedInput,
+              ...(p.reason !== undefined ? { reason: p.reason } : {}),
+              ...(p.errorCode !== undefined ? { errorCode: p.errorCode } : {}),
+              ...(p.errorMessage !== undefined
+                ? { errorMessage: p.errorMessage }
+                : {}),
+            },
             createdAt: ts,
           });
           return { ok: true, event };
@@ -2136,16 +3501,17 @@ class SqliteWorkerEngine {
               "UPDATE queued_inputs SET status = 'dispatched', updated_at = ? WHERE id = ?",
             )
             .run(ts, String(head["id"]));
-          const event = this.#appendEventInTx({
-            threadId,
-            kind: "queued_input_dispatched",
-            payload: { inputId: String(head["id"]) },
-            createdAt: ts,
-          });
           const row = this.#db
             .prepare("SELECT * FROM queued_inputs WHERE id = ?")
             .get(String(head["id"])) as Record<string, unknown>;
-          return { queuedInput: mapQueuedInput(row), event };
+          const queuedInput = mapQueuedInput(row);
+          const event = this.#appendEventInTx({
+            threadId,
+            kind: "queued_input_dispatched",
+            payload: { inputId: String(head["id"]), queuedInput },
+            createdAt: ts,
+          });
+          return { queuedInput, event };
         });
       }
 
@@ -2205,6 +3571,7 @@ class SqliteWorkerEngine {
           status: ToolExecutionStatus;
           receipt?: Record<string, unknown> | null;
           errorMessage?: string | null;
+          propagateToTerminalTurn?: boolean;
         };
         const ts = nowIso();
         return this.#withTx(() => {
@@ -2273,7 +3640,129 @@ class SqliteWorkerEngine {
           const row = this.#db
             .prepare("SELECT * FROM tool_executions WHERE id = ?")
             .get(p.id) as Record<string, unknown>;
-          return mapToolExecution(row);
+          const toolExecution = mapToolExecution(row);
+          const event = this.#appendEventInTx({
+            threadId: toolExecution.threadId,
+            turnId: toolExecution.turnId,
+            kind: "tool_execution",
+            payload: { toolExecution },
+            createdAt: ts,
+          });
+          let propagatedTurnEvent: ThreadEvent | null = null;
+          let propagatedThread: ThreadSummary | null = null;
+          if (p.propagateToTerminalTurn && p.status === "unknown_outcome") {
+            const turnRow = this.#db
+              .prepare("SELECT * FROM turns WHERE id = ? AND thread_id = ?")
+              .get(toolExecution.turnId, toolExecution.threadId) as
+              | Record<string, unknown>
+              | undefined;
+            const currentStatus = turnRow ? String(turnRow["status"]) : null;
+            if (
+              currentStatus === "completed" ||
+              currentStatus === "interrupted" ||
+              currentStatus === "failed"
+            ) {
+              const errMsg =
+                p.errorMessage ??
+                "Turn ended with an unverified external tool execution after restart";
+              this.#db
+                .prepare(
+                  "UPDATE turns SET status = 'unknown_outcome', error_message = COALESCE(error_message, ?) WHERE id = ?",
+                )
+                .run(errMsg, toolExecution.turnId);
+              this.#db
+                .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
+                .run(ts, toolExecution.threadId);
+              const updatedTurnRow = this.#db
+                .prepare("SELECT * FROM turns WHERE id = ?")
+                .get(toolExecution.turnId) as Record<string, unknown>;
+              const turn = mapTurn(updatedTurnRow);
+              propagatedTurnEvent = this.#appendEventInTx({
+                threadId: toolExecution.threadId,
+                turnId: toolExecution.turnId,
+                providerSessionId: turn.providerSessionId,
+                kind: "turn_unknown_outcome",
+                payload: {
+                  turnId: toolExecution.turnId,
+                  errorMessage: errMsg,
+                  reconciledOnBoot: true,
+                  turn,
+                },
+                createdAt: ts,
+              });
+              const threadRow = this.#db
+                .prepare("SELECT * FROM threads WHERE id = ?")
+                .get(toolExecution.threadId) as Record<string, unknown>;
+              propagatedThread = this.#buildThreadSummary(threadRow);
+            }
+          }
+          return {
+            toolExecution,
+            event,
+            ...(propagatedTurnEvent ? { propagatedTurnEvent } : {}),
+            ...(propagatedThread ? { thread: propagatedThread } : {}),
+          };
+        });
+      }
+
+      case "propagate_unknown_outcome_to_turn": {
+        const p = params as {
+          threadId: string;
+          turnId: string;
+          errorMessage?: string | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const turnRow = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ? AND thread_id = ?")
+            .get(p.turnId, p.threadId) as Record<string, unknown> | undefined;
+          if (!turnRow) {
+            return { updated: false, event: null, thread: null };
+          }
+          const currentStatus = String(turnRow["status"]);
+          if (
+            currentStatus !== "completed" &&
+            currentStatus !== "interrupted" &&
+            currentStatus !== "failed"
+          ) {
+            return { updated: false, event: null, thread: null };
+          }
+          const errMsg =
+            p.errorMessage ??
+            "Turn ended with an unverified external tool execution after restart";
+          this.#db
+            .prepare(
+              "UPDATE turns SET status = 'unknown_outcome', error_message = COALESCE(error_message, ?) WHERE id = ?",
+            )
+            .run(errMsg, p.turnId);
+          this.#db
+            .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
+            .run(ts, p.threadId);
+          const updatedTurnRow = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ?")
+            .get(p.turnId) as Record<string, unknown>;
+          const turn = mapTurn(updatedTurnRow);
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            turnId: p.turnId,
+            providerSessionId: turn.providerSessionId,
+            kind: "turn_unknown_outcome",
+            payload: {
+              turnId: p.turnId,
+              errorMessage: errMsg,
+              reconciledOnBoot: true,
+              turn,
+            },
+            createdAt: ts,
+          });
+          const threadRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown>;
+          return {
+            updated: true,
+            event,
+            thread: this.#buildThreadSummary(threadRow),
+          };
         });
       }
 
@@ -2356,7 +3845,11 @@ class SqliteWorkerEngine {
       case "list_unreconciled_tool_executions": {
         const rows = this.#db
           .prepare(
-            "SELECT * FROM tool_executions WHERE status IN ('intent_logged', 'confirmed', 'dispatched') ORDER BY created_at ASC",
+            `SELECT te.* FROM tool_executions te
+             LEFT JOIN turns t ON t.id = te.turn_id
+             WHERE te.status IN ('intent_logged', 'confirmed', 'dispatched')
+                OR (te.status = 'unknown_outcome' AND t.status IN ('completed', 'interrupted', 'failed'))
+             ORDER BY te.created_at ASC`,
           )
           .all() as Array<Record<string, unknown>>;
         return rows.map(mapToolExecution);
@@ -2385,6 +3878,15 @@ class SqliteWorkerEngine {
               r.label,
               ts,
             );
+          const record: ThreadRecord = {
+            threadId: r.threadId,
+            workspaceId: r.workspaceId,
+            module: r.module,
+            entity: r.entity,
+            recordId: r.recordId,
+            label: r.label,
+            createdAt: ts,
+          };
           const event = this.#appendEventInTx({
             threadId: r.threadId,
             kind: "record_attached",
@@ -2394,19 +3896,12 @@ class SqliteWorkerEngine {
               entity: r.entity,
               recordId: r.recordId,
               label: r.label,
+              record,
             },
             createdAt: ts,
           });
           return {
-            record: {
-              threadId: r.threadId,
-              workspaceId: r.workspaceId,
-              module: r.module,
-              entity: r.entity,
-              recordId: r.recordId,
-              label: r.label,
-              createdAt: ts,
-            },
+            record,
             event,
           };
         });

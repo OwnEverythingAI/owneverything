@@ -1378,4 +1378,161 @@ rl.on("line", (line) => {
       await handle.close();
     }
   });
+
+  it("enforces bounded initTimeoutMs, params.signal cancel, and inactivity watchdog paused during interactions", async () => {
+    const base = makeTempDir("oe-agy-timeouts-");
+    const binDir = path.join(base, "bin");
+    const cwd = path.join(base, "cwd");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+
+    // 1. Hung initialize hits initTimeoutMs
+    writeMockAgyBinary(
+      binDir,
+      `
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", () => { /* hang initialize */ });
+`,
+    );
+    const shortInitDriver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: path.join(base, "none"),
+      sourceGeminiDir: path.join(base, "none"),
+      initTimeoutMs: 120,
+    });
+    await assert.rejects(
+      () =>
+        shortInitDriver.startOrResumeSession(
+          {
+            sessionId: "ps-agy-init-timeout",
+            threadId: "th-agy-init-timeout",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd,
+            appDataDir: base,
+            resolvedPath: binDir,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string }).code === "PROTOCOL_ERROR" &&
+        /timed out/i.test(err.message),
+    );
+
+    // 2. params.signal cancels startup cleanly
+    const ctrl = new AbortController();
+    const cancelTimer = setTimeout(() => ctrl.abort(), 80);
+    await assert.rejects(
+      () =>
+        shortInitDriver.startOrResumeSession(
+          {
+            sessionId: "ps-agy-sig-cancel",
+            threadId: "th-agy-sig-cancel",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd,
+            appDataDir: base,
+            resolvedPath: binDir,
+            signal: ctrl.signal,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error && /cancelled/i.test(err.message),
+    );
+    clearTimeout(cancelTimer);
+
+    // 3. Turn watchdog pauses during pending provider_permission, then fires if silent after resume
+    writeMockAgyBinary(
+      binDir,
+      `
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: "agy", version: "1.6.0-mock" } }
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-wd-s1" } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/request_permission",
+      params: {
+        sessionId: "agy-wd-s1",
+        toolCall: { toolCallId: "tc-wd-1", kind: "execute", title: "Run build", locations: [] },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+      }
+    }) + "\\n");
+  }
+});
+`,
+    );
+    const wdDriver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: path.join(base, "none"),
+      sourceGeminiDir: path.join(base, "none"),
+      firstResponseTimeoutMs: 120,
+      inactivityTimeoutMs: 120,
+    });
+    const wdEvents: DriverSessionEvent[] = [];
+    const wdHandle = await wdDriver.startOrResumeSession(
+      {
+        sessionId: "ps-agy-wd",
+        threadId: "th-agy-wd",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        cwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => wdEvents.push(e),
+    );
+    try {
+      await wdHandle.sendTurn({
+        turnId: "t-agy-wd",
+        prompt: "Trigger perm then hang",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        wdEvents.some((e) => e.type === "interaction_requested"),
+      );
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(
+        wdEvents.some((e) => e.type === "turn_failed"),
+        false,
+        "Watchdog must pause while provider_permission is pending",
+      );
+      const inter = wdEvents.find(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested",
+      )!;
+      await wdHandle.resolveInteraction(inter.interactionId, {
+        decision: "approve",
+      });
+      await waitUntil(() =>
+        wdEvents.some(
+          (e) => e.type === "turn_failed" && e.errorCode === "PROTOCOL_ERROR",
+        ),
+      );
+    } finally {
+      await wdHandle.close();
+    }
+  });
 });

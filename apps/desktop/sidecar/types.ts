@@ -8,16 +8,162 @@ import type {
 import type { MigrateLocalToCloudParams } from "./cloud-migration.ts";
 import type { StartLocalWorkspaceParams } from "./local-runtime.ts";
 import type {
+  AttentionEventKind,
   ByokProviderId,
   CapabilityProfile,
   DriverCapabilities,
   DriverErrorCode,
+  DriverHealth,
+  DriverModelOption,
   EnvironmentKind,
+  EnvironmentUpdatedEvent,
   ExecutionPolicy,
-  ProviderDriver,
+  InteractionDecision,
+  InteractionExpiredEvent,
+  InteractionKind,
+  InteractionRequestedEvent,
+  InteractionResolvedEvent,
+  InteractionStatus,
+  MessageBlockKind,
+  MessageContentBlock,
+  MessageRole,
+  ProviderSession,
+  ProviderSessionStatus,
+  ProviderUsageSnapshot,
+  ProviderUsageWindow,
+  QueuedInput,
+  QueuedInputAddedEvent,
+  QueuedInputCancelledEvent,
+  QueuedInputDispatchedEvent,
+  QueuedInputsReorderedEvent,
+  QueuedInputStatus,
+  QueuedInputUpdatedEvent,
+  RateLimitUpdatedEvent,
+  RecordAttachedEvent,
   RiskTier,
+  SendTurnResult,
+  StreamDeltaPayload,
+  ThreadArchivedEvent,
   ThreadAttachment,
-} from "./providers/types.ts";
+  ThreadCreatedEvent,
+  ThreadEvent,
+  ThreadEventBase,
+  ThreadGetEventsResult,
+  ThreadGetMessageBlobResult,
+  ThreadGetMessagesResult,
+  ThreadInteraction,
+  ThreadMessage,
+  ThreadMessageContent,
+  ThreadRecord,
+  ThreadRpcContractMap,
+  ThreadSearchHit,
+  ThreadSearchMatchKind,
+  ThreadSnapshot,
+  ThreadStreamEvent,
+  ThreadSubscribeResult,
+  ThreadSummary,
+  ThreadSummaryStatus,
+  ThreadToolCallRecord,
+  ThreadTurn,
+  ThreadUpdatedEvent,
+  ThreadViewState,
+  ToolCallThreadEvent,
+  ToolExecution,
+  ToolExecutionStatus,
+  ToolExecutionThreadEvent,
+  ToolSummaryThreadEvent,
+  TurnAcceptedEvent,
+  TurnCompletedEvent,
+  TurnFailedEvent,
+  TurnInterruptedEvent,
+  TurnResumedEvent,
+  TurnStartedEvent,
+  TurnStatus,
+  TurnUnknownOutcomeEvent,
+  TurnWaitingEvent,
+  WorkspaceSubscribeResult,
+  WorkspaceStreamEvent,
+} from "../shared/thread-contract.ts";
+import type { ProviderDriver as SidecarProviderDriver } from "./providers/types.ts";
+
+export { ATTENTION_EVENT_KINDS, deriveTitleFallback } from "../shared/thread-contract.ts";
+export type {
+  AttentionEventKind,
+  ByokProviderId,
+  CapabilityProfile,
+  DriverCapabilities,
+  DriverErrorCode,
+  DriverHealth,
+  DriverModelOption,
+  EnvironmentKind,
+  EnvironmentUpdatedEvent,
+  ExecutionPolicy,
+  InteractionDecision,
+  InteractionExpiredEvent,
+  InteractionKind,
+  InteractionRequestedEvent,
+  InteractionResolvedEvent,
+  InteractionStatus,
+  MessageBlockKind,
+  MessageContentBlock,
+  MessageRole,
+  ProviderSession,
+  ProviderSessionStatus,
+  ProviderUsageSnapshot,
+  ProviderUsageWindow,
+  QueuedInput,
+  QueuedInputAddedEvent,
+  QueuedInputCancelledEvent,
+  QueuedInputDispatchedEvent,
+  QueuedInputsReorderedEvent,
+  QueuedInputStatus,
+  QueuedInputUpdatedEvent,
+  RateLimitUpdatedEvent,
+  RecordAttachedEvent,
+  RiskTier,
+  SendTurnResult,
+  StreamDeltaPayload,
+  ThreadArchivedEvent,
+  ThreadAttachment,
+  ThreadCreatedEvent,
+  ThreadEvent,
+  ThreadEventBase,
+  ThreadGetEventsResult,
+  ThreadGetMessageBlobResult,
+  ThreadGetMessagesResult,
+  ThreadInteraction,
+  ThreadMessage,
+  ThreadMessageContent,
+  ThreadRecord,
+  ThreadRpcContractMap,
+  ThreadSearchHit,
+  ThreadSearchMatchKind,
+  ThreadSnapshot,
+  ThreadStreamEvent,
+  ThreadSubscribeResult,
+  ThreadSummary,
+  ThreadSummaryStatus,
+  ThreadToolCallRecord,
+  ThreadTurn,
+  ThreadUpdatedEvent,
+  ThreadViewState,
+  ToolCallThreadEvent,
+  ToolExecution,
+  ToolExecutionStatus,
+  ToolExecutionThreadEvent,
+  ToolSummaryThreadEvent,
+  TurnAcceptedEvent,
+  TurnCompletedEvent,
+  TurnFailedEvent,
+  TurnInterruptedEvent,
+  TurnResumedEvent,
+  TurnStartedEvent,
+  TurnStatus,
+  TurnUnknownOutcomeEvent,
+  TurnWaitingEvent,
+  WorkspaceStreamEvent,
+  WorkspaceSubscribeResult,
+};
 
 export const DESKTOP_CLI_PRESETS = [
   "claude",
@@ -151,159 +297,6 @@ export interface WorkspaceConnection {
   readonly updatedAt: string;
 }
 
-export type ProviderSessionStatus =
-  | "active"
-  | "idle"
-  | "suspended"
-  | "closed"
-  | "broken";
-
-export interface ProviderSession {
-  readonly id: string;
-  readonly threadId: string;
-  readonly providerId: string;
-  readonly providerVersion: string | null;
-  readonly remoteSessionId: string | null;
-  readonly model: string | null;
-  readonly effort: string | null;
-  readonly configGeneration: number;
-  readonly capabilityProfile: CapabilityProfile | null;
-  readonly environmentKind: EnvironmentKind;
-  readonly cwd: string;
-  readonly status: ProviderSessionStatus;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
-
-export type TurnStatus =
-  | "accepted"
-  | "running"
-  | "waiting_interaction"
-  | "completed"
-  | "interrupted"
-  | "failed"
-  | "unknown_outcome";
-
-export interface ThreadTurn {
-  readonly id: string;
-  readonly threadId: string;
-  readonly providerSessionId: string | null;
-  readonly turnSeq: number;
-  readonly status: TurnStatus;
-  readonly principalKind: string;
-  readonly triggerKind: string;
-  readonly errorCode: DriverErrorCode | string | null;
-  readonly errorMessage: string | null;
-  readonly rateLimitResetAt: string | null;
-  readonly startedAt: string;
-  readonly finishedAt: string | null;
-}
-
-export type MessageRole = "user" | "assistant" | "system" | "tool_summary";
-
-export interface ThreadMessageContent {
-  readonly text: string;
-  readonly reasoning?: string;
-  readonly truncated?: boolean;
-  readonly byteLen?: number;
-  readonly preview?: string;
-  readonly [key: string]: unknown;
-}
-
-export interface ThreadMessage {
-  readonly id: string;
-  readonly threadId: string;
-  readonly turnId: string | null;
-  readonly role: MessageRole;
-  readonly content: ThreadMessageContent;
-  readonly attachments: readonly ThreadAttachment[];
-  readonly blobPath: string | null;
-  readonly seq: number;
-  readonly finalized: boolean;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
-
-export type InteractionKind =
-  | "provider_permission"
-  | "desktop_confirmation"
-  | "user_question"
-  | "workspace_approval_link";
-
-export type InteractionDecision =
-  | "approve"
-  | "reject"
-  | "answer"
-  | "confirm"
-  | "cancel"
-  | "allow_once"
-  | "allow_session"
-  | "deny";
-
-export type InteractionStatus =
-  | "pending"
-  | "resolved"
-  | "expired"
-  | "cancelled";
-
-export interface ThreadInteraction {
-  readonly id: string;
-  readonly threadId: string;
-  readonly turnId: string | null;
-  readonly kind: InteractionKind;
-  readonly status: InteractionStatus;
-  readonly title: string;
-  readonly payload: Record<string, unknown>;
-  readonly resolution: Record<string, unknown> | null;
-  readonly createdAt: string;
-  readonly resolvedAt: string | null;
-}
-
-export type QueuedInputStatus = "queued" | "dispatched" | "cancelled";
-
-export interface QueuedInput {
-  readonly id: string;
-  readonly threadId: string;
-  readonly position: number;
-  readonly text: string;
-  readonly attachments: readonly ThreadAttachment[];
-  readonly modelOverride: string | null;
-  readonly status: QueuedInputStatus;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
-
-export type ToolExecutionStatus =
-  | "intent_logged"
-  | "confirmed"
-  | "denied"
-  | "dispatched"
-  | "succeeded"
-  | "failed"
-  | "unknown_outcome"
-  | "pending_approval";
-
-export interface ToolExecution {
-  readonly id: string;
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly workspaceConnectionId: string;
-  readonly canonicalAction: string;
-  readonly viaTool: string;
-  readonly riskTier: RiskTier | string;
-  readonly retryKey: string;
-  readonly argsHash?: string | null;
-  readonly inputSummary: Record<string, unknown>;
-  readonly status: ToolExecutionStatus;
-  readonly receipt: Record<string, unknown> | null;
-  readonly errorMessage: string | null;
-  readonly actorKind: "user" | "agent";
-  readonly agentId: string | null;
-  readonly runId: string | null;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
-
 export interface ThreadWorkspaceBinding {
   readonly threadId: string;
   readonly workspaceConnectionId: string;
@@ -313,94 +306,6 @@ export interface ThreadWorkspaceBinding {
   readonly connectionGeneration: number;
   readonly attachedAt: string;
   readonly detachedAt: string | null;
-}
-
-export interface ThreadRecord {
-  readonly threadId: string;
-  readonly workspaceId: string;
-  readonly module: string;
-  readonly entity: string;
-  readonly recordId: string;
-  readonly label: string;
-  readonly createdAt: string;
-}
-
-export interface ThreadViewState {
-  readonly threadId: string;
-  readonly draftText: string;
-  readonly lastReadSeq: number;
-  readonly scrollOffset: number;
-  readonly contextRailOpen: boolean;
-  readonly updatedAt: string;
-}
-
-export interface ThreadEvent {
-  readonly threadId: string;
-  readonly seq: number;
-  readonly eventId: string;
-  readonly turnId: string | null;
-  readonly providerSessionId: string | null;
-  readonly kind: string;
-  readonly payload: Record<string, unknown>;
-  readonly createdAt: string;
-}
-
-export type ThreadSummaryStatus =
-  | "idle"
-  | "running"
-  | "waiting_interaction"
-  | "interrupted"
-  | "failed"
-  | "unknown_outcome";
-
-export interface ThreadSummary {
-  readonly id: string;
-  readonly title: string;
-  readonly workspaceConnectionId: string;
-  readonly archivedAt: string | null;
-  readonly pinned: boolean;
-  readonly section: string;
-  readonly executionPolicy: ExecutionPolicy;
-  readonly environmentKind: EnvironmentKind;
-  readonly environmentConfig: Record<string, unknown>;
-  readonly originKind: string;
-  readonly originRef: string | null;
-  readonly scheduleId: string | null;
-  readonly scheduleRunId: string | null;
-  readonly agentRunId: string | null;
-  readonly threadKey: string | null;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-  readonly status: ThreadSummaryStatus;
-  readonly activeTurnId: string | null;
-  readonly providerId: string | null;
-  readonly model: string | null;
-  readonly lastSeq: number;
-  readonly lastReadSeq: number;
-  readonly unreadCount: number;
-  readonly pendingInteractionCount: number;
-  readonly queuedInputCount: number;
-}
-
-export type ThreadSearchMatchKind = "title" | "message" | "record";
-
-export interface ThreadSearchHit {
-  readonly thread: ThreadSummary;
-  readonly matchKind: ThreadSearchMatchKind;
-  readonly snippet: string;
-}
-
-export interface ThreadSnapshot {
-  readonly thread: ThreadSummary;
-  readonly viewState: ThreadViewState;
-  readonly messages: readonly ThreadMessage[];
-  readonly turns: readonly ThreadTurn[];
-  readonly interactions: readonly ThreadInteraction[];
-  readonly queuedInputs: readonly QueuedInput[];
-  readonly records: readonly ThreadRecord[];
-  readonly toolExecutions: readonly ToolExecution[];
-  readonly providerSessions: readonly ProviderSession[];
-  readonly lastSeq: number;
 }
 
 export interface ChildProcessRecord {
@@ -440,15 +345,6 @@ export interface InitializeParams {
   readonly byokCredentials?: Partial<Record<ByokProviderId, string | null>>;
 }
 
-export interface StreamDeltaPayload {
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly messageId: string;
-  readonly delta: string;
-  readonly fullText: string;
-  readonly reasoning?: boolean;
-}
-
 export type SidecarCommand =
   | {
       readonly id: string;
@@ -486,7 +382,55 @@ export type SidecarCommand =
   | {
       readonly id: string;
       readonly method: "thread.get";
-      readonly params: { readonly threadId: string };
+      readonly params: {
+        readonly threadId: string;
+        readonly messageLimit?: number;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.getMessages";
+      readonly params: {
+        readonly threadId: string;
+        readonly beforeSeq: number;
+        readonly limit?: number;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.getEvents";
+      readonly params: {
+        readonly threadId: string;
+        readonly afterSeq: number;
+        readonly limit?: number;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.getMessageBlob";
+      readonly params: {
+        readonly threadId: string;
+        readonly messageId: string;
+        readonly field?: "text" | "reasoning";
+        readonly offset?: number;
+        readonly maxBytes?: number;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "workspace.subscribe";
+      readonly params: {
+        readonly workspaceConnectionId: string;
+        readonly subscriptionId?: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "workspace.unsubscribe";
+      readonly params: {
+        readonly workspaceConnectionId: string;
+        readonly subscriptionId?: string;
+      };
     }
   | {
       readonly id: string;
@@ -601,6 +545,7 @@ export type SidecarCommand =
         readonly model?: string | null;
         readonly effort?: string | null;
         readonly executionPolicy?: ExecutionPolicy;
+        readonly clientRequestId?: string;
       };
     }
   | {
@@ -615,6 +560,8 @@ export type SidecarCommand =
         readonly threadId: string;
         readonly afterSeq?: number;
         readonly subscriptionId?: string;
+        readonly eventLimit?: number;
+        readonly messageLimit?: number;
       };
     }
   | {
@@ -632,7 +579,11 @@ export type SidecarCommand =
         readonly threadId: string;
         readonly text: string;
         readonly attachments?: readonly ThreadAttachment[];
+        readonly providerId?: string;
         readonly modelOverride?: string | null;
+        readonly effort?: string | null;
+        readonly executionPolicy?: ExecutionPolicy;
+        readonly clientRequestId?: string;
       };
     }
   | {
@@ -885,10 +836,27 @@ export type SidecarOutboundMessage =
     }
   | {
       readonly type: "event";
+      readonly event: "workspace_thread_updated";
+      readonly payload: {
+        readonly workspaceConnectionId: string;
+        readonly thread: ThreadSummary;
+      };
+    }
+  | {
+      readonly type: "event";
+      readonly event: "workspace_thread_removed";
+      readonly payload: {
+        readonly workspaceConnectionId: string;
+        readonly threadId: string;
+      };
+    }
+  | {
+      readonly type: "event";
       readonly event: "thread_subscription_revoked";
       readonly payload: {
         readonly threadIds: readonly string[];
         readonly workspaceConnectionId?: string;
+        readonly reason?: string;
       };
     }
   | {
@@ -936,5 +904,5 @@ export type SidecarOutboundMessage =
       };
     };
 
-export type { ProviderDriver, DriverCapabilities };
+export type ProviderDriver = SidecarProviderDriver;
 export type ToolExecutionRecord = ToolExecution;

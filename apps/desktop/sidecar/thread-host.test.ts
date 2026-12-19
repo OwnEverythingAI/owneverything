@@ -175,16 +175,16 @@ describe("ThreadHost state machine & FakeDriver", () => {
 
       await host.editQueuedInput({
         threadId: thread.id,
-        inputId: q2.queuedInput.id,
+        inputId: q2.queuedInput!.id,
         text: "[chunks:FollowUp2Edited][delay:10]",
       });
       await host.reorderQueuedInput({
         threadId: thread.id,
-        orderedIds: [q2.queuedInput.id, q1.queuedInputId!, q3.queuedInput.id],
+        orderedIds: [q2.queuedInput!.id, q1.queuedInputId!, q3.queuedInput!.id],
       });
       await host.cancelQueuedInput({
         threadId: thread.id,
-        inputId: q3.queuedInput.id,
+        inputId: q3.queuedInput!.id,
       });
 
       // Wait until first turn AND the two remaining queued follow-ups all complete
@@ -270,7 +270,7 @@ describe("ThreadHost state machine & FakeDriver", () => {
       const assistantMsgs = afterApprove.messages.filter(
         (m) => m.role === "assistant",
       );
-      assert.ok(assistantMsgs[0]!.content.text.includes("Permission granted"));
+      assert.ok(assistantMsgs[0]!.content.text?.includes("Permission granted"));
 
       // 2. Rate limited
       const resetIso = "2026-12-18T07:00:00.000Z";
@@ -1790,6 +1790,27 @@ describe("Sidecar NDJSON thread.* RPC integration", () => {
 
       const subResp = await sendRpc("sub1", "thread.subscribe", { threadId });
       assert.equal(subResp["ok"], true);
+      const coldSub = subResp["result"] as {
+        subscriptionId: string;
+        epoch: number;
+        snapshot: { lastSeq: number; hasMoreMessages: boolean };
+        events: unknown[];
+        hasMoreEvents: boolean;
+      };
+      assert.equal(coldSub.events.length, 0);
+      assert.equal(coldSub.hasMoreEvents, false);
+      assert.equal(typeof coldSub.epoch, "number");
+
+      const wsSubResp = await sendRpc("wsub1", "workspace.subscribe", {
+        workspaceConnectionId: "ws-ndjson",
+      });
+      assert.equal(wsSubResp["ok"], true);
+      assert.equal(
+        (wsSubResp["result"] as { threads: Array<{ id: string }> }).threads.some(
+          (t) => t.id === threadId,
+        ),
+        true,
+      );
 
       const turnResp = await sendRpc("t1", "thread.sendTurn", {
         threadId,
@@ -1817,6 +1838,70 @@ describe("Sidecar NDJSON thread.* RPC integration", () => {
           (m) => m["type"] === "event" && m["event"] === "active_turns",
         ),
       );
+      assert.ok(
+        messages.some(
+          (m) =>
+            m["type"] === "event" &&
+            m["event"] === "workspace_thread_updated" &&
+            (m["payload"] as { thread?: { id?: string } })?.thread?.id === threadId,
+        ),
+      );
+
+      // Test thread.getEvents, thread.getMessages, thread.getMessageBlob, thread.enqueueFollowUp when idle, and workspace.unsubscribe
+      const evPageResp = await sendRpc("ev1", "thread.getEvents", {
+        threadId,
+        afterSeq: 0,
+        limit: 50,
+      });
+      assert.equal(evPageResp["ok"], true);
+      assert.ok(
+        (evPageResp["result"] as { events: unknown[] }).events.length >= 2,
+      );
+
+      const idleFollowUp = await sendRpc("fu-idle", "thread.enqueueFollowUp", {
+        threadId,
+        text: "[chunks:Idle follow-up][delay:10]",
+      });
+      assert.equal(idleFollowUp["ok"], true);
+      assert.equal((idleFollowUp["result"] as { queued: boolean }).queued, false);
+      assert.ok((idleFollowUp["result"] as { turnId: string | null }).turnId);
+
+      await waitUntil(
+        () =>
+          messages.filter(
+            (m) =>
+              m["type"] === "event" &&
+              m["event"] === "thread_event" &&
+              (m["payload"] as { kind?: string })?.kind === "turn_completed",
+          ).length === 2,
+      );
+
+      const msgPageResp = await sendRpc("gm1", "thread.getMessages", {
+        threadId,
+        beforeSeq: 999999,
+        limit: 2,
+      });
+      assert.equal(msgPageResp["ok"], true);
+      const gmResult = msgPageResp["result"] as {
+        messages: Array<{ id: string }>;
+        hasMore: boolean;
+      };
+      assert.equal(gmResult.messages.length, 2);
+      assert.equal(gmResult.hasMore, true);
+
+      const blobResp = await sendRpc("gb1", "thread.getMessageBlob", {
+        threadId,
+        messageId: gmResult.messages[0]!.id,
+      });
+      assert.equal(blobResp["ok"], true);
+      assert.ok(
+        typeof (blobResp["result"] as { text: string }).text === "string",
+      );
+
+      const wsUnsubResp = await sendRpc("wunsub1", "workspace.unsubscribe", {
+        workspaceConnectionId: "ws-ndjson",
+      });
+      assert.equal(wsUnsubResp["ok"], true);
 
       const wakeResp = await sendRpc("w1", "system_wake", {});
       assert.equal(wakeResp["ok"], true);
@@ -2574,7 +2659,7 @@ describe("Phase 3 ThreadHost features (viewState, FTS search, attachments, appro
         // Wait for queued turn to start or cancel before finishing: test cancel path cleanly on another paused thread
         await host3.cancelQueuedInput({
           threadId: cancelThread.id,
-          inputId: q.queuedInput.id,
+          inputId: q.queuedInput!.id,
         }).catch(() => {});
         await waitUntil(() => !fs.existsSync(cancelAtt.attachment.path!));
 
@@ -2606,7 +2691,7 @@ describe("Phase 3 ThreadHost features (viewState, FTS search, attachments, appro
         assert.ok(fs.existsSync(attOnly.attachment.path!));
         await host3.cancelQueuedInput({
           threadId: cancelOnly.id,
-          inputId: qOnly.queuedInput.id,
+          inputId: qOnly.queuedInput!.id,
         });
         assert.ok(!fs.existsSync(attOnly.attachment.path!));
         const snapOnly = await host3.getThreadSnapshot(cancelOnly.id);
@@ -3347,6 +3432,1168 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
 
       await host.close();
     } finally {
+      await store.close();
+    }
+  });
+});
+
+describe("Stage 1 M1 ThreadHost reliability & contract invariants", () => {
+  it("decouples hung driver startup and retryFromResumeFailure from #enqueueThread, fences late post-abort sessions, and terminalizes turns on revocation", async () => {
+    const appDataDir = makeTempDir("oe-th-m1-offqueue-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const mockServer = http.createServer(async (_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          result: [{ id: "mem-m1", name: "Alice", role: "owner" }],
+        }),
+      );
+    });
+    await new Promise<void>((r) => mockServer.listen(0, "127.0.0.1", r));
+    const port = (mockServer.address() as { port: number }).port;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    await registry.connectPaired({
+      id: "ws-m1-fence",
+      name: "M1 Fence WS",
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "oe_user_m1_fence",
+      installationId: "inst-m1",
+      memberId: "mem-m1",
+    });
+
+    const resolveStartQueue: Array<() => void> = [];
+    let closedLateHandles = 0;
+    let startCallCount = 0;
+
+    const hungDriver: import("./providers/types.ts").ProviderDriver = {
+      capabilities: {
+        id: "hung-test",
+        displayName: "Hung Test Driver",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      probe: async () => ({
+        available: true,
+        version: "1.0.0",
+        binaryPath: "/bin/mock",
+        errorCode: null,
+        error: null,
+      }),
+      startOrResumeSession: async (params, emit) => {
+        startCallCount += 1;
+        // Call 2 is for retryFromResumeFailure test: first start succeeds immediately then emits RESUME_FAILED; retry (Call 3) hangs
+        if (startCallCount === 2) {
+          return {
+            sessionId: params.sessionId,
+            remoteSessionId: "stale-remote-retry",
+            providerVersion: "1.0.0",
+            sendTurn: async (input) => {
+              emit({
+                type: "turn_failed",
+                turnId: input.turnId,
+                errorCode: "RESUME_FAILED",
+                errorMessage: "stale session",
+              });
+              return { accepted: true as const };
+            },
+            interrupt: async () => {},
+            resolveInteraction: async () => {},
+            close: async () => {},
+          };
+        }
+        await new Promise<void>((resolve) => {
+          resolveStartQueue.push(resolve);
+        });
+        return {
+          sessionId: params.sessionId,
+          remoteSessionId: `late-remote-${startCallCount}`,
+          providerVersion: "1.0.0",
+          sendTurn: async () => ({ accepted: true as const }),
+          interrupt: async () => {},
+          resolveInteraction: async () => {},
+          close: async () => {
+            closedLateHandles += 1;
+          },
+        };
+      },
+    };
+
+    const events: ThreadEvent[] = [];
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [hungDriver],
+      defaultProviderId: "hung-test",
+      connectionRegistry: registry,
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    try {
+      const { thread } = await host.createThread({
+        workspaceConnectionId: "ws-m1-fence",
+        providerId: "hung-test",
+      });
+
+      const sent = await host.sendTurn({
+        threadId: thread.id,
+        text: "Start while driver hangs",
+        clientRequestId: "m1-hung-1",
+      });
+      assert.equal(sent.queued, false);
+      await waitUntil(() => startCallCount === 1);
+
+      // subscribe and getThreadSnapshot MUST NOT block behind hung startOrResumeSession!
+      const sub = await host.subscribe({ threadId: thread.id });
+      assert.equal(sub.events.length, 0);
+      assert.equal(sub.snapshot.turns[0]!.status, "accepted");
+
+      // interrupt MUST succeed immediately without waiting for startOrResumeSession
+      const intr = await host.interrupt(thread.id);
+      assert.equal(intr.interrupted, true);
+      assert.equal(host.activeTurnsCount, 0);
+
+      // Now let the late startOrResumeSession resolve; commit fence must close it without leaking
+      resolveStartQueue.shift()!();
+      await waitUntil(() => closedLateHandles >= 1);
+      const snapAfterLate = await host.getThreadSnapshot(thread.id);
+      assert.equal(snapAfterLate.turns[0]!.status, "interrupted");
+      assert.ok(
+        snapAfterLate.providerSessions.every((ps) => ps.status === "closed"),
+        "Post-abort session must be closed and never remain active",
+      );
+
+      // retryFromResumeFailure also runs off #enqueueThread so subscribe/interrupt do not block while retry hangs
+      const retryThread = await host.createThread({
+        workspaceConnectionId: "ws-m1-fence",
+        providerId: "hung-test",
+      });
+      await store.upsertProviderSession({
+        id: "ps-prior-retry",
+        threadId: retryThread.thread.id,
+        providerId: "hung-test",
+        providerVersion: "1.0.0",
+        remoteSessionId: "stale-remote-retry",
+        model: null,
+        effort: null,
+        configGeneration: 1,
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: path.join(appDataDir, "scratch", retryThread.thread.id),
+        status: "idle",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const sentRetry = await host.sendTurn({
+        threadId: retryThread.thread.id,
+        text: "Trigger resume failure then hang retry",
+      });
+      assert.equal(sentRetry.queued, false);
+      // Wait until call 2 succeeded + emitted RESUME_FAILED + call 3 (retry) is hung
+      await waitUntil(() => startCallCount === 3);
+      const subDuringRetry = await host.subscribe({
+        threadId: retryThread.thread.id,
+      });
+      assert.equal(subDuringRetry.snapshot.turns[0]!.status, "accepted");
+      const intrRetry = await host.interrupt(retryThread.thread.id);
+      assert.equal(intrRetry.interrupted, true);
+      resolveStartQueue.shift()!();
+      await waitUntil(() => closedLateHandles >= 2);
+
+      // Revocation terminalizes an active turn cleanly
+      const sent2 = await host.sendTurn({
+        threadId: thread.id,
+        text: "Active during revocation",
+      });
+      assert.equal(sent2.queued, false);
+      await waitUntil(() => startCallCount === 4);
+      await registry.unpairWorkspace("ws-m1-fence");
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.kind === "turn_failed" &&
+            e.payload.turnId === sent2.turnId &&
+            e.payload.errorCode === "UNAUTHENTICATED",
+        ),
+      );
+      resolveStartQueue.shift()!();
+      await waitUntil(() => closedLateHandles >= 3);
+    } finally {
+      await host.close();
+      await store.close();
+      mockServer.closeAllConnections?.();
+      await new Promise<void>((r) => mockServer.close(() => r()));
+    }
+  });
+
+  it("separates reasoning vs answer deltas without fullText, preserves finalText with reasoning, and escalates unknown_outcome", async () => {
+    const appDataDir = makeTempDir("oe-th-m1-stream-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const deltas: StreamDeltaPayload[] = [];
+    const events: ThreadEvent[] = [];
+
+    const reasoningThenFinalDriver: import("./providers/types.ts").ProviderDriver = {
+      capabilities: {
+        id: "reason-final",
+        displayName: "Reason Final Driver",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      probe: async () => ({
+        available: true,
+        version: "1.0.0",
+        binaryPath: "/bin/mock",
+        errorCode: null,
+        error: null,
+      }),
+      startOrResumeSession: async (params, emit) => ({
+        sessionId: params.sessionId,
+        remoteSessionId: null,
+        providerVersion: "1.0.0",
+        sendTurn: async (input) => {
+          emit({ type: "turn_started", turnId: input.turnId });
+          emit({
+            type: "assistant_delta",
+            turnId: input.turnId,
+            delta: "Thinking step 1...",
+            reasoning: true,
+          });
+          setTimeout(() => {
+            emit({
+              type: "turn_completed",
+              turnId: input.turnId,
+              finalText: "Final answer after reasoning.",
+            });
+          }, 25);
+          return { accepted: true as const };
+        },
+        interrupt: async () => {},
+        resolveInteraction: async () => {},
+        close: async () => {},
+      }),
+    };
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      streamFlushMs: 10,
+      drivers: [reasoningThenFinalDriver, new FakeDriver()],
+      defaultProviderId: "reason-final",
+      hooks: {
+        onStreamDelta: (d) => deltas.push(d),
+        onThreadEvent: (e) => events.push(e),
+      },
+    });
+
+    try {
+      const { thread } = await host.createThread({
+        title: "New thread",
+        workspaceConnectionId: "local",
+        providerId: "reason-final",
+      });
+
+      const res1 = await host.sendTurn({
+        threadId: thread.id,
+        text: "Explain quarterly variance",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.kind === "turn_completed" &&
+            e.payload.turnId === res1.turnId,
+        ),
+      );
+
+      assert.ok(deltas.some((d) => d.blockKind === "reasoning"));
+      assert.ok(deltas.some((d) => d.blockKind === "answer"));
+      assert.equal(
+        deltas.every((d) => !("fullText" in (d as unknown as Record<string, unknown>))),
+        true,
+        "StreamDeltaPayload must NOT carry cumulative fullText",
+      );
+
+      const completedEv = events.find(
+        (e): e is Extract<ThreadEvent, { kind: "turn_completed" }> =>
+          e.kind === "turn_completed" && e.payload.turnId === res1.turnId,
+      )!;
+      assert.equal(
+        completedEv.payload.message?.content.text,
+        "Final answer after reasoning.",
+      );
+      assert.equal(
+        completedEv.payload.message?.content.reasoning,
+        "Thinking step 1...",
+      );
+      assert.equal(completedEv.payload.message?.content.blocks?.length, 2);
+      assert.equal(completedEv.payload.message?.eventSeq, completedEv.seq);
+
+      const snap1 = await host.getThreadSnapshot(thread.id);
+      assert.equal(snap1.thread.title, "Explain quarterly variance");
+      assert.deepEqual(
+        snap1.messages.find((m) => m.id === completedEv.payload.message?.id),
+        completedEv.payload.message,
+      );
+
+      // Unknown outcome escalation on completion when tool_executions has unknown_outcome
+      const fakeThread = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "fake",
+      });
+      const res2 = await host.sendTurn({
+        threadId: fakeThread.thread.id,
+        text: "[delay:40][chunks:Attempted]",
+      });
+      await store.logToolIntent({
+        id: "te-uo-1",
+        threadId: fakeThread.thread.id,
+        turnId: res2.turnId!,
+        workspaceConnectionId: "local",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "external_effect",
+        retryKey: "rk-uo-esc",
+        inputSummary: {},
+        status: "unknown_outcome",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.kind === "turn_unknown_outcome" &&
+            e.payload.turnId === res2.turnId,
+        ),
+      );
+      const snap2 = await host.getThreadSnapshot(fakeThread.thread.id);
+      assert.equal(snap2.thread.status, "unknown_outcome");
+      assert.equal(snap2.turns[0]!.status, "unknown_outcome");
+    } finally {
+      await host.close();
+      await store.close();
+    }
+  });
+
+  it("fences late turn_started/tool_call/interaction_requested after interrupt and skips queued drain on failed/unknown_outcome projected turns", async () => {
+    const appDataDir = makeTempDir("oe-th-m1-gate2-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+
+    let emitRef: ((ev: import("./providers/types.ts").DriverSessionEvent) => void) | null =
+      null;
+    const lateDriver: import("./providers/types.ts").ProviderDriver = {
+      capabilities: {
+        id: "late-events",
+        displayName: "Late Events Driver",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      probe: async () => ({
+        available: true,
+        version: "1.0.0",
+        binaryPath: "/bin/mock",
+        errorCode: null,
+        error: null,
+      }),
+      startOrResumeSession: async (params, emit) => {
+        emitRef = emit;
+        return {
+          sessionId: params.sessionId,
+          remoteSessionId: "rem-late",
+          providerVersion: "1.0.0",
+          sendTurn: async () => ({ accepted: true as const }),
+          interrupt: async () => {},
+          resolveInteraction: async () => {},
+          close: async () => {},
+        };
+      },
+    };
+
+    const events: ThreadEvent[] = [];
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [lateDriver],
+      defaultProviderId: "late-events",
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    try {
+      const { thread } = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "late-events",
+      });
+      const sent = await host.sendTurn({
+        threadId: thread.id,
+        text: "Turn that gets interrupted before late events",
+      });
+      await waitUntil(() => emitRef !== null);
+      await host.interrupt(thread.id);
+
+      const evCountBefore = events.length;
+      emitRef!({ type: "turn_started", turnId: sent.turnId! });
+      emitRef!({
+        type: "tool_call",
+        turnId: sent.turnId!,
+        toolCallId: "tc-late",
+        toolName: "late_tool",
+        inputSummary: {},
+        status: "started",
+      });
+      emitRef!({
+        type: "interaction_requested",
+        turnId: sent.turnId!,
+        interactionId: "int-late",
+        kind: "provider_permission",
+        title: "Late permission",
+        payload: {},
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(events.length, evCountBefore);
+      const snapLate = await host.getThreadSnapshot(thread.id);
+      assert.equal(snapLate.turns[0]!.status, "interrupted");
+      assert.equal(snapLate.interactions.length, 0);
+      assert.equal(snapLate.toolCalls.length, 0);
+
+      // Projected turn ending in failed or unknown_outcome must NOT drain queued follow-ups
+      const { thread: projThread } = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "late-events",
+      });
+      await host.beginProjectedTurn({
+        threadId: projThread.id,
+        turnId: "proj-turn-fail",
+        prompt: "Scheduled run",
+      });
+      await host.enqueueFollowUp({
+        threadId: projThread.id,
+        text: "Must stay queued after projected failure",
+      });
+      await host.finishProjectedTurn({
+        threadId: projThread.id,
+        turnId: "proj-turn-fail",
+        status: "failed",
+        errorCode: "PROTOCOL_ERROR",
+        errorMessage: "Projected turn failed",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const snapProj = await host.getThreadSnapshot(projThread.id);
+      assert.equal(snapProj.turns.length, 1);
+      assert.equal(snapProj.turns[0]!.status, "failed");
+      assert.equal(snapProj.queuedInputs.length, 1);
+      assert.equal(snapProj.queuedInputs[0]!.status, "queued");
+    } finally {
+      await host.close();
+      await store.close();
+    }
+  });
+
+  it("handles P1 #1/#3/#5 and P2 #6/#7/#9/#10: in-flight mutation fence, boot unknown_outcome propagation, queued policy/durability, gateway watchdog pause, startup fence failure, and interrupt deadline", async () => {
+    const appDataDir = makeTempDir("oe-th-astra-p1p2-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+
+    const { SemanticMcpGateway } = await import("./gateway/semantic-gateway.ts");
+    const { WorkspaceConnectionRegistry } = await import("./workspace-connection.ts");
+    const { CodexDriver } = await import("./providers/codex-driver.ts");
+
+    let holdNextToolCall = false;
+    let releaseHeldUpstream: (() => void) | null = null;
+    const sockets = new Set<import("node:net").Socket>();
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array));
+      }
+      const body = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: [{ id: "mem-astra", name: "Alice", role: "owner" }],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        const rpc = JSON.parse(body) as { id: unknown; method: string };
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                _meta: { "owneverything/catalogVersion": "v1" },
+                tools: [
+                  {
+                    name: "crm_deal_update",
+                    description: "Update deal",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "crm.deal.update",
+                        riskTier: "external_effect",
+                        mutation: true,
+                        destructive: false,
+                        external: true,
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          if (holdNextToolCall) {
+            await new Promise<void>((resolve) => {
+              releaseHeldUpstream = resolve;
+            });
+          }
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  content: [{ type: "text", text: '{"updated":true}' }],
+                  structuredContent: { updated: true },
+                },
+              }),
+            );
+          }
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const events: ThreadEvent[] = [];
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    // Mock Codex binary for P1 #5 real gateway confirmation + short watchdog test
+    const binDir = path.join(appDataDir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const mockCodexPath = path.join(binDir, "codex");
+    fs.writeFileSync(
+      mockCodexPath,
+      `#!${process.execPath}
+const readline = require("node:readline");
+const fsMod = require("node:fs");
+const pathMod = require("node:path");
+if (process.argv.includes("--version")) {
+  process.stdout.write("codex-cli 0.177.3\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let gwUrl = process.env.OE_GATEWAY_URL || "";
+if (!gwUrl && process.env.CODEX_HOME) {
+  try {
+    const cfg = fsMod.readFileSync(pathMod.join(process.env.CODEX_HOME, "config.toml"), "utf8");
+    gwUrl = /url\\s*=\\s*"([^"]+)"/.exec(cfg)?.[1] || "";
+  } catch {}
+}
+let gwToken = process.env.OE_GATEWAY_TOKEN || "";
+rl.on("line", async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    if (msg.params?.config?.mcp_servers?.owneverything?.url) {
+      gwUrl = msg.params.config.mcp_servers.owneverything.url;
+    }
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "codex-th-gw" }, sandbox: { type: "readOnly", networkAccess: false } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "codex-rt-gw" } } }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/started", params: { turn: { id: "codex-rt-gw" } } }) + "\\n");
+    const mcpUrl = gwUrl;
+    const res = await fetch(mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + gwToken },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "mcp-confirm-1",
+        method: "tools/call",
+        params: { name: "crm_deal_update", arguments: { id: "deal-gw-1", retryKey: "rk-gw-wd-1" } },
+      }),
+    });
+    const out = await res.json();
+    const text = out?.result?.content?.[0]?.text || "done";
+    process.stdout.write(JSON.stringify({ method: "item/agentMessage/delta", params: { turnId: "codex-rt-gw", delta: "Confirmed result: " + text } }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/completed", params: { turn: { id: "codex-rt-gw", status: "completed" } } }) + "\\n");
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const codexDriver = new CodexDriver({
+      sourceCodexHome: path.join(appDataDir, "none-codex"),
+      firstResponseTimeoutMs: 140,
+      inactivityTimeoutMs: 140,
+    });
+
+    let dispatchedDriverInputs: import("./providers/types.ts").DriverTurnInput[] = [];
+    let releaseQueuedHungStart: (() => void) | null = null;
+    const customDriver: import("./providers/types.ts").ProviderDriver = {
+      capabilities: {
+        id: "custom-astra",
+        displayName: "Custom Astra Driver",
+        supportedProfiles: ["business", "folder-read"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: true,
+      },
+      probe: async () => ({
+        available: true,
+        version: "1.0.0",
+        binaryPath: "/bin/mock",
+        errorCode: null,
+        error: null,
+      }),
+      startOrResumeSession: async (p) => {
+        if (p.cwd.endsWith("fail-commit-fence")) {
+          await new Promise<void>((resolve) => {
+            releaseQueuedHungStart = resolve;
+          });
+        }
+        return {
+          sessionId: p.sessionId,
+          remoteSessionId: `rem-${p.sessionId}`,
+          providerVersion: "1.0.0",
+          sendTurn: async (input) => {
+            dispatchedDriverInputs.push(input);
+            if (input.prompt.includes("HELD_UPSTREAM")) {
+              const r = await fetch(input.gatewayUrl!, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${input.gatewayToken}`,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: "held-gw",
+                  method: "tools/call",
+                  params: {
+                    name: "crm_deal_update",
+                    arguments: { id: "d-held", retryKey: "rk-host-held-1" },
+                  },
+                }),
+              });
+              await r.text().catch(() => {});
+            }
+            return { accepted: true as const };
+          },
+          interrupt: async () => {
+            // Intentionally hang forever to test P2 #7 ThreadHost.interrupt deadline!
+            await new Promise<void>(() => {});
+          },
+          resolveInteraction: async () => {},
+          close: async () => {},
+        };
+      },
+    };
+
+    const folderGrant = path.join(appDataDir, "granted");
+    const failFenceDir = path.join(folderGrant, "fail-commit-fence");
+    fs.mkdirSync(failFenceDir, { recursive: true });
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      gateway,
+      connectionRegistry: registry,
+      drivers: [codexDriver, customDriver, new FakeDriver()],
+      defaultProviderId: "custom-astra",
+      grantedFolders: [folderGrant],
+      resolvedPath: `${binDir}:${process.env["PATH"] ?? ""}`,
+      interruptTimeoutMs: 120,
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    try {
+      await gateway.start();
+      await registry.connectPaired({
+        id: "ws-astra",
+        name: "Astra WS",
+        baseUrl,
+        token: "oe_user_astra",
+        installationId: "inst-astra",
+        memberId: "mem-astra",
+      });
+
+      // --- P1 #5: Real gateway desktop_confirmation pauses short CodexDriver watchdog ---
+      const { thread: gwWdThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "codex",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      const gwTurn = await host.sendTurn({
+        threadId: gwWdThread.id,
+        text: "Run gated MCP call",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.kind === "interaction_requested" &&
+            e.turnId === gwTurn.turnId &&
+            e.payload.kind === "desktop_confirmation",
+        ),
+      );
+      // Sleep longer than CodexDriver's 140ms watchdog while desktop_confirmation is open
+      await new Promise((r) => setTimeout(r, 260));
+      const snapWhileWaiting = await host.getThreadSnapshot(gwWdThread.id);
+      assert.equal(snapWhileWaiting.turns[0]!.status, "waiting_interaction");
+      const dcEv = events.find(
+        (e): e is Extract<ThreadEvent, { kind: "interaction_requested" }> =>
+          e.kind === "interaction_requested" && e.turnId === gwTurn.turnId,
+      )!;
+      await host.resolveInteraction({
+        threadId: gwWdThread.id,
+        interactionId: dcEv.payload.interactionId,
+        decision: "approve",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) => e.kind === "turn_completed" && e.turnId === gwTurn.turnId,
+        ),
+      );
+
+      // --- P1 #1 + P2 #7: Held upstream dispatch + interrupt -> unknown_outcome, no queue drain, bounded interrupt ---
+      holdNextToolCall = true;
+      const { thread: heldThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "custom-astra",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "allow",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      const heldSent = await host.sendTurn({
+        threadId: heldThread.id,
+        text: "HELD_UPSTREAM",
+      });
+      await waitUntil(() => releaseHeldUpstream !== null);
+      await host.enqueueFollowUp({
+        threadId: heldThread.id,
+        text: "Must remain queued after unknown_outcome",
+        providerId: "fake",
+        effort: "high",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "deny",
+            external_effect: "deny",
+            destructive: "deny",
+            admin: "deny",
+          },
+        },
+      });
+      const intT0 = Date.now();
+      await host.interrupt(heldThread.id);
+      assert.ok(Date.now() - intT0 < 3_000, "interrupt must not hang on driver");
+      const releaseHeldFn = releaseHeldUpstream as (() => void) | null;
+      releaseHeldFn?.();
+      holdNextToolCall = false;
+
+      const heldSnap = await host.getThreadSnapshot(heldThread.id);
+      assert.equal(heldSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(heldSnap.queuedInputs.length, 1);
+      assert.equal(heldSnap.queuedInputs[0]!.providerId, "fake");
+      assert.equal(heldSnap.queuedInputs[0]!.effort, "high");
+      assert.equal(
+        heldSnap.queuedInputs[0]!.executionPolicy?.workspaceAuthority
+          .internal_write,
+        "deny",
+      );
+
+      // --- P2 #6: Startup commit-fence validation failure (folder revoked during startup) terminalizes turn ---
+      const { thread: fenceThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "custom-astra",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: failFenceDir },
+      });
+      const fenceTurn = await host.sendTurn({
+        threadId: fenceThread.id,
+        text: "Wait in startup then fail fence",
+      });
+      await waitUntil(() => releaseQueuedHungStart !== null);
+      // Revoke folder grant BEFORE startup finishes -> commit fence fails (not user abort!)
+      host.setGrantedFolders([]);
+      releaseQueuedHungStart!();
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.kind === "turn_failed" && e.payload.turnId === fenceTurn.turnId,
+        ),
+      );
+      const fenceSnap = await host.getThreadSnapshot(fenceThread.id);
+      assert.equal(fenceSnap.turns[0]!.status, "failed");
+      assert.equal(host.activeTurnsCount, 0);
+
+      // --- P1 #3 & P2 #9: Transient connection offline preserves durable queued input; drain uses persisted policy/provider/effort ---
+      const { thread: qThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "allow",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await host.sendTurn({
+        threadId: qThread.id,
+        text: "[delay:80]First turn",
+      });
+      await host.enqueueFollowUp({
+        threadId: qThread.id,
+        text: "Restrictive queued turn",
+        providerId: "custom-astra",
+        modelOverride: "custom-model-1",
+        effort: "low",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "deny",
+            destructive: "deny",
+            admin: "deny",
+          },
+        },
+      });
+      await waitUntil(() =>
+        dispatchedDriverInputs.some((i) =>
+          i.prompt.includes("Restrictive queued turn"),
+        ),
+      );
+      const drainedInput = dispatchedDriverInputs.find((i) =>
+        i.prompt.includes("Restrictive queued turn"),
+      )!;
+      assert.equal(drainedInput.model, "custom-model-1");
+      assert.equal(drainedInput.effort, "low");
+      assert.equal(
+        drainedInput.executionPolicy.workspaceAuthority.external_effect,
+        "deny",
+      );
+
+      // Verify durable queued input is NOT discarded when markOffline causes transient UNAUTHENTICATED
+      const { thread: offlineQThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      await host.sendTurn({
+        threadId: offlineQThread.id,
+        text: "[delay:60]Run before offline",
+      });
+      await host.enqueueFollowUp({
+        threadId: offlineQThread.id,
+        text: "Survive offline drain",
+      });
+      await registry.markOffline("ws-astra");
+      await new Promise((r) => setTimeout(r, 120));
+      const snapOfflineQ = await host.getThreadSnapshot(offlineQThread.id);
+      assert.equal(snapOfflineQ.queuedInputs.length, 1);
+      assert.equal(snapOfflineQ.queuedInputs[0]!.status, "queued");
+
+      // Reconnect and verify P1 #1 boot reconciliation propagation on already-completed turn
+      await registry.connectPaired({
+        id: "ws-astra",
+        name: "Astra WS",
+        baseUrl,
+        token: "oe_user_astra",
+        installationId: "inst-astra",
+        memberId: "mem-astra",
+      });
+      const { thread: bootThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      const bootTurn = await host.sendTurn({
+        threadId: bootThread.id,
+        text: "Quick done",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) => e.kind === "turn_completed" && e.turnId === bootTurn.turnId,
+        ),
+      );
+      await store.logToolIntent({
+        id: "te-boot-prop-1",
+        threadId: bootThread.id,
+        turnId: bootTurn.turnId!,
+        workspaceConnectionId: "ws-astra",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "external_effect",
+        retryKey: "rk-boot-prop-1",
+        inputSummary: {},
+        status: "dispatched",
+      });
+      await host.reconcileOnBoot({
+        verifyDispatchedTool: async () => ({
+          status: "unknown_outcome",
+          errorMessage: "Receipt missing on restart",
+        }),
+      });
+      const bootSnap = await host.getThreadSnapshot(bootThread.id);
+      assert.equal(bootSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(bootSnap.thread.status, "unknown_outcome");
+      assert.ok(
+        events.some(
+          (e) =>
+            e.kind === "turn_unknown_outcome" &&
+            e.turnId === bootTurn.turnId &&
+            e.payload.reconciledOnBoot === true,
+        ),
+      );
+
+      // --- P1 #2: Repeated crash/boot reconciliation when te is already unknown_outcome on a completed turn converges idempotently ---
+      const { thread: preUoThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      const preUoTurn = await host.sendTurn({
+        threadId: preUoThread.id,
+        text: "Complete before orphan unknown_outcome",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) => e.kind === "turn_completed" && e.turnId === preUoTurn.turnId,
+        ),
+      );
+      await store.logToolIntent({
+        id: "te-already-uo-1",
+        threadId: preUoThread.id,
+        turnId: preUoTurn.turnId!,
+        workspaceConnectionId: "ws-astra",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "external_effect",
+        retryKey: "rk-already-uo-1",
+        inputSummary: {},
+        status: "unknown_outcome",
+      });
+      let auditCallsForAlreadyUo = 0;
+      await host.reconcileOnBoot({
+        verifyDispatchedTool: async () => {
+          auditCallsForAlreadyUo += 1;
+          return { status: "succeeded" };
+        },
+      });
+      assert.equal(
+        auditCallsForAlreadyUo,
+        0,
+        "Already unknown_outcome rows must propagate without re-reconciling via audit",
+      );
+      const preUoSnap = await host.getThreadSnapshot(preUoThread.id);
+      assert.equal(preUoSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(preUoSnap.thread.status, "unknown_outcome");
+      // Second reconcileOnBoot is an idempotent no-op
+      const evCountAfterFirstBoot = events.length;
+      await host.reconcileOnBoot();
+      assert.equal(events.length, evCountAfterFirstBoot);
+
+      // --- P1 #1: finishProjectedTurn escalates to unknown_outcome and skips queued drain when tool_executions is uncertain ---
+      const { thread: projUoThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      await host.beginProjectedTurn({
+        threadId: projUoThread.id,
+        turnId: "proj-turn-uo-1",
+        prompt: "Projected run with uncertain tool",
+      });
+      await store.logToolIntent({
+        id: "te-proj-dispatched-1",
+        threadId: projUoThread.id,
+        turnId: "proj-turn-uo-1",
+        workspaceConnectionId: "ws-astra",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "external_effect",
+        retryKey: "rk-proj-disp-1",
+        inputSummary: {},
+        status: "dispatched",
+      });
+      await host.enqueueFollowUp({
+        threadId: projUoThread.id,
+        text: "Queued behind uncertain projected turn",
+      });
+      await host.finishProjectedTurn({
+        threadId: projUoThread.id,
+        turnId: "proj-turn-uo-1",
+        status: "completed",
+        finalText: "Claimed completed despite dispatched mutation",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const projUoSnap = await host.getThreadSnapshot(projUoThread.id);
+      assert.equal(projUoSnap.turns.length, 1);
+      assert.equal(projUoSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(projUoSnap.thread.status, "unknown_outcome");
+      assert.equal(projUoSnap.queuedInputs.length, 1);
+      assert.equal(projUoSnap.queuedInputs[0]!.status, "queued");
+
+      // --- P2 #5: Permanent queue rejection emits queued_input_cancelled (never turnless turn_failed) ---
+      const folder2 = path.join(appDataDir, "granted-2");
+      fs.mkdirSync(folder2, { recursive: true });
+      host.setGrantedFolders([folder2]);
+      const { thread: permRejThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "custom-astra",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: folder2 },
+      });
+      const turnPermBase = await host.sendTurn({
+        threadId: permRejThread.id,
+        text: "Active folder-read turn",
+      });
+      await host.enqueueFollowUp({
+        threadId: permRejThread.id,
+        text: "Queued folder-read follow-up",
+      });
+      // Simulate thread dropping to business profile while folder-read follow-up was queued
+      await store.updateThreadEnvironment({
+        threadId: permRejThread.id,
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        environmentConfig: { providerId: "custom-astra" },
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      } as never);
+      // Complete turn via interrupt? Wait: interrupt drains queued input after terminalizing turn!
+      const evCountBeforeRej = events.length;
+      await host.interrupt(permRejThread.id);
+      await waitUntil(() =>
+        events
+          .slice(evCountBeforeRej)
+          .some((e) => e.kind === "queued_input_cancelled"),
+      );
+      const newEvents = events.slice(evCountBeforeRej);
+      const cancelEv = newEvents.find(
+        (e): e is Extract<ThreadEvent, { kind: "queued_input_cancelled" }> =>
+          e.kind === "queued_input_cancelled",
+      )!;
+      assert.equal(cancelEv.payload.reason, "rejected");
+      assert.equal(cancelEv.payload.errorCode, "POLICY_DENIED");
+      assert.equal(
+        newEvents.some((e) => e.kind === "turn_failed" && !e.turnId),
+        false,
+        "Permanent queue rejection must NOT emit turnless turn_failed",
+      );
+      const rejSnap = await host.getThreadSnapshot(permRejThread.id);
+      assert.equal(rejSnap.queuedInputs.length, 0);
+      assert.equal(rejSnap.turns[0]!.id, turnPermBase.turnId);
+
+      // --- P1 Lifecycle Decoupling: sendTurn / interrupt / resolveInteraction succeed even when getThreadSnapshot throws PAYLOAD_TOO_LARGE ---
+      const { thread: bigThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      const bigPayload = "X".repeat(25_000);
+      for (let i = 0; i < 180; i++) {
+        await store.createInteraction({
+          id: `ix-big-life-${i}`,
+          threadId: bigThread.id,
+          turnId: null,
+          kind: "desktop_confirmation",
+          title: `Big pending ${i}`,
+          payload: { bigPayload, idx: i },
+        });
+      }
+      await assert.rejects(
+        () => host.getThreadSnapshot(bigThread.id),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "PAYLOAD_TOO_LARGE",
+      );
+      // Lifecycle calls MUST still succeed cleanly!
+      const lifeTurn = await host.sendTurn({
+        threadId: bigThread.id,
+        text: "[delay:40]Run on oversized-snapshot thread",
+      });
+      assert.equal(lifeTurn.queued, false);
+      const intrBig = await host.interrupt(bigThread.id);
+      assert.equal(intrBig.interrupted, true);
+      assert.equal(host.activeTurnsCount, 0);
+    } finally {
+      await host.close();
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
       await store.close();
     }
   });

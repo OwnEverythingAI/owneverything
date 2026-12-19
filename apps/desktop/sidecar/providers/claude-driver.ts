@@ -56,6 +56,8 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
+const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 45_000;
+const DEFAULT_INACTIVITY_TIMEOUT_MS = 120_000;
 const PROCESS_KILL_GRACE_MS = 1_500;
 
 export const MIN_CLAUDE_VERSION = "2.1.326";
@@ -135,6 +137,8 @@ export interface ClaudeDriverOptions {
   readonly sourceHome?: string;
   readonly interruptGraceMs?: number;
   readonly probeTimeoutMs?: number;
+  readonly firstResponseTimeoutMs?: number;
+  readonly inactivityTimeoutMs?: number;
   readonly supportedProfiles?: readonly CapabilityProfile[];
   readonly allowUnverifiedVersion?: boolean;
   readonly queryFn?: ClaudeQueryFn;
@@ -768,6 +772,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
   readonly #sourceHome?: string | undefined;
   readonly #interruptGraceMs: number;
   readonly #probeTimeoutMs: number;
+  readonly #firstResponseTimeoutMs: number;
+  readonly #inactivityTimeoutMs: number;
   readonly #allowUnverifiedVersion: boolean;
   readonly #queryFn: ClaudeQueryFn;
   #latestUsageSnapshot: ProviderUsageSnapshot | null = null;
@@ -797,6 +803,10 @@ export class ClaudeCodeDriver implements ProviderDriver {
     this.#interruptGraceMs =
       options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
     this.#probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+    this.#firstResponseTimeoutMs =
+      options.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
+    this.#inactivityTimeoutMs =
+      options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
     this.#allowUnverifiedVersion = options.allowUnverifiedVersion ?? false;
     this.#queryFn = options.queryFn ?? sdkQuery;
   }
@@ -868,6 +878,9 @@ export class ClaudeCodeDriver implements ProviderDriver {
     params: StartDriverSessionParams,
     emit: (event: DriverSessionEvent) => void,
   ): Promise<ProviderSessionHandle> {
+    if (params.signal?.aborted) {
+      throw makeDriverError("PROTOCOL_ERROR", "Claude Code session startup cancelled");
+    }
     if (
       !this.capabilities.supportedProfiles.includes(params.capabilityProfile)
     ) {
@@ -879,6 +892,9 @@ export class ClaudeCodeDriver implements ProviderDriver {
 
     const resolvedPath = params.resolvedPath ?? process.env["PATH"] ?? "";
     const health = await this.probe(resolvedPath, params.overridePath);
+    if (params.signal?.aborted) {
+      throw makeDriverError("PROTOCOL_ERROR", "Claude Code session startup cancelled");
+    }
     if (!health.available || !health.binaryPath) {
       throw makeDriverError(
         health.errorCode ?? "BINARY_MISSING",
@@ -924,13 +940,16 @@ export class ClaudeCodeDriver implements ProviderDriver {
       readonly turnId: string;
       attemptingResume: boolean;
       hadOutput: boolean;
+      receivedFirstResponse: boolean;
       terminated: boolean;
       accumulatedText: string;
       assistantError: string | null;
       readonly emittedToolIds: Set<string>;
+      watchdogTimer: ReturnType<typeof setTimeout> | null;
       resolveWaiter?: (() => void) | undefined;
     } | null = null;
 
+    const externalWaitingTurns = new Set<string>();
     const pendingInteractions = new Map<
       string,
       {
@@ -938,6 +957,61 @@ export class ClaudeCodeDriver implements ProviderDriver {
         reject: (err: Error) => void;
       }
     >();
+
+    const clearTurnWatchdog = (
+      turn: NonNullable<typeof activeTurn> | null = activeTurn,
+    ): void => {
+      if (turn?.watchdogTimer) {
+        clearTimeout(turn.watchdogTimer);
+        turn.watchdogTimer = null;
+      }
+    };
+
+    const armTurnWatchdog = (turn: NonNullable<typeof activeTurn>): void => {
+      clearTurnWatchdog(turn);
+      if (
+        turn.terminated ||
+        pendingInteractions.size > 0 ||
+        externalWaitingTurns.has(turn.turnId) ||
+        closed
+      ) {
+        return;
+      }
+      const timeoutMs = turn.receivedFirstResponse
+        ? this.#inactivityTimeoutMs
+        : this.#firstResponseTimeoutMs;
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
+      const kindLabel = turn.receivedFirstResponse
+        ? `inactivity (${timeoutMs}ms)`
+        : `first response (${timeoutMs}ms)`;
+      turn.watchdogTimer = setTimeout(() => {
+        turn.watchdogTimer = null;
+        if (
+          turn.terminated ||
+          pendingInteractions.size > 0 ||
+          externalWaitingTurns.has(turn.turnId) ||
+          closed
+        ) {
+          return;
+        }
+        turn.terminated = true;
+        turn.resolveWaiter?.();
+        if (activeTurn === turn) {
+          activeTurn = null;
+        }
+        emit({
+          type: "turn_failed",
+          turnId: turn.turnId,
+          errorCode: "PROTOCOL_ERROR",
+          errorMessage: `Claude Code turn timed out waiting for ${kindLabel}`,
+        });
+        activeAbortController?.abort();
+        activeMessageQueue?.end();
+        activeQuery?.close();
+        void terminateActiveChild();
+      }, timeoutMs);
+      turn.watchdogTimer.unref?.();
+    };
 
     const terminateActiveChild = async (): Promise<void> => {
       const current = activeChild;
@@ -985,9 +1059,89 @@ export class ClaudeCodeDriver implements ProviderDriver {
 
       child.stdin.on("error", () => {});
 
+      let childDone = false;
       const pid = child.pid;
       const pgid = process.platform !== "win32" && pid ? pid : null;
-      const registrationPromise = pid
+
+      let registrationPromise: Promise<void> = Promise.resolve();
+      const handleChildDone = (
+        code: number | null,
+        signal: string | null,
+        spawnErr?: Error,
+      ): void => {
+        if (childDone) return;
+        childDone = true;
+        spawnOpts.signal.removeEventListener("abort", onSignalAbort);
+        if (activeChild?.child === child) {
+          activeChild = null;
+        }
+        if (pid) {
+          void registrationPromise.finally(() => {
+            if (this.#processLedger) {
+              void this.#processLedger
+                .markChildExited(pid, startedAtMs)
+                .catch(() => {});
+            }
+            if (this.#sessionPool) {
+              void this.#sessionPool
+                .markChildExited(params.sessionId)
+                .catch(() => {});
+            }
+          });
+        }
+        if (!closingIntentionally && !closed) {
+          unexpectedExitInfo = { code, signal };
+          if (spawnErr) {
+            if (activeTurn && !activeTurn.terminated) {
+              const t = activeTurn;
+              clearTurnWatchdog(t);
+              t.terminated = true;
+              t.resolveWaiter?.();
+              activeTurn = null;
+              emit({
+                type: "turn_failed",
+                turnId: t.turnId,
+                errorCode: "PROCESS_EXITED",
+                errorMessage: `Claude Code spawn error: ${spawnErr.message}`,
+              });
+            }
+            activeAbortController?.abort();
+            activeMessageQueue?.end();
+            activeQuery?.close();
+            if (!processExitedEmitted) {
+              processExitedEmitted = true;
+              emit({ type: "process_exited", code, signal });
+            }
+          } else if (!activeQuery && !processExitedEmitted) {
+            processExitedEmitted = true;
+            emit({ type: "process_exited", code, signal });
+          }
+        }
+      };
+
+      const onSignalAbort = () => {
+        if (child.exitCode !== null) return;
+        signalProcessGroup(child, "SIGTERM");
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null) {
+            signalProcessGroup(child, "SIGKILL");
+          }
+        }, PROCESS_KILL_GRACE_MS);
+        killTimer.unref?.();
+      };
+
+      child.on("error", (err) => {
+        handleChildDone(
+          null,
+          null,
+          err instanceof Error ? err : new Error(String(err)),
+        );
+      });
+      child.once("exit", (code, signal) => {
+        handleChildDone(code, signal);
+      });
+
+      registrationPromise = pid
         ? (async () => {
             try {
               if (this.#processLedger) {
@@ -1020,49 +1174,11 @@ export class ClaudeCodeDriver implements ProviderDriver {
         activeChild = { child, pid, startedAtMs, registrationPromise };
       }
 
-      const onSignalAbort = () => {
-        if (child.exitCode !== null) return;
-        signalProcessGroup(child, "SIGTERM");
-        const killTimer = setTimeout(() => {
-          if (child.exitCode === null) {
-            signalProcessGroup(child, "SIGKILL");
-          }
-        }, PROCESS_KILL_GRACE_MS);
-        killTimer.unref?.();
-      };
       if (spawnOpts.signal.aborted) {
         onSignalAbort();
       } else {
         spawnOpts.signal.addEventListener("abort", onSignalAbort, { once: true });
       }
-
-      child.once("exit", (code, signal) => {
-        spawnOpts.signal.removeEventListener("abort", onSignalAbort);
-        if (activeChild?.child === child) {
-          activeChild = null;
-        }
-        if (pid) {
-          void registrationPromise.finally(() => {
-            if (this.#processLedger) {
-              void this.#processLedger
-                .markChildExited(pid, startedAtMs)
-                .catch(() => {});
-            }
-            if (this.#sessionPool) {
-              void this.#sessionPool
-                .markChildExited(params.sessionId)
-                .catch(() => {});
-            }
-          });
-        }
-        if (!closingIntentionally && !closed) {
-          unexpectedExitInfo = { code, signal };
-          if (!activeQuery && !processExitedEmitted) {
-            processExitedEmitted = true;
-            emit({ type: "process_exited", code, signal });
-          }
-        }
-      });
 
       return child;
     };
@@ -1098,6 +1214,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
             resolve({ decision: "reject", note: err.message });
           },
         });
+        clearTurnWatchdog(turn);
         emit({
           type: "interaction_requested",
           turnId: turn.turnId,
@@ -1205,6 +1322,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
       }
 
       if (msg.type === "stream_event") {
+        current.receivedFirstResponse = true;
+        armTurnWatchdog(current);
         const ev = asRecord(msg.event);
         if (ev["type"] === "content_block_delta") {
           const delta = asRecord(ev["delta"]);
@@ -1238,6 +1357,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
       }
 
       if (msg.type === "assistant") {
+        current.receivedFirstResponse = true;
+        armTurnWatchdog(current);
         if (typeof msg.error === "string") {
           current.assistantError = msg.error;
         }
@@ -1268,6 +1389,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
       }
 
       if (msg.type === "user") {
+        current.receivedFirstResponse = true;
+        armTurnWatchdog(current);
         const content = msg.message?.content;
         if (Array.isArray(content)) {
           for (const rawBlock of content) {
@@ -1311,6 +1434,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
       }
 
       if (msg.type === "result") {
+        clearTurnWatchdog(current);
         if (typeof msg.session_id === "string" && msg.session_id.trim()) {
           remoteSessionId = msg.session_id;
         }
@@ -1624,15 +1748,18 @@ export class ClaudeCodeDriver implements ProviderDriver {
           turnId: input.turnId,
           attemptingResume,
           hadOutput: false,
+          receivedFirstResponse: false,
           terminated: false,
           accumulatedText: "",
           assistantError: null,
           emittedToolIds: new Set(),
+          watchdogTimer: null,
           resolveWaiter: undefined,
         };
 
         ensureActiveQueryLoop(input);
         emit({ type: "turn_started", turnId: input.turnId });
+        armTurnWatchdog(activeTurn);
 
         activeMessageQueue!.push({
           type: "user",
@@ -1651,6 +1778,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
       interrupt: async () => {
         const current = activeTurn;
         if (!current || current.terminated) return;
+        clearTurnWatchdog(current);
+        externalWaitingTurns.delete(current.turnId);
 
         for (const [id, waiter] of pendingInteractions.entries()) {
           pendingInteractions.delete(id);
@@ -1665,18 +1794,20 @@ export class ClaudeCodeDriver implements ProviderDriver {
           current.resolveWaiter = resolve;
         });
 
-        await activeQuery?.interrupt().catch(() => {});
-
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        const deadlinePromise = new Promise<boolean>((resolve) => {
+          graceTimer = setTimeout(
+            () => resolve(true),
+            this.#interruptGraceMs,
+          );
+          graceTimer.unref?.();
+        });
+
+        void activeQuery?.interrupt().catch(() => {});
+
         const timedOut = await Promise.race([
           settled.then(() => false),
-          new Promise<boolean>((resolve) => {
-            graceTimer = setTimeout(
-              () => resolve(true),
-              this.#interruptGraceMs,
-            );
-            graceTimer.unref?.();
-          }),
+          deadlinePromise,
         ]);
         if (graceTimer) clearTimeout(graceTimer);
 
@@ -1697,6 +1828,25 @@ export class ClaudeCodeDriver implements ProviderDriver {
         }
       },
 
+      setExternalInteractionWaiting: (turnId: string, waiting: boolean) => {
+        if (waiting) {
+          externalWaitingTurns.add(turnId);
+          if (activeTurn && activeTurn.turnId === turnId) {
+            clearTurnWatchdog(activeTurn);
+          }
+        } else {
+          externalWaitingTurns.delete(turnId);
+          if (
+            activeTurn &&
+            activeTurn.turnId === turnId &&
+            !activeTurn.terminated &&
+            pendingInteractions.size === 0
+          ) {
+            armTurnWatchdog(activeTurn);
+          }
+        }
+      },
+
       resolveInteraction: async (
         interactionId: string,
         resolution: DriverInteractionResolution,
@@ -1709,11 +1859,15 @@ export class ClaudeCodeDriver implements ProviderDriver {
         }
         pendingInteractions.delete(interactionId);
         waiter.resolve(resolution);
+        if (pendingInteractions.size === 0 && activeTurn && !activeTurn.terminated) {
+          armTurnWatchdog(activeTurn);
+        }
       },
 
       close: async () => {
         if (closed) return;
         closed = true;
+        clearTurnWatchdog();
         if (!unexpectedExitInfo) {
           closingIntentionally = true;
         }
@@ -1732,6 +1886,10 @@ export class ClaudeCodeDriver implements ProviderDriver {
       },
     };
 
+    if (params.signal?.aborted || closed) {
+      await handle.close().catch(() => {});
+      throw makeDriverError("PROTOCOL_ERROR", "Claude Code session startup cancelled");
+    }
     if (this.#sessionPool) {
       await this.#sessionPool.registerSession({
         sessionId: params.sessionId,

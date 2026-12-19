@@ -1,6 +1,12 @@
 import type { ScheduledJob, ScheduledJobRun } from "@owneverything/contracts";
-import { desktopIpc, isTauriRuntime } from "../ipc.ts";
 import {
+  desktopIpc,
+  isTauriRuntime,
+  type TauriChannelHandle,
+  type ThreadRpcOptions,
+} from "../ipc.ts";
+import {
+  ATTENTION_EVENT_KINDS,
   hasCodePanelCapability,
   type ActiveTurnsPayload,
   type ApprovalWithWorkspace,
@@ -42,6 +48,9 @@ import {
   type StreamDeltaPayload,
   type ThreadAttachment,
   type ThreadEvent,
+  type ThreadGetEventsResult,
+  type ThreadGetMessageBlobResult,
+  type ThreadGetMessagesResult,
   type ThreadInteraction,
   type ThreadMessage,
   type ThreadRateLimitState,
@@ -51,6 +60,7 @@ import {
   type ThreadStreamEvent,
   type ThreadSubscribeResult,
   type ThreadSummary,
+  type ThreadToolCallRecord,
   type ThreadTurn,
   type ThreadViewState,
   type ToolExecution,
@@ -59,6 +69,8 @@ import {
   type WorkspaceConnection,
   type WorkspaceEnabledAppsEvent,
   type WorkspaceRouteTarget,
+  type WorkspaceStreamEvent,
+  type WorkspaceSubscribeResult,
   type WorkspaceSummary,
   type WorkspaceSyncStateEvent,
 } from "../types.ts";
@@ -187,13 +199,19 @@ export function getTotalAttentionCount(
 export interface StreamingDeltaState {
   readonly turnId: string;
   readonly messageId: string;
-  readonly text: string;
-  readonly reasoning?: boolean | string;
+  readonly answerText: string;
+  readonly reasoningText: string;
 }
 
 export interface ChannelSubState {
   readonly subscriptionId: string;
   readonly afterSeq: number;
+  readonly epoch?: number;
+}
+
+export interface WorkspaceSubState {
+  readonly subscriptionId: string;
+  readonly epoch: number;
 }
 
 export interface CockpitState {
@@ -230,12 +248,17 @@ export interface CockpitState {
   readonly toolExecutionsByThread: Readonly<
     Record<string, readonly ToolExecution[]>
   >;
+  readonly toolCallsByThread: Readonly<
+    Record<string, readonly ThreadToolCallRecord[]>
+  >;
   readonly providerSessionsByThread: Readonly<
     Record<string, readonly ProviderSession[]>
   >;
   readonly viewStateByThread: Readonly<Record<string, ThreadViewState>>;
   readonly draftRevisionByThread: Readonly<Record<string, number>>;
   readonly snapshotLoadedByThread: Readonly<Record<string, boolean>>;
+  readonly hasMoreMessagesByThread: Readonly<Record<string, boolean>>;
+  readonly oldestMessageSeqByThread: Readonly<Record<string, number | null>>;
   readonly lastSeqByThread: Readonly<Record<string, number>>;
   readonly unreadCutoffSeqByThread: Readonly<Record<string, number | null>>;
   readonly stagedAttachmentsByThread: Readonly<
@@ -256,6 +279,9 @@ export interface CockpitState {
   readonly pendingAppRoute: PendingAppRoute | null;
   readonly contextRailOpenByThread: Readonly<Record<string, boolean>>;
   readonly channelSubByThread: Readonly<Record<string, ChannelSubState | null>>;
+  readonly workspaceSubByWorkspace: Readonly<
+    Record<string, WorkspaceSubState | null>
+  >;
 
   readonly activeTurnsCount: number;
   readonly keepAwakeActive: boolean;
@@ -284,10 +310,11 @@ export interface CockpitState {
 
 export interface CockpitTransport {
   isTauri(): boolean;
-  threadRpc<T>(
+  threadRpc<T, E = ThreadStreamEvent>(
     method: string,
     params?: Record<string, unknown>,
-    onEvent?: (ev: ThreadStreamEvent) => void,
+    onEvent?: (ev: E) => void,
+    options?: ThreadRpcOptions,
   ): Promise<T>;
   listWorkspaces(): Promise<WorkspaceSummary[]>;
   pairWorkspace(input: PairWorkspaceInput): Promise<WorkspaceSummary>;
@@ -341,8 +368,8 @@ export interface CockpitTransport {
 
 const defaultTransport: CockpitTransport = {
   isTauri: isTauriRuntime,
-  threadRpc: (method, params, onEvent) =>
-    desktopIpc.threadRpc(method, params, onEvent),
+  threadRpc: (method, params, onEvent, options) =>
+    desktopIpc.threadRpc(method, params, onEvent, options),
   listWorkspaces: () => desktopIpc.listWorkspaces(),
   pairWorkspace: (input) => desktopIpc.pairWorkspace(input),
   unpairWorkspace: (workspaceId) => desktopIpc.unpairWorkspace(workspaceId),
@@ -409,10 +436,13 @@ function createInitialState(): CockpitState {
     queuedInputsByThread: {},
     recordsByThread: {},
     toolExecutionsByThread: {},
+    toolCallsByThread: {},
     providerSessionsByThread: {},
     viewStateByThread: {},
     draftRevisionByThread: {},
     snapshotLoadedByThread: {},
+    hasMoreMessagesByThread: {},
+    oldestMessageSeqByThread: {},
     lastSeqByThread: {},
     unreadCutoffSeqByThread: {},
     stagedAttachmentsByThread: {},
@@ -426,6 +456,7 @@ function createInitialState(): CockpitState {
     pendingAppRoute: null,
     contextRailOpenByThread: {},
     channelSubByThread: {},
+    workspaceSubByWorkspace: {},
     activeTurnsCount: 0,
     keepAwakeActive: false,
     searchQuery: "",
@@ -493,6 +524,98 @@ function upsertRecord(
   return [...list, record];
 }
 
+function toolCallKey(tc: {
+  readonly turnId: string | null;
+  readonly toolCallId: string;
+}): string {
+  return `${tc.turnId ?? ""}::${tc.toolCallId}`;
+}
+
+function mergeToolCallRecord(
+  existing: ThreadToolCallRecord,
+  incoming: ThreadToolCallRecord,
+): ThreadToolCallRecord {
+  const hasIncomingInput =
+    incoming.inputSummary && Object.keys(incoming.inputSummary).length > 0;
+  return {
+    ...existing,
+    providerSessionId: incoming.providerSessionId ?? existing.providerSessionId,
+    toolName: incoming.toolName || existing.toolName,
+    canonicalAction: incoming.canonicalAction ?? existing.canonicalAction,
+    riskTier: incoming.riskTier ?? existing.riskTier,
+    inputSummary: hasIncomingInput ? incoming.inputSummary : existing.inputSummary,
+    status: incoming.status,
+    ...(incoming.output !== undefined
+      ? { output: incoming.output }
+      : existing.output !== undefined
+        ? { output: existing.output }
+        : {}),
+    ...(incoming.outputBlobPath !== undefined
+      ? { outputBlobPath: incoming.outputBlobPath }
+      : existing.outputBlobPath !== undefined
+        ? { outputBlobPath: existing.outputBlobPath }
+        : {}),
+    ...(incoming.outputByteLen !== undefined
+      ? { outputByteLen: incoming.outputByteLen }
+      : existing.outputByteLen !== undefined
+        ? { outputByteLen: existing.outputByteLen }
+        : {}),
+    ...(incoming.outputTruncated !== undefined
+      ? { outputTruncated: incoming.outputTruncated }
+      : existing.outputTruncated !== undefined
+        ? { outputTruncated: existing.outputTruncated }
+        : {}),
+    ...(incoming.error !== undefined
+      ? { error: incoming.error }
+      : existing.error !== undefined
+        ? { error: existing.error }
+        : {}),
+    seq: incoming.seq,
+    updatedAt: incoming.updatedAt,
+  };
+}
+
+function upsertToolCall(
+  list: readonly ThreadToolCallRecord[],
+  tc: ThreadToolCallRecord,
+): readonly ThreadToolCallRecord[] {
+  const key = toolCallKey(tc);
+  const idx = list.findIndex((existing) => toolCallKey(existing) === key);
+  const next =
+    idx === -1
+      ? [...list, tc]
+      : list.map((existing, i) =>
+          i === idx ? mergeToolCallRecord(existing, tc) : existing,
+        );
+  return next.sort((a, b) => a.seq - b.seq);
+}
+
+function mergeMessages(
+  existing: readonly ThreadMessage[],
+  incoming: readonly ThreadMessage[],
+): readonly ThreadMessage[] {
+  const byId = new Map<string, ThreadMessage>();
+  for (const m of existing) byId.set(m.id, m);
+  for (const m of incoming) byId.set(m.id, m);
+  return Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function mergeToolCalls(
+  existing: readonly ThreadToolCallRecord[],
+  incoming: readonly ThreadToolCallRecord[],
+): readonly ThreadToolCallRecord[] {
+  const byKey = new Map<string, ThreadToolCallRecord>();
+  for (const tc of existing) byKey.set(toolCallKey(tc), tc);
+  for (const tc of incoming) {
+    const key = toolCallKey(tc);
+    const prev = byKey.get(key);
+    byKey.set(key, prev ? mergeToolCallRecord(prev, tc) : tc);
+  }
+  return Array.from(byKey.values()).sort((a, b) => a.seq - b.seq);
+}
+
+const ATTENTION_EVENT_KIND_SET = new Set<string>(ATTENTION_EVENT_KINDS);
+
 function sortThreads(threads: readonly ThreadSummary[]): string[] {
   return [...threads]
     .filter((t) => !t.archivedAt)
@@ -503,7 +626,7 @@ function sortThreads(threads: readonly ThreadSummary[]): string[] {
     .map((t) => t.id);
 }
 
-function unwrapStreamEvent(raw: ThreadStreamEvent): {
+function unwrapStreamEvent(raw: ThreadStreamEvent | Record<string, unknown>): {
   kind: "stream_delta" | "thread_event" | "subscription_reset";
   threadId?: string;
   subscriptionId?: string;
@@ -511,30 +634,36 @@ function unwrapStreamEvent(raw: ThreadStreamEvent): {
   reason?: string;
   generation?: number;
 } {
-  if ("type" in raw) {
+  if ("type" in raw && typeof raw.type === "string") {
     if (raw.type === "subscription_reset") {
+      const r = raw as Extract<ThreadStreamEvent, { type: "subscription_reset" }>;
       return {
         kind: "subscription_reset",
-        threadId: raw.threadId,
-        reason: raw.reason,
-        ...(raw.subscriptionId !== undefined
-          ? { subscriptionId: raw.subscriptionId }
+        reason: r.reason,
+        ...(r.threadId !== undefined ? { threadId: r.threadId } : {}),
+        ...(r.subscriptionId !== undefined
+          ? { subscriptionId: r.subscriptionId }
           : {}),
-        ...(raw.generation !== undefined ? { generation: raw.generation } : {}),
+        ...(r.generation !== undefined ? { generation: r.generation } : {}),
       };
     }
+    const r = raw as Exclude<ThreadStreamEvent, { type: "subscription_reset" }>;
     return {
-      kind: raw.type,
-      payload: raw.payload,
-      ...(raw.threadId !== undefined ? { threadId: raw.threadId } : {}),
-      ...(raw.subscriptionId !== undefined
-        ? { subscriptionId: raw.subscriptionId }
+      kind: r.type,
+      payload: r.payload,
+      ...(r.threadId !== undefined ? { threadId: r.threadId } : {}),
+      ...(r.subscriptionId !== undefined
+        ? { subscriptionId: r.subscriptionId }
         : {}),
     };
   }
+  const legacy = raw as { event?: string; payload?: unknown };
   return {
-    kind: raw.event,
-    payload: raw.payload,
+    kind:
+      legacy.event === "stream_delta" || legacy.event === "thread_event"
+        ? legacy.event
+        : "thread_event",
+    payload: legacy.payload,
   };
 }
 
@@ -674,8 +803,304 @@ export function createCockpitStore(
   const enabledAppsSeqByWorkspace = new Map<string, number>();
   const attemptedEnabledAppsWhenConnected = new Set<string>();
   const pendingRecoveryRetry = new Set<string>();
+  const subEpochByThread = new Map<string, number>();
+  const channelHandlesByThread = new Map<string, TauriChannelHandle>();
+  const subEpochByWorkspace = new Map<string, number>();
+  const channelHandlesByWorkspace = new Map<string, TauriChannelHandle>();
+  const revocationSeqByThread = new Map<string, number>();
+  const revocationSeqByWorkspace = new Map<string, number>();
+  let globalRevocationSeq = 0;
+  let clientRequestCounter = 0;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const getThreadRevocationToken = (threadId: string, wsId?: string): string => {
+    const resolvedWs =
+      wsId ?? state.threadsById[threadId]?.workspaceConnectionId ?? "";
+    return `${globalRevocationSeq}:${revocationSeqByThread.get(threadId) ?? 0}:${
+      resolvedWs ? (revocationSeqByWorkspace.get(resolvedWs) ?? 0) : 0
+    }`;
+  };
+
+  const isThreadRevokedSince = (
+    threadId: string,
+    tokenAtStart: string,
+    wsId?: string,
+  ): boolean =>
+    Boolean(state.principalMismatchByThread[threadId]) ||
+    getThreadRevocationToken(threadId, wsId) !== tokenAtStart;
+
+  const getWorkspaceRevocationToken = (wsId: string): string =>
+    `${globalRevocationSeq}:${revocationSeqByWorkspace.get(wsId) ?? 0}`;
+
+  const isWorkspaceRevokedSince = (
+    wsId: string,
+    tokenAtStart: string,
+  ): boolean => getWorkspaceRevocationToken(wsId) !== tokenAtStart;
+
+  const makeClientRequestId = (): string => {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+      return globalThis.crypto.randomUUID();
+    }
+    clientRequestCounter += 1;
+    return `req-${Date.now()}-${clientRequestCounter}`;
+  };
+
+  const disposeThreadChannel = (threadId: string) => {
+    const handle = channelHandlesByThread.get(threadId);
+    if (handle) {
+      channelHandlesByThread.delete(threadId);
+      handle.dispose();
+    }
+  };
+
+  const disposeWorkspaceChannel = (wsId: string) => {
+    const handle = channelHandlesByWorkspace.get(wsId);
+    if (handle) {
+      channelHandlesByWorkspace.delete(wsId);
+      handle.dispose();
+    }
+  };
+
+  const disposeAllChannelsAndBumpEpochs = () => {
+    globalRevocationSeq += 1;
+    for (const [tid, handle] of channelHandlesByThread.entries()) {
+      channelHandlesByThread.delete(tid);
+      handle.dispose();
+      subEpochByThread.set(tid, (subEpochByThread.get(tid) ?? 0) + 1);
+      revocationSeqByThread.set(tid, (revocationSeqByThread.get(tid) ?? 0) + 1);
+    }
+    for (const tid of Object.keys(state.channelSubByThread)) {
+      subEpochByThread.set(tid, (subEpochByThread.get(tid) ?? 0) + 1);
+      revocationSeqByThread.set(tid, (revocationSeqByThread.get(tid) ?? 0) + 1);
+    }
+    for (const [wsId, handle] of channelHandlesByWorkspace.entries()) {
+      channelHandlesByWorkspace.delete(wsId);
+      handle.dispose();
+      subEpochByWorkspace.set(wsId, (subEpochByWorkspace.get(wsId) ?? 0) + 1);
+      revocationSeqByWorkspace.set(
+        wsId,
+        (revocationSeqByWorkspace.get(wsId) ?? 0) + 1,
+      );
+    }
+    for (const wsId of Object.keys(state.workspaceSubByWorkspace)) {
+      subEpochByWorkspace.set(wsId, (subEpochByWorkspace.get(wsId) ?? 0) + 1);
+      revocationSeqByWorkspace.set(
+        wsId,
+        (revocationSeqByWorkspace.get(wsId) ?? 0) + 1,
+      );
+    }
+    workspaceSwitchSeq += 1;
+    threadSelectSeq += 1;
+    searchRequestSeq += 1;
+    operationalListRequestSeq += 1;
+    connectionsRequestSeq += 1;
+  };
+
+  const omitKeys = <V>(
+    rec: Readonly<Record<string, V>>,
+    keys: ReadonlySet<string>,
+  ): Record<string, V> => {
+    const out: Record<string, V> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      if (!keys.has(k)) {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
+  const revokePrincipalAccess = (opts: {
+    readonly threadIds?: readonly string[];
+    readonly workspaceId?: string;
+    readonly mismatchMessage?: string;
+    readonly removeWorkspaceThreads?: boolean;
+  }) => {
+    const affectedThreadIds = new Set<string>(opts.threadIds ?? []);
+    if (opts.workspaceId) {
+      for (const tid of state.threadIdsByWorkspace[opts.workspaceId] ?? []) {
+        affectedThreadIds.add(tid);
+      }
+      for (const t of Object.values(state.threadsById)) {
+        if (t.workspaceConnectionId === opts.workspaceId) {
+          affectedThreadIds.add(t.id);
+        }
+      }
+    }
+    const clearAll = !opts.workspaceId && affectedThreadIds.size === 0;
+
+    if (clearAll) {
+      disposeAllChannelsAndBumpEpochs();
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      pendingDeltas.clear();
+      for (const timer of pendingDraftTimers.values()) clearTimeout(timer);
+      pendingDraftTimers.clear();
+      pendingDraftValues.clear();
+      for (const timer of pendingScrollTimers.values()) clearTimeout(timer);
+      pendingScrollTimers.clear();
+      pendingScrollValues.clear();
+    } else {
+      if (opts.workspaceId) {
+        disposeWorkspaceChannel(opts.workspaceId);
+        subEpochByWorkspace.set(
+          opts.workspaceId,
+          (subEpochByWorkspace.get(opts.workspaceId) ?? 0) + 1,
+        );
+        revocationSeqByWorkspace.set(
+          opts.workspaceId,
+          (revocationSeqByWorkspace.get(opts.workspaceId) ?? 0) + 1,
+        );
+        if (state.activeWorkspaceId === opts.workspaceId) {
+          workspaceSwitchSeq += 1;
+          operationalListRequestSeq += 1;
+        }
+      }
+      for (const tid of affectedThreadIds) {
+        disposeThreadChannel(tid);
+        subEpochByThread.set(tid, (subEpochByThread.get(tid) ?? 0) + 1);
+        revocationSeqByThread.set(
+          tid,
+          (revocationSeqByThread.get(tid) ?? 0) + 1,
+        );
+        pendingDeltas.delete(tid);
+        const dt = pendingDraftTimers.get(tid);
+        if (dt !== undefined) {
+          clearTimeout(dt);
+          pendingDraftTimers.delete(tid);
+        }
+        pendingDraftValues.delete(tid);
+        const st = pendingScrollTimers.get(tid);
+        if (st !== undefined) {
+          clearTimeout(st);
+          pendingScrollTimers.delete(tid);
+        }
+        pendingScrollValues.delete(tid);
+        if (
+          opts.workspaceId &&
+          state.activeThreadIdByWorkspace[opts.workspaceId] === tid
+        ) {
+          threadSelectSeq += 1;
+        }
+      }
+      searchRequestSeq += 1;
+      connectionsRequestSeq += 1;
+    }
+
+    setState((prev) => {
+      const nextMismatch = { ...prev.principalMismatchByThread };
+      if (opts.mismatchMessage) {
+        for (const tid of affectedThreadIds) {
+          nextMismatch[tid] = opts.mismatchMessage;
+        }
+      }
+
+      let nextThreadsById = prev.threadsById;
+      let nextThreadIdsByWorkspace = prev.threadIdsByWorkspace;
+      let nextActiveThreadIdByWorkspace = prev.activeThreadIdByWorkspace;
+      if (opts.removeWorkspaceThreads && opts.workspaceId) {
+        const wsId = opts.workspaceId;
+        const filteredThreads: Record<string, ThreadSummary> = {};
+        for (const [id, t] of Object.entries(prev.threadsById)) {
+          if (t.workspaceConnectionId !== wsId) {
+            filteredThreads[id] = t;
+          }
+        }
+        nextThreadsById = filteredThreads;
+        const nextWsMap = { ...prev.threadIdsByWorkspace };
+        delete nextWsMap[wsId];
+        nextThreadIdsByWorkspace = nextWsMap;
+        const nextActiveMap = { ...prev.activeThreadIdByWorkspace };
+        delete nextActiveMap[wsId];
+        nextActiveThreadIdByWorkspace = nextActiveMap;
+      }
+
+      const nextWsSubs = clearAll
+        ? {}
+        : opts.workspaceId
+          ? omitKeys(prev.workspaceSubByWorkspace, new Set([opts.workspaceId]))
+          : prev.workspaceSubByWorkspace;
+
+      return {
+        ...prev,
+        threadsById: nextThreadsById,
+        threadIdsByWorkspace: nextThreadIdsByWorkspace,
+        activeThreadIdByWorkspace: nextActiveThreadIdByWorkspace,
+        principalMismatchByThread: nextMismatch,
+        messagesByThread: clearAll
+          ? {}
+          : omitKeys(prev.messagesByThread, affectedThreadIds),
+        turnsByThread: clearAll
+          ? {}
+          : omitKeys(prev.turnsByThread, affectedThreadIds),
+        streamingDeltaByThread: clearAll
+          ? {}
+          : omitKeys(prev.streamingDeltaByThread, affectedThreadIds),
+        interactionsByThread: clearAll
+          ? {}
+          : omitKeys(prev.interactionsByThread, affectedThreadIds),
+        queuedInputsByThread: clearAll
+          ? {}
+          : omitKeys(prev.queuedInputsByThread, affectedThreadIds),
+        recordsByThread: clearAll
+          ? {}
+          : omitKeys(prev.recordsByThread, affectedThreadIds),
+        toolExecutionsByThread: clearAll
+          ? {}
+          : omitKeys(prev.toolExecutionsByThread, affectedThreadIds),
+        toolCallsByThread: clearAll
+          ? {}
+          : omitKeys(prev.toolCallsByThread, affectedThreadIds),
+        providerSessionsByThread: clearAll
+          ? {}
+          : omitKeys(prev.providerSessionsByThread, affectedThreadIds),
+        viewStateByThread: clearAll
+          ? {}
+          : omitKeys(prev.viewStateByThread, affectedThreadIds),
+        draftRevisionByThread: clearAll
+          ? {}
+          : omitKeys(prev.draftRevisionByThread, affectedThreadIds),
+        stagedAttachmentsByThread: clearAll
+          ? {}
+          : omitKeys(prev.stagedAttachmentsByThread, affectedThreadIds),
+        snapshotLoadedByThread: clearAll
+          ? {}
+          : omitKeys(prev.snapshotLoadedByThread, affectedThreadIds),
+        hasMoreMessagesByThread: clearAll
+          ? {}
+          : omitKeys(prev.hasMoreMessagesByThread, affectedThreadIds),
+        oldestMessageSeqByThread: clearAll
+          ? {}
+          : omitKeys(prev.oldestMessageSeqByThread, affectedThreadIds),
+        lastSeqByThread: clearAll
+          ? {}
+          : omitKeys(prev.lastSeqByThread, affectedThreadIds),
+        unreadCutoffSeqByThread: clearAll
+          ? {}
+          : omitKeys(prev.unreadCutoffSeqByThread, affectedThreadIds),
+        rateLimitByThread: clearAll
+          ? {}
+          : omitKeys(prev.rateLimitByThread, affectedThreadIds),
+        contextRailOpenByThread: clearAll
+          ? {}
+          : omitKeys(prev.contextRailOpenByThread, affectedThreadIds),
+        gitStatusByThread: clearAll
+          ? {}
+          : omitKeys(prev.gitStatusByThread, affectedThreadIds),
+        gitDiffByThread: clearAll
+          ? {}
+          : omitKeys(prev.gitDiffByThread, affectedThreadIds),
+        channelSubByThread: clearAll
+          ? {}
+          : omitKeys(prev.channelSubByThread, affectedThreadIds),
+        workspaceSubByWorkspace: nextWsSubs,
+        searchQuery: "",
+        searchResults: [],
+      };
+    });
+  };
 
   const emit = () => {
     for (const listener of listeners) {
@@ -725,7 +1150,7 @@ export function createCockpitStore(
   async function runOperation<T>(
     key: string,
     fn: () => Promise<T>,
-    opContext?: { readonly threadId?: string },
+    opContext?: { readonly threadId?: string; readonly workspaceId?: string },
   ): Promise<T> {
     setOperation(key, { busy: true, error: null, errorCode: null });
     try {
@@ -740,17 +1165,22 @@ export function createCockpitStore(
           ...prev.operationsByKey,
           [key]: { busy: false, error: message, errorCode },
         },
-        ...(errorCode === "PRINCIPAL_MISMATCH" && opContext?.threadId
-          ? {
-              principalMismatchByThread: {
-                ...prev.principalMismatchByThread,
-                [opContext.threadId]: message,
-              },
-            }
-          : {}),
       }));
       if (
         errorCode === "PRINCIPAL_MISMATCH" ||
+        errorCode === "WORKSPACE_REVOKED"
+      ) {
+        const inferredWsId =
+          opContext?.workspaceId ??
+          (opContext?.threadId
+            ? state.threadsById[opContext.threadId]?.workspaceConnectionId
+            : undefined);
+        revokePrincipalAccess({
+          ...(opContext?.threadId ? { threadIds: [opContext.threadId] } : {}),
+          ...(inferredWsId ? { workspaceId: inferredWsId } : {}),
+          mismatchMessage: message,
+        });
+      } else if (
         errorCode === "UNAUTHENTICATED" ||
         message.toLowerCase().includes("auth_error")
       ) {
@@ -778,6 +1208,18 @@ export function createCockpitStore(
     setState((prev) => {
       const nextDeltas = { ...prev.streamingDeltaByThread };
       for (const [threadId, delta] of entries) {
+        const turn = (prev.turnsByThread[threadId] ?? []).find(
+          (t) => t.id === delta.turnId,
+        );
+        if (
+          turn &&
+          (turn.status === "completed" ||
+            turn.status === "interrupted" ||
+            turn.status === "failed" ||
+            turn.status === "unknown_outcome")
+        ) {
+          continue;
+        }
         nextDeltas[threadId] = delta;
       }
       return {
@@ -801,23 +1243,28 @@ export function createCockpitStore(
       state.streamingDeltaByThread[payload.threadId] ??
       null;
 
-    const sameMessage = existing && existing.messageId === payload.messageId;
-    const text =
-      payload.fullText !== undefined
-        ? payload.fullText
-        : `${sameMessage ? existing.text : ""}${payload.delta}`;
-    const reasoning =
-      payload.reasoning !== undefined
-        ? payload.reasoning
-        : sameMessage
-          ? existing.reasoning
-          : undefined;
+    const sameMessage =
+      existing !== null &&
+      existing.messageId === payload.messageId &&
+      existing.turnId === payload.turnId;
+
+    const prevAnswer = sameMessage ? existing.answerText : "";
+    const prevReasoning = sameMessage ? existing.reasoningText : "";
+
+    const answerText =
+      payload.blockKind === "answer"
+        ? `${prevAnswer}${payload.delta}`
+        : prevAnswer;
+    const reasoningText =
+      payload.blockKind === "reasoning"
+        ? `${prevReasoning}${payload.delta}`
+        : prevReasoning;
 
     pendingDeltas.set(payload.threadId, {
       turnId: payload.turnId,
       messageId: payload.messageId,
-      text,
-      ...(reasoning !== undefined ? { reasoning } : {}),
+      answerText,
+      reasoningText,
     });
     scheduleDeltaFlush();
   };
@@ -897,6 +1344,10 @@ export function createCockpitStore(
         ...prev.toolExecutionsByThread,
         [tid]: snapshot.toolExecutions,
       },
+      toolCallsByThread: {
+        ...prev.toolCallsByThread,
+        [tid]: [...(snapshot.toolCalls ?? [])].sort((a, b) => a.seq - b.seq),
+      },
       providerSessionsByThread: {
         ...prev.providerSessionsByThread,
         [tid]: snapshot.providerSessions,
@@ -909,9 +1360,17 @@ export function createCockpitStore(
         ...prev.snapshotLoadedByThread,
         [tid]: true,
       },
+      hasMoreMessagesByThread: {
+        ...prev.hasMoreMessagesByThread,
+        [tid]: Boolean(snapshot.hasMoreMessages),
+      },
+      oldestMessageSeqByThread: {
+        ...prev.oldestMessageSeqByThread,
+        [tid]: snapshot.oldestMessageSeq ?? null,
+      },
       lastSeqByThread: {
         ...prev.lastSeqByThread,
-        [tid]: Math.max(prev.lastSeqByThread[tid] ?? 0, snapshot.lastSeq),
+        [tid]: snapshot.lastSeq,
       },
       contextRailOpenByThread: {
         ...prev.contextRailOpenByThread,
@@ -919,6 +1378,15 @@ export function createCockpitStore(
       },
     };
   };
+
+  const isThreadCurrentlyVisible = (
+    s: CockpitState,
+    threadId: string,
+    wsId: string,
+  ): boolean =>
+    s.activeInlineView === "threads" &&
+    s.activeWorkspaceId === wsId &&
+    s.activeThreadIdByWorkspace[wsId] === threadId;
 
   const applyEventsToState = (
     prev: CockpitState,
@@ -928,6 +1396,7 @@ export function createCockpitStore(
     if (events.length === 0) return prev;
 
     let currentLastSeq = prev.lastSeqByThread[threadId] ?? 0;
+    const prevThreadSeq = prev.threadsById[threadId]?.lastSeq ?? 0;
     let thread = prev.threadsById[threadId];
     let messages = prev.messagesByThread[threadId] ?? [];
     let turns = prev.turnsByThread[threadId] ?? [];
@@ -935,8 +1404,14 @@ export function createCockpitStore(
     let queuedInputs = prev.queuedInputsByThread[threadId] ?? [];
     let records = prev.recordsByThread[threadId] ?? [];
     let toolExecutions = prev.toolExecutionsByThread[threadId] ?? [];
+    let toolCalls = prev.toolCallsByThread[threadId] ?? [];
+    let viewState = prev.viewStateByThread[threadId];
     let streamingDelta = prev.streamingDeltaByThread[threadId] ?? null;
     let rateLimit = prev.rateLimitByThread[threadId] ?? null;
+    let operationsByKey = prev.operationsByKey;
+    let operationsChanged = false;
+    let unreadCount = thread?.unreadCount ?? 0;
+    let summaryIncorporatedUpToSeq = prevThreadSeq;
     let changed = false;
 
     const sorted = [...events].sort((a, b) => a.seq - b.seq);
@@ -946,124 +1421,313 @@ export function createCockpitStore(
       changed = true;
       currentLastSeq = ev.seq;
 
-      const payload = ev.payload ?? {};
-
-      if (payload["thread"] && typeof payload["thread"] === "object") {
-        thread = payload["thread"] as ThreadSummary;
-      }
-
-      if (payload["message"] && typeof payload["message"] === "object") {
-        messages = upsertMessage(messages, payload["message"] as ThreadMessage);
-      }
-
-      if (payload["userMessage"] && typeof payload["userMessage"] === "object") {
-        messages = upsertMessage(
-          messages,
-          payload["userMessage"] as ThreadMessage,
-        );
-      }
-
-      if (payload["turn"] && typeof payload["turn"] === "object") {
-        turns = upsertById(turns, payload["turn"] as ThreadTurn);
-      }
-
-      if (payload["interaction"] && typeof payload["interaction"] === "object") {
-        interactions = upsertById(
-          interactions,
-          payload["interaction"] as ThreadInteraction,
-        );
-      }
-
-      if (payload["queuedInput"] && typeof payload["queuedInput"] === "object") {
-        const qi = payload["queuedInput"] as QueuedInput;
-        queuedInputs = upsertById(queuedInputs, qi).sort(
-          (a, b) => a.position - b.position,
-        );
-      }
-
-      if (Array.isArray(payload["queuedInputs"])) {
-        queuedInputs = [
-          ...(payload["queuedInputs"] as readonly QueuedInput[]),
-        ].sort((a, b) => a.position - b.position);
-      }
-
-      if (payload["record"] && typeof payload["record"] === "object") {
-        records = upsertRecord(records, payload["record"] as ThreadRecord);
-      }
-
-      if (
-        payload["toolExecution"] &&
-        typeof payload["toolExecution"] === "object"
-      ) {
-        toolExecutions = upsertById(
-          toolExecutions,
-          payload["toolExecution"] as ToolExecution,
-        );
-      }
+      const effectiveReadSeq = Math.max(
+        viewState?.lastReadSeq ?? 0,
+        thread?.lastReadSeq ?? 0,
+      );
+      const isAttentionEv =
+        ATTENTION_EVENT_KIND_SET.has(ev.kind) &&
+        ev.seq > effectiveReadSeq &&
+        ev.seq > summaryIncorporatedUpToSeq;
 
       switch (ev.kind) {
-        case "turn_accepted":
-        case "turn_started": {
-          rateLimit = null;
+        case "thread_created": {
+          thread = ev.payload.thread;
+          unreadCount = thread.unreadCount;
+          summaryIncorporatedUpToSeq = Math.max(
+            summaryIncorporatedUpToSeq,
+            thread.lastSeq,
+          );
+          break;
+        }
+        case "thread_updated": {
+          thread = ev.payload.thread;
+          unreadCount = thread.unreadCount;
+          summaryIncorporatedUpToSeq = Math.max(
+            summaryIncorporatedUpToSeq,
+            thread.lastSeq,
+          );
+          break;
+        }
+        case "thread_archived": {
           if (thread) {
             thread = {
               ...thread,
-              status: "running",
-              activeTurnId: ev.turnId ?? thread.activeTurnId,
+              archivedAt: ev.payload.archivedAt ?? (ev.payload.archived ? ev.createdAt : null),
               updatedAt: ev.createdAt,
             };
           }
           break;
         }
-        case "rate_limit_updated": {
-          const rawStatus = payload["status"];
-          const rlStatus =
-            rawStatus === "allowed" ||
-            rawStatus === "allowed_warning" ||
-            rawStatus === "rejected"
-              ? rawStatus
-              : undefined;
-          if (rlStatus === "allowed") {
-            rateLimit = null;
+        case "environment_updated": {
+          if (ev.payload.thread) {
+            thread = ev.payload.thread;
+            unreadCount = thread.unreadCount;
+            summaryIncorporatedUpToSeq = Math.max(
+              summaryIncorporatedUpToSeq,
+              thread.lastSeq,
+            );
+          } else if (thread) {
+            thread = {
+              ...thread,
+              environmentKind: ev.payload.environmentKind as EnvironmentKind,
+              executionPolicy: {
+                ...thread.executionPolicy,
+                capabilityProfile: ev.payload.capabilityProfile as CapabilityProfile,
+              },
+              environmentConfig: {
+                ...thread.environmentConfig,
+                ...(ev.payload.cwd !== null ? { cwd: ev.payload.cwd } : {}),
+                isGitRepo: ev.payload.isGitRepo,
+                ...(ev.payload.worktreeRemovedAt !== undefined
+                  ? { worktreeRemovedAt: ev.payload.worktreeRemovedAt }
+                  : {}),
+              },
+              updatedAt: ev.createdAt,
+            };
+          }
+          break;
+        }
+        case "turn_accepted": {
+          rateLimit = null;
+          const sendKey = `thread:send:${threadId}`;
+          const existingSendOp = operationsByKey[sendKey];
+          if (existingSendOp && !existingSendOp.busy && existingSendOp.error) {
+            operationsByKey = {
+              ...operationsByKey,
+              [sendKey]: { busy: false, error: null },
+            };
+            operationsChanged = true;
+          }
+          if (ev.payload.turn) {
+            turns = upsertById(turns, ev.payload.turn);
+          }
+          if (ev.payload.userMessage) {
+            messages = upsertMessage(messages, ev.payload.userMessage);
+          }
+          if (ev.payload.queuedInputId) {
+            queuedInputs = queuedInputs.map((q) =>
+              q.id === ev.payload.queuedInputId
+                ? { ...q, status: "dispatched" }
+                : q,
+            );
+          }
+          if (thread) {
+            thread = {
+              ...thread,
+              status: "running",
+              activeTurnId: ev.payload.turnId ?? ev.turnId ?? thread.activeTurnId,
+              updatedAt: ev.createdAt,
+            };
+          }
+          break;
+        }
+        case "turn_started": {
+          rateLimit = null;
+          if (ev.payload.turn) {
+            turns = upsertById(turns, ev.payload.turn);
+          } else if (ev.turnId) {
+            turns = turns.map((turn) =>
+              turn.id === ev.turnId
+                ? {
+                    ...turn,
+                    status: "running",
+                    ...(ev.payload.providerSessionId !== undefined
+                      ? { providerSessionId: ev.payload.providerSessionId }
+                      : {}),
+                  }
+                : turn,
+            );
+          }
+          if (thread) {
+            thread = {
+              ...thread,
+              status: "running",
+              activeTurnId: ev.payload.turnId ?? ev.turnId ?? thread.activeTurnId,
+              updatedAt: ev.createdAt,
+            };
+          }
+          break;
+        }
+        case "turn_waiting": {
+          if (ev.payload.turn) {
+            turns = upsertById(turns, ev.payload.turn);
+          } else if (ev.turnId) {
+            turns = turns.map((turn) =>
+              turn.id === ev.turnId
+                ? { ...turn, status: "waiting_interaction" }
+                : turn,
+            );
+          }
+          if (thread) {
+            thread = {
+              ...thread,
+              status: "waiting_interaction",
+              updatedAt: ev.createdAt,
+            };
+          }
+          break;
+        }
+        case "turn_resumed": {
+          if (ev.payload.turn) {
+            turns = upsertById(turns, ev.payload.turn);
+          } else if (ev.turnId) {
+            turns = turns.map((turn) =>
+              turn.id === ev.turnId ? { ...turn, status: "running" } : turn,
+            );
+          }
+          if (thread) {
+            thread = {
+              ...thread,
+              status: "running",
+              updatedAt: ev.createdAt,
+            };
+          }
+          break;
+        }
+        case "turn_completed":
+        case "turn_interrupted":
+        case "turn_failed":
+        case "turn_unknown_outcome": {
+          if (ev.kind === "turn_failed" && !ev.turnId) {
+            if (
+              ev.payload.errorCode === "RATE_LIMITED" ||
+              ev.payload.rateLimitResetAt
+            ) {
+              rateLimit = {
+                errorCode: ev.payload.errorCode || "RATE_LIMITED",
+                errorMessage:
+                  ev.payload.errorMessage || "Provider rate limit reached",
+                rateLimitResetAt: ev.payload.rateLimitResetAt ?? null,
+              };
+            } else if (ev.payload.errorMessage) {
+              operationsByKey = {
+                ...operationsByKey,
+                [`thread:send:${threadId}`]: {
+                  busy: false,
+                  error: ev.payload.errorMessage,
+                  errorCode: ev.payload.errorCode ?? null,
+                },
+              };
+              operationsChanged = true;
+            }
             break;
           }
-          const resetAt =
-            typeof payload["rateLimitResetAt"] === "string"
-              ? payload["rateLimitResetAt"]
-              : typeof payload["resetsAt"] === "string"
-                ? payload["resetsAt"]
+
+          pendingDeltas.delete(threadId);
+          streamingDelta = null;
+          const terminalStatus =
+            ev.kind === "turn_completed"
+              ? "completed"
+              : ev.kind === "turn_interrupted"
+                ? "interrupted"
+                : ev.kind === "turn_failed"
+                  ? "failed"
+                  : "unknown_outcome";
+
+          if (ev.payload.message) {
+            messages = upsertMessage(messages, ev.payload.message);
+          }
+          if (ev.payload.turn) {
+            turns = upsertById(turns, ev.payload.turn);
+          } else if (ev.turnId) {
+            const errorCode =
+              ev.kind === "turn_failed" ? ev.payload.errorCode : null;
+            const errorMessage =
+              ev.kind === "turn_failed" || ev.kind === "turn_unknown_outcome"
+                ? (ev.payload.errorMessage ?? null)
                 : null;
-          const isWarning = rlStatus === "allowed_warning";
-          const errMsg =
-            typeof payload["errorMessage"] === "string"
-              ? payload["errorMessage"]
-              : isWarning
-                ? "Approaching provider usage limit"
-                : "Provider rate limit reached";
-          const provId =
-            typeof payload["providerId"] === "string"
-              ? payload["providerId"]
-              : undefined;
-          const utilization =
-            typeof payload["utilization"] === "number"
-              ? payload["utilization"]
-              : undefined;
-          const limitLabel =
-            typeof payload["limitLabel"] === "string"
-              ? payload["limitLabel"]
-              : undefined;
-          rateLimit = {
-            errorCode: isWarning ? "RATE_LIMIT_WARNING" : "RATE_LIMITED",
-            errorMessage: errMsg,
-            rateLimitResetAt: resetAt,
-            status: rlStatus ?? "rejected",
-            ...(utilization !== undefined ? { utilization } : {}),
-            ...(limitLabel !== undefined ? { limitLabel } : {}),
-            ...(provId ? { providerId: provId } : {}),
+            const rateLimitResetAt =
+              ev.kind === "turn_failed"
+                ? (ev.payload.rateLimitResetAt ?? null)
+                : null;
+            turns = turns.map((turn) =>
+              turn.id === ev.turnId
+                ? {
+                    ...turn,
+                    status: terminalStatus,
+                    finishedAt: ev.createdAt,
+                    ...(errorCode !== null ? { errorCode } : {}),
+                    ...(errorMessage !== null ? { errorMessage } : {}),
+                    ...(rateLimitResetAt !== null ? { rateLimitResetAt } : {}),
+                  }
+                : turn,
+            );
+          }
+
+          if (ev.kind === "turn_failed") {
+            if (
+              ev.payload.errorCode === "RATE_LIMITED" ||
+              ev.payload.rateLimitResetAt
+            ) {
+              rateLimit = {
+                errorCode: ev.payload.errorCode || "RATE_LIMITED",
+                errorMessage:
+                  ev.payload.errorMessage || "Provider rate limit reached",
+                rateLimitResetAt: ev.payload.rateLimitResetAt ?? null,
+              };
+            }
+          } else if (ev.kind === "turn_completed") {
+            rateLimit = null;
+          }
+
+          if (thread) {
+            thread = {
+              ...thread,
+              status:
+                terminalStatus === "completed" ? "idle" : terminalStatus,
+              activeTurnId: null,
+              updatedAt: ev.createdAt,
+            };
+          }
+          break;
+        }
+        case "tool_call": {
+          const p = ev.payload;
+          const existingTc = toolCalls.find(
+            (tc) => tc.turnId === ev.turnId && tc.toolCallId === p.toolCallId,
+          );
+          const nextTc: ThreadToolCallRecord = {
+            toolCallId: p.toolCallId,
+            turnId: ev.turnId,
+            providerSessionId: ev.providerSessionId,
+            toolName: p.toolName,
+            canonicalAction: p.canonicalAction,
+            riskTier: p.riskTier,
+            inputSummary: p.inputSummary,
+            status: p.status,
+            ...(p.output !== undefined ? { output: p.output } : {}),
+            ...(p.outputBlobPath !== undefined
+              ? { outputBlobPath: p.outputBlobPath }
+              : {}),
+            ...(p.outputByteLen !== undefined
+              ? { outputByteLen: p.outputByteLen }
+              : {}),
+            ...(p.outputTruncated !== undefined
+              ? { outputTruncated: p.outputTruncated }
+              : {}),
+            ...(p.error !== undefined ? { error: p.error } : {}),
+            seq: ev.seq,
+            createdAt: existingTc?.createdAt ?? ev.createdAt,
+            updatedAt: ev.createdAt,
           };
+          toolCalls = upsertToolCall(toolCalls, nextTc);
+          break;
+        }
+        case "tool_execution": {
+          toolExecutions = upsertById(toolExecutions, ev.payload.toolExecution);
+          break;
+        }
+        case "tool_summary": {
+          if (ev.payload.message) {
+            messages = upsertMessage(messages, ev.payload.message);
+          }
           break;
         }
         case "interaction_requested": {
+          if (ev.payload.interaction) {
+            interactions = upsertById(interactions, ev.payload.interaction);
+          }
           if (thread) {
             const pendingCount = interactions.filter(
               (i) => i.status === "pending",
@@ -1079,18 +1743,17 @@ export function createCockpitStore(
         }
         case "interaction_resolved":
         case "interaction_expired": {
-          const ixId =
-            typeof payload["interactionId"] === "string"
-              ? payload["interactionId"]
-              : null;
-          if (ixId && !(payload["interaction"] && typeof payload["interaction"] === "object")) {
+          if (ev.payload.interaction) {
+            interactions = upsertById(interactions, ev.payload.interaction);
+          } else {
             const nextStatus =
               ev.kind === "interaction_expired" ? "expired" : "resolved";
             interactions = interactions.map((ix) =>
-              ix.id === ixId
+              ix.id === ev.payload.interactionId
                 ? {
                     ...ix,
                     status: nextStatus,
+                    resolution: ev.payload.resolution ?? ix.resolution,
                     resolvedAt: ev.createdAt,
                   }
                 : ix,
@@ -1112,92 +1775,61 @@ export function createCockpitStore(
           }
           break;
         }
-        case "turn_completed":
-        case "turn_interrupted":
-        case "turn_failed":
-        case "turn_unknown_outcome": {
-          pendingDeltas.delete(threadId);
-          streamingDelta = null;
-          const terminalStatus =
-            ev.kind === "turn_completed"
-              ? "completed"
-              : ev.kind === "turn_interrupted"
-                ? "interrupted"
-                : ev.kind === "turn_failed"
-                  ? "failed"
-                  : "unknown_outcome";
-
-          const errorCode =
-            typeof payload["errorCode"] === "string"
-              ? payload["errorCode"]
-              : null;
-          const errorMessage =
-            typeof payload["errorMessage"] === "string"
-              ? payload["errorMessage"]
-              : null;
-          const rateLimitResetAt =
-            typeof payload["rateLimitResetAt"] === "string"
-              ? payload["rateLimitResetAt"]
-              : null;
-
-          if (ev.kind === "turn_failed" && (errorCode === "RATE_LIMITED" || rateLimitResetAt)) {
-            rateLimit = {
-              errorCode: errorCode ?? "RATE_LIMITED",
-              errorMessage: errorMessage ?? "Provider rate limit reached",
-              rateLimitResetAt,
-            };
-          } else if (ev.kind === "turn_completed") {
-            rateLimit = null;
-          }
-
-          if (ev.turnId && !(payload["turn"] && typeof payload["turn"] === "object")) {
-            turns = turns.map((turn) =>
-              turn.id === ev.turnId
-                ? {
-                    ...turn,
-                    status: terminalStatus,
-                    finishedAt: ev.createdAt,
-                    ...(errorCode !== null ? { errorCode } : {}),
-                    ...(errorMessage !== null ? { errorMessage } : {}),
-                    ...(rateLimitResetAt !== null ? { rateLimitResetAt } : {}),
-                  }
-                : turn,
-            );
-          }
-          if (thread) {
-            thread = {
-              ...thread,
-              status: terminalStatus,
-              activeTurnId: null,
-              updatedAt: ev.createdAt,
-            };
+        case "queued_input_added":
+        case "queued_input_updated": {
+          if (ev.payload.queuedInput) {
+            queuedInputs = upsertById(
+              queuedInputs,
+              ev.payload.queuedInput,
+            ).sort((a, b) => a.position - b.position);
           }
           break;
         }
         case "queued_input_cancelled": {
-          const inputId =
-            typeof payload["inputId"] === "string" ? payload["inputId"] : null;
-          if (inputId) {
+          if (ev.payload.queuedInput) {
+            queuedInputs = upsertById(
+              queuedInputs,
+              ev.payload.queuedInput,
+            ).sort((a, b) => a.position - b.position);
+          } else {
             queuedInputs = queuedInputs.map((q) =>
-              q.id === inputId ? { ...q, status: "cancelled" } : q,
+              q.id === ev.payload.inputId ? { ...q, status: "cancelled" } : q,
             );
+          }
+          if (ev.payload.reason === "rejected" && ev.payload.errorMessage) {
+            operationsByKey = {
+              ...operationsByKey,
+              [`thread:send:${threadId}`]: {
+                busy: false,
+                error: ev.payload.errorMessage,
+                errorCode: ev.payload.errorCode ?? null,
+              },
+            };
+            operationsChanged = true;
           }
           break;
         }
         case "queued_input_dispatched": {
-          const inputId =
-            typeof payload["inputId"] === "string" ? payload["inputId"] : null;
-          if (inputId) {
+          if (ev.payload.queuedInput) {
+            queuedInputs = upsertById(
+              queuedInputs,
+              ev.payload.queuedInput,
+            ).sort((a, b) => a.position - b.position);
+          } else {
             queuedInputs = queuedInputs.map((q) =>
-              q.id === inputId ? { ...q, status: "dispatched" } : q,
+              q.id === ev.payload.inputId ? { ...q, status: "dispatched" } : q,
             );
           }
           break;
         }
         case "queued_inputs_reordered": {
-          if (Array.isArray(payload["orderedIds"])) {
+          if (Array.isArray(ev.payload.queuedInputs)) {
+            queuedInputs = [...ev.payload.queuedInputs].sort(
+              (a, b) => a.position - b.position,
+            );
+          } else if (Array.isArray(ev.payload.orderedIds)) {
             const orderMap = new Map(
-              (payload["orderedIds"] as string[]).map((id, idx) => [id, idx]),
+              ev.payload.orderedIds.map((id, idx) => [id, idx]),
             );
             queuedInputs = [...queuedInputs]
               .map((q) => ({
@@ -1208,23 +1840,40 @@ export function createCockpitStore(
           }
           break;
         }
-        case "thread_archived": {
-          if (thread) {
-            const archivedAt =
-              typeof payload["archivedAt"] === "string" ||
-              payload["archivedAt"] === null
-                ? (payload["archivedAt"] as string | null)
-                : ev.createdAt;
-            thread = {
-              ...thread,
-              archivedAt,
-              updatedAt: ev.createdAt,
-            };
+        case "record_attached": {
+          if (ev.payload.record) {
+            records = upsertRecord(records, ev.payload.record);
           }
+          break;
+        }
+        case "rate_limit_updated": {
+          const p = ev.payload;
+          if (p.status === "allowed") {
+            rateLimit = null;
+            break;
+          }
+          const isWarning = p.status === "allowed_warning";
+          rateLimit = {
+            errorCode: isWarning ? "RATE_LIMIT_WARNING" : "RATE_LIMITED",
+            errorMessage:
+              p.errorMessage ??
+              (isWarning
+                ? "Approaching provider usage limit"
+                : "Provider rate limit reached"),
+            rateLimitResetAt: p.rateLimitResetAt,
+            status: p.status,
+            ...(p.utilization !== null ? { utilization: p.utilization } : {}),
+            ...(p.limitLabel !== null ? { limitLabel: p.limitLabel } : {}),
+            ...(p.providerId ? { providerId: p.providerId } : {}),
+          };
           break;
         }
         default:
           break;
+      }
+
+      if (isAttentionEv) {
+        unreadCount += 1;
       }
     }
 
@@ -1234,6 +1883,23 @@ export function createCockpitStore(
       (q) => q.status === "queued",
     ).length;
 
+    const visibleNow = Boolean(
+      thread && isThreadCurrentlyVisible(prev, threadId, thread.workspaceConnectionId),
+    );
+    const monotonicLastReadSeq = thread
+      ? Math.max(
+          viewState?.lastReadSeq ?? 0,
+          thread.lastReadSeq,
+          visibleNow ? currentLastSeq : 0,
+        )
+      : 0;
+    if (visibleNow && viewState) {
+      viewState = {
+        ...viewState,
+        lastReadSeq: monotonicLastReadSeq,
+      };
+    }
+
     const nextThreadsById = thread
       ? {
           ...prev.threadsById,
@@ -1241,16 +1907,11 @@ export function createCockpitStore(
             ...thread,
             lastSeq: currentLastSeq,
             queuedInputCount: queuedActiveCount,
+            lastReadSeq: monotonicLastReadSeq,
             unreadCount:
-              prev.activeThreadIdByWorkspace[thread.workspaceConnectionId] ===
-                threadId && prev.activeInlineView === "threads"
+              visibleNow || monotonicLastReadSeq >= currentLastSeq
                 ? 0
-                : Math.max(
-                    0,
-                    currentLastSeq -
-                      (prev.viewStateByThread[threadId]?.lastReadSeq ??
-                        thread.lastReadSeq),
-                  ),
+                : unreadCount,
           },
         }
       : prev.threadsById;
@@ -1296,6 +1957,18 @@ export function createCockpitStore(
         ...prev.toolExecutionsByThread,
         [threadId]: toolExecutions,
       },
+      toolCallsByThread: {
+        ...prev.toolCallsByThread,
+        [threadId]: toolCalls,
+      },
+      ...(viewState
+        ? {
+            viewStateByThread: {
+              ...prev.viewStateByThread,
+              [threadId]: viewState,
+            },
+          }
+        : {}),
       streamingDeltaByThread: {
         ...prev.streamingDeltaByThread,
         [threadId]: streamingDelta,
@@ -1304,6 +1977,7 @@ export function createCockpitStore(
         ...prev.rateLimitByThread,
         [threadId]: rateLimit,
       },
+      ...(operationsChanged ? { operationsByKey } : {}),
       lastSeqByThread: {
         ...prev.lastSeqByThread,
         [threadId]: currentLastSeq,
@@ -1311,7 +1985,31 @@ export function createCockpitStore(
     };
   };
 
-  const handleStreamEvent = (raw: ThreadStreamEvent) => {
+  const maybeSyncVisibleMarkRead = (
+    threadId: string,
+    events: readonly ThreadEvent[],
+  ) => {
+    if (!transport.isTauri() || events.length === 0) return;
+    const thread = state.threadsById[threadId];
+    if (!thread) return;
+    if (!isThreadCurrentlyVisible(state, threadId, thread.workspaceConnectionId)) {
+      return;
+    }
+    if (!events.some((ev) => ATTENTION_EVENT_KIND_SET.has(ev.kind))) {
+      return;
+    }
+    const seq = state.lastSeqByThread[threadId] ?? thread.lastSeq;
+    if (seq > 0) {
+      void transport
+        .threadRpc("thread.markRead", { threadId, lastReadSeq: seq })
+        .catch(() => {});
+    }
+  };
+
+  const handleStreamEvent = (
+    raw: ThreadStreamEvent,
+    fallbackThreadId?: string,
+  ) => {
     const ev = unwrapStreamEvent(raw);
     if (ev.kind === "stream_delta") {
       const payload = ev.payload as StreamDeltaPayload | undefined;
@@ -1324,34 +2022,184 @@ export function createCockpitStore(
       const threadEv = ev.payload as ThreadEvent | undefined;
       if (!threadEv || !threadEv.threadId) return;
       setState((prev) => applyEventsToState(prev, threadEv.threadId, [threadEv]));
+      if (
+        threadEv.kind === "queued_input_cancelled" &&
+        threadEv.payload.reason === "rejected" &&
+        threadEv.payload.errorMessage
+      ) {
+        actions.showToast(threadEv.payload.errorMessage);
+      }
+      maybeSyncVisibleMarkRead(threadEv.threadId, [threadEv]);
       return;
     }
 
-    if (ev.kind === "subscription_reset" && ev.threadId) {
-      const threadId = ev.threadId;
-      const isRevoked = ev.reason === "principal_revoked";
-      setState((prev) => ({
-        ...prev,
-        channelSubByThread: {
-          ...prev.channelSubByThread,
-          [threadId]: null,
-        },
-        ...(isRevoked
-          ? {
-              principalMismatchByThread: {
-                ...prev.principalMismatchByThread,
-                [threadId]:
-                  "Thread subscription revoked after workspace credential change (PRINCIPAL_MISMATCH)",
-              },
-            }
-          : {}),
-      }));
-      if (isRevoked) {
-        actions.clearSearch();
-      } else {
-        void actions.subscribeThread(threadId).catch(() => {
-          // Subscription errors are recorded in operationsByKey.
+    if (ev.kind === "subscription_reset") {
+      const threadId = ev.threadId ?? fallbackThreadId;
+      if (!threadId) return;
+      disposeThreadChannel(threadId);
+      subEpochByThread.set(threadId, (subEpochByThread.get(threadId) ?? 0) + 1);
+      if (ev.reason === "principal_revoked") {
+        revokePrincipalAccess({
+          threadIds: [threadId],
+          ...(state.threadsById[threadId]?.workspaceConnectionId
+            ? {
+                workspaceId: state.threadsById[threadId].workspaceConnectionId,
+              }
+            : {}),
+          mismatchMessage:
+            "Thread subscription revoked after workspace credential change (PRINCIPAL_MISMATCH)",
         });
+      } else {
+        setState((prev) => ({
+          ...prev,
+          channelSubByThread: {
+            ...prev.channelSubByThread,
+            [threadId]: null,
+          },
+        }));
+        if (ev.reason === "channel_gap") {
+          const status = state.sidecarStatus?.status;
+          if (status !== "restarting" && status !== "degraded" && status !== "stopped") {
+            void actions.subscribeThread(threadId).catch(() => {
+              // Subscription errors are recorded in operationsByKey.
+            });
+          }
+        }
+      }
+    }
+  };
+
+  const handleWorkspaceStreamEvent = (
+    wsId: string,
+    ev: WorkspaceStreamEvent,
+  ) => {
+    if (ev.type === "workspace_thread_updated") {
+      const incoming = ev.thread;
+      setState((prev) => {
+        const existing = prev.threadsById[incoming.id];
+        const monotonicLastReadSeq = Math.max(
+          existing?.lastReadSeq ?? 0,
+          prev.viewStateByThread[incoming.id]?.lastReadSeq ?? 0,
+          incoming.lastReadSeq,
+        );
+        const visibleNow = isThreadCurrentlyVisible(
+          prev,
+          incoming.id,
+          incoming.workspaceConnectionId,
+        );
+        if (existing && incoming.lastSeq < existing.lastSeq) {
+          const clampedSeq = visibleNow
+            ? Math.max(monotonicLastReadSeq, existing.lastSeq)
+            : monotonicLastReadSeq;
+          if (
+            clampedSeq === existing.lastReadSeq &&
+            (!visibleNow && clampedSeq < existing.lastSeq
+              ? true
+              : existing.unreadCount === 0)
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            threadsById: {
+              ...prev.threadsById,
+              [existing.id]: {
+                ...existing,
+                lastReadSeq: clampedSeq,
+                unreadCount:
+                  visibleNow || clampedSeq >= existing.lastSeq
+                    ? 0
+                    : existing.unreadCount,
+              },
+            },
+          };
+        }
+        const effectiveLastReadSeq = visibleNow
+          ? Math.max(monotonicLastReadSeq, incoming.lastSeq)
+          : monotonicLastReadSeq;
+        const merged: ThreadSummary = {
+          ...incoming,
+          lastReadSeq: effectiveLastReadSeq,
+          unreadCount:
+            visibleNow || effectiveLastReadSeq >= incoming.lastSeq
+              ? 0
+              : incoming.unreadCount,
+        };
+        const nextThreadsById = {
+          ...prev.threadsById,
+          [merged.id]: merged,
+        };
+        const existingIds =
+          prev.threadIdsByWorkspace[merged.workspaceConnectionId] ?? [];
+        const wsThreads = Array.from(new Set([...existingIds, merged.id]))
+          .map((id) => nextThreadsById[id])
+          .filter((t): t is ThreadSummary => Boolean(t));
+        return {
+          ...prev,
+          threadsById: nextThreadsById,
+          threadIdsByWorkspace: {
+            ...prev.threadIdsByWorkspace,
+            [merged.workspaceConnectionId]: sortThreads(wsThreads),
+          },
+        };
+      });
+      return;
+    }
+
+    if (ev.type === "workspace_thread_removed") {
+      setState((prev) => {
+        const nextThreadsById = { ...prev.threadsById };
+        delete nextThreadsById[ev.threadId];
+        const nextIds = (prev.threadIdsByWorkspace[wsId] ?? []).filter(
+          (id) => id !== ev.threadId,
+        );
+        const nextActive =
+          prev.activeThreadIdByWorkspace[wsId] === ev.threadId
+            ? (nextIds[0] ?? null)
+            : (prev.activeThreadIdByWorkspace[wsId] ?? null);
+        return {
+          ...prev,
+          threadsById: nextThreadsById,
+          threadIdsByWorkspace: {
+            ...prev.threadIdsByWorkspace,
+            [wsId]: nextIds,
+          },
+          activeThreadIdByWorkspace: {
+            ...prev.activeThreadIdByWorkspace,
+            [wsId]: nextActive,
+          },
+        };
+      });
+      return;
+    }
+
+    if (ev.type === "subscription_reset") {
+      const targetWs = ev.workspaceConnectionId || wsId;
+      disposeWorkspaceChannel(targetWs);
+      subEpochByWorkspace.set(
+        targetWs,
+        (subEpochByWorkspace.get(targetWs) ?? 0) + 1,
+      );
+      if (ev.reason === "principal_revoked") {
+        revokePrincipalAccess({
+          workspaceId: targetWs,
+          mismatchMessage:
+            "Workspace subscription revoked after credential change (PRINCIPAL_MISMATCH)",
+        });
+      } else {
+        setState((prev) => ({
+          ...prev,
+          workspaceSubByWorkspace: {
+            ...prev.workspaceSubByWorkspace,
+            [targetWs]: null,
+          },
+        }));
+        if (ev.reason === "channel_gap") {
+          const status = state.sidecarStatus?.status;
+          if (status !== "restarting" && status !== "degraded" && status !== "stopped") {
+            void actions.subscribeWorkspace(targetWs).catch(() => {});
+          }
+        }
       }
     }
   };
@@ -1636,6 +2484,18 @@ export function createCockpitStore(
         const wsId = state.activeWorkspaceId;
         if (wsId) {
           await actions.refreshThreads(wsId);
+          await actions.subscribeWorkspace(wsId).catch(() => null);
+          const activeTid =
+            state.activeThreadIdByWorkspace[wsId] ??
+            state.threadIdsByWorkspace[wsId]?.[0] ??
+            null;
+          if (activeTid) {
+            if (state.activeInlineView === "threads") {
+              await actions.selectThread(activeTid).catch(() => null);
+            } else {
+              await actions.subscribeThread(activeTid).catch(() => null);
+            }
+          }
           await actions.refreshOperationalLists(wsId);
           void actions.refreshWorkspaceEnabledApps(wsId);
         } else {
@@ -2326,6 +3186,12 @@ export function createCockpitStore(
       if (prevThreadId) {
         void actions.flushDraft(prevThreadId);
         void actions.flushScrollOffset(prevThreadId);
+        if (transport.isTauri()) {
+          void actions.unsubscribeThread(prevThreadId).catch(() => {});
+        }
+      }
+      if (prevWs && prevWs !== workspaceId && transport.isTauri()) {
+        void actions.unsubscribeWorkspace(prevWs).catch(() => {});
       }
       actions.clearSearch();
       const switchSeq = ++workspaceSwitchSeq;
@@ -2338,6 +3204,7 @@ export function createCockpitStore(
         void actions.refreshWorkspaceEnabledApps(workspaceId);
         await Promise.all([
           actions.refreshThreads(workspaceId),
+          actions.subscribeWorkspace(workspaceId).catch(() => null),
           actions.refreshOperationalLists(workspaceId),
         ]);
         if (
@@ -2346,7 +3213,10 @@ export function createCockpitStore(
         ) {
           return;
         }
-        const activeTid = state.activeThreadIdByWorkspace[workspaceId];
+        const activeTid =
+          state.activeThreadIdByWorkspace[workspaceId] ??
+          state.threadIdsByWorkspace[workspaceId]?.[0] ??
+          null;
         if (activeTid) {
           await actions.selectThread(activeTid);
         }
@@ -2476,6 +3346,9 @@ export function createCockpitStore(
       if (prevThreadId && prevThreadId !== threadId) {
         void actions.flushDraft(prevThreadId);
         void actions.flushScrollOffset(prevThreadId);
+        if (transport.isTauri()) {
+          void actions.unsubscribeThread(prevThreadId).catch(() => {});
+        }
       }
 
       const preOpenReadSeq =
@@ -2492,6 +3365,11 @@ export function createCockpitStore(
         const changingWorkspace =
           state.activeWorkspaceId !== null && state.activeWorkspaceId !== targetWs;
         if (changingWorkspace) {
+          if (state.activeWorkspaceId && transport.isTauri()) {
+            void actions
+              .unsubscribeWorkspace(state.activeWorkspaceId)
+              .catch(() => {});
+          }
           actions.clearSearch();
           operationalListRequestSeq += 1;
         }
@@ -2508,6 +3386,9 @@ export function createCockpitStore(
             [threadId]: initialCutoff,
           },
         }));
+        if (changingWorkspace && transport.isTauri()) {
+          void actions.subscribeWorkspace(targetWs).catch(() => {});
+        }
       }
 
       if (!transport.isTauri()) return;
@@ -2541,6 +3422,7 @@ export function createCockpitStore(
     },
 
     async loadThread(threadId: string): Promise<ThreadSnapshot> {
+      const revToken = getThreadRevocationToken(threadId);
       return runOperation(
         `thread:load:${threadId}`,
         async () => {
@@ -2548,6 +3430,15 @@ export function createCockpitStore(
             "thread.get",
             { threadId },
           );
+          if (
+            isThreadRevokedSince(
+              threadId,
+              revToken,
+              res.snapshot.thread.workspaceConnectionId,
+            )
+          ) {
+            return res.snapshot;
+          }
           setState((prev) => applySnapshotToState(prev, res.snapshot));
           return res.snapshot;
         },
@@ -2555,44 +3446,765 @@ export function createCockpitStore(
       );
     },
 
-    async subscribeThread(threadId: string): Promise<ThreadSubscribeResult> {
+    async loadOlderMessages(
+      threadId: string,
+    ): Promise<ThreadGetMessagesResult | null> {
+      const beforeSeq = state.oldestMessageSeqByThread[threadId];
+      if (
+        beforeSeq === null ||
+        beforeSeq === undefined ||
+        !state.hasMoreMessagesByThread[threadId]
+      ) {
+        return null;
+      }
+      const revToken = getThreadRevocationToken(threadId);
       return runOperation(
-        `thread:sub:${threadId}`,
+        `thread:older:${threadId}`,
         async () => {
-          const hasLoadedThread = Boolean(state.messagesByThread[threadId]);
-          const afterSeq = hasLoadedThread
-            ? (state.lastSeqByThread[threadId] ?? 0)
-            : undefined;
-
-          const res = await transport.threadRpc<ThreadSubscribeResult>(
-            "thread.subscribe",
-            {
-              threadId,
-              ...(afterSeq !== undefined ? { afterSeq } : {}),
-            },
-            handleStreamEvent,
+          const res = await transport.threadRpc<ThreadGetMessagesResult>(
+            "thread.getMessages",
+            { threadId, beforeSeq, limit: 200 },
           );
+          if (isThreadRevokedSince(threadId, revToken)) {
+            return res;
+          }
+          setState((prev) => ({
+            ...prev,
+            messagesByThread: {
+              ...prev.messagesByThread,
+              [threadId]: mergeMessages(
+                prev.messagesByThread[threadId] ?? [],
+                res.messages,
+              ),
+            },
+            toolCallsByThread: {
+              ...prev.toolCallsByThread,
+              [threadId]: mergeToolCalls(
+                prev.toolCallsByThread[threadId] ?? [],
+                res.toolCalls ?? [],
+              ),
+            },
+            hasMoreMessagesByThread: {
+              ...prev.hasMoreMessagesByThread,
+              [threadId]: res.hasMore,
+            },
+            oldestMessageSeqByThread: {
+              ...prev.oldestMessageSeqByThread,
+              [threadId]: res.oldestSeq,
+            },
+          }));
+          return res;
+        },
+        { threadId },
+      );
+    },
+
+    async loadFullMessage(
+      threadId: string,
+      messageId: string,
+    ): Promise<ThreadGetMessageBlobResult> {
+      const revToken = getThreadRevocationToken(threadId);
+      const existingMsg = state.messagesByThread[threadId]?.find(
+        (m) => m.id === messageId,
+      );
+      return runOperation(
+        `thread:blob:${messageId}`,
+        async () => {
+          const firstRes = await transport.threadRpc<ThreadGetMessageBlobResult>(
+            "thread.getMessageBlob",
+            { threadId, messageId, field: "text" },
+          );
+          if (isThreadRevokedSince(threadId, revToken)) {
+            return firstRes;
+          }
+          let fullText = firstRes.text ?? "";
+          let totalByteLen = firstRes.totalByteLen ?? firstRes.byteLen;
+          let hasMore = Boolean(firstRes.hasMore);
+          let nextOffset = firstRes.nextOffset ?? null;
+
+          while (hasMore && nextOffset !== null && nextOffset !== undefined) {
+            if (isThreadRevokedSince(threadId, revToken)) {
+              return firstRes;
+            }
+            const chunk = await transport.threadRpc<ThreadGetMessageBlobResult>(
+              "thread.getMessageBlob",
+              { threadId, messageId, field: "text", offset: nextOffset },
+            );
+            if (isThreadRevokedSince(threadId, revToken)) {
+              return firstRes;
+            }
+            if (chunk.text) {
+              fullText += chunk.text;
+            }
+            if (chunk.totalByteLen !== undefined) {
+              totalByteLen = chunk.totalByteLen;
+            }
+            hasMore = Boolean(chunk.hasMore);
+            const prevOffset = nextOffset;
+            nextOffset = chunk.nextOffset ?? null;
+            if (nextOffset !== null && nextOffset <= prevOffset) {
+              break;
+            }
+          }
+          const textComplete = !hasMore;
+
+          let fullReasoning = firstRes.reasoning;
+          let reasoningTotalByteLen = firstRes.reasoningTotalByteLen;
+          let reasoningComplete =
+            firstRes.reasoning !== undefined &&
+            firstRes.reasoningHasMore !== true;
+
+          const shouldFetchReasoning =
+            firstRes.reasoningHasMore === true ||
+            (Boolean(existingMsg?.content.reasoningTruncated) &&
+              firstRes.reasoning === undefined);
+
+          if (shouldFetchReasoning) {
+            let rOffset: number | null = 0;
+            let rHasMore = true;
+            let rAcc = "";
+            while (rHasMore && rOffset !== null && rOffset !== undefined) {
+              if (isThreadRevokedSince(threadId, revToken)) {
+                return firstRes;
+              }
+              const rChunk: ThreadGetMessageBlobResult =
+                await transport.threadRpc<ThreadGetMessageBlobResult>(
+                  "thread.getMessageBlob",
+                  {
+                    threadId,
+                    messageId,
+                    field: "reasoning",
+                    ...(rOffset > 0 ? { offset: rOffset } : {}),
+                  },
+                );
+              if (isThreadRevokedSince(threadId, revToken)) {
+                return firstRes;
+              }
+              if (rChunk.reasoning !== undefined) {
+                rAcc += rChunk.reasoning;
+              }
+              if (rChunk.reasoningTotalByteLen !== undefined) {
+                reasoningTotalByteLen = rChunk.reasoningTotalByteLen;
+              } else if (rChunk.totalByteLen !== undefined) {
+                reasoningTotalByteLen = rChunk.totalByteLen;
+              }
+              rHasMore = Boolean(rChunk.reasoningHasMore ?? rChunk.hasMore);
+              const prevROffset = rOffset;
+              rOffset = rChunk.nextOffset ?? null;
+              if (rOffset !== null && rOffset <= prevROffset) {
+                break;
+              }
+            }
+            fullReasoning = rAcc;
+            reasoningComplete = !rHasMore;
+          }
+
+          if (isThreadRevokedSince(threadId, revToken)) {
+            return firstRes;
+          }
 
           setState((prev) => {
-            let next = prev;
-            if (!hasLoadedThread || res.gapDetected) {
-              next = applySnapshotToState(next, res.snapshot);
-            }
-            if (res.events.length > 0) {
-              next = applyEventsToState(next, threadId, res.events);
-            }
+            const list = prev.messagesByThread[threadId] ?? [];
+            const nextList = list.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    content: {
+                      ...m.content,
+                      text: fullText,
+                      ...(textComplete ? { truncated: false } : {}),
+                      byteLen: totalByteLen,
+                      ...(fullReasoning !== undefined
+                        ? {
+                            reasoning: fullReasoning,
+                            ...(reasoningComplete
+                              ? { reasoningTruncated: false }
+                              : {}),
+                            ...(reasoningTotalByteLen !== undefined
+                              ? { reasoningByteLen: reasoningTotalByteLen }
+                              : {}),
+                          }
+                        : {}),
+                    },
+                  }
+                : m,
+            );
             return {
-              ...next,
-              channelSubByThread: {
-                ...next.channelSubByThread,
-                [threadId]: {
+              ...prev,
+              messagesByThread: {
+                ...prev.messagesByThread,
+                [threadId]: nextList,
+              },
+            };
+          });
+          return {
+            ...firstRes,
+            text: fullText,
+            ...(fullReasoning !== undefined ? { reasoning: fullReasoning } : {}),
+            byteLen: totalByteLen,
+            totalByteLen,
+            nextOffset: null,
+            hasMore: !textComplete,
+            ...(reasoningTotalByteLen !== undefined
+              ? { reasoningTotalByteLen }
+              : {}),
+            ...(shouldFetchReasoning || firstRes.reasoningHasMore !== undefined
+              ? { reasoningHasMore: !reasoningComplete }
+              : {}),
+          };
+        },
+        { threadId },
+      );
+    },
+
+    async subscribeWorkspace(
+      workspaceConnectionId: string,
+    ): Promise<WorkspaceSubscribeResult> {
+      const wsRevToken = getWorkspaceRevocationToken(workspaceConnectionId);
+      return runOperation(
+        `ws:sub:${workspaceConnectionId}`,
+        async () => {
+          const epoch =
+            (subEpochByWorkspace.get(workspaceConnectionId) ?? 0) + 1;
+          subEpochByWorkspace.set(workspaceConnectionId, epoch);
+
+          let localHandle: TauriChannelHandle | null = null;
+          const disposeLocalChannel = () => {
+            if (localHandle) {
+              if (
+                channelHandlesByWorkspace.get(workspaceConnectionId) ===
+                localHandle
+              ) {
+                channelHandlesByWorkspace.delete(workspaceConnectionId);
+              }
+              localHandle.dispose();
+              localHandle = null;
+            }
+          };
+
+          disposeWorkspaceChannel(workspaceConnectionId);
+          const prevSub = state.workspaceSubByWorkspace[workspaceConnectionId];
+          if (prevSub) {
+            setState((prev) => ({
+              ...prev,
+              workspaceSubByWorkspace: {
+                ...prev.workspaceSubByWorkspace,
+                [workspaceConnectionId]: null,
+              },
+            }));
+            if (transport.isTauri()) {
+              await transport
+                .threadRpc("workspace.unsubscribe", {
+                  workspaceConnectionId,
+                  subscriptionId: prevSub.subscriptionId,
+                })
+                .catch(() => {});
+              if (
+                subEpochByWorkspace.get(workspaceConnectionId) !== epoch ||
+                isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)
+              ) {
+                return {
+                  subscriptionId: prevSub.subscriptionId,
+                  epoch,
+                  threads: [],
+                };
+              }
+            }
+          }
+
+          let buffering = true;
+          const buffered: WorkspaceStreamEvent[] = [];
+
+          const res = await transport.threadRpc<
+            WorkspaceSubscribeResult,
+            WorkspaceStreamEvent
+          >(
+            "workspace.subscribe",
+            { workspaceConnectionId },
+            (ev) => {
+              if (
+                subEpochByWorkspace.get(workspaceConnectionId) !== epoch ||
+                isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)
+              ) {
+                return;
+              }
+              if (
+                ev.type === "subscription_reset" &&
+                ev.reason === "principal_revoked"
+              ) {
+                buffering = false;
+                buffered.length = 0;
+                disposeLocalChannel();
+                handleWorkspaceStreamEvent(workspaceConnectionId, ev);
+                return;
+              }
+              if (buffering) {
+                buffered.push(ev);
+                return;
+              }
+              handleWorkspaceStreamEvent(workspaceConnectionId, ev);
+            },
+            {
+              resetMeta: { workspaceConnectionId },
+              onChannel: (handle) => {
+                localHandle = handle;
+                if (
+                  subEpochByWorkspace.get(workspaceConnectionId) !== epoch ||
+                  isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)
+                ) {
+                  handle.dispose();
+                  localHandle = null;
+                  return;
+                }
+                channelHandlesByWorkspace.set(workspaceConnectionId, handle);
+              },
+            },
+          );
+
+          if (
+            subEpochByWorkspace.get(workspaceConnectionId) !== epoch ||
+            isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)
+          ) {
+            disposeLocalChannel();
+            return res;
+          }
+
+          setState((prev) => {
+            const threadsList = res.threads ?? [];
+            const nextThreadsById = { ...prev.threadsById };
+            for (const t of threadsList) {
+              const existing = nextThreadsById[t.id];
+              nextThreadsById[t.id] =
+                existing && existing.lastSeq > t.lastSeq ? existing : t;
+            }
+            const sortedIds = sortThreads(
+              threadsList.map((t) => nextThreadsById[t.id] ?? t),
+            );
+            const currentActive =
+              prev.activeThreadIdByWorkspace[workspaceConnectionId];
+            const nextActive =
+              currentActive && sortedIds.includes(currentActive)
+                ? currentActive
+                : (sortedIds[0] ?? null);
+            return {
+              ...prev,
+              threadsById: nextThreadsById,
+              threadIdsByWorkspace: {
+                ...prev.threadIdsByWorkspace,
+                [workspaceConnectionId]: sortedIds,
+              },
+              activeThreadIdByWorkspace: {
+                ...prev.activeThreadIdByWorkspace,
+                [workspaceConnectionId]: nextActive,
+              },
+              workspaceSubByWorkspace: {
+                ...prev.workspaceSubByWorkspace,
+                [workspaceConnectionId]: {
                   subscriptionId: res.subscriptionId,
-                  afterSeq: next.lastSeqByThread[threadId] ?? res.snapshot.lastSeq,
+                  epoch: res.epoch ?? epoch,
                 },
               },
             };
           });
 
+          while (buffered.length > 0) {
+            if (
+              subEpochByWorkspace.get(workspaceConnectionId) !== epoch ||
+              isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)
+            ) {
+              disposeLocalChannel();
+              break;
+            }
+            const batch = buffered.splice(0, buffered.length);
+            for (const ev of batch) {
+              if (
+                subEpochByWorkspace.get(workspaceConnectionId) !== epoch ||
+                isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)
+              ) {
+                disposeLocalChannel();
+                break;
+              }
+              handleWorkspaceStreamEvent(workspaceConnectionId, ev);
+            }
+          }
+          buffering = false;
+
+          return res;
+        },
+        { workspaceId: workspaceConnectionId },
+      );
+    },
+
+    async unsubscribeWorkspace(workspaceConnectionId: string): Promise<void> {
+      subEpochByWorkspace.set(
+        workspaceConnectionId,
+        (subEpochByWorkspace.get(workspaceConnectionId) ?? 0) + 1,
+      );
+      disposeWorkspaceChannel(workspaceConnectionId);
+      const sub = state.workspaceSubByWorkspace[workspaceConnectionId];
+      setState((prev) => ({
+        ...prev,
+        workspaceSubByWorkspace: {
+          ...prev.workspaceSubByWorkspace,
+          [workspaceConnectionId]: null,
+        },
+      }));
+      if (!transport.isTauri() || !sub) return;
+      await transport
+        .threadRpc("workspace.unsubscribe", {
+          workspaceConnectionId,
+          subscriptionId: sub.subscriptionId,
+        })
+        .catch(() => {});
+    },
+
+    async subscribeThread(threadId: string): Promise<ThreadSubscribeResult> {
+      const revToken = getThreadRevocationToken(threadId);
+      return runOperation(
+        `thread:sub:${threadId}`,
+        async () => {
+          const epoch = (subEpochByThread.get(threadId) ?? 0) + 1;
+          subEpochByThread.set(threadId, epoch);
+
+          let localHandle: TauriChannelHandle | null = null;
+          const disposeLocalChannel = () => {
+            if (localHandle) {
+              if (channelHandlesByThread.get(threadId) === localHandle) {
+                channelHandlesByThread.delete(threadId);
+              }
+              localHandle.dispose();
+              localHandle = null;
+            }
+          };
+
+          disposeThreadChannel(threadId);
+          const prevSub = state.channelSubByThread[threadId];
+          if (prevSub) {
+            setState((prev) => ({
+              ...prev,
+              channelSubByThread: {
+                ...prev.channelSubByThread,
+                [threadId]: null,
+              },
+            }));
+            if (transport.isTauri()) {
+              await transport
+                .threadRpc("thread.unsubscribe", {
+                  threadId,
+                  subscriptionId: prevSub.subscriptionId,
+                })
+                .catch(() => {});
+              if (
+                subEpochByThread.get(threadId) !== epoch ||
+                isThreadRevokedSince(threadId, revToken)
+              ) {
+                const fallbackThread = state.threadsById[threadId];
+                return {
+                  subscriptionId: prevSub.subscriptionId,
+                  epoch,
+                  snapshot: {
+                    thread: fallbackThread ?? ({ id: threadId } as ThreadSummary),
+                    viewState: state.viewStateByThread[threadId] ?? {
+                      threadId,
+                      draftText: "",
+                      lastReadSeq: 0,
+                      scrollOffset: 0,
+                      contextRailOpen: false,
+                      updatedAt: new Date().toISOString(),
+                    },
+                    messages: state.messagesByThread[threadId] ?? [],
+                    turns: state.turnsByThread[threadId] ?? [],
+                    interactions: state.interactionsByThread[threadId] ?? [],
+                    queuedInputs: state.queuedInputsByThread[threadId] ?? [],
+                    records: state.recordsByThread[threadId] ?? [],
+                    toolExecutions: state.toolExecutionsByThread[threadId] ?? [],
+                    toolCalls: state.toolCallsByThread[threadId] ?? [],
+                    providerSessions:
+                      state.providerSessionsByThread[threadId] ?? [],
+                    lastSeq: state.lastSeqByThread[threadId] ?? 0,
+                    hasMoreMessages: Boolean(
+                      state.hasMoreMessagesByThread[threadId],
+                    ),
+                    oldestMessageSeq:
+                      state.oldestMessageSeqByThread[threadId] ?? null,
+                  },
+                  events: [],
+                  hasMoreEvents: false,
+                  nextAfterSeq: state.lastSeqByThread[threadId] ?? 0,
+                  gapDetected: false,
+                };
+              }
+            }
+          }
+
+          const hasLoadedThread = Boolean(state.snapshotLoadedByThread[threadId]);
+          const afterSeq = hasLoadedThread
+            ? (state.lastSeqByThread[threadId] ?? 0)
+            : undefined;
+
+          let buffering = true;
+          const bufferedEvents: ThreadStreamEvent[] = [];
+
+          const res = await transport.threadRpc<
+            ThreadSubscribeResult,
+            ThreadStreamEvent
+          >(
+            "thread.subscribe",
+            {
+              threadId,
+              ...(afterSeq !== undefined ? { afterSeq } : {}),
+            },
+            (ev) => {
+              if (
+                subEpochByThread.get(threadId) !== epoch ||
+                isThreadRevokedSince(threadId, revToken)
+              ) {
+                return;
+              }
+              const unwrapped = unwrapStreamEvent(ev);
+              if (
+                unwrapped.kind === "subscription_reset" &&
+                unwrapped.reason === "principal_revoked"
+              ) {
+                buffering = false;
+                bufferedEvents.length = 0;
+                disposeLocalChannel();
+                handleStreamEvent(ev, threadId);
+                return;
+              }
+              if (buffering) {
+                bufferedEvents.push(ev);
+                return;
+              }
+              handleStreamEvent(ev, threadId);
+            },
+            {
+              resetMeta: { threadId },
+              onChannel: (handle) => {
+                localHandle = handle;
+                if (
+                  subEpochByThread.get(threadId) !== epoch ||
+                  isThreadRevokedSince(threadId, revToken)
+                ) {
+                  handle.dispose();
+                  localHandle = null;
+                  return;
+                }
+                channelHandlesByThread.set(threadId, handle);
+              },
+            },
+          );
+
+          if (
+            subEpochByThread.get(threadId) !== epoch ||
+            isThreadRevokedSince(
+              threadId,
+              revToken,
+              res.snapshot?.thread?.workspaceConnectionId,
+            )
+          ) {
+            disposeLocalChannel();
+            return res;
+          }
+
+          const appliedEvents: ThreadEvent[] = [];
+          setState((prev) => {
+            let next = prev;
+            if ((!hasLoadedThread || res.gapDetected) && res.snapshot) {
+              next = applySnapshotToState(next, res.snapshot);
+            }
+            if (res.events.length > 0) {
+              next = applyEventsToState(next, threadId, res.events);
+              appliedEvents.push(...res.events);
+            }
+            return next;
+          });
+
+          let cursorAfterSeq = res.nextAfterSeq ?? res.snapshot.lastSeq;
+          let hasMoreEvents = Boolean(res.hasMoreEvents);
+          while (
+            hasMoreEvents &&
+            subEpochByThread.get(threadId) === epoch &&
+            !isThreadRevokedSince(threadId, revToken)
+          ) {
+            const page = await transport.threadRpc<ThreadGetEventsResult>(
+              "thread.getEvents",
+              {
+                threadId,
+                afterSeq: cursorAfterSeq,
+                limit: 200,
+              },
+            );
+            if (
+              subEpochByThread.get(threadId) !== epoch ||
+              isThreadRevokedSince(threadId, revToken)
+            ) {
+              disposeLocalChannel();
+              return res;
+            }
+            if (page.events.length > 0) {
+              appliedEvents.push(...page.events);
+              setState((prev) => applyEventsToState(prev, threadId, page.events));
+            }
+            hasMoreEvents = page.hasMore;
+            if (page.nextAfterSeq <= cursorAfterSeq) break;
+            cursorAfterSeq = page.nextAfterSeq;
+          }
+
+          if (
+            subEpochByThread.get(threadId) !== epoch ||
+            isThreadRevokedSince(threadId, revToken)
+          ) {
+            disposeLocalChannel();
+            return res;
+          }
+
+          // Drain buffered live events in a loop until empty (including any events arriving during async gap backfill)
+          // before synchronously disabling buffering.
+          const bufferedDeltas: StreamDeltaPayload[] = [];
+          let bufferedReset: { reason: string } | null = null;
+
+          while (bufferedEvents.length > 0) {
+            if (
+              subEpochByThread.get(threadId) !== epoch ||
+              isThreadRevokedSince(threadId, revToken)
+            ) {
+              disposeLocalChannel();
+              return res;
+            }
+
+            const batch = bufferedEvents.splice(0, bufferedEvents.length);
+            const batchThreadEvents: ThreadEvent[] = [];
+
+            for (const rawEv of batch) {
+              const unwrapped = unwrapStreamEvent(rawEv);
+              if (unwrapped.kind === "subscription_reset") {
+                bufferedReset = { reason: unwrapped.reason ?? "channel_gap" };
+                if (unwrapped.reason === "principal_revoked") break;
+              } else if (unwrapped.kind === "thread_event") {
+                const tev = unwrapped.payload as ThreadEvent | undefined;
+                if (tev && tev.threadId === threadId) {
+                  batchThreadEvents.push(tev);
+                }
+              } else if (unwrapped.kind === "stream_delta") {
+                const delta = unwrapped.payload as StreamDeltaPayload | undefined;
+                if (delta && delta.threadId === threadId) {
+                  bufferedDeltas.push(delta);
+                }
+              }
+            }
+
+            if (bufferedReset?.reason === "principal_revoked") {
+              buffering = false;
+              bufferedEvents.length = 0;
+              disposeLocalChannel();
+              handleStreamEvent(
+                {
+                  type: "subscription_reset",
+                  threadId,
+                  reason: "principal_revoked",
+                },
+                threadId,
+              );
+              return res;
+            }
+
+            const seqAfterInit =
+              state.lastSeqByThread[threadId] ?? res.snapshot.lastSeq;
+            const sortedBufferedEvents = batchThreadEvents
+              .filter((e) => e.seq > seqAfterInit)
+              .sort((a, b) => a.seq - b.seq);
+
+            if (
+              sortedBufferedEvents.length > 0 &&
+              sortedBufferedEvents[0]!.seq > seqAfterInit + 1
+            ) {
+              let gapCursor = seqAfterInit;
+              let gapMore = true;
+              while (
+                gapMore &&
+                subEpochByThread.get(threadId) === epoch &&
+                !isThreadRevokedSince(threadId, revToken)
+              ) {
+                const gapPage = await transport.threadRpc<ThreadGetEventsResult>(
+                  "thread.getEvents",
+                  {
+                    threadId,
+                    afterSeq: gapCursor,
+                    limit: 200,
+                  },
+                );
+                if (
+                  subEpochByThread.get(threadId) !== epoch ||
+                  isThreadRevokedSince(threadId, revToken)
+                ) {
+                  disposeLocalChannel();
+                  return res;
+                }
+                if (gapPage.events.length > 0) {
+                  appliedEvents.push(...gapPage.events);
+                  setState((prev) =>
+                    applyEventsToState(prev, threadId, gapPage.events),
+                  );
+                }
+                gapMore = gapPage.hasMore;
+                if (gapPage.nextAfterSeq <= gapCursor) break;
+                gapCursor = gapPage.nextAfterSeq;
+              }
+            }
+
+            if (
+              subEpochByThread.get(threadId) !== epoch ||
+              isThreadRevokedSince(threadId, revToken)
+            ) {
+              disposeLocalChannel();
+              return res;
+            }
+
+            if (sortedBufferedEvents.length > 0) {
+              appliedEvents.push(...sortedBufferedEvents);
+              setState((prev) =>
+                applyEventsToState(prev, threadId, sortedBufferedEvents),
+              );
+            }
+          }
+
+          buffering = false;
+
+          const activeTurnIdAfterDrain = state.threadsById[threadId]?.activeTurnId;
+          for (const delta of bufferedDeltas) {
+            if (
+              activeTurnIdAfterDrain &&
+              delta.turnId === activeTurnIdAfterDrain
+            ) {
+              bufferStreamDelta(delta);
+            }
+          }
+
+          setState((prev) => ({
+            ...prev,
+            channelSubByThread: {
+              ...prev.channelSubByThread,
+              [threadId]: {
+                subscriptionId: res.subscriptionId,
+                afterSeq: prev.lastSeqByThread[threadId] ?? res.snapshot.lastSeq,
+                ...(res.epoch !== undefined ? { epoch: res.epoch } : {}),
+              },
+            },
+          }));
+
+          if (bufferedReset) {
+            handleStreamEvent(
+              {
+                type: "subscription_reset",
+                threadId,
+                reason: bufferedReset.reason,
+              },
+              threadId,
+            );
+          }
+
+          maybeSyncVisibleMarkRead(threadId, appliedEvents);
           return res;
         },
         { threadId },
@@ -2600,6 +4212,11 @@ export function createCockpitStore(
     },
 
     async unsubscribeThread(threadId: string): Promise<void> {
+      subEpochByThread.set(
+        threadId,
+        (subEpochByThread.get(threadId) ?? 0) + 1,
+      );
+      disposeThreadChannel(threadId);
       const sub = state.channelSubByThread[threadId];
       setState((prev) => ({
         ...prev,
@@ -2609,10 +4226,12 @@ export function createCockpitStore(
         },
       }));
       if (!transport.isTauri() || !sub) return;
-      await transport.threadRpc("thread.unsubscribe", {
-        threadId,
-        subscriptionId: sub.subscriptionId,
-      });
+      await transport
+        .threadRpc("thread.unsubscribe", {
+          threadId,
+          subscriptionId: sub.subscriptionId,
+        })
+        .catch(() => {});
     },
 
     async createThread(params: {
@@ -2624,6 +4243,9 @@ export function createCockpitStore(
       readonly environmentKind?: EnvironmentKind;
       readonly environmentConfig?: Record<string, unknown>;
     }): Promise<ThreadSummary> {
+      const wsRevToken = getWorkspaceRevocationToken(
+        params.workspaceConnectionId,
+      );
       return runOperation(
         `thread:create:${params.workspaceConnectionId}`,
         async () => {
@@ -2646,6 +4268,13 @@ export function createCockpitStore(
               : {}),
           });
 
+          if (
+            isWorkspaceRevokedSince(params.workspaceConnectionId, wsRevToken) ||
+            Boolean(state.principalMismatchByThread[res.thread.id])
+          ) {
+            return res.thread;
+          }
+
           setState((prev) => {
             const withSnap = applySnapshotToState(prev, res.snapshot);
             return {
@@ -2662,6 +4291,7 @@ export function createCockpitStore(
           await actions.subscribeThread(res.thread.id);
           return res.thread;
         },
+        { workspaceId: params.workspaceConnectionId },
       );
     },
 
@@ -2717,7 +4347,9 @@ export function createCockpitStore(
       if (!trimmed) {
         throw new Error("Message text cannot be empty");
       }
+      const revToken = getThreadRevocationToken(params.threadId);
       const submittedDraftRev = state.draftRevisionByThread[params.threadId] ?? 0;
+      const clientRequestId = makeClientRequestId();
       // Cancel any pending debounced draft write before sending.
       const pendingTimer = pendingDraftTimers.get(params.threadId);
       if (pendingTimer !== undefined) {
@@ -2734,6 +4366,7 @@ export function createCockpitStore(
             {
               threadId: params.threadId,
               text: trimmed,
+              clientRequestId,
               ...(params.attachments?.length
                 ? { attachments: params.attachments }
                 : {}),
@@ -2741,6 +4374,9 @@ export function createCockpitStore(
               ...(params.model ? { model: params.model } : {}),
             },
           );
+          if (isThreadRevokedSince(params.threadId, revToken)) {
+            return res;
+          }
           // Clear unread divider and staged attachments; only clear draft if no newer edit occurred while awaiting.
           const noNewDraftEdits =
             (state.draftRevisionByThread[params.threadId] ?? 0) ===
@@ -2764,10 +4400,25 @@ export function createCockpitStore(
                 : vs;
             return {
               ...prev,
-              unreadCutoffSeqByThread: {
-                ...prev.unreadCutoffSeqByThread,
-                [params.threadId]: null,
-              },
+              ...(!res.queued
+                ? {
+                    unreadCutoffSeqByThread: {
+                      ...prev.unreadCutoffSeqByThread,
+                      [params.threadId]: null,
+                    },
+                  }
+                : {}),
+              ...(res.queuedInput
+                ? {
+                    queuedInputsByThread: {
+                      ...prev.queuedInputsByThread,
+                      [params.threadId]: upsertById(
+                        prev.queuedInputsByThread[params.threadId] ?? [],
+                        res.queuedInput,
+                      ).sort((a, b) => a.position - b.position),
+                    },
+                  }
+                : {}),
               stagedAttachmentsByThread: {
                 ...prev.stagedAttachmentsByThread,
                 [params.threadId]: [],
@@ -2782,10 +4433,7 @@ export function createCockpitStore(
                 : {}),
             };
           });
-          if (
-            noNewDraftEdits &&
-            transport.isTauri()
-          ) {
+          if (noNewDraftEdits && transport.isTauri()) {
             await transport
               .threadRpc("thread.setDraft", {
                 threadId: params.threadId,
@@ -2814,8 +4462,14 @@ export function createCockpitStore(
       readonly text: string;
       readonly attachments?: readonly ThreadAttachment[];
       readonly modelOverride?: string;
-    }): Promise<QueuedInput> {
+    }): Promise<SendTurnResult> {
+      const trimmed = params.text.trim();
+      if (!trimmed) {
+        throw new Error("Message text cannot be empty");
+      }
+      const revToken = getThreadRevocationToken(params.threadId);
       const submittedDraftRev = state.draftRevisionByThread[params.threadId] ?? 0;
+      const clientRequestId = makeClientRequestId();
       const pendingTimer = pendingDraftTimers.get(params.threadId);
       if (pendingTimer !== undefined) {
         clearTimeout(pendingTimer);
@@ -2826,11 +4480,12 @@ export function createCockpitStore(
       return runOperation(
         `queue:${params.threadId}`,
         async () => {
-          const res = await transport.threadRpc<{ queuedInput: QueuedInput }>(
+          const res = await transport.threadRpc<SendTurnResult>(
             "thread.enqueueFollowUp",
             {
               threadId: params.threadId,
-              text: params.text.trim(),
+              text: trimmed,
+              clientRequestId,
               ...(params.attachments?.length
                 ? { attachments: params.attachments }
                 : {}),
@@ -2839,6 +4494,9 @@ export function createCockpitStore(
                 : {}),
             },
           );
+          if (isThreadRevokedSince(params.threadId, revToken)) {
+            return res;
+          }
           const noNewDraftEdits =
             (state.draftRevisionByThread[params.threadId] ?? 0) ===
             submittedDraftRev;
@@ -2861,17 +4519,29 @@ export function createCockpitStore(
                 : vs;
             return {
               ...prev,
+              ...(!res.queued
+                ? {
+                    unreadCutoffSeqByThread: {
+                      ...prev.unreadCutoffSeqByThread,
+                      [params.threadId]: null,
+                    },
+                  }
+                : {}),
               stagedAttachmentsByThread: {
                 ...prev.stagedAttachmentsByThread,
                 [params.threadId]: [],
               },
-              queuedInputsByThread: {
-                ...prev.queuedInputsByThread,
-                [params.threadId]: upsertById(
-                  prev.queuedInputsByThread[params.threadId] ?? [],
-                  res.queuedInput,
-                ).sort((a, b) => a.position - b.position),
-              },
+              ...(res.queuedInput
+                ? {
+                    queuedInputsByThread: {
+                      ...prev.queuedInputsByThread,
+                      [params.threadId]: upsertById(
+                        prev.queuedInputsByThread[params.threadId] ?? [],
+                        res.queuedInput,
+                      ).sort((a, b) => a.position - b.position),
+                    },
+                  }
+                : {}),
               ...(nextVs
                 ? {
                     viewStateByThread: {
@@ -2890,7 +4560,7 @@ export function createCockpitStore(
               })
               .catch(() => {});
           }
-          return res.queuedInput;
+          return res;
         },
         { threadId: params.threadId },
       );
@@ -2901,66 +4571,90 @@ export function createCockpitStore(
       inputId: string,
       text: string,
     ): Promise<QueuedInput> {
-      return runOperation(`queue:${threadId}`, async () => {
-        const res = await transport.threadRpc<{ queuedInput: QueuedInput }>(
-          "thread.editQueuedInput",
-          { threadId, inputId, text: text.trim() },
-        );
-        setState((prev) => ({
-          ...prev,
-          queuedInputsByThread: {
-            ...prev.queuedInputsByThread,
-            [threadId]: upsertById(
-              prev.queuedInputsByThread[threadId] ?? [],
-              res.queuedInput,
-            ).sort((a, b) => a.position - b.position),
-          },
-        }));
-        return res.queuedInput;
-      });
+      const revToken = getThreadRevocationToken(threadId);
+      return runOperation(
+        `queue:${threadId}`,
+        async () => {
+          const res = await transport.threadRpc<{ queuedInput: QueuedInput }>(
+            "thread.editQueuedInput",
+            { threadId, inputId, text: text.trim() },
+          );
+          if (isThreadRevokedSince(threadId, revToken)) {
+            return res.queuedInput;
+          }
+          setState((prev) => ({
+            ...prev,
+            queuedInputsByThread: {
+              ...prev.queuedInputsByThread,
+              [threadId]: upsertById(
+                prev.queuedInputsByThread[threadId] ?? [],
+                res.queuedInput,
+              ).sort((a, b) => a.position - b.position),
+            },
+          }));
+          return res.queuedInput;
+        },
+        { threadId },
+      );
     },
 
     async reorderQueuedInput(
       threadId: string,
       orderedIds: readonly string[],
     ): Promise<void> {
-      await runOperation(`queue:${threadId}`, async () => {
-        await transport.threadRpc("thread.reorderQueuedInput", {
-          threadId,
-          orderedIds,
-        });
-        const orderMap = new Map(orderedIds.map((id, idx) => [id, idx]));
-        setState((prev) => ({
-          ...prev,
-          queuedInputsByThread: {
-            ...prev.queuedInputsByThread,
-            [threadId]: [...(prev.queuedInputsByThread[threadId] ?? [])]
-              .map((item) => ({
-                ...item,
-                position: orderMap.get(item.id) ?? item.position,
-              }))
-              .sort((a, b) => a.position - b.position),
-          },
-        }));
-      });
+      const revToken = getThreadRevocationToken(threadId);
+      await runOperation(
+        `queue:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.reorderQueuedInput", {
+            threadId,
+            orderedIds,
+          });
+          if (isThreadRevokedSince(threadId, revToken)) {
+            return;
+          }
+          const orderMap = new Map(orderedIds.map((id, idx) => [id, idx]));
+          setState((prev) => ({
+            ...prev,
+            queuedInputsByThread: {
+              ...prev.queuedInputsByThread,
+              [threadId]: [...(prev.queuedInputsByThread[threadId] ?? [])]
+                .map((item) => ({
+                  ...item,
+                  position: orderMap.get(item.id) ?? item.position,
+                }))
+                .sort((a, b) => a.position - b.position),
+            },
+          }));
+        },
+        { threadId },
+      );
     },
 
     async cancelQueuedInput(threadId: string, inputId: string): Promise<void> {
-      await runOperation(`queue:${threadId}`, async () => {
-        await transport.threadRpc("thread.cancelQueuedInput", {
-          threadId,
-          inputId,
-        });
-        setState((prev) => ({
-          ...prev,
-          queuedInputsByThread: {
-            ...prev.queuedInputsByThread,
-            [threadId]: (prev.queuedInputsByThread[threadId] ?? []).map((q) =>
-              q.id === inputId ? { ...q, status: "cancelled" } : q,
-            ),
-          },
-        }));
-      });
+      const revToken = getThreadRevocationToken(threadId);
+      await runOperation(
+        `queue:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.cancelQueuedInput", {
+            threadId,
+            inputId,
+          });
+          if (isThreadRevokedSince(threadId, revToken)) {
+            return;
+          }
+          setState((prev) => ({
+            ...prev,
+            queuedInputsByThread: {
+              ...prev.queuedInputsByThread,
+              [threadId]: (prev.queuedInputsByThread[threadId] ?? []).map((q) =>
+                q.id === inputId ? { ...q, status: "cancelled" } : q,
+              ),
+            },
+          }));
+        },
+        { threadId },
+      );
     },
 
     async stageAttachment(params: {
@@ -2986,19 +4680,33 @@ export function createCockpitStore(
         );
       }
 
+      const wsIdForStage =
+        params.workspaceConnectionId ??
+        (params.threadId
+          ? state.threadsById[params.threadId]?.workspaceConnectionId
+          : undefined) ??
+        state.activeWorkspaceId ??
+        undefined;
       let targetThreadId = params.threadId;
       if (!targetThreadId) {
-        const wsId = params.workspaceConnectionId ?? state.activeWorkspaceId;
-        if (!wsId) {
+        if (!wsIdForStage) {
           throw new Error("Select a workspace before attaching files.");
         }
         const created = await actions.createThread({
-          workspaceConnectionId: wsId,
+          workspaceConnectionId: wsIdForStage,
           title: "New thread",
           ...(params.providerId ? { providerId: params.providerId } : {}),
           ...(params.model ? { model: params.model } : {}),
         });
         targetThreadId = created.id;
+      }
+
+      const revToken = getThreadRevocationToken(targetThreadId, wsIdForStage);
+      if (state.principalMismatchByThread[targetThreadId]) {
+        throw new Error(
+          state.principalMismatchByThread[targetThreadId] ??
+            "PRINCIPAL_MISMATCH",
+        );
       }
 
       const existing = state.stagedAttachmentsByThread[targetThreadId] ?? [];
@@ -3019,6 +4727,9 @@ export function createCockpitStore(
             mimeType: normalizedMime,
             dataBase64: params.dataBase64,
           });
+          if (isThreadRevokedSince(targetThreadId, revToken, wsIdForStage)) {
+            return { threadId: targetThreadId, attachment: res.attachment };
+          }
           setState((prev) => ({
             ...prev,
             stagedAttachmentsByThread: {
@@ -3031,7 +4742,7 @@ export function createCockpitStore(
           }));
           return { threadId: targetThreadId, attachment: res.attachment };
         },
-        { threadId: targetThreadId },
+        { threadId: targetThreadId, ...(wsIdForStage ? { workspaceId: wsIdForStage } : {}) },
       );
     },
 
@@ -3039,6 +4750,7 @@ export function createCockpitStore(
       threadId: string,
       attachmentId: string,
     ): Promise<void> {
+      const revToken = getThreadRevocationToken(threadId);
       await runOperation(
         `attachment:delete:${attachmentId}`,
         async () => {
@@ -3047,6 +4759,9 @@ export function createCockpitStore(
               threadId,
               attachmentId,
             });
+          }
+          if (isThreadRevokedSince(threadId, revToken)) {
+            return;
           }
           setState((prev) => ({
             ...prev,
@@ -3069,6 +4784,7 @@ export function createCockpitStore(
       readonly input?: Record<string, unknown>;
       readonly note?: string;
     }): Promise<void> {
+      const revToken = getThreadRevocationToken(params.threadId);
       const interaction = (
         state.interactionsByThread[params.threadId] ?? []
       ).find((ix) => ix.id === params.interactionId);
@@ -3146,6 +4862,9 @@ export function createCockpitStore(
               throw err;
             }
 
+            if (isThreadRevokedSince(params.threadId, revToken, workspaceId)) {
+              return;
+            }
             setState((prev) => {
               const list = (
                 prev.interactionsByThread[params.threadId] ?? []
@@ -3213,6 +4932,9 @@ export function createCockpitStore(
             ...(params.input ? { input: params.input } : {}),
             ...(params.note ? { note: params.note } : {}),
           });
+          if (isThreadRevokedSince(params.threadId, revToken)) {
+            return;
+          }
           setState((prev) => {
             const list = (prev.interactionsByThread[params.threadId] ?? []).map(
               (ix) =>
@@ -3441,6 +5163,10 @@ export function createCockpitStore(
         pendingRecoveryRetry.delete(workspaceId);
         attemptedEnabledAppsWhenConnected.delete(workspaceId);
         await transport.unpairWorkspace(workspaceId);
+        revokePrincipalAccess({
+          workspaceId,
+          removeWorkspaceThreads: true,
+        });
         setState((prev) => {
           const nextApprovalsByWs = { ...prev.approvalsByWorkspaceId };
           delete nextApprovalsByWs[workspaceId];
@@ -3465,6 +5191,21 @@ export function createCockpitStore(
           };
         });
         await actions.refreshConnections();
+        const nextActiveWs = state.activeWorkspaceId;
+        if (nextActiveWs && nextActiveWs !== workspaceId) {
+          void actions.subscribeWorkspace(nextActiveWs).catch(() => {});
+          const nextActiveTid =
+            state.activeThreadIdByWorkspace[nextActiveWs] ??
+            state.threadIdsByWorkspace[nextActiveWs]?.[0] ??
+            null;
+          if (
+            nextActiveTid &&
+            (!state.channelSubByThread[nextActiveTid] ||
+              !state.snapshotLoadedByThread[nextActiveTid])
+          ) {
+            void actions.subscribeThread(nextActiveTid).catch(() => {});
+          }
+        }
       });
     },
 
@@ -4180,6 +5921,7 @@ export function createCockpitStore(
       setState((prev) => applySnapshotToState(prev, snapshot));
     },
     _disposeTimers() {
+      disposeAllChannelsAndBumpEpochs();
       if (flushTimer !== null) {
         clearTimeout(flushTimer);
         flushTimer = null;

@@ -3,7 +3,11 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from "no
 import type { Socket } from "node:net";
 import type { ExecutionPolicy, RiskTier, TierDecision } from "../providers/types.ts";
 import type { ThreadStore } from "../store/thread-store.ts";
-import type { ThreadEvent } from "../types.ts";
+import type {
+  ThreadEvent,
+  ToolExecution,
+  ToolExecutionStatus,
+} from "../types.ts";
 import { WorkspaceActionError, type WorkspaceClient } from "../workspace-client.ts";
 import type {
   WorkspaceConnectionRecord,
@@ -132,10 +136,20 @@ export interface PendingApprovalCreatedEvent {
   readonly inputSummary: Record<string, unknown>;
 }
 
+export interface TurnWaitingChangedEvent {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly sessionId: string;
+  readonly waiting: boolean;
+}
+
 export interface SemanticMcpGatewayHooks {
   readonly onThreadEvent?: ((event: ThreadEvent) => void) | undefined;
   readonly onPendingApprovalCreated?:
     | ((event: PendingApprovalCreatedEvent) => void | Promise<void>)
+    | undefined;
+  readonly onTurnWaitingChanged?:
+    | ((event: TurnWaitingChangedEvent) => void)
     | undefined;
   readonly onDiagnostic?: ((message: string) => void) | undefined;
 }
@@ -643,9 +657,22 @@ export class SemanticMcpGateway {
 
   readonly #sessions = new Map<string, ActiveSessionState>();
   readonly #fencedTurns = new Map<string, Set<string>>();
+  readonly #fencedTurnIds = new Set<string>();
   readonly #catalogs = new Map<string, ConnectionCatalog>();
   readonly #pendingCatalogFetches = new Map<string, Promise<ConnectionCatalog>>();
   readonly #pendingConfirmations = new Map<string, PendingConfirmation>();
+  readonly #inflightDispatches = new Map<
+    string,
+    Set<{
+      readonly executionId: string;
+      readonly sessionId: string;
+      readonly abortController: AbortController;
+      readonly done: Promise<void>;
+      phase: "pre_dispatch" | "dispatched";
+    }>
+  >();
+  readonly #pendingSettlements = new Map<string, Set<Promise<void>>>();
+  readonly #turnWaitingListeners = new Set<(event: TurnWaitingChangedEvent) => void>();
   readonly #sockets = new Set<Socket>();
 
   #server: Server | null = null;
@@ -830,6 +857,48 @@ export class SemanticMcpGateway {
     }
   }
 
+  onTurnWaitingChanged(
+    listener: (event: TurnWaitingChangedEvent) => void,
+  ): () => void {
+    this.#turnWaitingListeners.add(listener);
+    return () => {
+      this.#turnWaitingListeners.delete(listener);
+    };
+  }
+
+  #emitTurnWaitingChanged(event: TurnWaitingChangedEvent): void {
+    this.#hooks.onTurnWaitingChanged?.(event);
+    for (const listener of this.#turnWaitingListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate listener failures
+      }
+    }
+  }
+
+  #hasActiveConfirmationForTurn(turnId: string): boolean {
+    for (const p of this.#pendingConfirmations.values()) {
+      if (p.turnId === turnId && !p.settled) return true;
+    }
+    return false;
+  }
+
+  #trackSettlement(turnId: string, promise: Promise<void>): void {
+    let set = this.#pendingSettlements.get(turnId);
+    if (!set) {
+      set = new Set();
+      this.#pendingSettlements.set(turnId, set);
+    }
+    const tracked = promise.finally(() => {
+      set!.delete(tracked);
+      if (set!.size === 0) {
+        this.#pendingSettlements.delete(turnId);
+      }
+    });
+    set.add(tracked);
+  }
+
   fenceTurn(sessionId: string, turnId: string): number {
     let fenced = this.#fencedTurns.get(sessionId);
     if (!fenced) {
@@ -837,7 +906,79 @@ export class SemanticMcpGateway {
       this.#fencedTurns.set(sessionId, fenced);
     }
     fenced.add(turnId);
+    const inflight = this.#inflightDispatches.get(turnId);
+    if (inflight) {
+      for (const entry of inflight) {
+        if (entry.sessionId === sessionId) {
+          entry.abortController.abort();
+        }
+      }
+    }
     return this.cancelPendingForTurn(turnId, sessionId);
+  }
+
+  async fenceTurnAndAwait(
+    sessionId: string,
+    turnId: string,
+    timeoutMs = 1_500,
+  ): Promise<void> {
+    this.fenceTurn(sessionId, turnId);
+    await this.#awaitTurnSettled(turnId, sessionId, timeoutMs);
+  }
+
+  async cancelPendingForTurnAndAwait(
+    turnId: string,
+    sessionId?: string,
+    timeoutMs = 1_500,
+  ): Promise<void> {
+    if (!sessionId) {
+      this.#fencedTurnIds.add(turnId);
+    }
+    this.cancelPendingForTurn(turnId, sessionId);
+    const inflight = this.#inflightDispatches.get(turnId);
+    if (inflight) {
+      for (const entry of inflight) {
+        if (!sessionId || entry.sessionId === sessionId) {
+          entry.abortController.abort();
+        }
+      }
+    }
+    await this.#awaitTurnSettled(turnId, sessionId, timeoutMs);
+  }
+
+  async #awaitTurnSettled(
+    turnId: string,
+    sessionId: string | undefined,
+    timeoutMs: number,
+  ): Promise<void> {
+    const promises: Promise<void>[] = [];
+    const inflight = this.#inflightDispatches.get(turnId);
+    if (inflight) {
+      for (const entry of inflight) {
+        if (!sessionId || entry.sessionId === sessionId) {
+          promises.push(entry.done);
+        }
+      }
+    }
+    const settlements = this.#pendingSettlements.get(turnId);
+    if (settlements) {
+      for (const p of settlements) {
+        promises.push(p);
+      }
+    }
+    if (promises.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(promises),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   cancelPendingForTurn(turnId: string, sessionId?: string): number {
@@ -937,6 +1078,14 @@ export class SemanticMcpGateway {
 
     pending.settled = true;
     this.#pendingConfirmations.delete(params.interactionId);
+    if (!this.#hasActiveConfirmationForTurn(pending.turnId)) {
+      this.#emitTurnWaitingChanged({
+        threadId: pending.threadId,
+        turnId: pending.turnId,
+        sessionId: pending.sessionId,
+        waiting: false,
+      });
+    }
 
     try {
       const resolved = await this.#store.resolveInteraction({
@@ -974,8 +1123,16 @@ export class SemanticMcpGateway {
     if (pending.settled) return;
     pending.settled = true;
     this.#pendingConfirmations.delete(pending.interactionId);
+    if (!this.#hasActiveConfirmationForTurn(pending.turnId)) {
+      this.#emitTurnWaitingChanged({
+        threadId: pending.threadId,
+        turnId: pending.turnId,
+        sessionId: pending.sessionId,
+        waiting: false,
+      });
+    }
 
-    void this.#store
+    const resolveTask = this.#store
       .resolveInteraction({
         id: pending.interactionId,
         threadId: pending.threadId,
@@ -988,15 +1145,32 @@ export class SemanticMcpGateway {
       })
       .catch(() => {});
 
-    void this.#store
-      .updateToolExecution({
-        id: pending.executionId,
-        status: "denied",
-        errorMessage: `Confirmation expired (${reason})`,
-      })
+    const updateTask = this.#updateToolExecutionAndEmit({
+      id: pending.executionId,
+      status: "denied",
+      errorMessage: `Confirmation expired (${reason})`,
+    })
+      .then(() => {})
       .catch(() => {});
 
+    this.#trackSettlement(
+      pending.turnId,
+      Promise.all([resolveTask, updateTask]).then(() => {}),
+    );
+
     pending.resolve({ approved: false, expired: true });
+  }
+
+  async #updateToolExecutionAndEmit(params: {
+    readonly id: string;
+    readonly status: ToolExecutionStatus;
+    readonly receipt?: Record<string, unknown> | null;
+    readonly errorMessage?: string | null;
+  }): Promise<ToolExecution> {
+    const { toolExecution, event } =
+      await this.#store.updateToolExecutionWithEvent(params);
+    this.#hooks.onThreadEvent?.(event);
+    return toolExecution;
   }
 
   #isAllowedHost(hostHeader: string | undefined): boolean {
@@ -1345,7 +1519,8 @@ export class SemanticMcpGateway {
     const checkTurnId = expectedTurnId ?? session.turnId;
     if (
       (expectedTurnId !== undefined && session.turnId !== expectedTurnId) ||
-      this.#fencedTurns.get(session.sessionId)?.has(checkTurnId)
+      this.#fencedTurns.get(session.sessionId)?.has(checkTurnId) ||
+      this.#fencedTurnIds.has(checkTurnId)
     ) {
       throw new GatewayAuthError(
         `Turn "${checkTurnId}" is no longer active or was interrupted`,
@@ -2446,7 +2621,7 @@ export class SemanticMcpGateway {
     try {
       if (decision === "confirm") {
         if (connTracker.isDisconnected() || session.revoked) {
-          await this.#store.updateToolExecution({
+          await this.#updateToolExecutionAndEmit({
             id: executionId,
             status: "denied",
             errorMessage: "MCP request disconnected before confirmation",
@@ -2488,7 +2663,16 @@ export class SemanticMcpGateway {
           settled: false,
           resolve: resolveWait,
         };
+        const hadPendingForTurn = this.#hasActiveConfirmationForTurn(activeTurnId);
         this.#pendingConfirmations.set(interactionId, pendingEntry);
+        if (!hadPendingForTurn) {
+          this.#emitTurnWaitingChanged({
+            threadId: session.threadId,
+            turnId: activeTurnId,
+            sessionId: session.sessionId,
+            waiting: true,
+          });
+        }
 
         try {
           const created = await this.#store.createInteraction({
@@ -2513,7 +2697,15 @@ export class SemanticMcpGateway {
         } catch (err) {
           pendingEntry.settled = true;
           this.#pendingConfirmations.delete(interactionId);
-          await this.#store.updateToolExecution({
+          if (!this.#hasActiveConfirmationForTurn(activeTurnId)) {
+            this.#emitTurnWaitingChanged({
+              threadId: session.threadId,
+              turnId: activeTurnId,
+              sessionId: session.sessionId,
+              waiting: false,
+            });
+          }
+          await this.#updateToolExecutionAndEmit({
             id: executionId,
             status: "denied",
             errorMessage:
@@ -2536,7 +2728,7 @@ export class SemanticMcpGateway {
           session.revoked
         ) {
           if (!outcome.expired) {
-            await this.#store.updateToolExecution({
+            await this.#updateToolExecutionAndEmit({
               id: executionId,
               status: "denied",
               errorMessage:
@@ -2571,7 +2763,8 @@ export class SemanticMcpGateway {
         );
         const turnFenced =
           session.turnId !== activeTurnId ||
-          Boolean(this.#fencedTurns.get(session.sessionId)?.has(activeTurnId));
+          Boolean(this.#fencedTurns.get(session.sessionId)?.has(activeTurnId)) ||
+          this.#fencedTurnIds.has(activeTurnId);
         if (
           connTracker.isDisconnected() ||
           session.revoked ||
@@ -2591,270 +2784,321 @@ export class SemanticMcpGateway {
         };
       };
 
-      const preCommitLive = isLiveForDispatch();
-      if (!preCommitLive) {
-        await this.#store.updateToolExecution({
-          id: executionId,
-          status: "denied",
-          errorMessage:
-            "Session, turn, or connection invalidated before dispatch",
-        });
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: "DENIED: Session, turn, or workspace connection became invalid before dispatch",
-            },
-          ],
-        };
-      }
-
-      // Write-ahead step 2 -> 3: commit 'confirmed' then 'dispatched' BEFORE upstream HTTP call
-      await this.#store.updateToolExecution({
-        id: executionId,
-        status: "confirmed",
+      const dispatchAbortController = new AbortController();
+      let resolveDispatchDone!: () => void;
+      const dispatchDone = new Promise<void>((resolve) => {
+        resolveDispatchDone = resolve;
       });
-      await this.#store.updateToolExecution({
-        id: executionId,
-        status: "dispatched",
-      });
-
-      const inputScheduleId = extractScheduleIdAndRunTargets(
-        resolvedMeta.canonicalName,
-        actionInput,
-      );
-      if (inputScheduleId) {
-        await this.#invalidateGrantsForConnection(
-          preCommitLive.conn,
-          inputScheduleId,
-        );
-      }
-
-      // Immediate pre-call revalidation AFTER all SQLite writes, closing the async race window
-      const immediateLive = isLiveForDispatch();
-      if (!immediateLive) {
-        await this.#store.updateToolExecution({
-          id: executionId,
-          status: "denied",
-          errorMessage:
-            "Session, principal, turn, or socket invalidated immediately before upstream HTTP call",
-        });
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: "DENIED: Session, principal, turn, or socket invalidated immediately before upstream dispatch",
-            },
-          ],
-        };
-      }
-
-      // Dispatch upstream
-      let upstream: {
-        result?: unknown;
-        error?: { message?: string };
+      const dispatchEntry = {
+        executionId,
+        sessionId: session.sessionId,
+        abortController: dispatchAbortController,
+        done: dispatchDone,
+        phase: "pre_dispatch" as "pre_dispatch" | "dispatched",
       };
-      let observedHeaders: Headers | undefined;
+      let inflightSet = this.#inflightDispatches.get(activeTurnId);
+      if (!inflightSet) {
+        inflightSet = new Set();
+        this.#inflightDispatches.set(activeTurnId, inflightSet);
+      }
+      inflightSet.add(dispatchEntry);
+
       try {
-        upstream = await immediateLive.dispatchClient.callMcp<{
+        const preCommitLive = isLiveForDispatch();
+        if (!preCommitLive || dispatchAbortController.signal.aborted) {
+          await this.#updateToolExecutionAndEmit({
+            id: executionId,
+            status: "denied",
+            errorMessage:
+              "Session, turn, or connection invalidated before dispatch",
+          });
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "DENIED: Session, turn, or workspace connection became invalid before dispatch",
+              },
+            ],
+          };
+        }
+
+        // Write-ahead step 2 -> 3: commit 'confirmed' then check fence before 'dispatched' & upstream HTTP call
+        await this.#updateToolExecutionAndEmit({
+          id: executionId,
+          status: "confirmed",
+        });
+
+        const midLive = isLiveForDispatch();
+        if (!midLive || dispatchAbortController.signal.aborted) {
+          await this.#updateToolExecutionAndEmit({
+            id: executionId,
+            status: "denied",
+            errorMessage:
+              "Session, turn, or connection fenced after confirmation before dispatch",
+          });
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "DENIED: Session, turn, or workspace connection invalidated before dispatch",
+              },
+            ],
+          };
+        }
+
+        const inputScheduleId = extractScheduleIdAndRunTargets(
+          resolvedMeta.canonicalName,
+          actionInput,
+        );
+        if (inputScheduleId) {
+          await this.#invalidateGrantsForConnection(
+            midLive.conn,
+            inputScheduleId,
+          );
+        }
+
+        const immediateLive = isLiveForDispatch();
+        if (!immediateLive || dispatchAbortController.signal.aborted) {
+          await this.#updateToolExecutionAndEmit({
+            id: executionId,
+            status: "denied",
+            errorMessage:
+              "Session, principal, turn, or socket invalidated immediately before upstream HTTP call",
+          });
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "DENIED: Session, principal, turn, or socket invalidated immediately before upstream dispatch",
+              },
+            ],
+          };
+        }
+
+        dispatchEntry.phase = "dispatched";
+        await this.#updateToolExecutionAndEmit({
+          id: executionId,
+          status: "dispatched",
+        });
+
+        // Dispatch upstream
+        let upstream: {
           result?: unknown;
           error?: { message?: string };
-        }>(
-          {
-            jsonrpc: "2.0",
-            id: rpcId,
-            method: "tools/call",
-            params: buildUpstreamParams(),
-          },
-          {
-            tools: "hybrid",
-            onResponseHeaders: (headers) => {
-              observedHeaders = headers;
+        };
+        let observedHeaders: Headers | undefined;
+        try {
+          upstream = await immediateLive.dispatchClient.callMcp<{
+            result?: unknown;
+            error?: { message?: string };
+          }>(
+            {
+              jsonrpc: "2.0",
+              id: rpcId,
+              method: "tools/call",
+              params: buildUpstreamParams(),
             },
-          },
-        );
-        await observeResponseCatalog(observedHeaders, upstream?.result);
-      } catch (err) {
-        await observeResponseCatalog(observedHeaders);
-        const message =
-          err instanceof Error ? err.message : "Upstream MCP dispatch failed";
-        const isDeterministic4xx =
-          err instanceof WorkspaceActionError &&
-          err.status >= 400 &&
-          err.status < 500 &&
-          err.status !== 408 &&
-          err.status !== 429;
-        if (isDeterministic4xx) {
-          await this.#store.updateToolExecution({
+            {
+              tools: "hybrid",
+              signal: dispatchAbortController.signal,
+              onResponseHeaders: (headers) => {
+                observedHeaders = headers;
+              },
+            },
+          );
+          await observeResponseCatalog(observedHeaders, upstream?.result);
+        } catch (err) {
+          await observeResponseCatalog(observedHeaders);
+          const message =
+            err instanceof Error ? err.message : "Upstream MCP dispatch failed";
+          const isDeterministic4xx =
+            !dispatchAbortController.signal.aborted &&
+            err instanceof WorkspaceActionError &&
+            err.status >= 400 &&
+            err.status < 500 &&
+            err.status !== 408 &&
+            err.status !== 429;
+          if (isDeterministic4xx) {
+            await this.#updateToolExecutionAndEmit({
+              id: executionId,
+              status: "failed",
+              errorMessage: message,
+            });
+            return {
+              isError: true,
+              content: [{ type: "text", text: `UPSTREAM_ERROR: ${message}` }],
+            };
+          }
+          await this.#updateToolExecutionAndEmit({
+            id: executionId,
+            status: "unknown_outcome",
+            errorMessage: dispatchAbortController.signal.aborted
+              ? "Turn was interrupted while upstream mutation dispatch was in flight"
+              : message,
+          });
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `UNCERTAIN_OUTCOME: Dispatch for ${resolvedMeta.canonicalName} (${retryKey}) may have executed upstream (${message}). Recorded as unknown_outcome; reconcile audit receipt before retrying.`,
+              },
+            ],
+          };
+        }
+
+        if (upstream?.error) {
+          const message = upstream.error.message ?? "Upstream MCP error";
+          await this.#updateToolExecutionAndEmit({
             id: executionId,
             status: "failed",
             errorMessage: message,
           });
           return {
             isError: true,
-            content: [{ type: "text", text: `UPSTREAM_ERROR: ${message}` }],
+            content: [{ type: "text", text: message }],
           };
         }
-        await this.#store.updateToolExecution({
-          id: executionId,
-          status: "unknown_outcome",
-          errorMessage: message,
-        });
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `UNCERTAIN_OUTCOME: Dispatch for ${resolvedMeta.canonicalName} (${retryKey}) may have executed upstream (${message}). Recorded as unknown_outcome; reconcile audit receipt before retrying.`,
+
+        const rawRes = upstream?.result;
+        const resObj =
+          rawRes !== undefined &&
+          rawRes !== null &&
+          typeof rawRes === "object" &&
+          !Array.isArray(rawRes)
+            ? (rawRes as Record<string, unknown>)
+            : null;
+        const structured = resObj?.["structuredContent"];
+        const hasValidStructured =
+          typeof structured === "object" &&
+          structured !== null &&
+          !Array.isArray(structured);
+        const hasValidCallToolShape =
+          resObj !== null &&
+          (Array.isArray(resObj["content"]) || hasValidStructured);
+        if (!hasValidCallToolShape) {
+          const message =
+            "Upstream MCP tool call returned missing or malformed CallToolResult";
+          await this.#updateToolExecutionAndEmit({
+            id: executionId,
+            status: "unknown_outcome",
+            errorMessage: message,
+          });
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `UNCERTAIN_OUTCOME: ${message} (${retryKey}); reconcile audit receipt before retrying.`,
+              },
+            ],
+          };
+        }
+
+        const toolResult = rawRes as {
+          isError?: boolean;
+          content?: unknown;
+          structuredContent?: unknown;
+        };
+        if (toolResult.isError === true) {
+          await this.#updateToolExecutionAndEmit({
+            id: executionId,
+            status: "failed",
+            receipt: {
+              retryKey,
+              result: toolResult,
             },
-          ],
-        };
-      }
+            errorMessage: "Upstream tool returned isError=true",
+          });
+          return toolResult;
+        }
 
-      if (upstream?.error) {
-        const message = upstream.error.message ?? "Upstream MCP error";
-        await this.#store.updateToolExecution({
-          id: executionId,
-          status: "failed",
-          errorMessage: message,
-        });
-        return {
-          isError: true,
-          content: [{ type: "text", text: message }],
-        };
-      }
-
-      const rawRes = upstream?.result;
-      const resObj =
-        rawRes !== undefined &&
-        rawRes !== null &&
-        typeof rawRes === "object" &&
-        !Array.isArray(rawRes)
-          ? (rawRes as Record<string, unknown>)
-          : null;
-      const structured = resObj?.["structuredContent"];
-      const hasValidStructured =
-        typeof structured === "object" &&
-        structured !== null &&
-        !Array.isArray(structured);
-      const hasValidCallToolShape =
-        resObj !== null &&
-        (Array.isArray(resObj["content"]) || hasValidStructured);
-      if (!hasValidCallToolShape) {
-        const message =
-          "Upstream MCP tool call returned missing or malformed CallToolResult";
-        await this.#store.updateToolExecution({
-          id: executionId,
-          status: "unknown_outcome",
-          errorMessage: message,
-        });
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `UNCERTAIN_OUTCOME: ${message} (${retryKey}); reconcile audit receipt before retrying.`,
-            },
-          ],
-        };
-      }
-
-      const toolResult = rawRes as {
-        isError?: boolean;
-        content?: unknown;
-        structuredContent?: unknown;
-      };
-      if (toolResult.isError === true) {
-        await this.#store.updateToolExecution({
-          id: executionId,
-          status: "failed",
-          receipt: {
-            retryKey,
-            result: toolResult,
-          },
-          errorMessage: "Upstream tool returned isError=true",
-        });
-        return toolResult;
-      }
-
-      const resultScheduleId = extractScheduleIdAndRunTargets(
-        resolvedMeta.canonicalName,
-        actionInput,
-        toolResult,
-      );
-      if (resultScheduleId && resultScheduleId !== inputScheduleId) {
-        await this.#invalidateGrantsForConnection(
-          immediateLive.conn,
-          resultScheduleId,
+        const resultScheduleId = extractScheduleIdAndRunTargets(
+          resolvedMeta.canonicalName,
+          actionInput,
+          toolResult,
         );
-      }
-
-      const refs = extractRecordReferences(
-        resolvedMeta.canonicalName,
-        toolResult,
-      );
-      for (const ref of refs) {
-        try {
-          const attached = await this.#store.upsertThreadRecord({
-            threadId: session.threadId,
-            workspaceId: immediateLive.conn.installationId,
-            module: ref.module,
-            entity: ref.type,
-            recordId: ref.id,
-            label: ref.label ?? `${ref.type} ${ref.id}`,
-          });
-          this.#hooks.onThreadEvent?.(attached.event);
-        } catch {
-          // Best-effort record attachment
+        if (resultScheduleId && resultScheduleId !== inputScheduleId) {
+          await this.#invalidateGrantsForConnection(
+            immediateLive.conn,
+            resultScheduleId,
+          );
         }
-      }
 
-      const pendingApprovalId =
-        resolvedMeta.riskTier !== "read"
-          ? extractPendingApprovalId(toolResult)
-          : null;
-      if (pendingApprovalId) {
-        await this.#store.updateToolExecution({
+        const refs = extractRecordReferences(
+          resolvedMeta.canonicalName,
+          toolResult,
+        );
+        for (const ref of refs) {
+          try {
+            const attached = await this.#store.upsertThreadRecord({
+              threadId: session.threadId,
+              workspaceId: immediateLive.conn.installationId,
+              module: ref.module,
+              entity: ref.type,
+              recordId: ref.id,
+              label: ref.label ?? `${ref.type} ${ref.id}`,
+            });
+            this.#hooks.onThreadEvent?.(attached.event);
+          } catch {
+            // Best-effort record attachment
+          }
+        }
+
+        const pendingApprovalId =
+          resolvedMeta.riskTier !== "read"
+            ? extractPendingApprovalId(toolResult)
+            : null;
+        if (pendingApprovalId) {
+          await this.#updateToolExecutionAndEmit({
+            id: executionId,
+            status: "pending_approval",
+            receipt: {
+              retryKey,
+              approvalId: pendingApprovalId,
+              canonicalAction: resolvedMeta.canonicalName,
+              result: toolResult,
+            },
+          });
+          try {
+            await this.#hooks.onPendingApprovalCreated?.({
+              threadId: session.threadId,
+              turnId: session.turnId,
+              workspaceConnectionId: session.workspaceConnectionId,
+              workspaceName: immediateLive.conn.name,
+              approvalId: pendingApprovalId,
+              canonicalAction: resolvedMeta.canonicalName,
+              viaTool,
+              riskTier: resolvedMeta.riskTier,
+              inputSummary: summarizeInput(actionInput),
+            });
+          } catch {
+            // Best-effort inline approval link notification
+          }
+          return toolResult;
+        }
+
+        await this.#updateToolExecutionAndEmit({
           id: executionId,
-          status: "pending_approval",
+          status: "succeeded",
           receipt: {
             retryKey,
-            approvalId: pendingApprovalId,
             canonicalAction: resolvedMeta.canonicalName,
             result: toolResult,
           },
         });
-        try {
-          await this.#hooks.onPendingApprovalCreated?.({
-            threadId: session.threadId,
-            turnId: session.turnId,
-            workspaceConnectionId: session.workspaceConnectionId,
-            workspaceName: immediateLive.conn.name,
-            approvalId: pendingApprovalId,
-            canonicalAction: resolvedMeta.canonicalName,
-            viaTool,
-            riskTier: resolvedMeta.riskTier,
-            inputSummary: summarizeInput(actionInput),
-          });
-        } catch {
-          // Best-effort inline approval link notification
-        }
+
         return toolResult;
+      } finally {
+        inflightSet.delete(dispatchEntry);
+        if (inflightSet.size === 0) {
+          this.#inflightDispatches.delete(activeTurnId);
+        }
+        resolveDispatchDone();
       }
-
-      await this.#store.updateToolExecution({
-        id: executionId,
-        status: "succeeded",
-        receipt: {
-          retryKey,
-          canonicalAction: resolvedMeta.canonicalName,
-          result: toolResult,
-        },
-      });
-
-      return toolResult;
     } finally {
       unregisterDisconnect();
     }

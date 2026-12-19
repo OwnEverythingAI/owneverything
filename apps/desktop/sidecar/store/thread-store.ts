@@ -15,6 +15,9 @@ import type {
   ProviderSession,
   QueuedInput,
   ThreadEvent,
+  ThreadGetEventsResult,
+  ThreadGetMessageBlobResult,
+  ThreadGetMessagesResult,
   ThreadInteraction,
   ThreadMessage,
   ThreadMessageContent,
@@ -41,6 +44,19 @@ export interface StrandedTurnRecord {
   readonly turn: ThreadTurn;
   readonly pendingInteractions: readonly ThreadInteraction[];
   readonly toolExecutions: readonly ToolExecution[];
+}
+
+export interface TurnLifecycleState {
+  readonly thread: ThreadSummary;
+  readonly turns: readonly ThreadTurn[];
+  readonly turn: ThreadTurn | null;
+  readonly interactions: readonly ThreadInteraction[];
+  readonly toolExecutions: readonly ToolExecution[];
+  readonly queuedInputs: readonly QueuedInput[];
+  readonly providerSessions: readonly ProviderSession[];
+  readonly assistantMessageForTurn: ThreadMessage | null;
+  readonly resumeMessages: readonly ThreadMessage[];
+  readonly activeTurnAttachments: readonly ThreadAttachment[];
 }
 
 interface WorkerResponse {
@@ -252,8 +268,255 @@ export class ThreadStore {
     return this.#call("get_thread", { threadId });
   }
 
-  getThreadSnapshot(threadId: string): Promise<ThreadSnapshot> {
-    return this.#call("get_thread_snapshot", { threadId });
+  getTurnLifecycleState(
+    threadId: string,
+    options?: {
+      readonly turnId?: string;
+      readonly interactionId?: string;
+      readonly includeQueued?: boolean;
+      readonly includeSessions?: boolean;
+      readonly includeResumeMessages?: boolean;
+      readonly includeActiveAttachments?: boolean;
+    },
+  ): Promise<TurnLifecycleState> {
+    return this.#call("get_turn_lifecycle_state", {
+      threadId,
+      ...(options?.turnId !== undefined ? { turnId: options.turnId } : {}),
+      ...(options?.interactionId !== undefined
+        ? { interactionId: options.interactionId }
+        : {}),
+      ...(options?.includeQueued !== undefined
+        ? { includeQueued: options.includeQueued }
+        : {}),
+      ...(options?.includeSessions !== undefined
+        ? { includeSessions: options.includeSessions }
+        : {}),
+      ...(options?.includeResumeMessages !== undefined
+        ? { includeResumeMessages: options.includeResumeMessages }
+        : {}),
+      ...(options?.includeActiveAttachments !== undefined
+        ? { includeActiveAttachments: options.includeActiveAttachments }
+        : {}),
+    });
+  }
+
+  getThreadSnapshot(
+    threadId: string,
+    options?: { readonly messageLimit?: number },
+  ): Promise<ThreadSnapshot> {
+    return this.#call("get_thread_snapshot", {
+      threadId,
+      ...(options?.messageLimit !== undefined
+        ? { messageLimit: options.messageLimit }
+        : {}),
+    });
+  }
+
+  getMessages(params: {
+    readonly threadId: string;
+    readonly beforeSeq: number;
+    readonly limit?: number;
+  }): Promise<ThreadGetMessagesResult> {
+    return this.#call("get_messages", params);
+  }
+
+  getMessage(
+    threadId: string,
+    messageId: string,
+  ): Promise<ThreadMessage | null> {
+    return this.#call("get_message", { threadId, messageId });
+  }
+
+  async getMessageBlob(
+    threadId: string,
+    messageId: string,
+    options?: {
+      readonly field?: "text" | "reasoning";
+      readonly offset?: number;
+      readonly maxBytes?: number;
+    },
+  ): Promise<ThreadGetMessageBlobResult> {
+    const msg = await this.getMessage(threadId, messageId);
+    if (!msg) {
+      throw new Error(`Message not found: ${messageId}`);
+    }
+    const fullText =
+      msg.blobPath !== null
+        ? await this.readBlob(msg.blobPath)
+        : (msg.content.text ?? "");
+    const rawReasoningBlobPath = msg.content["reasoningBlobPath"];
+    const fullReasoning =
+      typeof rawReasoningBlobPath === "string" && rawReasoningBlobPath.length > 0
+        ? await this.readBlob(rawReasoningBlobPath)
+        : msg.content.reasoning;
+
+    const field: "text" | "reasoning" =
+      options?.field === "reasoning" ? "reasoning" : "text";
+    const DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024;
+    const MAX_BLOB_ENVELOPE_BYTES = Math.floor(3.5 * 1024 * 1024);
+    const offset =
+      options?.offset !== undefined && Number.isFinite(options.offset)
+        ? Math.max(0, Math.floor(options.offset))
+        : 0;
+    const rawMaxBytes =
+      options?.maxBytes !== undefined && Number.isFinite(options.maxBytes)
+        ? Math.max(1, Math.floor(options.maxBytes))
+        : DEFAULT_CHUNK_BYTES;
+    const maxSliceBytes = Math.min(MAX_BLOB_ENVELOPE_BYTES, rawMaxBytes);
+    const envelopeCapBytes = Math.min(
+      MAX_BLOB_ENVELOPE_BYTES,
+      options?.maxBytes !== undefined && rawMaxBytes >= 512
+        ? rawMaxBytes
+        : MAX_BLOB_ENVELOPE_BYTES,
+    );
+
+    const alignUtf8End = (buf: Buffer, startOffset: number, candidateEnd: number): number => {
+      const clamped = Math.min(buf.byteLength, Math.max(startOffset, candidateEnd));
+      if (clamped >= buf.byteLength) return buf.byteLength;
+      let adjusted = clamped;
+      while (adjusted > startOffset && (buf[adjusted]! & 0xc0) === 0x80) {
+        adjusted -= 1;
+      }
+      if (adjusted === startOffset) {
+        let forward = startOffset + 1;
+        while (forward < buf.byteLength && (buf[forward]! & 0xc0) === 0x80) {
+          forward += 1;
+        }
+        return forward;
+      }
+      return adjusted;
+    };
+
+    const fitSliceToEnvelope = (
+      buf: Buffer,
+      startOffset: number,
+      targetSliceBytes: number,
+      buildCandidate: (
+        sliceStr: string,
+        byteLen: number,
+        nextOffset: number | null,
+        hasMore: boolean,
+      ) => ThreadGetMessageBlobResult,
+    ): ThreadGetMessageBlobResult => {
+      const total = buf.byteLength;
+      if (startOffset >= total) {
+        return buildCandidate("", 0, null, false);
+      }
+      let end = alignUtf8End(buf, startOffset, startOffset + targetSliceBytes);
+      let sliceStr = buf.subarray(startOffset, end).toString("utf8");
+      let byteLen = end - startOffset;
+      let hasMore = end < total;
+      let nextOffset = hasMore ? end : null;
+      let candidate = buildCandidate(sliceStr, byteLen, nextOffset, hasMore);
+      let serializedBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+
+      while (serializedBytes > envelopeCapBytes && end > startOffset) {
+        const currentSpan = end - startOffset;
+        const ratio = Math.max(0.25, (envelopeCapBytes / serializedBytes) * 0.9);
+        const shrunkSpan = Math.max(
+          1,
+          currentSpan === 1 ? 0 : Math.min(currentSpan - 1, Math.floor(currentSpan * ratio)),
+        );
+        const nextEnd = alignUtf8End(buf, startOffset, startOffset + shrunkSpan);
+        if (nextEnd >= end) {
+          // Step down at least one codepoint if alignment didn't shrink
+          let prev = end - 1;
+          while (prev > startOffset && (buf[prev]! & 0xc0) === 0x80) {
+            prev -= 1;
+          }
+          if (prev <= startOffset) break;
+          end = prev;
+        } else {
+          end = nextEnd;
+        }
+        sliceStr = buf.subarray(startOffset, end).toString("utf8");
+        byteLen = end - startOffset;
+        hasMore = end < total;
+        nextOffset = hasMore ? end : null;
+        candidate = buildCandidate(sliceStr, byteLen, nextOffset, hasMore);
+        serializedBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+      }
+
+      if (serializedBytes > MAX_BLOB_ENVELOPE_BYTES) {
+        throw new Error(
+          `PAYLOAD_TOO_LARGE: Message blob chunk (${serializedBytes} bytes) exceeds ${MAX_BLOB_ENVELOPE_BYTES} byte NDJSON cap`,
+        );
+      }
+      return candidate;
+    };
+
+    const reasoningTotalByteLen =
+      fullReasoning !== undefined ? Buffer.byteLength(fullReasoning, "utf8") : 0;
+
+    if (field === "reasoning") {
+      const rBuf = Buffer.from(fullReasoning ?? "", "utf8");
+      return fitSliceToEnvelope(
+        rBuf,
+        offset,
+        maxSliceBytes,
+        (sliceStr, byteLen, nextOffset, hasMore) => ({
+          messageId: msg.id,
+          text: "",
+          reasoning: sliceStr,
+          byteLen,
+          totalByteLen: rBuf.byteLength,
+          nextOffset,
+          hasMore,
+          reasoningHasMore: hasMore,
+          reasoningTotalByteLen: rBuf.byteLength,
+        }),
+      );
+    }
+
+    const textBuf = Buffer.from(fullText, "utf8");
+    let inlineReasoning: string | undefined;
+    let reasoningHasMore: boolean | undefined;
+
+    if (offset === 0 && fullReasoning !== undefined) {
+      const minTextReserve = Math.min(
+        textBuf.byteLength,
+        Math.max(128, Math.floor(envelopeCapBytes / 2)),
+      );
+      const probeWithReasoning: ThreadGetMessageBlobResult = {
+        messageId: msg.id,
+        text: "",
+        reasoning: fullReasoning,
+        byteLen: 0,
+        totalByteLen: textBuf.byteLength,
+        nextOffset: textBuf.byteLength > 0 ? 0 : null,
+        hasMore: textBuf.byteLength > 0,
+        reasoningHasMore: false,
+        reasoningTotalByteLen,
+      };
+      const probeBytes = Buffer.byteLength(
+        JSON.stringify(probeWithReasoning),
+        "utf8",
+      );
+      if (probeBytes + minTextReserve <= envelopeCapBytes) {
+        inlineReasoning = fullReasoning;
+        reasoningHasMore = false;
+      } else {
+        inlineReasoning = undefined;
+        reasoningHasMore = true;
+      }
+    }
+
+    return fitSliceToEnvelope(
+      textBuf,
+      offset,
+      maxSliceBytes,
+      (sliceStr, byteLen, nextOffset, hasMore) => ({
+        messageId: msg.id,
+        text: sliceStr,
+        ...(inlineReasoning !== undefined ? { reasoning: inlineReasoning } : {}),
+        byteLen,
+        totalByteLen: textBuf.byteLength,
+        nextOffset,
+        hasMore,
+        ...(reasoningHasMore !== undefined ? { reasoningHasMore } : {}),
+        ...(fullReasoning !== undefined ? { reasoningTotalByteLen } : {}),
+      }),
+    );
   }
 
   archiveThread(
@@ -278,6 +541,52 @@ export class ThreadStore {
 
   listProviderSessions(threadId: string): Promise<ProviderSession[]> {
     return this.#call("list_provider_sessions", { threadId });
+  }
+
+  acceptOrEnqueueTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly userMessageId: string;
+    readonly queuedInputIdForEnqueue?: string;
+    readonly queuedInputId?: string;
+    readonly text: string;
+    readonly attachments: readonly ThreadAttachment[];
+    readonly providerSessionId: string | null;
+    readonly principalKind: string;
+    readonly triggerKind: string;
+    readonly providerId?: string;
+    readonly model?: string | null;
+    readonly modelOverride?: string | null;
+    readonly effort?: string | null;
+    readonly executionPolicy?: ExecutionPolicy;
+    readonly clientRequestId?: string;
+    readonly mode?: "normal" | "drain_queued";
+  }): Promise<
+    | {
+        readonly queued: true;
+        readonly idempotentHit: boolean;
+        readonly queuedInput: QueuedInput;
+        readonly event: ThreadEvent;
+        readonly updatedThreadEvents: readonly ThreadEvent[];
+        readonly thread: ThreadSummary;
+        readonly clientRequestId?: string;
+      }
+    | {
+        readonly queued: false;
+        readonly idempotentHit: boolean;
+        readonly turn: ThreadTurn;
+        readonly userMessage: ThreadMessage;
+        readonly event: ThreadEvent;
+        readonly updatedThreadEvents: readonly ThreadEvent[];
+        readonly thread: ThreadSummary;
+        readonly clientRequestId?: string;
+      }
+  > {
+    return this.#call("accept_or_enqueue_turn", params);
+  }
+
+  peekHeadQueuedInput(threadId: string): Promise<QueuedInput | null> {
+    return this.#call("peek_head_queued_input", { threadId });
   }
 
   acceptTurn(params: {
@@ -307,9 +616,14 @@ export class ThreadStore {
     readonly errorMessage?: string | null;
     readonly rateLimitResetAt?: string | null;
     readonly finishedAt?: string | null;
+    readonly assistantMessageId?: string | null;
     readonly eventKind?: string;
     readonly eventPayload?: Record<string, unknown>;
-  }): Promise<{ turn: ThreadTurn; event: ThreadEvent | null }> {
+  }): Promise<{
+    turn: ThreadTurn;
+    event: ThreadEvent | null;
+    message?: ThreadMessage;
+  }> {
     return this.#call("update_turn_status", params);
   }
 
@@ -320,6 +634,7 @@ export class ThreadStore {
     readonly role: MessageRole;
     readonly content: ThreadMessageContent;
     readonly attachments?: readonly ThreadAttachment[];
+    readonly eventSeq?: number | null;
     readonly finalized: boolean;
   }): Promise<ThreadMessage> {
     return this.#call("upsert_message", params);
@@ -338,8 +653,13 @@ export class ThreadStore {
   listThreadEventsAfter(
     threadId: string,
     afterSeq: number,
-  ): Promise<{ events: ThreadEvent[]; minSeq: number; maxSeq: number }> {
-    return this.#call("list_thread_events_after", { threadId, afterSeq });
+    limit?: number,
+  ): Promise<ThreadGetEventsResult> {
+    return this.#call("list_thread_events_after", {
+      threadId,
+      afterSeq,
+      ...(limit !== undefined ? { limit } : {}),
+    });
   }
 
   createInteraction(params: {
@@ -389,6 +709,10 @@ export class ThreadStore {
     readonly text: string;
     readonly attachments?: readonly ThreadAttachment[];
     readonly modelOverride?: string | null;
+    readonly providerId?: string | null;
+    readonly effort?: string | null;
+    readonly executionPolicy?: ExecutionPolicy | null;
+    readonly clientRequestId?: string;
   }): Promise<{ queuedInput: QueuedInput; event: ThreadEvent }> {
     return this.#call("enqueue_input", params);
   }
@@ -411,6 +735,9 @@ export class ThreadStore {
   cancelQueuedInput(params: {
     readonly threadId: string;
     readonly inputId: string;
+    readonly reason?: string;
+    readonly errorCode?: string;
+    readonly errorMessage?: string;
   }): Promise<{ ok: true; event: ThreadEvent }> {
     return this.#call("cancel_queued_input", params);
   }
@@ -440,13 +767,41 @@ export class ThreadStore {
     return this.#call("log_tool_intent", params);
   }
 
-  updateToolExecution(params: {
+  updateToolExecutionWithEvent(params: {
+    readonly id: string;
+    readonly status: ToolExecutionStatus;
+    readonly receipt?: Record<string, unknown> | null;
+    readonly errorMessage?: string | null;
+    readonly propagateToTerminalTurn?: boolean;
+  }): Promise<{
+    readonly toolExecution: ToolExecution;
+    readonly event: ThreadEvent;
+    readonly propagatedTurnEvent?: ThreadEvent;
+    readonly thread?: ThreadSummary;
+  }> {
+    return this.#call("update_tool_execution", params);
+  }
+
+  async updateToolExecution(params: {
     readonly id: string;
     readonly status: ToolExecutionStatus;
     readonly receipt?: Record<string, unknown> | null;
     readonly errorMessage?: string | null;
   }): Promise<ToolExecution> {
-    return this.#call("update_tool_execution", params);
+    const res = await this.updateToolExecutionWithEvent(params);
+    return res.toolExecution;
+  }
+
+  propagateUnknownOutcomeToTurnIfTerminal(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly errorMessage?: string | null;
+  }): Promise<{
+    readonly updated: boolean;
+    readonly event: ThreadEvent | null;
+    readonly thread: ThreadSummary | null;
+  }> {
+    return this.#call("propagate_unknown_outcome_to_turn", params);
   }
 
   spillBlob(text: string): Promise<{

@@ -35,6 +35,8 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 45_000;
+const DEFAULT_INACTIVITY_TIMEOUT_MS = 120_000;
 const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
 const PROCESS_KILL_GRACE_MS = 1_500;
@@ -186,9 +188,12 @@ export interface CodexDriverOptions {
   readonly sourceHome?: string;
   readonly interruptGraceMs?: number;
   readonly requestTimeoutMs?: number;
+  readonly firstResponseTimeoutMs?: number;
+  readonly inactivityTimeoutMs?: number;
   readonly probeTimeoutMs?: number;
   readonly supportedProfiles?: readonly CapabilityProfile[];
   readonly allowUnverifiedVersion?: boolean;
+  readonly onDiagnostic?: (message: string) => void;
 }
 
 export interface CodexRateLimitState {
@@ -1088,8 +1093,11 @@ export class CodexDriver implements ProviderDriver {
   readonly #sourceHome?: string | undefined;
   readonly #interruptGraceMs: number;
   readonly #requestTimeoutMs: number;
+  readonly #firstResponseTimeoutMs: number;
+  readonly #inactivityTimeoutMs: number;
   readonly #probeTimeoutMs: number;
   readonly #allowUnverifiedVersion: boolean;
+  readonly #onDiagnostic?: ((message: string) => void) | undefined;
   #latestUsageSnapshot: ProviderUsageSnapshot | null = null;
 
   constructor(options: CodexDriverOptions = {}) {
@@ -1119,8 +1127,13 @@ export class CodexDriver implements ProviderDriver {
       options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
     this.#requestTimeoutMs =
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.#firstResponseTimeoutMs =
+      options.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
+    this.#inactivityTimeoutMs =
+      options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
     this.#probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.#allowUnverifiedVersion = options.allowUnverifiedVersion ?? false;
+    this.#onDiagnostic = options.onDiagnostic;
   }
 
   getUsageSnapshot(): ProviderUsageSnapshot | null {
@@ -1157,21 +1170,27 @@ export class CodexDriver implements ProviderDriver {
           .map((l) => l.trim())
           .find(Boolean) ?? null;
       const parsed = parseSemver(versionLine);
-      if (!parsed || !isCodexVersionSupported(parsed, this.#allowUnverifiedVersion)) {
+      if (!parsed || !isSemverAtLeast(parsed, MIN_CODEX_SEMVER)) {
         return {
           available: false,
           version: versionLine,
           binaryPath: resolved.binaryPath,
           errorCode: "PROTOCOL_ERROR",
-          error: `Codex CLI version '${versionLine ?? "unknown"}' is outside verified supported range (>= ${MIN_CODEX_VERSION}, < ${MAX_CODEX_VERSION_EXCLUSIVE})`,
+          error: `Codex CLI version '${versionLine ?? "unknown"}' is below minimum supported version (>= ${MIN_CODEX_VERSION})`,
         };
       }
+      const warning =
+        !this.#allowUnverifiedVersion &&
+        isSemverAtLeast(parsed, MAX_CODEX_SEMVER_EXCLUSIVE)
+          ? `Codex CLI version '${versionLine ?? "unknown"}' is newer than verified range (< ${MAX_CODEX_VERSION_EXCLUSIVE}); runtime sandbox checks remain enforced`
+          : null;
       return {
         available: true,
         version: versionLine,
         binaryPath: resolved.binaryPath,
         errorCode: null,
         error: null,
+        warning,
       };
     } catch (err) {
       return {
@@ -1188,6 +1207,9 @@ export class CodexDriver implements ProviderDriver {
     params: StartCodexSessionParams,
     emit: (event: DriverSessionEvent) => void,
   ): Promise<ProviderSessionHandle> {
+    if (params.signal?.aborted) {
+      throw makeDriverError("PROTOCOL_ERROR", "Codex session startup cancelled");
+    }
     if (
       !this.capabilities.supportedProfiles.includes(params.capabilityProfile)
     ) {
@@ -1284,27 +1306,6 @@ export class CodexDriver implements ProviderDriver {
         stdio: ["pipe", "pipe", "pipe"],
       });
 
-      child.stdin.on("error", () => {});
-
-      const binaryCommandName = path.basename(health.binaryPath);
-      if (child.pid && this.#processLedger) {
-        try {
-          await this.#processLedger.registerChildProcess({
-            pid: child.pid,
-            pgid: process.platform !== "win32" ? child.pid : null,
-            startedAtMs,
-            kind: "codex",
-            commandName: binaryCommandName,
-            marker: ledgerMarker,
-            threadId: params.threadId,
-          });
-        } catch (regErr) {
-          signalProcessGroup(child, "SIGTERM");
-          cleanupIsolatedHome();
-          throw regErr;
-        }
-      }
-
       let nextRequestId = 1;
       let closed = false;
       let childExited = false;
@@ -1316,12 +1317,16 @@ export class CodexDriver implements ProviderDriver {
         startedEmitted: boolean;
         terminated: boolean;
         hadDelta: boolean;
+        receivedFirstResponse: boolean;
         accumulatedText: string;
+        watchdogTimer: ReturnType<typeof setTimeout> | null;
         resolveWaiter?: (() => void) | undefined;
       } | null = null;
       let latestRateLimitResetAt: string | null = null;
+      let rl: readline.Interface | null = null;
 
       const remoteToLocalTurnId = new Map<string, string>();
+      const externalWaitingTurns = new Set<string>();
       const pendingFileChangePathsByItemId = new Map<string, string[]>();
       const pendingRpc = new Map<
         number,
@@ -1342,6 +1347,107 @@ export class CodexDriver implements ProviderDriver {
       >();
       const stderrLines: string[] = [];
 
+      const clearTurnWatchdog = (
+        turn: NonNullable<typeof activeTurn> | null = activeTurn,
+      ): void => {
+        if (turn?.watchdogTimer) {
+          clearTimeout(turn.watchdogTimer);
+          turn.watchdogTimer = null;
+        }
+      };
+
+      const finalizeChildExit = (
+        code: number | null,
+        signal: string | null,
+        spawnErr?: Error,
+      ): void => {
+        if (childExited) return;
+        childExited = true;
+        clearTurnWatchdog();
+        rl?.close();
+        if (child.pid && this.#processLedger) {
+          void this.#processLedger.markChildExited(child.pid, startedAtMs).catch(() => {});
+        }
+        for (const [id, pending] of pendingRpc.entries()) {
+          pendingRpc.delete(id);
+          clearTimeout(pending.timer);
+          pending.reject(
+            makeDriverError(
+              "PROCESS_EXITED",
+              spawnErr
+                ? `Codex app-server spawn error: ${spawnErr.message}`
+                : `Codex app-server exited (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+            ),
+          );
+        }
+        for (const [id, waiter] of pendingInteractions.entries()) {
+          pendingInteractions.delete(id);
+          waiter.reject(spawnErr ?? new Error("Codex app-server exited"));
+        }
+        if (!closed) {
+          emit({ type: "process_exited", code, signal });
+          if (activeTurn && !activeTurn.terminated) {
+            const t = activeTurn;
+            activeTurn.terminated = true;
+            activeTurn.resolveWaiter?.();
+            activeTurn = null;
+            const stderrMsg = stderrLines.join(" | ");
+            const errorCode = mapCodexErrorCode(undefined, stderrMsg);
+            emit({
+              type: "turn_failed",
+              turnId: t.localTurnId,
+              errorCode: errorCode === "PROTOCOL_ERROR" ? "PROCESS_EXITED" : errorCode,
+              errorMessage:
+                spawnErr?.message ||
+                stderrMsg ||
+                `Codex app-server exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+            });
+          }
+        }
+        cleanupIsolatedHome();
+      };
+
+      child.stdin.on("error", () => {});
+      child.on("error", (err) => {
+        finalizeChildExit(
+          null,
+          null,
+          err instanceof Error ? err : new Error(String(err)),
+        );
+      });
+      child.on("close", (code, signal) => {
+        finalizeChildExit(code, signal);
+      });
+
+      const binaryCommandName = path.basename(health.binaryPath);
+      if (child.pid && this.#processLedger) {
+        try {
+          await this.#processLedger.registerChildProcess({
+            pid: child.pid,
+            pgid: process.platform !== "win32" ? child.pid : null,
+            startedAtMs,
+            kind: "codex",
+            commandName: binaryCommandName,
+            marker: ledgerMarker,
+            threadId: params.threadId,
+          });
+        } catch (regErr) {
+          signalProcessGroup(child, "SIGTERM");
+          cleanupIsolatedHome();
+          throw regErr;
+        }
+      }
+      if (childExited || params.signal?.aborted) {
+        signalProcessGroup(child, "SIGTERM");
+        cleanupIsolatedHome();
+        throw makeDriverError(
+          childExited ? "PROCESS_EXITED" : "PROTOCOL_ERROR",
+          childExited
+            ? "Codex app-server exited during startup"
+            : "Codex session startup cancelled",
+        );
+      }
+
       const writeMessage = (payload: Record<string, unknown>): void => {
         if (closed || childExited || !child.stdin.writable) {
           throw makeDriverError("PROCESS_EXITED", "Codex app-server stdin is closed");
@@ -1352,15 +1458,29 @@ export class CodexDriver implements ProviderDriver {
       const sendRequest = <TResult = unknown>(
         method: string,
         reqParams: Record<string, unknown>,
+        signal?: AbortSignal,
       ): Promise<TResult> => {
         const id = nextRequestId++;
         return new Promise<TResult>((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(makeDriverError("PROTOCOL_ERROR", `Codex RPC '${method}' cancelled`));
+            return;
+          }
           if (closed || childExited) {
             reject(makeDriverError("PROCESS_EXITED", "Codex app-server is not running"));
             return;
           }
+          const onAbort = () => {
+            const entry = pendingRpc.get(id);
+            if (!entry) return;
+            pendingRpc.delete(id);
+            clearTimeout(entry.timer);
+            reject(makeDriverError("PROTOCOL_ERROR", `Codex RPC '${method}' cancelled`));
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
           const timer = setTimeout(() => {
             pendingRpc.delete(id);
+            signal?.removeEventListener("abort", onAbort);
             reject(
               makeDriverError(
                 "PROTOCOL_ERROR",
@@ -1370,14 +1490,21 @@ export class CodexDriver implements ProviderDriver {
           }, this.#requestTimeoutMs);
           timer.unref?.();
           pendingRpc.set(id, {
-            resolve: (v) => resolve(v as TResult),
-            reject,
+            resolve: (v) => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve(v as TResult);
+            },
+            reject: (err) => {
+              signal?.removeEventListener("abort", onAbort);
+              reject(err);
+            },
             timer,
           });
           try {
             writeMessage({ id, method, params: reqParams });
           } catch (err) {
             clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
             pendingRpc.delete(id);
             reject(err instanceof Error ? err : new Error(String(err)));
           }
@@ -1432,6 +1559,7 @@ export class CodexDriver implements ProviderDriver {
         title: string,
         payload: Record<string, unknown>,
       ): Promise<DriverInteractionResolution> => {
+        clearTurnWatchdog();
         return new Promise<DriverInteractionResolution>((resolve, reject) => {
           pendingInteractions.set(interactionId, {
             rpcId,
@@ -1804,6 +1932,7 @@ export class CodexDriver implements ProviderDriver {
             if (localTurnId && activeTurn && !activeTurn.startedEmitted) {
               activeTurn.startedEmitted = true;
               emit({ type: "turn_started", turnId: localTurnId });
+              armTurnWatchdog(activeTurn);
             }
             return;
           }
@@ -1814,7 +1943,9 @@ export class CodexDriver implements ProviderDriver {
             if (localTurnId && delta) {
               if (activeTurn && activeTurn.localTurnId === localTurnId) {
                 activeTurn.hadDelta = true;
+                activeTurn.receivedFirstResponse = true;
                 activeTurn.accumulatedText += delta;
+                armTurnWatchdog(activeTurn);
               }
               emit({ type: "assistant_delta", turnId: localTurnId, delta });
             }
@@ -1826,6 +1957,10 @@ export class CodexDriver implements ProviderDriver {
             const localTurnId = resolveLocalTurnId(p["turnId"]);
             const delta = typeof p["delta"] === "string" ? p["delta"] : "";
             if (localTurnId && delta) {
+              if (activeTurn && activeTurn.localTurnId === localTurnId) {
+                activeTurn.receivedFirstResponse = true;
+                armTurnWatchdog(activeTurn);
+              }
               emit({
                 type: "assistant_delta",
                 turnId: localTurnId,
@@ -1839,6 +1974,10 @@ export class CodexDriver implements ProviderDriver {
           case "item/started": {
             const localTurnId = resolveLocalTurnId(p["turnId"]);
             if (!localTurnId) return;
+            if (activeTurn && activeTurn.localTurnId === localTurnId) {
+              activeTurn.receivedFirstResponse = true;
+              armTurnWatchdog(activeTurn);
+            }
             const item = asRecord(p["item"]);
             const itemType = item["type"];
             const itemId = typeof item["id"] === "string" ? item["id"] : randomUUID();
@@ -1898,6 +2037,10 @@ export class CodexDriver implements ProviderDriver {
           case "item/completed": {
             const localTurnId = resolveLocalTurnId(p["turnId"]);
             if (!localTurnId) return;
+            if (activeTurn && activeTurn.localTurnId === localTurnId) {
+              activeTurn.receivedFirstResponse = true;
+              armTurnWatchdog(activeTurn);
+            }
             const item = asRecord(p["item"]);
             const itemType = item["type"];
             const itemId = typeof item["id"] === "string" ? item["id"] : randomUUID();
@@ -2002,6 +2145,7 @@ export class CodexDriver implements ProviderDriver {
             const status = turn["status"];
 
             if (activeTurn && activeTurn.localTurnId === localTurnId) {
+              clearTurnWatchdog(activeTurn);
               activeTurn.terminated = true;
               activeTurn.resolveWaiter?.();
             }
@@ -2066,6 +2210,7 @@ export class CodexDriver implements ProviderDriver {
                 : "Codex error";
             const errorCode = mapCodexErrorCode(errObj["codexErrorInfo"], errMsg);
             if (activeTurn && activeTurn.localTurnId === localTurnId) {
+              clearTurnWatchdog(activeTurn);
               activeTurn.terminated = true;
               activeTurn.resolveWaiter?.();
               activeTurn = null;
@@ -2084,7 +2229,7 @@ export class CodexDriver implements ProviderDriver {
         }
       };
 
-      const rl = readline.createInterface({
+      rl = readline.createInterface({
         input: child.stdout,
         crlfDelay: Infinity,
       });
@@ -2145,48 +2290,6 @@ export class CodexDriver implements ProviderDriver {
         }
       });
 
-      child.on("close", (code, signal) => {
-        childExited = true;
-        rl.close();
-        if (child.pid && this.#processLedger) {
-          void this.#processLedger.markChildExited(child.pid, startedAtMs).catch(() => {});
-        }
-        for (const [id, pending] of pendingRpc.entries()) {
-          pendingRpc.delete(id);
-          clearTimeout(pending.timer);
-          pending.reject(
-            makeDriverError(
-              "PROCESS_EXITED",
-              `Codex app-server exited (code=${code ?? "null"}, signal=${signal ?? "null"})`,
-            ),
-          );
-        }
-        for (const [id, waiter] of pendingInteractions.entries()) {
-          pendingInteractions.delete(id);
-          waiter.reject(new Error("Codex app-server exited"));
-        }
-        if (!closed) {
-          emit({ type: "process_exited", code, signal });
-          if (activeTurn && !activeTurn.terminated) {
-            const t = activeTurn;
-            activeTurn.terminated = true;
-            activeTurn.resolveWaiter?.();
-            activeTurn = null;
-            const stderrMsg = stderrLines.join(" | ");
-            const errorCode = mapCodexErrorCode(undefined, stderrMsg);
-            emit({
-              type: "turn_failed",
-              turnId: t.localTurnId,
-              errorCode: errorCode === "PROTOCOL_ERROR" ? "PROCESS_EXITED" : errorCode,
-              errorMessage:
-                stderrMsg ||
-                `Codex app-server exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`,
-            });
-          }
-        }
-        cleanupIsolatedHome();
-      });
-
       const terminateProcess = async (): Promise<void> => {
         if (childExited) return;
         await new Promise<void>((resolve) => {
@@ -2207,6 +2310,62 @@ export class CodexDriver implements ProviderDriver {
         });
       };
 
+      const armTurnWatchdog = (turn: NonNullable<typeof activeTurn>): void => {
+        clearTurnWatchdog(turn);
+        if (
+          turn.terminated ||
+          pendingInteractions.size > 0 ||
+          externalWaitingTurns.has(turn.localTurnId) ||
+          closed ||
+          childExited
+        ) {
+          return;
+        }
+        const timeoutMs = turn.receivedFirstResponse
+          ? this.#inactivityTimeoutMs
+          : this.#firstResponseTimeoutMs;
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
+        const kindLabel = turn.receivedFirstResponse
+          ? `inactivity (${timeoutMs}ms)`
+          : `first response (${timeoutMs}ms)`;
+        turn.watchdogTimer = setTimeout(() => {
+          turn.watchdogTimer = null;
+          if (
+            turn.terminated ||
+            pendingInteractions.size > 0 ||
+            externalWaitingTurns.has(turn.localTurnId) ||
+            closed ||
+            childExited
+          ) {
+            return;
+          }
+          turn.terminated = true;
+          turn.resolveWaiter?.();
+          if (activeTurn === turn) {
+            activeTurn = null;
+          }
+          emit({
+            type: "turn_failed",
+            turnId: turn.localTurnId,
+            errorCode: "PROTOCOL_ERROR",
+            errorMessage: `Codex turn timed out waiting for ${kindLabel}`,
+          });
+          if (remoteThreadId && turn.remoteTurnId) {
+            void sendRequest("turn/interrupt", {
+              threadId: remoteThreadId,
+              turnId: turn.remoteTurnId,
+            })
+              .catch(() => {})
+              .finally(() => {
+                void terminateProcess();
+              });
+          } else {
+            void terminateProcess();
+          }
+        }, timeoutMs);
+        turn.watchdogTimer.unref?.();
+      };
+
       const fallbackSummary =
         typeof params.fallbackHistorySummary === "string" &&
         params.fallbackHistorySummary.trim().length > 0
@@ -2218,22 +2377,38 @@ export class CodexDriver implements ProviderDriver {
         const initResult = await sendRequest<{
           userAgent?: string;
           codexHome?: string;
-        }>("initialize", {
-          clientInfo: {
-            name: "owneverything-desktop",
-            title: "OwnEverything Desktop",
-            version: "0.8.2",
+        }>(
+          "initialize",
+          {
+            clientInfo: {
+              name: "owneverything-desktop",
+              title: "OwnEverything Desktop",
+              version: "0.8.2",
+            },
+            capabilities: { experimentalApi: true },
           },
-          capabilities: { experimentalApi: true },
-        });
+          params.signal,
+        );
         const parsedUa = parseCodexVersionFromUserAgent(initResult?.userAgent);
         if (parsedUa) {
           const semver = parseSemver(parsedUa);
-          if (semver && !isCodexVersionSupported(semver, this.#allowUnverifiedVersion)) {
+          if (semver && !isSemverAtLeast(semver, MIN_CODEX_SEMVER)) {
             throw makeDriverError(
               "PROTOCOL_ERROR",
-              `Codex app-server version '${parsedUa}' is outside verified supported range (>= ${MIN_CODEX_VERSION}, < ${MAX_CODEX_VERSION_EXCLUSIVE})`,
+              `Codex app-server version '${parsedUa}' is below minimum supported version (>= ${MIN_CODEX_VERSION})`,
             );
+          }
+          if (
+            semver &&
+            !this.#allowUnverifiedVersion &&
+            isSemverAtLeast(semver, MAX_CODEX_SEMVER_EXCLUSIVE)
+          ) {
+            const warnMsg = `Codex app-server version '${parsedUa}' is newer than verified range (< ${MAX_CODEX_VERSION_EXCLUSIVE}); runtime sandbox checks remain enforced`;
+            if (this.#onDiagnostic) {
+              this.#onDiagnostic(warnMsg);
+            } else {
+              process.stderr.write(`[oe-codex-driver] ${warnMsg}\n`);
+            }
           }
           providerVersion = parsedUa;
         }
@@ -2254,8 +2429,12 @@ export class CodexDriver implements ProviderDriver {
                 sandbox: policySettings.sandbox,
                 excludeTurns: true,
               },
+              params.signal,
             );
           } catch (resumeErr) {
+            if (params.signal?.aborted) {
+              throw resumeErr;
+            }
             if (!fallbackSummary) {
               throw makeDriverError(
                 "RESUME_FAILED",
@@ -2272,6 +2451,7 @@ export class CodexDriver implements ProviderDriver {
                 approvalPolicy: policySettings.approvalPolicy,
                 sandbox: policySettings.sandbox,
               },
+              params.signal,
             );
           }
         } else {
@@ -2283,6 +2463,7 @@ export class CodexDriver implements ProviderDriver {
               approvalPolicy: policySettings.approvalPolicy,
               sandbox: policySettings.sandbox,
             },
+            params.signal,
           );
         }
 
@@ -2331,7 +2512,9 @@ export class CodexDriver implements ProviderDriver {
             startedEmitted: false,
             terminated: false,
             hadDelta: false,
+            receivedFirstResponse: false,
             accumulatedText: "",
+            watchdogTimer: null as ReturnType<typeof setTimeout> | null,
             resolveWaiter: undefined as (() => void) | undefined,
           };
           activeTurn = turnState;
@@ -2396,6 +2579,7 @@ export class CodexDriver implements ProviderDriver {
             turnState.startedEmitted = true;
             emit({ type: "turn_started", turnId: input.turnId });
           }
+          armTurnWatchdog(turnState);
 
           return { accepted: true as const };
         },
@@ -2403,6 +2587,8 @@ export class CodexDriver implements ProviderDriver {
         interrupt: async () => {
           const current = activeTurn;
           if (!current || current.terminated || !remoteThreadId) return;
+          clearTurnWatchdog(current);
+          externalWaitingTurns.delete(current.localTurnId);
 
           const settled = new Promise<void>((resolve) => {
             if (current.terminated) {
@@ -2412,20 +2598,22 @@ export class CodexDriver implements ProviderDriver {
             current.resolveWaiter = resolve;
           });
 
+          let graceTimer: ReturnType<typeof setTimeout> | undefined;
+          const deadlinePromise = new Promise<boolean>((resolve) => {
+            graceTimer = setTimeout(() => resolve(true), this.#interruptGraceMs);
+            graceTimer.unref?.();
+          });
+
           if (current.remoteTurnId) {
-            await sendRequest("turn/interrupt", {
+            void sendRequest("turn/interrupt", {
               threadId: remoteThreadId,
               turnId: current.remoteTurnId,
             }).catch(() => {});
           }
 
-          let graceTimer: ReturnType<typeof setTimeout> | undefined;
           const timedOut = await Promise.race([
             settled.then(() => false),
-            new Promise<boolean>((resolve) => {
-              graceTimer = setTimeout(() => resolve(true), this.#interruptGraceMs);
-              graceTimer.unref?.();
-            }),
+            deadlinePromise,
           ]);
           if (graceTimer) clearTimeout(graceTimer);
 
@@ -2443,6 +2631,25 @@ export class CodexDriver implements ProviderDriver {
           }
         },
 
+        setExternalInteractionWaiting: (turnId: string, waiting: boolean) => {
+          if (waiting) {
+            externalWaitingTurns.add(turnId);
+            if (activeTurn && activeTurn.localTurnId === turnId) {
+              clearTurnWatchdog(activeTurn);
+            }
+          } else {
+            externalWaitingTurns.delete(turnId);
+            if (
+              activeTurn &&
+              activeTurn.localTurnId === turnId &&
+              !activeTurn.terminated &&
+              pendingInteractions.size === 0
+            ) {
+              armTurnWatchdog(activeTurn);
+            }
+          }
+        },
+
         resolveInteraction: async (
           interactionId: string,
           resolution: DriverInteractionResolution,
@@ -2455,11 +2662,15 @@ export class CodexDriver implements ProviderDriver {
           }
           pendingInteractions.delete(interactionId);
           waiter.resolve(resolution);
+          if (pendingInteractions.size === 0 && activeTurn && !activeTurn.terminated) {
+            armTurnWatchdog(activeTurn);
+          }
         },
 
         close: async () => {
           if (closed) return;
           closed = true;
+          clearTurnWatchdog();
           for (const [id, waiter] of pendingInteractions.entries()) {
             pendingInteractions.delete(id);
             waiter.reject(new Error("Codex session closed"));
@@ -2471,6 +2682,16 @@ export class CodexDriver implements ProviderDriver {
           cleanupIsolatedHome();
         },
       };
+
+      if (params.signal?.aborted || closed || childExited) {
+        await handle.close().catch(() => {});
+        throw makeDriverError(
+          childExited ? "PROCESS_EXITED" : "PROTOCOL_ERROR",
+          childExited
+            ? "Codex app-server exited before session registration"
+            : "Codex session startup cancelled",
+        );
+      }
 
       if (this.#sessionPool) {
         await this.#sessionPool.registerSession({

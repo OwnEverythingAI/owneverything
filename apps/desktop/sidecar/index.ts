@@ -30,6 +30,7 @@ import {
   type ApprovalWithWorkspace,
   DESKTOP_CLI_PRESETS,
   type DesktopCliPreset,
+  type InteractionDecision,
   type PairedWorkspaceConfig,
   type SidecarCommand,
   type SidecarOutboundMessage,
@@ -459,20 +460,21 @@ async function main(): Promise<void> {
           const activeStore = store;
           unsubscribeRevocation = connectionRegistry.onRevocation((ev) => {
             void activeStore
-              .listThreads({ workspaceConnectionId: ev.workspaceConnectionId })
+              .listThreads({
+                workspaceConnectionId: ev.workspaceConnectionId,
+                includeArchived: true,
+              })
               .then((threads) => {
                 const threadIds = threads.map((t) => t.id);
-                if (threadIds.length > 0) {
-                  emit({
-                    type: "event",
-                    event: "thread_subscription_revoked",
-                    payload: {
-                      threadIds,
-                      workspaceConnectionId: ev.workspaceConnectionId,
-                      reason: ev.reason,
-                    },
-                  });
-                }
+                emit({
+                  type: "event",
+                  event: "thread_subscription_revoked",
+                  payload: {
+                    threadIds,
+                    workspaceConnectionId: ev.workspaceConnectionId,
+                    reason: ev.reason,
+                  },
+                });
               })
               .catch(() => {});
           });
@@ -652,6 +654,26 @@ async function main(): Promise<void> {
                     ...(workspaceConnectionId !== undefined
                       ? { workspaceConnectionId }
                       : {}),
+                  },
+                });
+              },
+              onWorkspaceThreadUpdated(workspaceConnectionId, thread) {
+                emit({
+                  type: "event",
+                  event: "workspace_thread_updated",
+                  payload: {
+                    workspaceConnectionId,
+                    thread,
+                  },
+                });
+              },
+              onWorkspaceThreadRemoved(workspaceConnectionId, threadId) {
+                emit({
+                  type: "event",
+                  event: "workspace_thread_removed",
+                  payload: {
+                    workspaceConnectionId,
+                    threadId,
                   },
                 });
               },
@@ -887,12 +909,86 @@ async function main(): Promise<void> {
         case "thread.get": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "thread.get" }>;
-          const snapshot = await host.getThreadSnapshot(c.params.threadId);
+          const snapshot = await host.getThreadSnapshot(
+            c.params.threadId,
+            c.params.messageLimit !== undefined
+              ? { messageLimit: c.params.messageLimit }
+              : undefined,
+          );
           emit({
             type: "response",
             id: cmdId,
             ok: true,
             result: { snapshot },
+          });
+          break;
+        }
+        case "thread.getMessages": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.getMessages" }>;
+          const result = await host.getMessages(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.getEvents": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.getEvents" }>;
+          const result = await host.getEvents(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.getMessageBlob": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.getMessageBlob" }
+          >;
+          const result = await host.getMessageBlob(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "workspace.subscribe": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "workspace.subscribe" }
+          >;
+          const result = await host.subscribeWorkspace(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "workspace.unsubscribe": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "workspace.unsubscribe" }
+          >;
+          const result = await host.unsubscribeWorkspace(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
           });
           break;
         }
@@ -1068,11 +1164,11 @@ async function main(): Promise<void> {
           const rawParams = (cmd.params ?? {}) as {
             readonly threadId: string;
             readonly interactionId: string;
-            readonly decision: "approve" | "reject" | "deny" | "answer";
+            readonly decision: InteractionDecision;
             readonly input?: Record<string, unknown>;
             readonly note?: string;
           };
-          const normalizedDecision: "approve" | "reject" | "answer" =
+          const normalizedDecision: InteractionDecision =
             rawParams.decision === "deny" ? "reject" : rawParams.decision;
           const result = await host.resolveInteraction({
             ...rawParams,

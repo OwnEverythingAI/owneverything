@@ -40,12 +40,14 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 5);
+      assert.equal(info.migrations.length, 7);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
       assert.equal(info.migrations[3]!.version, 4);
       assert.equal(info.migrations[4]!.version, 5);
+      assert.equal(info.migrations[5]!.version, 6);
+      assert.equal(info.migrations[6]!.version, 7);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -167,7 +169,7 @@ describe("ThreadStore + SQLite worker", () => {
       blobPath = assistantMsg.blobPath;
       assert.equal(assistantMsg.content.truncated, true);
       assert.equal(assistantMsg.content.byteLen, 40 * 1024);
-      assert.ok(assistantMsg.content.text.length <= 4096);
+      assert.ok((assistantMsg.content.text ?? "").length <= 4096);
 
       await store1.logToolIntent({
         id: "exec-1",
@@ -854,6 +856,591 @@ describe("ThreadStore + SQLite worker", () => {
         stranded.some((s) => s.turn.id === "turn-arun-1"),
         true,
         "accepted/running turn without paused checkpoint remains stranded",
+      );
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("supports M1 acceptOrEnqueueTurn idempotency, live-blob cleanup, bounded snapshot/messages/events, toolCalls projection, and getMessageBlob fallback", async () => {
+    const appDataDir = path.join(makeTempDir("oe-store-m1-"), "data");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const blobsDir = path.join(appDataDir, "blobs");
+    const store = await ThreadStore.open({ dbPath, blobsDir });
+
+    try {
+      await store.createThread({
+        id: "th-m1",
+        title: "New thread",
+        workspaceConnectionId: "local",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+      });
+
+      // 1. acceptOrEnqueueTurn auto-titles, syncs providerId/model, sets eventSeq === event.seq, and deduplicates clientRequestId
+      const first = await store.acceptOrEnqueueTurn({
+        threadId: "th-m1",
+        turnId: "turn-m1-1",
+        userMessageId: "msg-m1-u1",
+        text: "# Help me summarize Q4 pipeline numbers",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "fake",
+        model: "fake-fast",
+        clientRequestId: "creq-1",
+      });
+      assert.equal(first.queued, false);
+      assert.equal(first.idempotentHit, false);
+      assert.equal(first.thread.title, "Help me summarize Q4 pipeline numbers");
+      assert.equal(first.thread.providerId, "fake");
+      assert.equal(first.thread.model, "fake-fast");
+      assert.equal(first.userMessage.eventSeq, first.event.seq);
+      assert.ok(
+        first.updatedThreadEvents.some((e) => e.kind === "thread_updated"),
+      );
+
+      // Duplicate clientRequestId returns exact idempotent turn without creating a queued input or second turn
+      const dupTurn = await store.acceptOrEnqueueTurn({
+        threadId: "th-m1",
+        turnId: "turn-m1-dup",
+        userMessageId: "msg-m1-dup",
+        text: "Should be deduplicated",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        clientRequestId: "creq-1",
+      });
+      assert.equal(dupTurn.queued, false);
+      assert.equal(dupTurn.idempotentHit, true);
+      assert.equal(dupTurn.turn.id, "turn-m1-1");
+
+      // 2. Active turn causes second distinct request to enqueue atomically with clientRequestId idempotency
+      const queued1 = await store.acceptOrEnqueueTurn({
+        threadId: "th-m1",
+        turnId: "turn-m1-q",
+        userMessageId: "msg-m1-q",
+        queuedInputIdForEnqueue: "qi-m1-1",
+        text: "Follow up question",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        clientRequestId: "creq-2",
+      });
+      assert.equal(queued1.queued, true);
+      assert.equal(queued1.queuedInput.id, "qi-m1-1");
+
+      const dupQueue = await store.acceptOrEnqueueTurn({
+        threadId: "th-m1",
+        turnId: "turn-m1-q-dup",
+        userMessageId: "msg-m1-q-dup",
+        text: "Follow up question",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        clientRequestId: "creq-2",
+      });
+      assert.equal(dupQueue.queued, true);
+      assert.equal(dupQueue.idempotentHit, true);
+      assert.equal(dupQueue.queuedInput.id, "qi-m1-1");
+
+      // peekHeadQueuedInput reads without mutating status
+      const peeked = await store.peekHeadQueuedInput("th-m1");
+      assert.equal(peeked?.id, "qi-m1-1");
+      assert.equal(peeked?.status, "queued");
+
+      // 3. Live temp spill uses live-<id>.txt while unfinalized, then moves to SHA-256 blob & unlinks temp on finalization
+      const hugeBody = "X".repeat(38 * 1024);
+      const hugeReasoning = "R".repeat(35 * 1024);
+      const liveMsg = await store.upsertMessage({
+        id: "msg-m1-a1",
+        threadId: "th-m1",
+        turnId: "turn-m1-1",
+        role: "assistant",
+        content: {
+          text: hugeBody,
+          reasoning: hugeReasoning,
+          blocks: [
+            { id: "b-r", kind: "reasoning", text: hugeReasoning },
+            { id: "b-a", kind: "answer", text: hugeBody },
+          ],
+        },
+        finalized: false,
+      });
+      assert.ok(liveMsg.blobPath?.endsWith("live-msg-m1-a1.txt"));
+      assert.ok(fs.existsSync(liveMsg.blobPath!));
+      assert.ok(
+        fs.existsSync(path.join(blobsDir, "live-msg-m1-a1-reasoning.txt")),
+      );
+
+      const finalMsg = await store.upsertMessage({
+        id: "msg-m1-a1",
+        threadId: "th-m1",
+        turnId: "turn-m1-1",
+        role: "assistant",
+        content: {
+          text: hugeBody,
+          reasoning: hugeReasoning,
+          blocks: [
+            { id: "b-r", kind: "reasoning", text: hugeReasoning },
+            { id: "b-a", kind: "answer", text: hugeBody },
+          ],
+        },
+        finalized: true,
+      });
+      assert.ok(finalMsg.blobPath);
+      assert.ok(!finalMsg.blobPath!.includes("live-msg-m1-a1"));
+      assert.equal(
+        fs.existsSync(path.join(blobsDir, "live-msg-m1-a1.txt")),
+        false,
+      );
+      assert.equal(
+        fs.existsSync(path.join(blobsDir, "live-msg-m1-a1-reasoning.txt")),
+        false,
+      );
+
+      // getMessageBlob works for spilled blob AND inline fallback (blobPath == null)
+      const fetchedBlob = await store.getMessageBlob("th-m1", "msg-m1-a1");
+      assert.equal(fetchedBlob.text, hugeBody);
+      assert.equal(fetchedBlob.reasoning, hugeReasoning);
+      const inlineBlob = await store.getMessageBlob("th-m1", "msg-m1-u1");
+      assert.equal(inlineBlob.text, "# Help me summarize Q4 pipeline numbers");
+
+      // 4. tool_call events reduce into snapshot.toolCalls
+      await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-1",
+        kind: "tool_call",
+        payload: {
+          toolCallId: "tc-1",
+          toolName: "crm_contact_search",
+          canonicalAction: "crm.contact.search",
+          riskTier: "read",
+          inputSummary: { q: "acme" },
+          status: "started",
+        },
+      });
+      await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-1",
+        kind: "tool_call",
+        payload: {
+          toolCallId: "tc-1",
+          toolName: "crm_contact_search",
+          canonicalAction: "crm.contact.search",
+          riskTier: "read",
+          inputSummary: { q: "acme" },
+          status: "succeeded",
+          output: "found 2",
+        },
+      });
+
+      await store.updateTurnStatus({
+        turnId: "turn-m1-1",
+        threadId: "th-m1",
+        status: "completed",
+        assistantMessageId: "msg-m1-a1",
+        eventKind: "turn_completed",
+        eventPayload: { turnId: "turn-m1-1" },
+      });
+
+      // Retry after queue->turn promotion with clientRequestId creq-2 returns the turn, not the dispatched queuedInput
+      const drained = await store.acceptOrEnqueueTurn({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        userMessageId: "msg-m1-u2",
+        queuedInputId: "qi-m1-1",
+        text: "Follow up question",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "queued_follow_up",
+        mode: "drain_queued",
+      });
+      assert.equal(drained.queued, false);
+      assert.equal(drained.turn.id, "turn-m1-2");
+      const retryAfterDrain = await store.acceptOrEnqueueTurn({
+        threadId: "th-m1",
+        turnId: "turn-m1-2-retry",
+        userMessageId: "msg-m1-u2-retry",
+        text: "Follow up question",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        clientRequestId: "creq-2",
+      });
+      assert.equal(retryAfterDrain.queued, false);
+      assert.equal(retryAfterDrain.idempotentHit, true);
+      assert.equal(retryAfterDrain.turn.id, "turn-m1-2");
+
+      // Bounded snapshot & getMessages & bounded listThreadEventsAfter
+      const boundedSnap = await store.getThreadSnapshot("th-m1", {
+        messageLimit: 1,
+      });
+      assert.equal(boundedSnap.messages.length, 1);
+      assert.equal(boundedSnap.hasMoreMessages, true);
+      assert.equal(boundedSnap.oldestMessageSeq, boundedSnap.messages[0]!.seq);
+
+      const fullSnap = await store.getThreadSnapshot("th-m1");
+      assert.equal(fullSnap.hasMoreMessages, false);
+      assert.equal(fullSnap.toolCalls.length, 1);
+      assert.equal(fullSnap.toolCalls[0]!.status, "succeeded");
+      assert.equal(fullSnap.toolCalls[0]!.output, "found 2");
+
+      const older = await store.getMessages({
+        threadId: "th-m1",
+        beforeSeq: boundedSnap.oldestMessageSeq!,
+        limit: 10,
+      });
+      assert.equal(older.messages.length, 2);
+      assert.equal(older.hasMore, false);
+
+      const page1 = await store.listThreadEventsAfter("th-m1", 0, 2);
+      assert.equal(page1.events.length, 2);
+      assert.equal(page1.hasMore, true);
+      assert.equal(page1.nextAfterSeq, page1.events[1]!.seq);
+
+      // P2 #8: UTF-8 safe chunked getMessageBlob
+      const emojiText = "😀👍".repeat(250);
+      await store.upsertMessage({
+        id: "msg-utf8-chunk",
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        role: "assistant",
+        content: { text: emojiText, reasoning: "short reasoning" },
+        finalized: true,
+      });
+      const chunks: string[] = [];
+      let offset = 0;
+      while (true) {
+        const chunk = await store.getMessageBlob("th-m1", "msg-utf8-chunk", {
+          offset,
+          maxBytes: 700,
+        });
+        chunks.push(chunk.text);
+        if (offset === 0) {
+          assert.equal(chunk.reasoning, "short reasoning");
+        }
+        assert.equal(chunk.totalByteLen, Buffer.byteLength(emojiText, "utf8"));
+        if (!chunk.hasMore || chunk.nextOffset === null) {
+          assert.equal(chunk.hasMore, false);
+          assert.equal(chunk.nextOffset, null);
+          break;
+        }
+        offset = chunk.nextOffset;
+      }
+      assert.equal(chunks.join(""), emojiText);
+
+      // P2 #8: listThreadEventsAfter & getThreadSnapshot byte caps (< 4 MiB)
+      const largeStr = "E".repeat(1.6 * 1024 * 1024);
+      await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_summary",
+        payload: {
+          turnId: "turn-m1-2",
+          messageId: "m-ev-1",
+          text: largeStr,
+        },
+      });
+      await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_summary",
+        payload: {
+          turnId: "turn-m1-2",
+          messageId: "m-ev-2",
+          text: largeStr,
+        },
+      });
+      await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_summary",
+        payload: {
+          turnId: "turn-m1-2",
+          messageId: "m-ev-3",
+          text: largeStr,
+        },
+      });
+      const largeEvPage = await store.listThreadEventsAfter(
+        "th-m1",
+        page1.nextAfterSeq,
+        50,
+      );
+      assert.equal(largeEvPage.hasMore, true);
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(largeEvPage), "utf8") <= 3.6 * 1024 * 1024,
+      );
+
+      // P2 #10: Atomic tool_executions + thread_events across ALL statuses including denied
+      await store.logToolIntent({
+        id: "te-atomic-1",
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        workspaceConnectionId: "local",
+        canonicalAction: "crm.deal.delete",
+        viaTool: "actions_run_destructive",
+        riskTier: "destructive",
+        retryKey: "rk-atomic-1",
+        inputSummary: { id: "d1" },
+      });
+      const deniedRes = await store.updateToolExecutionWithEvent({
+        id: "te-atomic-1",
+        status: "denied",
+        errorMessage: "Declined by user",
+      });
+      assert.equal(deniedRes.toolExecution.status, "denied");
+      assert.equal(deniedRes.event.kind, "tool_execution");
+      assert.equal(deniedRes.event.payload.toolExecution.status, "denied");
+
+      // P1 #1: propagateUnknownOutcomeToTurnIfTerminal on already-completed turn
+      await store.updateTurnStatus({
+        turnId: "turn-m1-2",
+        threadId: "th-m1",
+        status: "completed",
+      });
+      const prop = await store.propagateUnknownOutcomeToTurnIfTerminal({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+      });
+      assert.equal(prop.updated, true);
+      assert.equal(prop.event?.kind, "turn_unknown_outcome");
+      assert.equal(prop.thread?.status, "unknown_outcome");
+
+      // P2 #3 & #4: field="reasoning" pagination + heavy JSON-escaping envelope shrink + oversized single event truncation
+      const escapedText = '\n"\u0007'.repeat(350);
+      const longReasoning = "Step reasoning detail. ".repeat(60);
+      await store.upsertMessage({
+        id: "msg-r-chunk",
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        role: "assistant",
+        content: { text: escapedText, reasoning: longReasoning },
+        finalized: true,
+      });
+
+      const tChunk0 = await store.getMessageBlob("th-m1", "msg-r-chunk", {
+        field: "text",
+        offset: 0,
+        maxBytes: 700,
+      });
+      assert.ok(Buffer.byteLength(JSON.stringify(tChunk0), "utf8") <= 700);
+      assert.equal(tChunk0.reasoning, undefined);
+      assert.equal(tChunk0.reasoningHasMore, true);
+      assert.equal(
+        tChunk0.reasoningTotalByteLen,
+        Buffer.byteLength(longReasoning, "utf8"),
+      );
+
+      const textParts: string[] = [tChunk0.text];
+      let tOff = tChunk0.nextOffset;
+      while (tOff !== null) {
+        const nextC = await store.getMessageBlob("th-m1", "msg-r-chunk", {
+          field: "text",
+          offset: tOff,
+          maxBytes: 700,
+        });
+        assert.ok(Buffer.byteLength(JSON.stringify(nextC), "utf8") <= 700);
+        textParts.push(nextC.text);
+        tOff = nextC.nextOffset;
+      }
+      assert.equal(textParts.join(""), escapedText);
+
+      const reasonParts: string[] = [];
+      let rOff: number | null = 0;
+      while (rOff !== null) {
+        const rChunk = await store.getMessageBlob("th-m1", "msg-r-chunk", {
+          field: "reasoning",
+          offset: rOff,
+          maxBytes: 700,
+        });
+        assert.equal(rChunk.text, "");
+        assert.ok(Buffer.byteLength(JSON.stringify(rChunk), "utf8") <= 700);
+        reasonParts.push(rChunk.reasoning ?? "");
+        rOff = rChunk.nextOffset;
+      }
+      assert.equal(reasonParts.join(""), longReasoning);
+
+      // P2 #1: Oversized non-tool_call event > 3.5 MiB throws PAYLOAD_TOO_LARGE (never lossy payloadTruncated);
+      // oversized tool_call output spills ONLY output cleanly.
+      const giantEv = await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_summary",
+        payload: {
+          turnId: "turn-m1-2",
+          messageId: "m-giant",
+          text: "G".repeat(3.8 * 1024 * 1024),
+        },
+      });
+      await assert.rejects(
+        () => store.listThreadEventsAfter("th-m1", giantEv.seq - 1, 10),
+        (err: unknown) =>
+          err instanceof Error && err.message.includes("PAYLOAD_TOO_LARGE"),
+      );
+
+      const giantToolEv = await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_call",
+        payload: {
+          toolCallId: "tc-giant-raw",
+          toolName: "read_huge",
+          canonicalAction: null,
+          riskTier: null,
+          inputSummary: {},
+          status: "succeeded",
+          output: "H".repeat(3.8 * 1024 * 1024),
+        },
+      });
+      const giantToolPage = await store.listThreadEventsAfter(
+        "th-m1",
+        giantToolEv.seq - 1,
+        10,
+      );
+      assert.equal(giantToolPage.events.length, 1);
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(giantToolPage), "utf8") <=
+          3.5 * 1024 * 1024,
+      );
+      assert.equal(
+        (giantToolPage.events[0]!.payload as Record<string, unknown>)["outputTruncated"],
+        true,
+      );
+      assert.equal(
+        (giantToolPage.events[0]!.payload as Record<string, unknown>)["payloadTruncated"],
+        undefined,
+      );
+
+      // P2 #2: getMessages enforces 3.5 MiB serialized budget INCLUDING toolCalls
+      await store.createThread({
+        id: "th-msg-cap",
+        title: "Msg Cap",
+        workspaceConnectionId: "local",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+      });
+      // Turn 1 has 2.2 MiB of toolCalls; Turn 2 has 2.0 MiB of toolCalls -> together > 3.5 MiB
+      await store.acceptTurn({
+        threadId: "th-msg-cap",
+        turnId: "t-mc-1",
+        userMessageId: "m-mc-1",
+        text: "Turn 1",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.appendThreadEvent({
+        threadId: "th-msg-cap",
+        turnId: "t-mc-1",
+        kind: "tool_call",
+        payload: {
+          toolCallId: "tc-mc-1",
+          toolName: "t1",
+          canonicalAction: null,
+          riskTier: null,
+          inputSummary: { big: "A".repeat(2_200_000) },
+          status: "succeeded",
+        },
+      });
+      await store.acceptTurn({
+        threadId: "th-msg-cap",
+        turnId: "t-mc-2",
+        userMessageId: "m-mc-2",
+        text: "Turn 2",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.appendThreadEvent({
+        threadId: "th-msg-cap",
+        turnId: "t-mc-2",
+        kind: "tool_call",
+        payload: {
+          toolCallId: "tc-mc-2",
+          toolName: "t2",
+          canonicalAction: null,
+          riskTier: null,
+          inputSummary: { big: "B".repeat(2_000_000) },
+          status: "succeeded",
+        },
+      });
+      const mcPage = await store.getMessages({
+        threadId: "th-msg-cap",
+        beforeSeq: 9999,
+        limit: 10,
+      });
+      assert.equal(mcPage.messages.length, 1);
+      assert.equal(mcPage.messages[0]!.id, "m-mc-2");
+      assert.equal(mcPage.hasMore, true);
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(mcPage), "utf8") <=
+          Math.floor(3.5 * 1024 * 1024),
+      );
+
+      // P1 #2: listUnreconciledToolExecutions includes unknown_outcome on non-unknown terminal parent turns
+      await store.acceptTurn({
+        threadId: "th-m1",
+        turnId: "turn-m1-3-completed",
+        userMessageId: "msg-m1-3",
+        text: "Done turn",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.updateTurnStatus({
+        turnId: "turn-m1-3-completed",
+        threadId: "th-m1",
+        status: "completed",
+      });
+      await store.logToolIntent({
+        id: "te-preexisting-uo",
+        threadId: "th-m1",
+        turnId: "turn-m1-3-completed",
+        workspaceConnectionId: "local",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "external_effect",
+        retryKey: "rk-preexisting-uo",
+        inputSummary: {},
+        status: "unknown_outcome",
+      });
+      const unreconciledAfter = await store.listUnreconciledToolExecutions();
+      assert.ok(
+        unreconciledAfter.some((te) => te.id === "te-preexisting-uo"),
       );
     } finally {
       await store.close();

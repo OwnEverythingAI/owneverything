@@ -24,6 +24,7 @@ import {
   type ThreadRateLimitState,
   type ThreadRecord,
   type ThreadSummary,
+  type ThreadToolCallRecord,
   type ThreadTurn,
   type ToolExecution,
 } from "../types.ts";
@@ -40,6 +41,9 @@ export interface ThreadCanvasProps {
   readonly queuedInputs: readonly QueuedInput[];
   readonly records: readonly ThreadRecord[];
   readonly toolExecutions: readonly ToolExecution[];
+  readonly toolCalls?: readonly ThreadToolCallRecord[];
+  readonly hasMoreMessages?: boolean;
+  readonly loadingOlderMessages?: boolean;
   readonly rateLimitState: ThreadRateLimitState | null;
   readonly principalMismatchError: string | null;
   readonly draftText: string;
@@ -104,6 +108,8 @@ export interface ThreadCanvasProps {
   readonly onOpenExternalUrl: (url: string) => void;
   readonly onOpenRecord: (record: ThreadRecord) => void;
   readonly onViewAutomations?: () => void;
+  readonly onLoadFullMessage?: (messageId: string) => Promise<unknown>;
+  readonly onLoadOlderMessages?: () => Promise<unknown>;
 }
 
 function formatByteSize(bytes: number | undefined): string | null {
@@ -422,10 +428,12 @@ function ToolStepsRow({
 function InteractionCard({
   interaction,
   opState,
+  disabled = false,
   onResolve,
 }: {
   readonly interaction: ThreadInteraction;
   readonly opState?: OperationState;
+  readonly disabled?: boolean;
   readonly onResolve: (
     interactionId: string,
     decision: "approve" | "reject" | "answer",
@@ -533,7 +541,7 @@ function InteractionCard({
   const inputSummaryRows = formatInputSummary(
     payload["inputSummary"] ?? inputObj,
   );
-  const busy = opState?.busy ?? false;
+  const busy = disabled || (opState?.busy ?? false);
 
   return (
     <div className="card">
@@ -709,6 +717,7 @@ function InteractionCard({
 
 export function ThreadCanvas({
   workspaceName,
+  workspaceId,
   thread,
   messages,
   turns,
@@ -717,6 +726,9 @@ export function ThreadCanvas({
   queuedInputs,
   records,
   toolExecutions,
+  toolCalls = [],
+  hasMoreMessages = false,
+  loadingOlderMessages = false,
   rateLimitState,
   principalMismatchError,
   draftText,
@@ -748,14 +760,25 @@ export function ThreadCanvas({
   onOpenExternalUrl,
   onOpenRecord,
   onViewAutomations,
+  onLoadFullMessage,
+  onLoadOlderMessages,
 }: ThreadCanvasProps) {
+  const effectiveThreadProviderId =
+    thread &&
+    typeof thread.environmentConfig["providerId"] === "string" &&
+    thread.environmentConfig["providerId"].trim()
+      ? thread.environmentConfig["providerId"]
+      : thread?.providerId;
   const [composerValue, setComposerValue] = useState(draftText);
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
-    thread?.providerId ?? providers[0]?.id ?? "codex",
+    effectiveThreadProviderId ?? providers[0]?.id ?? "codex",
   );
   const [selectedModel, setSelectedModel] = useState<string | null>(
     thread?.model ?? null,
   );
+  const [loadingBlobId, setLoadingBlobId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [popMenu, setPopMenu] = useState<"model" | "attach" | null>(null);
   const [envModalOpen, setEnvModalOpen] = useState(false);
   const [envProfile, setEnvProfile] = useState<CapabilityProfile>("business");
@@ -799,14 +822,14 @@ export function ThreadCanvas({
   }, [thread?.id]);
 
   useEffect(() => {
-    if (thread?.providerId) {
-      setSelectedProviderId(thread.providerId);
+    if (effectiveThreadProviderId) {
+      setSelectedProviderId(effectiveThreadProviderId);
     }
     setSelectedModel(thread?.model ?? null);
-  }, [thread?.id, thread?.providerId, thread?.model]);
+  }, [thread?.id, effectiveThreadProviderId, thread?.model]);
 
   useEffect(() => {
-    if (thread?.providerId) return;
+    if (effectiveThreadProviderId) return;
     const firstAvailable = providers.find(
       (p) => providerHealthById[p.id]?.available !== false,
     );
@@ -814,7 +837,7 @@ export function ThreadCanvas({
     if (preferredId) {
       setSelectedProviderId((prev) => prev || preferredId);
     }
-  }, [thread?.id, thread?.providerId, providers, providerHealthById]);
+  }, [thread?.id, effectiveThreadProviderId, providers, providerHealthById]);
 
   useEffect(() => {
     const el = chatRef.current;
@@ -850,8 +873,10 @@ export function ThreadCanvas({
     snapshotLoaded,
     scrollOffset,
     messages.length,
-    streamingDelta?.text,
+    streamingDelta?.answerText,
+    streamingDelta?.reasoningText,
     interactions.length,
+    toolCalls.length,
   ]);
 
   useEffect(() => {
@@ -888,11 +913,14 @@ export function ThreadCanvas({
 
   const activeProviderHealth = providerHealthById[activeProvider.id];
 
-  const isRunning =
-    thread?.status === "running" || thread?.status === "accepted";
-  const isTurnBusy = thread
-    ? (operationsByKey[`thread:send:${thread.id}`]?.busy ?? false)
-    : false;
+  const isRunning = thread?.status === "running";
+  const isRevoked = Boolean(principalMismatchError);
+  const isTurnBusy =
+    submitting ||
+    (thread
+      ? (operationsByKey[`thread:send:${thread.id}`]?.busy ?? false) ||
+        (operationsByKey[`queue:${thread.id}`]?.busy ?? false)
+      : (operationsByKey[`thread:create:${workspaceId}`]?.busy ?? false));
   const sendError = thread
     ? operationsByKey[`thread:send:${thread.id}`]?.error
     : null;
@@ -905,9 +933,15 @@ export function ThreadCanvas({
     uncertainExecutions.length > 0 ||
     turns.some((t) => t.status === "unknown_outcome");
 
-  const latestFailedTurn = [...turns]
-    .reverse()
-    .find((t) => t.status === "failed");
+  const orderedTurns = [...turns].sort((a, b) => a.turnSeq - b.turnSeq);
+  let latestFailedTurn: ThreadTurn | null = null;
+  for (let i = orderedTurns.length - 1; i >= 0; i -= 1) {
+    const t = orderedTurns[i];
+    if (!t) continue;
+    if (t.status !== "failed") break;
+    latestFailedTurn = t;
+    break;
+  }
   const activeRateLimit: ThreadRateLimitState | null =
     rateLimitState ??
     (latestFailedTurn &&
@@ -920,6 +954,12 @@ export function ThreadCanvas({
           rateLimitResetAt: latestFailedTurn.rateLimitResetAt,
         }
       : null);
+  const isFailedRateLimit = Boolean(
+    latestFailedTurn &&
+      activeRateLimit &&
+      (latestFailedTurn.errorCode === "RATE_LIMITED" ||
+        latestFailedTurn.rateLimitResetAt !== null),
+  );
   const formattedResetTime = formatResetTimestamp(
     activeRateLimit?.rateLimitResetAt,
   );
@@ -936,8 +976,41 @@ export function ThreadCanvas({
     ) ?? null;
   const firstUnreadIdx =
     unreadCutoffSeq !== null
-      ? messages.findIndex((m) => m.seq > unreadCutoffSeq)
+      ? messages.findIndex((m) => {
+          if (typeof m.eventSeq === "number") {
+            return m.eventSeq > unreadCutoffSeq;
+          }
+          if (m.turnId) {
+            const turnIdx = turns.findIndex((t) => t.id === m.turnId);
+            if (turnIdx >= 0) {
+              const lastReadTurnId = [...messages]
+                .reverse()
+                .find(
+                  (prev) =>
+                    typeof prev.eventSeq === "number" &&
+                    prev.eventSeq <= unreadCutoffSeq,
+                )?.turnId;
+              if (lastReadTurnId) {
+                const readTurnIdx = turns.findIndex(
+                  (t) => t.id === lastReadTurnId,
+                );
+                if (readTurnIdx >= 0) return turnIdx > readTurnIdx;
+              }
+            }
+          }
+          return false;
+        })
       : -1;
+
+  const coveredToolCallIds = new Set<string>();
+  for (const m of messages) {
+    for (const tc of m.content.toolCalls ?? []) {
+      if (tc.id) coveredToolCallIds.add(tc.id);
+    }
+  }
+  const unrenderedToolCalls = toolCalls.filter(
+    (tc) => !coveredToolCallIds.has(tc.toolCallId),
+  );
 
   function handleChatScroll() {
     const el = chatRef.current;
@@ -949,6 +1022,7 @@ export function ThreadCanvas({
   }
 
   async function handleFilesSelected(files: FileList | readonly File[]) {
+    if (isRevoked) return;
     const list = Array.from(files);
     if (list.length === 0) return;
     setAttachError(null);
@@ -996,9 +1070,12 @@ export function ThreadCanvas({
   }
 
   async function handleSubmit() {
+    if (submittingRef.current || isTurnBusy || isRevoked) return;
     const rawValue = composerValue;
     const text = rawValue.trim();
     if (!text) return;
+    submittingRef.current = true;
+    setSubmitting(true);
     setAttachError(null);
     wasNearBottomRef.current = true;
     const attachmentsToSend =
@@ -1028,6 +1105,9 @@ export function ThreadCanvas({
       setComposerValue((cur) => (cur === rawValue ? "" : cur));
     } catch {
       setComposerValue((prev) => (prev ? prev : rawValue));
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
   }
 
@@ -1303,10 +1383,16 @@ export function ThreadCanvas({
 
       {!thread ||
       (messages.length === 0 &&
+        turns.length === 0 &&
+        !isRunning &&
         !streamingDelta &&
         interactions.length === 0 &&
+        toolCalls.length === 0 &&
+        toolExecutions.length === 0 &&
         !hasUnknownOutcome &&
-        !activeRateLimit) ? (
+        !activeRateLimit &&
+        !sendError &&
+        !principalMismatchError) ? (
         <div className="empty">
           <div>
             <CockpitIcon
@@ -1320,6 +1406,21 @@ export function ThreadCanvas({
         </div>
       ) : (
         <div className="chat" ref={chatRef} onScroll={handleChatScroll}>
+          {hasMoreMessages && onLoadOlderMessages && (
+            <div className="load-more-row">
+              <button
+                type="button"
+                className="btn small"
+                disabled={loadingOlderMessages}
+                onClick={() => void onLoadOlderMessages()}
+              >
+                {loadingOlderMessages
+                  ? "Loading earlier messages..."
+                  : "Load earlier messages"}
+              </button>
+            </div>
+          )}
+
           {(thread.originKind === "automation" ||
             thread.originKind === "schedule" ||
             thread.originKind === "agent_run" ||
@@ -1399,21 +1500,90 @@ export function ThreadCanvas({
               );
             }
 
+            const matchingDelta =
+              streamingDelta &&
+              !msg.finalized &&
+              msg.id === streamingDelta.messageId
+                ? streamingDelta
+                : null;
+            const mergedReasoning = matchingDelta
+              ? `${msg.content.reasoning ?? ""}${matchingDelta.reasoningText}`
+              : (msg.content.reasoning ?? "");
+            const mergedText = matchingDelta
+              ? `${msg.content.text ?? msg.content.preview ?? ""}${matchingDelta.answerText}`
+              : (msg.content.text ?? msg.content.preview ?? "");
+
             return (
               <div key={msg.id}>
                 {dividerNode}
                 <div className="a">
+                  {mergedReasoning && (
+                    <details
+                      className="reasoning-block"
+                      open={Boolean(matchingDelta?.reasoningText)}
+                    >
+                      <summary>
+                        {matchingDelta?.reasoningText ? "Thinking" : "Reasoning"}
+                      </summary>
+                      <div className="reasoning-body">
+                        <SafeMarkdown
+                          text={mergedReasoning}
+                          onOpenExternalUrl={onOpenExternalUrl}
+                        />
+                      </div>
+                    </details>
+                  )}
                   {msg.content.toolCalls && msg.content.toolCalls.length > 0 && (
                     <ToolStepsRow calls={msg.content.toolCalls} />
                   )}
-                  <SafeMarkdown
-                    text={msg.content.text ?? msg.content.preview ?? ""}
-                    onOpenExternalUrl={onOpenExternalUrl}
-                  />
-                  {msg.content.truncated && (
-                    <div className="muted" style={{ marginTop: 4 }}>
-                      Output truncated ({msg.content.byteLen ?? 0} bytes stored on
-                      disk)
+                  {mergedText ? (
+                    <SafeMarkdown
+                      text={mergedText}
+                      onOpenExternalUrl={onOpenExternalUrl}
+                    />
+                  ) : matchingDelta && isRunning ? (
+                    <div className="stream">
+                      <span className="spin" aria-hidden="true" />
+                      Starting / Working in {workspaceName}...
+                    </div>
+                  ) : null}
+                  {(msg.content.truncated || msg.content.reasoningTruncated) && (
+                    <div
+                      className="muted"
+                      style={{
+                        marginTop: 6,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span>
+                        Output truncated (
+                        {msg.content.byteLen ??
+                          msg.content.reasoningByteLen ??
+                          0}{" "}
+                        bytes stored on disk)
+                      </span>
+                      {onLoadFullMessage && (
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={loadingBlobId === msg.id}
+                          onClick={() => {
+                            setLoadingBlobId(msg.id);
+                            void onLoadFullMessage(msg.id).finally(() => {
+                              setLoadingBlobId((cur) =>
+                                cur === msg.id ? null : cur,
+                              );
+                            });
+                          }}
+                        >
+                          {loadingBlobId === msg.id
+                            ? "Loading..."
+                            : "Load full message"}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1421,7 +1591,29 @@ export function ThreadCanvas({
             );
           })}
 
+          {unrenderedToolCalls.length > 0 && (
+            <ToolStepsRow
+              calls={unrenderedToolCalls.map((tc) => {
+                const inputPairs = formatInputSummary(tc.inputSummary);
+                const inputStr =
+                  inputPairs.length > 0
+                    ? inputPairs.map(([k, v]) => `${k}=${v}`).join(", ")
+                    : undefined;
+                const outputStr = tc.error ?? tc.output;
+                return {
+                  id: tc.toolCallId,
+                  name: tc.canonicalAction ?? tc.toolName,
+                  ...(inputStr ? { inputSummary: inputStr } : {}),
+                  ...(outputStr ? { outputSummary: outputStr } : {}),
+                  status: tc.status,
+                  ...(tc.riskTier ? { riskTier: tc.riskTier } : {}),
+                };
+              })}
+            />
+          )}
+
           {toolExecutions.length > 0 &&
+            unrenderedToolCalls.length === 0 &&
             messages.every(
               (m) => m.role !== "tool_summary" && !m.content.toolCalls?.length,
             ) && (
@@ -1435,19 +1627,56 @@ export function ThreadCanvas({
               />
             )}
 
-          {streamingDelta && streamingDelta.text ? (
-            <div className="a">
-              <SafeMarkdown
-                text={streamingDelta.text}
-                onOpenExternalUrl={onOpenExternalUrl}
-              />
-            </div>
-          ) : isRunning ? (
-            <div className="stream">
-              <span className="spin" aria-hidden="true" />
-              Working in {workspaceName}...
-            </div>
-          ) : null}
+          {(() => {
+            const streamingMergedIntoMessage =
+              streamingDelta !== null &&
+              messages.some(
+                (m) => !m.finalized && m.id === streamingDelta.messageId,
+              );
+            if (streamingMergedIntoMessage) {
+              return null;
+            }
+            if (
+              streamingDelta &&
+              (streamingDelta.reasoningText || streamingDelta.answerText)
+            ) {
+              return (
+                <div className="a">
+                  {streamingDelta.reasoningText && (
+                    <details className="reasoning-block" open>
+                      <summary>Thinking</summary>
+                      <div className="reasoning-body">
+                        <SafeMarkdown
+                          text={streamingDelta.reasoningText}
+                          onOpenExternalUrl={onOpenExternalUrl}
+                        />
+                      </div>
+                    </details>
+                  )}
+                  {streamingDelta.answerText ? (
+                    <SafeMarkdown
+                      text={streamingDelta.answerText}
+                      onOpenExternalUrl={onOpenExternalUrl}
+                    />
+                  ) : isRunning ? (
+                    <div className="stream">
+                      <span className="spin" aria-hidden="true" />
+                      Starting / Working in {workspaceName}...
+                    </div>
+                  ) : null}
+                </div>
+              );
+            }
+            if (isRunning) {
+              return (
+                <div className="stream">
+                  <span className="spin" aria-hidden="true" />
+                  Starting / Working in {workspaceName}...
+                </div>
+              );
+            }
+            return null;
+          })()}
 
           {interactions.map((ix) => {
             const opState = operationsByKey[`interaction:${ix.id}`];
@@ -1455,6 +1684,7 @@ export function ThreadCanvas({
               <InteractionCard
                 key={ix.id}
                 interaction={ix}
+                disabled={isRevoked}
                 {...(opState ? { opState } : {})}
                 onResolve={onResolveInteraction}
               />
@@ -1471,7 +1701,7 @@ export function ThreadCanvas({
               </div>
               <p className="muted" style={{ marginBottom: 8 }}>
                 OwnEverything never automatically repeats unverified mutations.
-                Check the workspace records below before retrying.
+                Inspect the affected workspace records before taking any action.
               </p>
               {uncertainExecutions.length > 0 && (
                 <dl className="kv">
@@ -1480,11 +1710,43 @@ export function ThreadCanvas({
                       <dt className="mono">{te.canonicalAction}</dt>
                       <dd className="mono">
                         {te.viaTool} · retryKey {te.retryKey}
+                        {te.errorMessage ? ` · ${te.errorMessage}` : ""}
                       </dd>
                     </div>
                   ))}
                 </dl>
               )}
+              {records.length > 0 && (
+                <div className="acts" style={{ marginTop: 10 }}>
+                  {records.map((rec) => (
+                    <button
+                      key={`unknown-${rec.workspaceId}:${rec.module}:${rec.entity}:${rec.recordId}`}
+                      type="button"
+                      className="btn small"
+                      onClick={() => onOpenRecord(rec)}
+                    >
+                      Inspect {rec.entity}: {rec.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {latestFailedTurn && !isFailedRateLimit && (
+            <div className="card recovery-card" role="alert">
+              <div className="lab">
+                <span>
+                  Turn failed
+                  {latestFailedTurn.errorCode
+                    ? ` (${latestFailedTurn.errorCode})`
+                    : ""}
+                </span>
+              </div>
+              <div className="ct">
+                {latestFailedTurn.errorMessage ??
+                  "The turn failed before completing."}
+              </div>
             </div>
           )}
 
@@ -1615,6 +1877,7 @@ export function ThreadCanvas({
                       type="button"
                       className="qpill-act"
                       title="Edit follow-up"
+                      disabled={isRevoked}
                       onClick={() => {
                         setEditingQueueId(item.id);
                         setEditingQueueText(item.text);
@@ -1627,6 +1890,7 @@ export function ThreadCanvas({
                         type="button"
                         className="qpill-act"
                         title="Move up"
+                        disabled={isRevoked}
                         onClick={() => {
                           const ids = activeQueued.map((q) => q.id);
                           const copy = ids.slice();
@@ -1647,6 +1911,7 @@ export function ThreadCanvas({
                         type="button"
                         className="qpill-act"
                         title="Move down"
+                        disabled={isRevoked}
                         onClick={() => {
                           const ids = activeQueued.map((q) => q.id);
                           const copy = ids.slice();
@@ -1667,6 +1932,7 @@ export function ThreadCanvas({
                       className="qpill-act"
                       title="Cancel queued follow-up"
                       aria-label="Cancel queued follow-up"
+                      disabled={isRevoked}
                       onClick={() => void onCancelQueuedInput(item.id)}
                     >
                       ×
@@ -1705,6 +1971,7 @@ export function ThreadCanvas({
         <div
           className={`cbox ${dragActive ? "drag" : ""}`}
           onDragOver={(e) => {
+            if (isRevoked) return;
             e.preventDefault();
             setDragActive(true);
           }}
@@ -1716,7 +1983,7 @@ export function ThreadCanvas({
           onDrop={(e) => {
             e.preventDefault();
             setDragActive(false);
-            if (e.dataTransfer?.files?.length) {
+            if (!isRevoked && e.dataTransfer?.files?.length) {
               void handleFilesSelected(e.dataTransfer.files);
             }
           }}
@@ -1736,6 +2003,7 @@ export function ThreadCanvas({
                       type="button"
                       className="staged-rm"
                       aria-label={`Remove ${att.name}`}
+                      disabled={isRevoked}
                       onClick={() => void onRemoveStagedAttachment(att.id)}
                     >
                       ×
@@ -1748,13 +2016,16 @@ export function ThreadCanvas({
 
           <textarea
             placeholder={
-              stagedAttachments.length > 0
-                ? `Add a message about ${stagedAttachments.length === 1 ? "this attachment" : "these attachments"}...`
-                : isRunning
-                  ? `Queue a follow-up in ${workspaceName}...`
-                  : `Ask anything about ${workspaceName}`
+              isRevoked
+                ? "Workspace credential changed — messaging disabled"
+                : stagedAttachments.length > 0
+                  ? `Add a message about ${stagedAttachments.length === 1 ? "this attachment" : "these attachments"}...`
+                  : isRunning
+                    ? `Queue a follow-up in ${workspaceName}...`
+                    : `Ask anything about ${workspaceName}`
             }
             aria-label="Message"
+            disabled={isRevoked}
             value={composerValue}
             onChange={(e) => {
               const next = e.target.value;
@@ -1764,6 +2035,7 @@ export function ThreadCanvas({
               }
             }}
             onPaste={(e) => {
+              if (isRevoked) return;
               const files = e.clipboardData?.files;
               if (files && files.length > 0) {
                 const plain = e.clipboardData?.getData("text/plain") ?? "";
@@ -1774,9 +2046,11 @@ export function ThreadCanvas({
               }
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                void handleSubmit();
+                if (!isTurnBusy && !isRevoked) {
+                  void handleSubmit();
+                }
               }
             }}
           />
@@ -1788,6 +2062,7 @@ export function ThreadCanvas({
               aria-label="Attach folder or option"
               title="Attach folder or option"
               aria-expanded={popMenu === "attach"}
+              disabled={isRevoked}
               onClick={() =>
                 setPopMenu((prev) => (prev === "attach" ? null : "attach"))
               }
@@ -1800,7 +2075,7 @@ export function ThreadCanvas({
               className="ib"
               aria-label="Attach file"
               title="Attach file (max 5 MiB)"
-              disabled={attachmentSaveBusy}
+              disabled={isRevoked || attachmentSaveBusy}
               onClick={() => fileInputRef.current?.click()}
             >
               <CockpitIcon name="clip" size={15} />
@@ -1811,6 +2086,7 @@ export function ThreadCanvas({
               className="mp"
               aria-haspopup="menu"
               aria-expanded={popMenu === "model"}
+              disabled={isRevoked}
               title={
                 activeProviderHealth?.error
                   ? `${activeProvider.displayName}: ${activeProviderHealth.error}`
@@ -1843,6 +2119,7 @@ export function ThreadCanvas({
                 className="send"
                 aria-label="Stop"
                 title="Stop current turn"
+                disabled={isRevoked}
                 onClick={() => void onInterruptTurn()}
               >
                 <CockpitIcon name="stop" size={14} />
@@ -1861,6 +2138,7 @@ export function ThreadCanvas({
                     className="ib"
                     aria-label="Stop"
                     title="Stop current turn"
+                    disabled={isRevoked}
                     onClick={() => void onInterruptTurn()}
                   >
                     <CockpitIcon name="stop" size={14} />
@@ -1871,7 +2149,7 @@ export function ThreadCanvas({
                   className="send"
                   aria-label={isRunning ? "Queue follow-up" : "Send"}
                   title={isRunning ? "Queue follow-up" : "Send"}
-                  disabled={isTurnBusy || !composerValue.trim()}
+                  disabled={isRevoked || isTurnBusy || !composerValue.trim()}
                   onClick={() => void handleSubmit()}
                 >
                   <CockpitIcon name="up" size={15} strokeWidth={1.6} />
@@ -2157,6 +2435,7 @@ export function ThreadCanvas({
             type="button"
             className="meta-env-btn"
             title="Configure thread environment & local folder access"
+            disabled={isRevoked}
             onClick={() => openEnvironmentModal()}
           >
             {folderName ? (
@@ -2180,8 +2459,9 @@ export function ThreadCanvas({
             </span>
           )}
         </div>
+      </div>
 
-        {envModalOpen && (
+      {envModalOpen && (
           <div
             className="modal-backdrop"
             role="dialog"
@@ -2458,7 +2738,6 @@ export function ThreadCanvas({
             </div>
           </div>
         )}
-      </div>
     </section>
   );
 }

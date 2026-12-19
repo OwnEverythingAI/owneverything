@@ -1469,4 +1469,188 @@ setTimeout(() => process.exit(0), 2500);
     assert.ok(!events.some((e) => e.type === "turn_interrupted"));
     await handle.close();
   });
+
+  it("handles child spawn error (ENOENT) without crashing and enforces turn watchdog paused during interactions", async () => {
+    const base = makeTempDir("oe-claude-m1-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+    writeMockClaudeBinary(binDir, "process.exit(0);");
+
+    // 1. Spawn ENOENT via spawnClaudeCodeProcess with missing command ends queue/query and emits process_exited cleanly
+    let enoentQueryClosed = false;
+    const enoentQueryFn = ((params: {
+      prompt: string | AsyncIterable<SDKUserMessage>;
+      options?: ClaudeSdkOptions;
+    }) => {
+      const spawned = params.options?.spawnClaudeCodeProcess?.({
+        command: path.join(base, "does-not-exist-claude-bin"),
+        args: [],
+        cwd: scratchCwd,
+        env: {},
+        signal: new AbortController().signal,
+      });
+      async function* run(): AsyncGenerator<SDKMessage, void> {
+        if (typeof params.prompt !== "string") {
+          for await (const _msg of params.prompt) {
+            if (enoentQueryClosed) break;
+          }
+        }
+      }
+      const gen = run();
+      return Object.assign(gen, {
+        interrupt: async () => undefined,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        setMaxThinkingTokens: async () => {},
+        initializationResult: async () => ({} as never),
+        supportedCommands: async () => [],
+        supportedModels: async () => [],
+        supportedAgents: async () => [],
+        mcpServerStatus: async () => [],
+        accountInfo: async () => ({}),
+        rewindFiles: async () => ({ canRewind: false }),
+        reconnectMcpServer: async () => {},
+        toggleMcpServer: async () => {},
+        setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+        streamInput: async () => {},
+        stopTask: async () => {},
+        close: () => {
+          enoentQueryClosed = true;
+          spawned?.kill("SIGTERM");
+        },
+      }) as unknown as Query;
+    });
+
+    const enoentDriver = new ClaudeCodeDriver({ queryFn: enoentQueryFn });
+    const enoentEvents: DriverSessionEvent[] = [];
+    const h1 = await enoentDriver.startOrResumeSession(
+      {
+        sessionId: "ps-claude-enoent",
+        threadId: "th-claude-enoent",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => enoentEvents.push(e),
+    );
+    await h1.sendTurn({
+      turnId: "t-enoent",
+      prompt: "Run",
+      executionPolicy: BUSINESS_POLICY,
+    });
+    await waitUntil(() => enoentEvents.some((e) => e.type === "turn_failed"));
+    await waitUntil(() =>
+      enoentEvents.some((e) => e.type === "process_exited"),
+    );
+    assert.ok(
+      enoentEvents.some(
+        (e) => e.type === "turn_failed" && e.errorCode === "PROCESS_EXITED",
+      ),
+    );
+    assert.equal(enoentQueryClosed, true);
+    assert.equal(
+      enoentEvents.filter((e) => e.type === "process_exited").length,
+      1,
+    );
+    await h1.close();
+
+    // 2. Watchdog pauses while canUseTool interaction is pending, then fires if silent after resolve
+    const wdQueryFn = ((params: { options?: ClaudeSdkOptions }) => {
+      const abortSig = params.options?.abortController?.signal;
+      async function* run(): AsyncGenerator<SDKMessage, void> {
+        const permPromise = params.options?.canUseTool?.(
+          "Bash",
+          { command: "echo hi" },
+          {
+            signal: abortSig ?? new AbortController().signal,
+            toolUseID: "tu-wd-1",
+            requestId: "req-wd-1",
+            suggestions: [],
+          },
+        );
+        await permPromise;
+        await new Promise<void>((resolve) => {
+          if (abortSig?.aborted) {
+            resolve();
+            return;
+          }
+          abortSig?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }
+      const gen = run();
+      return Object.assign(gen, {
+        interrupt: async () => undefined,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        setMaxThinkingTokens: async () => {},
+        initializationResult: async () => ({} as never),
+        supportedCommands: async () => [],
+        supportedModels: async () => [],
+        supportedAgents: async () => [],
+        mcpServerStatus: async () => [],
+        accountInfo: async () => ({}),
+        rewindFiles: async () => ({ canRewind: false }),
+        reconnectMcpServer: async () => {},
+        toggleMcpServer: async () => {},
+        setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+        streamInput: async () => {},
+        stopTask: async () => {},
+        close: () => {},
+      }) as unknown as Query;
+    });
+
+    const wdDriver = new ClaudeCodeDriver({
+      queryFn: wdQueryFn,
+      firstResponseTimeoutMs: 120,
+      inactivityTimeoutMs: 120,
+    });
+    const wdEvents: DriverSessionEvent[] = [];
+    const h2 = await wdDriver.startOrResumeSession(
+      {
+        sessionId: "ps-claude-wd",
+        threadId: "th-claude-wd",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => wdEvents.push(e),
+    );
+    try {
+      await h2.sendTurn({
+        turnId: "t-claude-wd",
+        prompt: "Ask then hang",
+        executionPolicy: {
+          ...BUSINESS_POLICY,
+          capabilityProfile: "code-execution",
+        },
+      });
+      await waitUntil(() =>
+        wdEvents.some((e) => e.type === "interaction_requested"),
+      );
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(
+        wdEvents.some((e) => e.type === "turn_failed"),
+        false,
+        "Watchdog must pause during pending permission interaction",
+      );
+      const inter = wdEvents.find(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested",
+      )!;
+      await h2.resolveInteraction(inter.interactionId, { decision: "approve" });
+      await waitUntil(() =>
+        wdEvents.some(
+          (e) => e.type === "turn_failed" && e.errorCode === "PROTOCOL_ERROR",
+        ),
+      );
+    } finally {
+      await h2.close();
+    }
+  });
 });
