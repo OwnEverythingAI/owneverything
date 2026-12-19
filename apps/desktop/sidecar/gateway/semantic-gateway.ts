@@ -657,6 +657,7 @@ export class SemanticMcpGateway {
 
   readonly #sessions = new Map<string, ActiveSessionState>();
   readonly #fencedTurns = new Map<string, Set<string>>();
+  readonly #fencedTurnIds = new Set<string>();
   readonly #catalogs = new Map<string, ConnectionCatalog>();
   readonly #pendingCatalogFetches = new Map<string, Promise<ConnectionCatalog>>();
   readonly #pendingConfirmations = new Map<string, PendingConfirmation>();
@@ -930,6 +931,9 @@ export class SemanticMcpGateway {
     sessionId?: string,
     timeoutMs = 1_500,
   ): Promise<void> {
+    if (!sessionId) {
+      this.#fencedTurnIds.add(turnId);
+    }
     this.cancelPendingForTurn(turnId, sessionId);
     const inflight = this.#inflightDispatches.get(turnId);
     if (inflight) {
@@ -1515,7 +1519,8 @@ export class SemanticMcpGateway {
     const checkTurnId = expectedTurnId ?? session.turnId;
     if (
       (expectedTurnId !== undefined && session.turnId !== expectedTurnId) ||
-      this.#fencedTurns.get(session.sessionId)?.has(checkTurnId)
+      this.#fencedTurns.get(session.sessionId)?.has(checkTurnId) ||
+      this.#fencedTurnIds.has(checkTurnId)
     ) {
       throw new GatewayAuthError(
         `Turn "${checkTurnId}" is no longer active or was interrupted`,
@@ -2758,7 +2763,8 @@ export class SemanticMcpGateway {
         );
         const turnFenced =
           session.turnId !== activeTurnId ||
-          Boolean(this.#fencedTurns.get(session.sessionId)?.has(activeTurnId));
+          Boolean(this.#fencedTurns.get(session.sessionId)?.has(activeTurnId)) ||
+          this.#fencedTurnIds.has(activeTurnId);
         if (
           connTracker.isDisconnected() ||
           session.revoked ||

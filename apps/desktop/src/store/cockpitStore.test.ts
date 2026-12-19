@@ -7110,4 +7110,222 @@ describe("Astra PR #50 P1/P2 Frontend Regressions", () => {
       await upstream.close();
     }
   });
+
+  it("Re-review P2 #3: cockpitStore.loadFullMessage concatenates >4 MiB reasoning + text blobs and clears truncated & reasoningTruncated", async () => {
+    const fourHalfMiB = Math.floor(4.5 * 1024 * 1024);
+    const hugeReasoning = "R".repeat(fourHalfMiB) + "\nEND_REASONING_45";
+    const hugeText = "T".repeat(fourHalfMiB) + "\nEND_TEXT_45";
+
+    const reasoningBlobDriver: ProviderDriver = {
+      capabilities: {
+        id: "fake",
+        displayName: "Fake",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      async probe() {
+        return {
+          providerId: "fake",
+          available: true,
+          version: "1.0.0",
+          binaryPath: "fake",
+          installed: true,
+          authenticated: true,
+          checkedAt: new Date().toISOString(),
+        };
+      },
+      async startOrResumeSession(params, emit) {
+        return {
+          sessionId: params.sessionId,
+          remoteSessionId: null,
+          providerVersion: "1.0.0",
+          async sendTurn(input) {
+            emit({ type: "turn_started", turnId: input.turnId });
+            emit({
+              type: "assistant_delta",
+              turnId: input.turnId,
+              delta: hugeReasoning,
+              reasoning: true,
+            });
+            emit({
+              type: "assistant_delta",
+              turnId: input.turnId,
+              delta: hugeText,
+            });
+            emit({
+              type: "turn_completed",
+              turnId: input.turnId,
+              finalText: hugeText,
+            });
+            return { accepted: true as const };
+          },
+          async interrupt() {},
+          async resolveInteraction() {},
+          async close() {},
+        };
+      },
+    };
+
+    const harness = await createSidecarHarness({
+      drivers: [reasoningBlobDriver],
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 30,
+    });
+
+    try {
+      await storeA.initialize();
+      const created = await storeA.createThread({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake",
+        title: "P2 #3 Reasoning + Text 4.5MiB",
+      });
+      await storeA.sendTurn({ threadId: created.id, text: "Emit huge reasoning and text" });
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[created.id]?.[0]?.status ===
+          "completed",
+      );
+
+      const snapMsg = storeA
+        .getSnapshot()
+        .messagesByThread[created.id]?.find((m) => m.role === "assistant");
+      assert.ok(snapMsg);
+      assert.equal(snapMsg.content.truncated, true);
+      assert.equal(snapMsg.content.reasoningTruncated, true);
+
+      const startIdx = harness.rpcLog.length;
+      const loaded = await storeA.loadFullMessage(created.id, snapMsg.id);
+      const blobRpcs = harness.rpcLog
+        .slice(startIdx)
+        .filter((r) => r.method === "thread.getMessageBlob");
+      const reasoningChunks = blobRpcs.filter(
+        (r) => r.params["field"] === "reasoning",
+      );
+      assert.ok(
+        reasoningChunks.length >= 3,
+        `Expected >= 3 chunked reasoning getMessageBlob RPCs, got ${reasoningChunks.length}`,
+      );
+
+      assert.equal(loaded.text, hugeText);
+      assert.equal(loaded.reasoning, hugeReasoning);
+
+      const hydrated = storeA
+        .getSnapshot()
+        .messagesByThread[created.id]?.find((m) => m.id === snapMsg.id);
+      assert.ok(hydrated);
+      assert.equal(hydrated.content.truncated, false);
+      assert.equal(hydrated.content.reasoningTruncated, false);
+      assert.equal(hydrated.content.text, hugeText);
+      assert.equal(hydrated.content.reasoning, hugeReasoning);
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("Re-review P2 #5: permanent queued follow-up rejection emits queued_input_cancelled(reason='rejected'), surfaces error cleanly without corrupting thread/activeTurn, and matches Live/Replay/Snapshot", async () => {
+    const harness = await createSidecarHarness({
+      drivers: [new FakeDriver({ chunkDelayMs: 60 })],
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      const created = await storeA.createThread({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake",
+        title: "P2 #5 Permanent Queue Reject",
+      });
+      const initialSnap = await harness.host.getThreadSnapshot(created.id);
+
+      const staged = await storeA.stageAttachment({
+        threadId: created.id,
+        name: "missing-on-drain.txt",
+        mimeType: "text/plain",
+        byteLen: 12,
+        dataBase64: Buffer.from("staged-bytes").toString("base64"),
+      });
+
+      await storeA.sendTurn({
+        threadId: created.id,
+        text: "[chunks:First|Turn|Working][delay:50]",
+      });
+      await waitUntilStage1(() =>
+        Boolean(
+          storeA
+            .getSnapshot()
+            .turnsByThread[created.id]?.some(
+              (t) => t.status === "running" || t.status === "accepted",
+            ),
+        ),
+      );
+
+      await storeA.enqueueFollowUp({
+        threadId: created.id,
+        text: "Queued turn referencing deleted attachment",
+        attachments: [staged.attachment],
+      });
+      assert.equal(
+        storeA.getSnapshot().queuedInputsByThread[created.id]?.length,
+        1,
+      );
+
+      // Replace staged attachment with a symlink before Turn 1 completes so drain hits permanent INVALID_ATTACHMENT rejection
+      const stagedPath = staged.attachment.path;
+      assert.ok(stagedPath);
+      const decoyTarget = path.join(path.dirname(stagedPath), "decoy.txt");
+      fs.writeFileSync(decoyTarget, "decoy", "utf8");
+      fs.unlinkSync(stagedPath);
+      fs.symlinkSync(decoyTarget, stagedPath);
+
+      await waitUntilStage1(() => {
+        const s = storeA.getSnapshot();
+        return (
+          s.turnsByThread[created.id]?.[0]?.status === "completed" &&
+          s.queuedInputsByThread[created.id]?.[0]?.status === "cancelled" &&
+          Boolean(s.operationsByKey[`thread:send:${created.id}`]?.error)
+        );
+      });
+
+      const snapAfter = storeA.getSnapshot();
+      assert.equal(
+        snapAfter.turnsByThread[created.id]?.some(
+          (t) => t.status === "running" || t.status === "accepted",
+        ),
+        false,
+      );
+      assert.equal(snapAfter.threadsById[created.id]?.status, "idle");
+      assert.equal(snapAfter.turnsByThread[created.id]?.length, 1);
+      const opState = snapAfter.operationsByKey[`thread:send:${created.id}`];
+      assert.equal(opState?.busy, false);
+      assert.equal(opState?.errorCode, "INVALID_ATTACHMENT");
+      assert.ok(opState?.error && opState.error.length > 0);
+      assert.equal(
+        snapAfter.queuedInputsByThread[created.id]?.[0]?.status,
+        "cancelled",
+      );
+
+      const eqRejected = await replayAndVerifyEquivalence({
+        harness,
+        storeA,
+        threadId: created.id,
+        initialSnapshot: initialSnap,
+        isVisibleActiveThread: true,
+      });
+      assert.equal(eqRejected.viewC.queuedInputs.length, 0);
+      assert.equal(eqRejected.viewC.turns.length, 1);
+      assert.equal(eqRejected.viewC.thread.status, "idle");
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
 });

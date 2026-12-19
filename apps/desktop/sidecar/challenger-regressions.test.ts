@@ -1715,4 +1715,338 @@ rl.on("line", async (line) => {
       await store.close();
     }
   });
+
+  it("Re-review P1 #1: finishProjectedTurn('completed') escalates to unknown_outcome and dispatches 0 queued follow-ups when tool_execution is unknown_outcome", async () => {
+    const appDataDir = makeTempDir("oe-astra-rr-p1-1-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const pool = new SessionPool();
+    const events: import("./types.ts").ThreadEvent[] = [];
+    let driverDispatches = 0;
+
+    const projDriver: ProviderDriver = {
+      capabilities: {
+        id: "codex",
+        displayName: "Codex",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      async probe() {
+        return {
+          providerId: "codex",
+          available: true,
+          version: "1.0.0",
+          binaryPath: "codex",
+          installed: true,
+          authenticated: true,
+          checkedAt: new Date().toISOString(),
+        };
+      },
+      async startOrResumeSession(params, emit) {
+        return {
+          sessionId: params.sessionId,
+          remoteSessionId: null,
+          providerVersion: "1.0.0",
+          async sendTurn(input) {
+            driverDispatches += 1;
+            emit({ type: "turn_started", turnId: input.turnId });
+            emit({ type: "turn_completed", turnId: input.turnId, finalText: "Unexpected drain" });
+            return { accepted: true as const };
+          },
+          async interrupt() {},
+          async resolveInteraction() {},
+          async close() {},
+        };
+      },
+    };
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [projDriver],
+      defaultProviderId: "codex",
+      sessionPool: pool,
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    try {
+      const { thread } = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "codex",
+        capabilityProfile: "business",
+        title: "Projected Uncertainty",
+      });
+
+      const turnId = "turn-proj-uncertain-1";
+      await store.acceptTurn({
+        threadId: thread.id,
+        turnId,
+        userMessageId: "msg-proj-u-1",
+        text: "Run projected automation",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "automation",
+        triggerKind: "automation",
+      });
+      await store.logToolIntent({
+        id: "te-proj-unc-1",
+        threadId: thread.id,
+        turnId,
+        workspaceConnectionId: "local",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "internal_write",
+        retryKey: "rk-proj-unc-1",
+        inputSummary: { id: "d1" },
+      });
+      await store.updateToolExecution({
+        id: "te-proj-unc-1",
+        status: "unknown_outcome",
+        errorMessage: "Ambiguous remote write",
+      });
+
+      await host.enqueueFollowUp({
+        threadId: thread.id,
+        text: "Follow-up that must NOT drain",
+      });
+
+      await host.finishProjectedTurn({
+        threadId: thread.id,
+        turnId,
+        status: "completed",
+        finalText: "Projected turn finished",
+      });
+
+      // Allow any async queue drain tick to settle if erroneously scheduled
+      await new Promise((r) => setTimeout(r, 80));
+
+      const snap = await host.getThreadSnapshot(thread.id);
+      assert.equal(snap.turns.length, 1);
+      assert.equal(snap.turns[0]!.status, "unknown_outcome");
+      assert.equal(snap.thread.status, "unknown_outcome");
+      assert.equal(snap.queuedInputs.length, 1);
+      assert.equal(snap.queuedInputs[0]!.status, "queued");
+      assert.equal(driverDispatches, 0);
+      assert.ok(
+        events.some(
+          (e) => e.kind === "turn_unknown_outcome" && e.turnId === turnId,
+        ),
+      );
+      assert.equal(
+        events.some((e) => e.kind === "turn_completed" && e.turnId === turnId),
+        false,
+      );
+    } finally {
+      await host.close();
+      await pool.close();
+      await store.close();
+    }
+  });
+
+  it("Re-review P1 #2: reconcileOnBoot idempotently escalates already-terminal completed parent turn with unknown_outcome tool_execution and emits single turn_unknown_outcome event", async () => {
+    const appDataDir = makeTempDir("oe-astra-rr-p1-2-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const events: import("./types.ts").ThreadEvent[] = [];
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    try {
+      const { thread } = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "fake",
+        capabilityProfile: "business",
+        title: "Boot Reconciliation Crash Window",
+      });
+
+      const turnId = "turn-boot-crash-1";
+      await store.acceptTurn({
+        threadId: thread.id,
+        turnId,
+        userMessageId: "msg-boot-u-1",
+        text: "Completed before crash propagation",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "owner",
+        triggerKind: "user",
+      });
+      await store.updateTurnStatus({
+        turnId,
+        threadId: thread.id,
+        status: "completed",
+        finishedAt: new Date().toISOString(),
+        eventKind: "turn_completed",
+        eventPayload: { turnId },
+      });
+
+      // Simulate post-commit crash window: tool_execution is unknown_outcome while parent turn is still 'completed'
+      await store.logToolIntent({
+        id: "te-boot-crash-1",
+        threadId: thread.id,
+        turnId,
+        workspaceConnectionId: "local",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "internal_write",
+        retryKey: "rk-boot-crash-1",
+        inputSummary: { id: "d-boot" },
+      });
+      await store.updateToolExecution({
+        id: "te-boot-crash-1",
+        status: "unknown_outcome",
+        errorMessage: "Committed before parent escalation",
+      });
+
+      await host.reconcileOnBoot();
+      await host.reconcileOnBoot();
+
+      const snap = await host.getThreadSnapshot(thread.id);
+      assert.equal(snap.turns[0]!.status, "unknown_outcome");
+      assert.equal(snap.thread.status, "unknown_outcome");
+
+      const { events: allEvents } = await host.getEvents({
+        threadId: thread.id,
+        afterSeq: 0,
+        limit: 100,
+      });
+      const unknownEvs = allEvents.filter(
+        (e) => e.kind === "turn_unknown_outcome" && e.turnId === turnId,
+      );
+      assert.equal(
+        unknownEvs.length,
+        1,
+        "Running reconcileOnBoot twice must emit exactly 1 turn_unknown_outcome event",
+      );
+      assert.equal(
+        events.filter(
+          (e) => e.kind === "turn_unknown_outcome" && e.turnId === turnId,
+        ).length,
+        1,
+      );
+    } finally {
+      await host.close();
+      await store.close();
+    }
+  });
+
+  it("Re-review P2 #4: escape-heavy getMessageBlob honors maxBytes JSON size, oversized single event is truncated cleanly in getEvents, and oversized protected snapshot rejects with PAYLOAD_TOO_LARGE", async () => {
+    const appDataDir = makeTempDir("oe-astra-rr-p2-4-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+    });
+
+    try {
+      const { thread } = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "fake",
+        capabilityProfile: "business",
+        title: "NDJSON Cap Hardening",
+      });
+
+      // (a) Escape-heavy blob ('"\n\') where JSON serialization roughly doubles raw UTF-8 byte length
+      const escapeUnit = '"\\n\\';
+      const escapeHeavy = escapeUnit.repeat(120_000); // ~480 KB raw, ~960 KB JSON-escaped
+      const escapeMsgId = "msg-escape-heavy";
+      await store.upsertMessage({
+        id: escapeMsgId,
+        threadId: thread.id,
+        turnId: null,
+        role: "assistant",
+        content: {
+          text: escapeHeavy,
+          blocks: [{ id: "blk-esc", kind: "answer", text: escapeHeavy }],
+        },
+        finalized: true,
+      });
+
+      const maxBytes = 64 * 1024;
+      let offset: number | null = 0;
+      let assembled = "";
+      let chunkCount = 0;
+      while (offset !== null) {
+        const page = await host.getMessageBlob({
+          threadId: thread.id,
+          messageId: escapeMsgId,
+          offset,
+          maxBytes,
+        });
+        const serializedBytes = Buffer.byteLength(JSON.stringify(page), "utf8");
+        assert.ok(
+          serializedBytes <= maxBytes,
+          `Serialized getMessageBlob page (${serializedBytes} bytes) exceeded maxBytes (${maxBytes})`,
+        );
+        assembled += page.text;
+        chunkCount += 1;
+        offset = page.hasMore ? page.nextOffset : null;
+      }
+      assert.ok(chunkCount >= 8, `Expected >= 8 escape-bounded chunks, got ${chunkCount}`);
+      assert.equal(assembled, escapeHeavy);
+
+      // (b) Single oversized >3.5 MiB event gets bounded/truncated cleanly in getEvents
+      const giantStr = "G".repeat(3_900_000);
+      const giantEv = await store.appendThreadEvent({
+        threadId: thread.id,
+        kind: "diagnostic",
+        payload: { oversizedDetail: giantStr },
+      });
+      const evPage = await host.getEvents({
+        threadId: thread.id,
+        afterSeq: giantEv.seq - 1,
+        limit: 10,
+      });
+      const evPageBytes = Buffer.byteLength(JSON.stringify(evPage), "utf8");
+      assert.ok(
+        evPageBytes <= Math.floor(3.5 * 1024 * 1024),
+        `getEvents page (${evPageBytes}) must stay <= 3.5 MiB`,
+      );
+      assert.equal(evPage.events.length, 1);
+      assert.equal(
+        (evPage.events[0]!.payload as Record<string, unknown>)["payloadTruncated"],
+        true,
+      );
+
+      // (c) Oversized protected snapshot (pending interactions cannot be trimmed) throws PAYLOAD_TOO_LARGE
+      const chunk25Kb = "P".repeat(25_000);
+      for (let i = 0; i < 180; i++) {
+        await store.createInteraction({
+          id: `ix-prot-${i}`,
+          threadId: thread.id,
+          turnId: null,
+          kind: "desktop_confirmation",
+          title: `Protected Pending Interaction ${i}`,
+          payload: { details: chunk25Kb, index: i },
+        });
+      }
+
+      await assert.rejects(
+        () => host.getThreadSnapshot(thread.id),
+        (err: unknown) =>
+          err instanceof Error &&
+          ((err as { code?: string }).code === "PAYLOAD_TOO_LARGE" ||
+            err.message.includes("PAYLOAD_TOO_LARGE")),
+      );
+    } finally {
+      await host.close();
+      await store.close();
+    }
+  });
 });

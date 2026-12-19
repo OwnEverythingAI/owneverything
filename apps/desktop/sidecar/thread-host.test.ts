@@ -4410,6 +4410,152 @@ rl.on("line", async (line) => {
             e.payload.reconciledOnBoot === true,
         ),
       );
+
+      // --- P1 #2: Repeated crash/boot reconciliation when te is already unknown_outcome on a completed turn converges idempotently ---
+      const { thread: preUoThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      const preUoTurn = await host.sendTurn({
+        threadId: preUoThread.id,
+        text: "Complete before orphan unknown_outcome",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) => e.kind === "turn_completed" && e.turnId === preUoTurn.turnId,
+        ),
+      );
+      await store.logToolIntent({
+        id: "te-already-uo-1",
+        threadId: preUoThread.id,
+        turnId: preUoTurn.turnId!,
+        workspaceConnectionId: "ws-astra",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "external_effect",
+        retryKey: "rk-already-uo-1",
+        inputSummary: {},
+        status: "unknown_outcome",
+      });
+      let auditCallsForAlreadyUo = 0;
+      await host.reconcileOnBoot({
+        verifyDispatchedTool: async () => {
+          auditCallsForAlreadyUo += 1;
+          return { status: "succeeded" };
+        },
+      });
+      assert.equal(
+        auditCallsForAlreadyUo,
+        0,
+        "Already unknown_outcome rows must propagate without re-reconciling via audit",
+      );
+      const preUoSnap = await host.getThreadSnapshot(preUoThread.id);
+      assert.equal(preUoSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(preUoSnap.thread.status, "unknown_outcome");
+      // Second reconcileOnBoot is an idempotent no-op
+      const evCountAfterFirstBoot = events.length;
+      await host.reconcileOnBoot();
+      assert.equal(events.length, evCountAfterFirstBoot);
+
+      // --- P1 #1: finishProjectedTurn escalates to unknown_outcome and skips queued drain when tool_executions is uncertain ---
+      const { thread: projUoThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      await host.beginProjectedTurn({
+        threadId: projUoThread.id,
+        turnId: "proj-turn-uo-1",
+        prompt: "Projected run with uncertain tool",
+      });
+      await store.logToolIntent({
+        id: "te-proj-dispatched-1",
+        threadId: projUoThread.id,
+        turnId: "proj-turn-uo-1",
+        workspaceConnectionId: "ws-astra",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "external_effect",
+        retryKey: "rk-proj-disp-1",
+        inputSummary: {},
+        status: "dispatched",
+      });
+      await host.enqueueFollowUp({
+        threadId: projUoThread.id,
+        text: "Queued behind uncertain projected turn",
+      });
+      await host.finishProjectedTurn({
+        threadId: projUoThread.id,
+        turnId: "proj-turn-uo-1",
+        status: "completed",
+        finalText: "Claimed completed despite dispatched mutation",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const projUoSnap = await host.getThreadSnapshot(projUoThread.id);
+      assert.equal(projUoSnap.turns.length, 1);
+      assert.equal(projUoSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(projUoSnap.thread.status, "unknown_outcome");
+      assert.equal(projUoSnap.queuedInputs.length, 1);
+      assert.equal(projUoSnap.queuedInputs[0]!.status, "queued");
+
+      // --- P2 #5: Permanent queue rejection emits queued_input_cancelled (never turnless turn_failed) ---
+      const folder2 = path.join(appDataDir, "granted-2");
+      fs.mkdirSync(folder2, { recursive: true });
+      host.setGrantedFolders([folder2]);
+      const { thread: permRejThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "custom-astra",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: folder2 },
+      });
+      const turnPermBase = await host.sendTurn({
+        threadId: permRejThread.id,
+        text: "Active folder-read turn",
+      });
+      await host.enqueueFollowUp({
+        threadId: permRejThread.id,
+        text: "Queued folder-read follow-up",
+      });
+      // Simulate thread dropping to business profile while folder-read follow-up was queued
+      await store.updateThreadEnvironment({
+        threadId: permRejThread.id,
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        environmentConfig: { providerId: "custom-astra" },
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      } as never);
+      // Complete turn via interrupt? Wait: interrupt drains queued input after terminalizing turn!
+      const evCountBeforeRej = events.length;
+      await host.interrupt(permRejThread.id);
+      await waitUntil(() =>
+        events
+          .slice(evCountBeforeRej)
+          .some((e) => e.kind === "queued_input_cancelled"),
+      );
+      const newEvents = events.slice(evCountBeforeRej);
+      const cancelEv = newEvents.find(
+        (e): e is Extract<ThreadEvent, { kind: "queued_input_cancelled" }> =>
+          e.kind === "queued_input_cancelled",
+      )!;
+      assert.equal(cancelEv.payload.reason, "rejected");
+      assert.equal(cancelEv.payload.errorCode, "POLICY_DENIED");
+      assert.equal(
+        newEvents.some((e) => e.kind === "turn_failed" && !e.turnId),
+        false,
+        "Permanent queue rejection must NOT emit turnless turn_failed",
+      );
+      const rejSnap = await host.getThreadSnapshot(permRejThread.id);
+      assert.equal(rejSnap.queuedInputs.length, 0);
+      assert.equal(rejSnap.turns[0]!.id, turnPermBase.turnId);
     } finally {
       await host.close();
       await gateway.close();

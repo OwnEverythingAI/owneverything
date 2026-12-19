@@ -411,6 +411,7 @@ export type SidecarCommand =
       readonly params: {
         readonly threadId: string;
         readonly messageId: string;
+        readonly field?: "text" | "reasoning";
         readonly offset?: number;
         readonly maxBytes?: number;
       };

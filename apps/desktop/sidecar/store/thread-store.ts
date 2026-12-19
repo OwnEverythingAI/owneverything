@@ -285,7 +285,11 @@ export class ThreadStore {
   async getMessageBlob(
     threadId: string,
     messageId: string,
-    options?: { readonly offset?: number; readonly maxBytes?: number },
+    options?: {
+      readonly field?: "text" | "reasoning";
+      readonly offset?: number;
+      readonly maxBytes?: number;
+    },
   ): Promise<ThreadGetMessageBlobResult> {
     const msg = await this.getMessage(threadId, messageId);
     if (!msg) {
@@ -301,72 +305,173 @@ export class ThreadStore {
         ? await this.readBlob(rawReasoningBlobPath)
         : msg.content.reasoning;
 
-    const fullBuf = Buffer.from(fullText, "utf8");
-    const totalByteLen = fullBuf.byteLength;
+    const field: "text" | "reasoning" =
+      options?.field === "reasoning" ? "reasoning" : "text";
     const DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024;
-    const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+    const MAX_BLOB_ENVELOPE_BYTES = Math.floor(3.5 * 1024 * 1024);
     const offset =
       options?.offset !== undefined && Number.isFinite(options.offset)
         ? Math.max(0, Math.floor(options.offset))
         : 0;
-    const maxBytes =
+    const rawMaxBytes =
       options?.maxBytes !== undefined && Number.isFinite(options.maxBytes)
-        ? Math.max(1, Math.min(MAX_CHUNK_BYTES, Math.floor(options.maxBytes)))
+        ? Math.max(1, Math.floor(options.maxBytes))
         : DEFAULT_CHUNK_BYTES;
+    const maxSliceBytes = Math.min(MAX_BLOB_ENVELOPE_BYTES, rawMaxBytes);
+    const envelopeCapBytes = Math.min(
+      MAX_BLOB_ENVELOPE_BYTES,
+      options?.maxBytes !== undefined && rawMaxBytes >= 512
+        ? rawMaxBytes
+        : MAX_BLOB_ENVELOPE_BYTES,
+    );
 
-    let text = "";
-    let byteLen = 0;
-    let nextOffset: number | null = null;
-    let hasMore = false;
-
-    if (offset < totalByteLen) {
-      let end = Math.min(totalByteLen, offset + maxBytes);
-      if (end < totalByteLen) {
-        let adjusted = end;
-        while (adjusted > offset && (fullBuf[adjusted]! & 0xc0) === 0x80) {
-          adjusted -= 1;
-        }
-        if (adjusted === offset) {
-          // Ensure forward progress on multi-byte codepoints when maxBytes is very small
-          let forward = offset + 1;
-          while (forward < totalByteLen && (fullBuf[forward]! & 0xc0) === 0x80) {
-            forward += 1;
-          }
-          end = forward;
-        } else {
-          end = adjusted;
-        }
+    const alignUtf8End = (buf: Buffer, startOffset: number, candidateEnd: number): number => {
+      const clamped = Math.min(buf.byteLength, Math.max(startOffset, candidateEnd));
+      if (clamped >= buf.byteLength) return buf.byteLength;
+      let adjusted = clamped;
+      while (adjusted > startOffset && (buf[adjusted]! & 0xc0) === 0x80) {
+        adjusted -= 1;
       }
-      text = fullBuf.subarray(offset, end).toString("utf8");
-      byteLen = end - offset;
-      hasMore = end < totalByteLen;
-      nextOffset = hasMore ? end : null;
-    }
-
-    let reasoning: string | undefined;
-    if (offset === 0 && fullReasoning !== undefined) {
-      const rBuf = Buffer.from(fullReasoning, "utf8");
-      const rBudget = Math.max(0, MAX_CHUNK_BYTES - byteLen);
-      if (rBuf.byteLength <= rBudget) {
-        reasoning = fullReasoning;
-      } else if (rBudget > 0) {
-        let rEnd = rBudget;
-        while (rEnd > 0 && (rBuf[rEnd]! & 0xc0) === 0x80) {
-          rEnd -= 1;
+      if (adjusted === startOffset) {
+        let forward = startOffset + 1;
+        while (forward < buf.byteLength && (buf[forward]! & 0xc0) === 0x80) {
+          forward += 1;
         }
-        reasoning = rBuf.subarray(0, rEnd).toString("utf8");
+        return forward;
       }
-    }
-
-    return {
-      messageId: msg.id,
-      text,
-      ...(reasoning !== undefined ? { reasoning } : {}),
-      byteLen,
-      totalByteLen,
-      nextOffset,
-      hasMore,
+      return adjusted;
     };
+
+    const fitSliceToEnvelope = (
+      buf: Buffer,
+      startOffset: number,
+      targetSliceBytes: number,
+      buildCandidate: (
+        sliceStr: string,
+        byteLen: number,
+        nextOffset: number | null,
+        hasMore: boolean,
+      ) => ThreadGetMessageBlobResult,
+    ): ThreadGetMessageBlobResult => {
+      const total = buf.byteLength;
+      if (startOffset >= total) {
+        return buildCandidate("", 0, null, false);
+      }
+      let end = alignUtf8End(buf, startOffset, startOffset + targetSliceBytes);
+      let sliceStr = buf.subarray(startOffset, end).toString("utf8");
+      let byteLen = end - startOffset;
+      let hasMore = end < total;
+      let nextOffset = hasMore ? end : null;
+      let candidate = buildCandidate(sliceStr, byteLen, nextOffset, hasMore);
+      let serializedBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+
+      while (serializedBytes > envelopeCapBytes && end > startOffset) {
+        const currentSpan = end - startOffset;
+        const ratio = Math.max(0.25, (envelopeCapBytes / serializedBytes) * 0.9);
+        const shrunkSpan = Math.max(
+          1,
+          currentSpan === 1 ? 0 : Math.min(currentSpan - 1, Math.floor(currentSpan * ratio)),
+        );
+        const nextEnd = alignUtf8End(buf, startOffset, startOffset + shrunkSpan);
+        if (nextEnd >= end) {
+          // Step down at least one codepoint if alignment didn't shrink
+          let prev = end - 1;
+          while (prev > startOffset && (buf[prev]! & 0xc0) === 0x80) {
+            prev -= 1;
+          }
+          if (prev <= startOffset) break;
+          end = prev;
+        } else {
+          end = nextEnd;
+        }
+        sliceStr = buf.subarray(startOffset, end).toString("utf8");
+        byteLen = end - startOffset;
+        hasMore = end < total;
+        nextOffset = hasMore ? end : null;
+        candidate = buildCandidate(sliceStr, byteLen, nextOffset, hasMore);
+        serializedBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+      }
+
+      if (serializedBytes > MAX_BLOB_ENVELOPE_BYTES) {
+        throw new Error(
+          `PAYLOAD_TOO_LARGE: Message blob chunk (${serializedBytes} bytes) exceeds ${MAX_BLOB_ENVELOPE_BYTES} byte NDJSON cap`,
+        );
+      }
+      return candidate;
+    };
+
+    const reasoningTotalByteLen =
+      fullReasoning !== undefined ? Buffer.byteLength(fullReasoning, "utf8") : 0;
+
+    if (field === "reasoning") {
+      const rBuf = Buffer.from(fullReasoning ?? "", "utf8");
+      return fitSliceToEnvelope(
+        rBuf,
+        offset,
+        maxSliceBytes,
+        (sliceStr, byteLen, nextOffset, hasMore) => ({
+          messageId: msg.id,
+          text: "",
+          reasoning: sliceStr,
+          byteLen,
+          totalByteLen: rBuf.byteLength,
+          nextOffset,
+          hasMore,
+          reasoningHasMore: hasMore,
+          reasoningTotalByteLen: rBuf.byteLength,
+        }),
+      );
+    }
+
+    const textBuf = Buffer.from(fullText, "utf8");
+    let inlineReasoning: string | undefined;
+    let reasoningHasMore: boolean | undefined;
+
+    if (offset === 0 && fullReasoning !== undefined) {
+      const minTextReserve = Math.min(
+        textBuf.byteLength,
+        Math.max(128, Math.floor(envelopeCapBytes / 2)),
+      );
+      const probeWithReasoning: ThreadGetMessageBlobResult = {
+        messageId: msg.id,
+        text: "",
+        reasoning: fullReasoning,
+        byteLen: 0,
+        totalByteLen: textBuf.byteLength,
+        nextOffset: textBuf.byteLength > 0 ? 0 : null,
+        hasMore: textBuf.byteLength > 0,
+        reasoningHasMore: false,
+        reasoningTotalByteLen,
+      };
+      const probeBytes = Buffer.byteLength(
+        JSON.stringify(probeWithReasoning),
+        "utf8",
+      );
+      if (probeBytes + minTextReserve <= envelopeCapBytes) {
+        inlineReasoning = fullReasoning;
+        reasoningHasMore = false;
+      } else {
+        inlineReasoning = undefined;
+        reasoningHasMore = true;
+      }
+    }
+
+    return fitSliceToEnvelope(
+      textBuf,
+      offset,
+      maxSliceBytes,
+      (sliceStr, byteLen, nextOffset, hasMore) => ({
+        messageId: msg.id,
+        text: sliceStr,
+        ...(inlineReasoning !== undefined ? { reasoning: inlineReasoning } : {}),
+        byteLen,
+        totalByteLen: textBuf.byteLength,
+        nextOffset,
+        hasMore,
+        ...(reasoningHasMore !== undefined ? { reasoningHasMore } : {}),
+        ...(fullReasoning !== undefined ? { reasoningTotalByteLen } : {}),
+      }),
+    );
   }
 
   archiveThread(
@@ -585,6 +690,9 @@ export class ThreadStore {
   cancelQueuedInput(params: {
     readonly threadId: string;
     readonly inputId: string;
+    readonly reason?: string;
+    readonly errorCode?: string;
+    readonly errorMessage?: string;
   }): Promise<{ ok: true; event: ThreadEvent }> {
     return this.#call("cancel_queued_input", params);
   }
@@ -619,7 +727,13 @@ export class ThreadStore {
     readonly status: ToolExecutionStatus;
     readonly receipt?: Record<string, unknown> | null;
     readonly errorMessage?: string | null;
-  }): Promise<{ readonly toolExecution: ToolExecution; readonly event: ThreadEvent }> {
+    readonly propagateToTerminalTurn?: boolean;
+  }): Promise<{
+    readonly toolExecution: ToolExecution;
+    readonly event: ThreadEvent;
+    readonly propagatedTurnEvent?: ThreadEvent;
+    readonly thread?: ThreadSummary;
+  }> {
     return this.#call("update_tool_execution", params);
   }
 

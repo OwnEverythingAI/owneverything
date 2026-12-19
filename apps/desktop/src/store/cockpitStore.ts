@@ -1408,6 +1408,8 @@ export function createCockpitStore(
     let viewState = prev.viewStateByThread[threadId];
     let streamingDelta = prev.streamingDeltaByThread[threadId] ?? null;
     let rateLimit = prev.rateLimitByThread[threadId] ?? null;
+    let operationsByKey = prev.operationsByKey;
+    let operationsChanged = false;
     let unreadCount = thread?.unreadCount ?? 0;
     let summaryIncorporatedUpToSeq = prevThreadSeq;
     let changed = false;
@@ -1488,6 +1490,15 @@ export function createCockpitStore(
         }
         case "turn_accepted": {
           rateLimit = null;
+          const sendKey = `thread:send:${threadId}`;
+          const existingSendOp = operationsByKey[sendKey];
+          if (existingSendOp && !existingSendOp.busy && existingSendOp.error) {
+            operationsByKey = {
+              ...operationsByKey,
+              [sendKey]: { busy: false, error: null },
+            };
+            operationsChanged = true;
+          }
           if (ev.payload.turn) {
             turns = upsertById(turns, ev.payload.turn);
           }
@@ -1578,6 +1589,31 @@ export function createCockpitStore(
         case "turn_interrupted":
         case "turn_failed":
         case "turn_unknown_outcome": {
+          if (ev.kind === "turn_failed" && !ev.turnId) {
+            if (
+              ev.payload.errorCode === "RATE_LIMITED" ||
+              ev.payload.rateLimitResetAt
+            ) {
+              rateLimit = {
+                errorCode: ev.payload.errorCode || "RATE_LIMITED",
+                errorMessage:
+                  ev.payload.errorMessage || "Provider rate limit reached",
+                rateLimitResetAt: ev.payload.rateLimitResetAt ?? null,
+              };
+            } else if (ev.payload.errorMessage) {
+              operationsByKey = {
+                ...operationsByKey,
+                [`thread:send:${threadId}`]: {
+                  busy: false,
+                  error: ev.payload.errorMessage,
+                  errorCode: ev.payload.errorCode ?? null,
+                },
+              };
+              operationsChanged = true;
+            }
+            break;
+          }
+
           pendingDeltas.delete(threadId);
           streamingDelta = null;
           const terminalStatus =
@@ -1760,6 +1796,17 @@ export function createCockpitStore(
               q.id === ev.payload.inputId ? { ...q, status: "cancelled" } : q,
             );
           }
+          if (ev.payload.reason === "rejected" && ev.payload.errorMessage) {
+            operationsByKey = {
+              ...operationsByKey,
+              [`thread:send:${threadId}`]: {
+                busy: false,
+                error: ev.payload.errorMessage,
+                errorCode: ev.payload.errorCode ?? null,
+              },
+            };
+            operationsChanged = true;
+          }
           break;
         }
         case "queued_input_dispatched": {
@@ -1930,6 +1977,7 @@ export function createCockpitStore(
         ...prev.rateLimitByThread,
         [threadId]: rateLimit,
       },
+      ...(operationsChanged ? { operationsByKey } : {}),
       lastSeqByThread: {
         ...prev.lastSeqByThread,
         [threadId]: currentLastSeq,
@@ -1974,6 +2022,13 @@ export function createCockpitStore(
       const threadEv = ev.payload as ThreadEvent | undefined;
       if (!threadEv || !threadEv.threadId) return;
       setState((prev) => applyEventsToState(prev, threadEv.threadId, [threadEv]));
+      if (
+        threadEv.kind === "queued_input_cancelled" &&
+        threadEv.payload.reason === "rejected" &&
+        threadEv.payload.errorMessage
+      ) {
+        actions.showToast(threadEv.payload.errorMessage);
+      }
       maybeSyncVisibleMarkRead(threadEv.threadId, [threadEv]);
       return;
     }
@@ -3449,18 +3504,20 @@ export function createCockpitStore(
       messageId: string,
     ): Promise<ThreadGetMessageBlobResult> {
       const revToken = getThreadRevocationToken(threadId);
+      const existingMsg = state.messagesByThread[threadId]?.find(
+        (m) => m.id === messageId,
+      );
       return runOperation(
         `thread:blob:${messageId}`,
         async () => {
           const firstRes = await transport.threadRpc<ThreadGetMessageBlobResult>(
             "thread.getMessageBlob",
-            { threadId, messageId },
+            { threadId, messageId, field: "text" },
           );
           if (isThreadRevokedSince(threadId, revToken)) {
             return firstRes;
           }
           let fullText = firstRes.text ?? "";
-          let fullReasoning = firstRes.reasoning;
           let totalByteLen = firstRes.totalByteLen ?? firstRes.byteLen;
           let hasMore = Boolean(firstRes.hasMore);
           let nextOffset = firstRes.nextOffset ?? null;
@@ -3471,16 +3528,13 @@ export function createCockpitStore(
             }
             const chunk = await transport.threadRpc<ThreadGetMessageBlobResult>(
               "thread.getMessageBlob",
-              { threadId, messageId, offset: nextOffset },
+              { threadId, messageId, field: "text", offset: nextOffset },
             );
             if (isThreadRevokedSince(threadId, revToken)) {
               return firstRes;
             }
             if (chunk.text) {
               fullText += chunk.text;
-            }
-            if (chunk.reasoning !== undefined) {
-              fullReasoning = `${fullReasoning ?? ""}${chunk.reasoning}`;
             }
             if (chunk.totalByteLen !== undefined) {
               totalByteLen = chunk.totalByteLen;
@@ -3491,6 +3545,58 @@ export function createCockpitStore(
             if (nextOffset !== null && nextOffset <= prevOffset) {
               break;
             }
+          }
+          const textComplete = !hasMore;
+
+          let fullReasoning = firstRes.reasoning;
+          let reasoningTotalByteLen = firstRes.reasoningTotalByteLen;
+          let reasoningComplete =
+            firstRes.reasoning !== undefined &&
+            firstRes.reasoningHasMore !== true;
+
+          const shouldFetchReasoning =
+            firstRes.reasoningHasMore === true ||
+            (Boolean(existingMsg?.content.reasoningTruncated) &&
+              firstRes.reasoning === undefined);
+
+          if (shouldFetchReasoning) {
+            let rOffset: number | null = 0;
+            let rHasMore = true;
+            let rAcc = "";
+            while (rHasMore && rOffset !== null && rOffset !== undefined) {
+              if (isThreadRevokedSince(threadId, revToken)) {
+                return firstRes;
+              }
+              const rChunk: ThreadGetMessageBlobResult =
+                await transport.threadRpc<ThreadGetMessageBlobResult>(
+                  "thread.getMessageBlob",
+                  {
+                    threadId,
+                    messageId,
+                    field: "reasoning",
+                    ...(rOffset > 0 ? { offset: rOffset } : {}),
+                  },
+                );
+              if (isThreadRevokedSince(threadId, revToken)) {
+                return firstRes;
+              }
+              if (rChunk.reasoning !== undefined) {
+                rAcc += rChunk.reasoning;
+              }
+              if (rChunk.reasoningTotalByteLen !== undefined) {
+                reasoningTotalByteLen = rChunk.reasoningTotalByteLen;
+              } else if (rChunk.totalByteLen !== undefined) {
+                reasoningTotalByteLen = rChunk.totalByteLen;
+              }
+              rHasMore = Boolean(rChunk.reasoningHasMore ?? rChunk.hasMore);
+              const prevROffset = rOffset;
+              rOffset = rChunk.nextOffset ?? null;
+              if (rOffset !== null && rOffset <= prevROffset) {
+                break;
+              }
+            }
+            fullReasoning = rAcc;
+            reasoningComplete = !rHasMore;
           }
 
           if (isThreadRevokedSince(threadId, revToken)) {
@@ -3506,12 +3612,17 @@ export function createCockpitStore(
                     content: {
                       ...m.content,
                       text: fullText,
-                      truncated: false,
+                      ...(textComplete ? { truncated: false } : {}),
                       byteLen: totalByteLen,
                       ...(fullReasoning !== undefined
                         ? {
                             reasoning: fullReasoning,
-                            reasoningTruncated: false,
+                            ...(reasoningComplete
+                              ? { reasoningTruncated: false }
+                              : {}),
+                            ...(reasoningTotalByteLen !== undefined
+                              ? { reasoningByteLen: reasoningTotalByteLen }
+                              : {}),
                           }
                         : {}),
                     },
@@ -3533,7 +3644,13 @@ export function createCockpitStore(
             byteLen: totalByteLen,
             totalByteLen,
             nextOffset: null,
-            hasMore: false,
+            hasMore: !textComplete,
+            ...(reasoningTotalByteLen !== undefined
+              ? { reasoningTotalByteLen }
+              : {}),
+            ...(shouldFetchReasoning || firstRes.reasoningHasMore !== undefined
+              ? { reasoningHasMore: !reasoningComplete }
+              : {}),
           };
         },
         { threadId },

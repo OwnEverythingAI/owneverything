@@ -1385,17 +1385,29 @@ export class ThreadHost {
 
   async #reconcileSingleToolExecution(
     exec: ToolExecution,
-    options?: { readonly verifyDispatchedTool?: DispatchedToolVerifier },
-  ): Promise<
-    "succeeded" | "failed" | "denied" | "pending_approval" | "unknown_outcome"
-  > {
+    options?: {
+      readonly verifyDispatchedTool?: DispatchedToolVerifier | undefined;
+      readonly propagateToTerminalTurn?: boolean;
+    },
+  ): Promise<{
+    readonly status:
+      | "succeeded"
+      | "failed"
+      | "denied"
+      | "pending_approval"
+      | "unknown_outcome";
+    readonly propagatedAlready?: boolean;
+  }> {
     if (
       exec.status === "succeeded" ||
       exec.status === "failed" ||
       exec.status === "denied" ||
       exec.status === "pending_approval"
     ) {
-      return exec.status;
+      return { status: exec.status };
+    }
+    if (exec.status === "unknown_outcome") {
+      return { status: "unknown_outcome", propagatedAlready: false };
     }
     if (exec.status === "intent_logged") {
       const res = await this.#store.updateToolExecutionWithEvent({
@@ -1404,16 +1416,28 @@ export class ThreadHost {
         errorMessage: "Process restarted before confirmation",
       });
       this.#emitThreadEvent(res.event);
-      return "denied";
+      return { status: "denied" };
     }
     if (exec.status === "confirmed") {
       const res = await this.#store.updateToolExecutionWithEvent({
         id: exec.id,
         status: "unknown_outcome",
         errorMessage: "Process restarted between confirmation and dispatch",
+        ...(options?.propagateToTerminalTurn
+          ? { propagateToTerminalTurn: true }
+          : {}),
       });
       this.#emitThreadEvent(res.event);
-      return "unknown_outcome";
+      if (res.propagatedTurnEvent) {
+        this.#emitThreadEvent(res.propagatedTurnEvent);
+      }
+      if (res.thread) {
+        this.#notifyWorkspaceThreadSummary(res.thread);
+      }
+      return {
+        status: "unknown_outcome",
+        propagatedAlready: Boolean(options?.propagateToTerminalTurn),
+      };
     }
     if (exec.status === "dispatched") {
       let finalStatus: "succeeded" | "failed" | "unknown_outcome" =
@@ -1458,11 +1482,25 @@ export class ThreadHost {
         status: finalStatus,
         ...(receipt !== undefined ? { receipt } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
+        ...(options?.propagateToTerminalTurn && finalStatus === "unknown_outcome"
+          ? { propagateToTerminalTurn: true }
+          : {}),
       });
       this.#emitThreadEvent(res.event);
-      return finalStatus;
+      if (res.propagatedTurnEvent) {
+        this.#emitThreadEvent(res.propagatedTurnEvent);
+      }
+      if (res.thread) {
+        this.#notifyWorkspaceThreadSummary(res.thread);
+      }
+      return {
+        status: finalStatus,
+        propagatedAlready: Boolean(
+          options?.propagateToTerminalTurn && finalStatus === "unknown_outcome",
+        ),
+      };
     }
-    return "unknown_outcome";
+    return { status: "unknown_outcome", propagatedAlready: false };
   }
 
   async reconcileOnBoot(options?: {
@@ -1502,7 +1540,7 @@ export class ThreadHost {
         reconciledExecIds.add(exec.id);
         try {
           const outcome = await this.#reconcileSingleToolExecution(exec, options);
-          if (outcome === "unknown_outcome") {
+          if (outcome.status === "unknown_outcome") {
             hasUnknownOutcome = true;
           }
         } catch {
@@ -1537,25 +1575,31 @@ export class ThreadHost {
     }
 
     // Reconcile any orphaned tool_executions still in intent_logged|confirmed|dispatched
-    // even if their parent turn already transitioned to a terminal state.
+    // or already-unknown_outcome rows whose already-terminal parent turn still needs escalation.
     const remainingUnreconciled =
       await this.#store.listUnreconciledToolExecutions();
     for (const exec of remainingUnreconciled) {
       if (reconciledExecIds.has(exec.id)) continue;
       reconciledExecIds.add(exec.id);
       affectedThreadIds.add(exec.threadId);
-      let outcome:
+      let outcomeStatus:
         | "succeeded"
         | "failed"
         | "denied"
         | "pending_approval"
         | "unknown_outcome" = "unknown_outcome";
+      let propagatedAlready = false;
       try {
-        outcome = await this.#reconcileSingleToolExecution(exec, options);
+        const res = await this.#reconcileSingleToolExecution(exec, {
+          ...options,
+          propagateToTerminalTurn: true,
+        });
+        outcomeStatus = res.status;
+        propagatedAlready = Boolean(res.propagatedAlready);
       } catch {
-        outcome = "unknown_outcome";
+        outcomeStatus = "unknown_outcome";
       }
-      if (outcome === "unknown_outcome") {
+      if (outcomeStatus === "unknown_outcome" && !propagatedAlready) {
         try {
           const prop = await this.#store.propagateUnknownOutcomeToTurnIfTerminal({
             threadId: exec.threadId,
@@ -1640,7 +1684,15 @@ export class ThreadHost {
     options?: { readonly messageLimit?: number },
   ): Promise<ThreadSnapshot> {
     return this.#enqueueThread(threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(threadId, options);
+      let snapshot: ThreadSnapshot;
+      try {
+        snapshot = await this.#store.getThreadSnapshot(threadId, options);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("PAYLOAD_TOO_LARGE:")) {
+          throw new SidecarRpcError("PAYLOAD_TOO_LARGE", err.message);
+        }
+        throw err;
+      }
       await this.#assertThreadPrincipalAccess(
         threadId,
         snapshot.thread.workspaceConnectionId,
@@ -1687,17 +1739,25 @@ export class ThreadHost {
         params.threadId,
         thread.workspaceConnectionId,
       );
-      return this.#store.listThreadEventsAfter(
-        params.threadId,
-        params.afterSeq,
-        params.limit,
-      );
+      try {
+        return await this.#store.listThreadEventsAfter(
+          params.threadId,
+          params.afterSeq,
+          params.limit,
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("PAYLOAD_TOO_LARGE:")) {
+          throw new SidecarRpcError("PAYLOAD_TOO_LARGE", err.message);
+        }
+        throw err;
+      }
     });
   }
 
   async getMessageBlob(params: {
     readonly threadId: string;
     readonly messageId: string;
+    readonly field?: "text" | "reasoning";
     readonly offset?: number;
     readonly maxBytes?: number;
   }): Promise<ThreadGetMessageBlobResult> {
@@ -1713,10 +1773,24 @@ export class ThreadHost {
         params.threadId,
         thread.workspaceConnectionId,
       );
-      return this.#store.getMessageBlob(params.threadId, params.messageId, {
-        ...(params.offset !== undefined ? { offset: params.offset } : {}),
-        ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
-      });
+      try {
+        return await this.#store.getMessageBlob(
+          params.threadId,
+          params.messageId,
+          {
+            ...(params.field !== undefined ? { field: params.field } : {}),
+            ...(params.offset !== undefined ? { offset: params.offset } : {}),
+            ...(params.maxBytes !== undefined
+              ? { maxBytes: params.maxBytes }
+              : {}),
+          },
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("PAYLOAD_TOO_LARGE:")) {
+          throw new SidecarRpcError("PAYLOAD_TOO_LARGE", err.message);
+        }
+        throw err;
+      }
     });
   }
 
@@ -3515,6 +3589,18 @@ export class ThreadHost {
         return;
       }
 
+      const activeSess = this.#sessionsByThread.get(threadId);
+      if (activeSess?.gatewaySessionId && this.#gateway) {
+        await this.#gateway.fenceTurnAndAwait(
+          activeSess.gatewaySessionId,
+          params.turnId,
+        );
+      } else if (this.#gateway) {
+        await this.#gateway.cancelPendingForTurnAndAwait(params.turnId);
+      }
+
+      const latestSnapshot = await this.#store.getThreadSnapshot(threadId);
+
       let assistantMessageId: string | null = null;
       const existingBuf = this.#streamBuffers.get(params.turnId);
       if (existingBuf) {
@@ -3552,24 +3638,49 @@ export class ThreadHost {
         });
       }
 
+      let effectiveStatus: "completed" | "failed" | "unknown_outcome" =
+        params.status;
+      let effectiveErrorMessage = params.errorMessage ?? null;
+      if (
+        latestSnapshot.toolExecutions.some(
+          (te) =>
+            te.turnId === params.turnId &&
+            (te.status === "unknown_outcome" ||
+              te.status === "dispatched" ||
+              te.status === "confirmed"),
+        )
+      ) {
+        effectiveStatus = "unknown_outcome";
+        effectiveErrorMessage =
+          effectiveErrorMessage ??
+          "Turn ended with an unverified external tool execution";
+      }
+
       const eventKind =
-        params.status === "completed"
+        effectiveStatus === "completed"
           ? "turn_completed"
-          : params.status === "unknown_outcome"
+          : effectiveStatus === "unknown_outcome"
             ? "turn_unknown_outcome"
             : "turn_failed";
       const res = await this.#store.updateTurnStatus({
         turnId: params.turnId,
         threadId,
-        status: params.status,
-        errorCode: params.errorCode ?? null,
-        errorMessage: params.errorMessage ?? null,
+        status: effectiveStatus,
+        errorCode:
+          effectiveStatus === "failed"
+            ? (params.errorCode ?? null)
+            : null,
+        errorMessage: effectiveErrorMessage,
         assistantMessageId,
         eventKind,
         eventPayload: {
           turnId: params.turnId,
-          ...(params.errorCode ? { errorCode: params.errorCode } : {}),
-          ...(params.errorMessage ? { errorMessage: params.errorMessage } : {}),
+          ...(effectiveStatus === "failed" && params.errorCode
+            ? { errorCode: params.errorCode }
+            : {}),
+          ...(effectiveErrorMessage
+            ? { errorMessage: effectiveErrorMessage }
+            : {}),
         },
       });
       this.#markTurnInactive(params.turnId);
@@ -3578,15 +3689,15 @@ export class ThreadHost {
       }
       await this.#notifyWorkspaceThreadById(threadId);
 
-      const semanticOrigin = snapshot.thread.originRef
-        ? sanitizeNotificationText(snapshot.thread.originRef, 60)
+      const semanticOrigin = latestSnapshot.thread.originRef
+        ? sanitizeNotificationText(latestSnapshot.thread.originRef, 60)
         : "";
       const semanticBody =
-        params.status === "completed"
+        effectiveStatus === "completed"
           ? semanticOrigin
             ? `${semanticOrigin} completed.`
             : "Run completed."
-          : params.status === "unknown_outcome"
+          : effectiveStatus === "unknown_outcome"
             ? semanticOrigin
               ? `${semanticOrigin} finished with an unverified outcome — open thread to inspect.`
               : "Run finished with an unverified outcome — open thread to inspect."
@@ -3594,12 +3705,12 @@ export class ThreadHost {
               ? `${semanticOrigin} failed — open thread to inspect.`
               : "Run failed — open thread to inspect.";
       await this.#emitThreadNotification({
-        kind: params.status === "completed" ? "completed" : "failed",
-        thread: snapshot.thread,
+        kind: effectiveStatus === "completed" ? "completed" : "failed",
+        thread: latestSnapshot.thread,
         body: semanticBody,
       });
 
-      if (params.status === "completed") {
+      if (effectiveStatus === "completed") {
         await this.#dispatchNextQueuedInput(threadId);
       }
     });
@@ -5448,24 +5559,16 @@ export class ThreadHost {
         return;
       }
       const cancelled = await this.#store
-        .cancelQueuedInput({ threadId, inputId: head.id })
+        .cancelQueuedInput({
+          threadId,
+          inputId: head.id,
+          reason: "rejected",
+          errorCode,
+          errorMessage,
+        })
         .catch(() => null);
       if (cancelled) {
         this.#emitThreadEvent(cancelled.event);
-      }
-      const ev = await this.#store
-        .appendThreadEvent({
-          threadId,
-          kind: "turn_failed",
-          payload: {
-            queuedInputId: head.id,
-            errorCode,
-            errorMessage,
-          },
-        })
-        .catch(() => null);
-      if (ev) {
-        this.#emitThreadEvent(ev);
       }
       await this.#notifyWorkspaceThreadById(threadId);
       this.#hooks.onDiagnostic?.(

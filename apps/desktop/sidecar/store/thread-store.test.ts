@@ -1224,6 +1224,119 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(prop.updated, true);
       assert.equal(prop.event?.kind, "turn_unknown_outcome");
       assert.equal(prop.thread?.status, "unknown_outcome");
+
+      // P2 #3 & #4: field="reasoning" pagination + heavy JSON-escaping envelope shrink + oversized single event truncation
+      const escapedText = '\n"\u0007'.repeat(350);
+      const longReasoning = "Step reasoning detail. ".repeat(60);
+      await store.upsertMessage({
+        id: "msg-r-chunk",
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        role: "assistant",
+        content: { text: escapedText, reasoning: longReasoning },
+        finalized: true,
+      });
+
+      const tChunk0 = await store.getMessageBlob("th-m1", "msg-r-chunk", {
+        field: "text",
+        offset: 0,
+        maxBytes: 700,
+      });
+      assert.ok(Buffer.byteLength(JSON.stringify(tChunk0), "utf8") <= 700);
+      assert.equal(tChunk0.reasoning, undefined);
+      assert.equal(tChunk0.reasoningHasMore, true);
+      assert.equal(
+        tChunk0.reasoningTotalByteLen,
+        Buffer.byteLength(longReasoning, "utf8"),
+      );
+
+      const textParts: string[] = [tChunk0.text];
+      let tOff = tChunk0.nextOffset;
+      while (tOff !== null) {
+        const nextC = await store.getMessageBlob("th-m1", "msg-r-chunk", {
+          field: "text",
+          offset: tOff,
+          maxBytes: 700,
+        });
+        assert.ok(Buffer.byteLength(JSON.stringify(nextC), "utf8") <= 700);
+        textParts.push(nextC.text);
+        tOff = nextC.nextOffset;
+      }
+      assert.equal(textParts.join(""), escapedText);
+
+      const reasonParts: string[] = [];
+      let rOff: number | null = 0;
+      while (rOff !== null) {
+        const rChunk = await store.getMessageBlob("th-m1", "msg-r-chunk", {
+          field: "reasoning",
+          offset: rOff,
+          maxBytes: 700,
+        });
+        assert.equal(rChunk.text, "");
+        assert.ok(Buffer.byteLength(JSON.stringify(rChunk), "utf8") <= 700);
+        reasonParts.push(rChunk.reasoning ?? "");
+        rOff = rChunk.nextOffset;
+      }
+      assert.equal(reasonParts.join(""), longReasoning);
+
+      // Single event > 3.5 MiB is safely truncated with payloadTruncated instead of overflowing IPC
+      const giantEv = await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_summary",
+        payload: {
+          turnId: "turn-m1-2",
+          messageId: "m-giant",
+          text: "G".repeat(3.8 * 1024 * 1024),
+        },
+      });
+      const giantPage = await store.listThreadEventsAfter(
+        "th-m1",
+        giantEv.seq - 1,
+        10,
+      );
+      assert.equal(giantPage.events.length, 1);
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(giantPage), "utf8") <=
+          3.5 * 1024 * 1024,
+      );
+      assert.equal(
+        (giantPage.events[0]!.payload as Record<string, unknown>)["payloadTruncated"],
+        true,
+      );
+
+      // P1 #2: listUnreconciledToolExecutions includes unknown_outcome on non-unknown terminal parent turns
+      await store.acceptTurn({
+        threadId: "th-m1",
+        turnId: "turn-m1-3-completed",
+        userMessageId: "msg-m1-3",
+        text: "Done turn",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.updateTurnStatus({
+        turnId: "turn-m1-3-completed",
+        threadId: "th-m1",
+        status: "completed",
+      });
+      await store.logToolIntent({
+        id: "te-preexisting-uo",
+        threadId: "th-m1",
+        turnId: "turn-m1-3-completed",
+        workspaceConnectionId: "local",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "external_effect",
+        retryKey: "rk-preexisting-uo",
+        inputSummary: {},
+        status: "unknown_outcome",
+      });
+      const unreconciledAfter = await store.listUnreconciledToolExecutions();
+      assert.ok(
+        unreconciledAfter.some((te) => te.id === "te-preexisting-uo"),
+      );
     } finally {
       await store.close();
     }

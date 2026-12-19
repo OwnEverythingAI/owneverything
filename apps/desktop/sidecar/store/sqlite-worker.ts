@@ -1825,6 +1825,61 @@ class SqliteWorkerEngine {
           if (!trimmed) break;
           snapshot = buildSnapshot();
         }
+
+        while (
+          Buffer.byteLength(JSON.stringify(snapshot), "utf8") >
+          MAX_SNAPSHOT_SERIALIZED_BYTES
+        ) {
+          let trimmed = false;
+          if (tCalls.length > 0) {
+            tCalls.shift();
+            trimmed = true;
+          } else {
+            const safeExecIdx = execs.findIndex(
+              (te) =>
+                te.status === "succeeded" ||
+                te.status === "failed" ||
+                te.status === "denied",
+            );
+            if (safeExecIdx !== -1) {
+              execs.splice(safeExecIdx, 1);
+              trimmed = true;
+            } else {
+              const safeInterIdx = inters.findIndex(
+                (i) => i.status !== "pending",
+              );
+              if (safeInterIdx !== -1) {
+                inters.splice(safeInterIdx, 1);
+                trimmed = true;
+              } else if (msgs.length > 0) {
+                msgs.shift();
+                boundedHasMoreMessages = true;
+                trimmed = true;
+              } else if (turnsArr.length > 1) {
+                turnsArr.shift();
+                trimmed = true;
+              } else if (sessions.length > 0) {
+                sessions.shift();
+                trimmed = true;
+              } else if (recs.length > 0) {
+                recs.shift();
+                trimmed = true;
+              }
+            }
+          }
+          if (!trimmed) break;
+          snapshot = buildSnapshot();
+        }
+
+        const finalSnapBytes = Buffer.byteLength(
+          JSON.stringify(snapshot),
+          "utf8",
+        );
+        if (finalSnapBytes > MAX_SNAPSHOT_SERIALIZED_BYTES) {
+          throw new Error(
+            `PAYLOAD_TOO_LARGE: Thread snapshot (${finalSnapBytes} bytes) exceeds ${MAX_SNAPSHOT_SERIALIZED_BYTES} byte NDJSON cap`,
+          );
+        }
         return snapshot;
       }
 
@@ -2883,12 +2938,46 @@ class SqliteWorkerEngine {
           .all(threadId, afterSeq, limit + 1) as Array<Record<string, unknown>>;
         const hasMoreByLimit = rows.length > limit;
         const candidateRows = hasMoreByLimit ? rows.slice(0, limit) : rows;
+        const truncateOversizedStrings = (val: unknown, depth = 0): unknown => {
+          if (depth > 5) return val;
+          if (typeof val === "string") {
+            if (Buffer.byteLength(val, "utf8") > 16 * 1024) {
+              return `${truncateUtf8(val, 4 * 1024)}…[truncated]`;
+            }
+            return val;
+          }
+          if (Array.isArray(val)) {
+            return val.slice(0, 50).map((v) => truncateOversizedStrings(v, depth + 1));
+          }
+          if (val && typeof val === "object") {
+            const out: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+              out[k] = truncateOversizedStrings(v, depth + 1);
+            }
+            return out;
+          }
+          return val;
+        };
+
         const events: ThreadEvent[] = [];
         let totalBytes = 0;
         let hitByteCap = false;
         for (let i = 0; i < candidateRows.length; i++) {
-          const ev = mapThreadEvent(candidateRows[i]!);
-          const evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+          let ev = mapThreadEvent(candidateRows[i]!);
+          let evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+          if (i === 0 && evBytes > MAX_EVENTS_PAGE_BYTES) {
+            const cappedPayload = {
+              ...(truncateOversizedStrings(ev.payload) as Record<string, unknown>),
+              payloadTruncated: true,
+            };
+            ev = { ...ev, payload: cappedPayload } as unknown as ThreadEvent;
+            evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+            if (evBytes > MAX_EVENTS_PAGE_BYTES) {
+              throw new Error(
+                `PAYLOAD_TOO_LARGE: Thread event seq ${ev.seq} (${evBytes} bytes) exceeds ${MAX_EVENTS_PAGE_BYTES} byte NDJSON cap`,
+              );
+            }
+          }
           if (i > 0 && totalBytes + evBytes > MAX_EVENTS_PAGE_BYTES) {
             hitByteCap = true;
             break;
@@ -2896,21 +2985,42 @@ class SqliteWorkerEngine {
           totalBytes += evBytes;
           events.push(ev);
         }
-        const hasMore = hasMoreByLimit || hitByteCap;
-        const nextAfterSeq =
-          events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        let hasMore = hasMoreByLimit || hitByteCap;
         const minRow = this.#db
           .prepare(
             "SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM thread_events WHERE thread_id = ?",
           )
           .get(threadId) as { min_seq: number | null; max_seq: number | null };
-        return {
+        const minSeq = minRow.min_seq != null ? Number(minRow.min_seq) : 0;
+        const maxSeq = minRow.max_seq != null ? Number(minRow.max_seq) : 0;
+        const buildEventsResult = () => ({
           events,
           hasMore,
-          nextAfterSeq,
-          minSeq: minRow.min_seq != null ? Number(minRow.min_seq) : 0,
-          maxSeq: minRow.max_seq != null ? Number(minRow.max_seq) : 0,
-        };
+          nextAfterSeq:
+            events.length > 0 ? events[events.length - 1]!.seq : afterSeq,
+          minSeq,
+          maxSeq,
+        });
+        let pageResult = buildEventsResult();
+        while (
+          events.length > 1 &&
+          Buffer.byteLength(JSON.stringify(pageResult), "utf8") >
+            MAX_EVENTS_PAGE_BYTES
+        ) {
+          events.pop();
+          hasMore = true;
+          pageResult = buildEventsResult();
+        }
+        const finalPageBytes = Buffer.byteLength(
+          JSON.stringify(pageResult),
+          "utf8",
+        );
+        if (finalPageBytes > MAX_EVENTS_PAGE_BYTES) {
+          throw new Error(
+            `PAYLOAD_TOO_LARGE: Thread events page (${finalPageBytes} bytes) exceeds ${MAX_EVENTS_PAGE_BYTES} byte NDJSON cap`,
+          );
+        }
+        return pageResult;
       }
 
       case "create_interaction": {
@@ -3164,7 +3274,13 @@ class SqliteWorkerEngine {
       }
 
       case "cancel_queued_input": {
-        const p = params as { threadId: string; inputId: string };
+        const p = params as {
+          threadId: string;
+          inputId: string;
+          reason?: string;
+          errorCode?: string;
+          errorMessage?: string;
+        };
         const ts = nowIso();
         return this.#withTx(() => {
           const res = this.#db
@@ -3182,7 +3298,15 @@ class SqliteWorkerEngine {
           const event = this.#appendEventInTx({
             threadId: p.threadId,
             kind: "queued_input_cancelled",
-            payload: { inputId: p.inputId, queuedInput },
+            payload: {
+              inputId: p.inputId,
+              queuedInput,
+              ...(p.reason !== undefined ? { reason: p.reason } : {}),
+              ...(p.errorCode !== undefined ? { errorCode: p.errorCode } : {}),
+              ...(p.errorMessage !== undefined
+                ? { errorMessage: p.errorMessage }
+                : {}),
+            },
             createdAt: ts,
           });
           return { ok: true, event };
@@ -3274,6 +3398,7 @@ class SqliteWorkerEngine {
           status: ToolExecutionStatus;
           receipt?: Record<string, unknown> | null;
           errorMessage?: string | null;
+          propagateToTerminalTurn?: boolean;
         };
         const ts = nowIso();
         return this.#withTx(() => {
@@ -3350,7 +3475,60 @@ class SqliteWorkerEngine {
             payload: { toolExecution },
             createdAt: ts,
           });
-          return { toolExecution, event };
+          let propagatedTurnEvent: ThreadEvent | null = null;
+          let propagatedThread: ThreadSummary | null = null;
+          if (p.propagateToTerminalTurn && p.status === "unknown_outcome") {
+            const turnRow = this.#db
+              .prepare("SELECT * FROM turns WHERE id = ? AND thread_id = ?")
+              .get(toolExecution.turnId, toolExecution.threadId) as
+              | Record<string, unknown>
+              | undefined;
+            const currentStatus = turnRow ? String(turnRow["status"]) : null;
+            if (
+              currentStatus === "completed" ||
+              currentStatus === "interrupted" ||
+              currentStatus === "failed"
+            ) {
+              const errMsg =
+                p.errorMessage ??
+                "Turn ended with an unverified external tool execution after restart";
+              this.#db
+                .prepare(
+                  "UPDATE turns SET status = 'unknown_outcome', error_message = COALESCE(error_message, ?) WHERE id = ?",
+                )
+                .run(errMsg, toolExecution.turnId);
+              this.#db
+                .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
+                .run(ts, toolExecution.threadId);
+              const updatedTurnRow = this.#db
+                .prepare("SELECT * FROM turns WHERE id = ?")
+                .get(toolExecution.turnId) as Record<string, unknown>;
+              const turn = mapTurn(updatedTurnRow);
+              propagatedTurnEvent = this.#appendEventInTx({
+                threadId: toolExecution.threadId,
+                turnId: toolExecution.turnId,
+                providerSessionId: turn.providerSessionId,
+                kind: "turn_unknown_outcome",
+                payload: {
+                  turnId: toolExecution.turnId,
+                  errorMessage: errMsg,
+                  reconciledOnBoot: true,
+                  turn,
+                },
+                createdAt: ts,
+              });
+              const threadRow = this.#db
+                .prepare("SELECT * FROM threads WHERE id = ?")
+                .get(toolExecution.threadId) as Record<string, unknown>;
+              propagatedThread = this.#buildThreadSummary(threadRow);
+            }
+          }
+          return {
+            toolExecution,
+            event,
+            ...(propagatedTurnEvent ? { propagatedTurnEvent } : {}),
+            ...(propagatedThread ? { thread: propagatedThread } : {}),
+          };
         });
       }
 
@@ -3494,7 +3672,11 @@ class SqliteWorkerEngine {
       case "list_unreconciled_tool_executions": {
         const rows = this.#db
           .prepare(
-            "SELECT * FROM tool_executions WHERE status IN ('intent_logged', 'confirmed', 'dispatched') ORDER BY created_at ASC",
+            `SELECT te.* FROM tool_executions te
+             LEFT JOIN turns t ON t.id = te.turn_id
+             WHERE te.status IN ('intent_logged', 'confirmed', 'dispatched')
+                OR (te.status = 'unknown_outcome' AND t.status IN ('completed', 'interrupted', 'failed'))
+             ORDER BY te.created_at ASC`,
           )
           .all() as Array<Record<string, unknown>>;
         return rows.map(mapToolExecution);

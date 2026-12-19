@@ -667,6 +667,9 @@ export interface QueuedInputCancelledEvent extends ThreadEventBase {
   readonly payload: {
     readonly inputId: string;
     readonly queuedInput?: QueuedInput;
+    readonly reason?: string;
+    readonly errorCode?: string;
+    readonly errorMessage?: string;
   };
 }
 
@@ -806,6 +809,8 @@ export interface ThreadGetMessageBlobResult {
   readonly totalByteLen: number;
   readonly nextOffset: number | null;
   readonly hasMore: boolean;
+  readonly reasoningHasMore?: boolean;
+  readonly reasoningTotalByteLen?: number;
 }
 
 export interface WorkspaceSubscribeResult {
@@ -885,6 +890,7 @@ export interface ThreadRpcContractMap {
     readonly params: {
       readonly threadId: string;
       readonly messageId: string;
+      readonly field?: "text" | "reasoning";
       readonly offset?: number;
       readonly maxBytes?: number;
     };
