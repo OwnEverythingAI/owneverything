@@ -42,6 +42,8 @@ import { Route as PUTokenRouteImport } from './routes/p.u.$token'
 import { Route as WebhooksEmailBroadcastsRouteImport } from './routes/webhooks.email.broadcasts'
 import { Route as WebhooksEmailOutboundRouteImport } from './routes/webhooks.email.outbound'
 import { Route as ApiCalendarFeedsTokenRouteImport } from './routes/api.calendar.feeds.$token'
+import { Route as ApiGithubAppCallbackRouteImport } from './routes/api.github.app.callback'
+import { Route as ApiGithubAppStartRouteImport } from './routes/api.github.app.start'
 import { Route as ApiInboxGmailPushRouteImport } from './routes/api.inbox.gmail.push'
 import { Route as ApiInboxGoogleCallbackRouteImport } from './routes/api.inbox.google.callback'
 import { Route as ApiInternalSuppressionsReconcileRouteImport } from './routes/api.internal.suppressions.reconcile'
@@ -225,6 +227,16 @@ const ApiCalendarFeedsTokenRoute = ApiCalendarFeedsTokenRouteImport.update({
   path: '/api/calendar/feeds/$token',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiGithubAppCallbackRoute = ApiGithubAppCallbackRouteImport.update({
+  id: '/api/github/app/callback',
+  path: '/api/github/app/callback',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiGithubAppStartRoute = ApiGithubAppStartRouteImport.update({
+  id: '/api/github/app/start',
+  path: '/api/github/app/start',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiInboxGmailPushRoute = ApiInboxGmailPushRouteImport.update({
   id: '/api/inbox/gmail/push',
   path: '/api/inbox/gmail/push',
@@ -319,6 +331,8 @@ export interface FileRoutesByFullPath {
   '/webhooks/email/broadcasts': typeof WebhooksEmailBroadcastsRoute
   '/webhooks/email/outbound': typeof WebhooksEmailOutboundRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
+  '/api/github/app/callback': typeof ApiGithubAppCallbackRoute
+  '/api/github/app/start': typeof ApiGithubAppStartRoute
   '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
   '/api/internal/suppressions/reconcile': typeof ApiInternalSuppressionsReconcileRoute
@@ -365,6 +379,8 @@ export interface FileRoutesByTo {
   '/webhooks/email/broadcasts': typeof WebhooksEmailBroadcastsRoute
   '/webhooks/email/outbound': typeof WebhooksEmailOutboundRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
+  '/api/github/app/callback': typeof ApiGithubAppCallbackRoute
+  '/api/github/app/start': typeof ApiGithubAppStartRoute
   '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
   '/api/internal/suppressions/reconcile': typeof ApiInternalSuppressionsReconcileRoute
@@ -412,6 +428,8 @@ export interface FileRoutesById {
   '/webhooks/email/broadcasts': typeof WebhooksEmailBroadcastsRoute
   '/webhooks/email/outbound': typeof WebhooksEmailOutboundRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
+  '/api/github/app/callback': typeof ApiGithubAppCallbackRoute
+  '/api/github/app/start': typeof ApiGithubAppStartRoute
   '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
   '/api/internal/suppressions/reconcile': typeof ApiInternalSuppressionsReconcileRoute
@@ -460,6 +478,8 @@ export interface FileRouteTypes {
     | '/webhooks/email/broadcasts'
     | '/webhooks/email/outbound'
     | '/api/calendar/feeds/$token'
+    | '/api/github/app/callback'
+    | '/api/github/app/start'
     | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
     | '/api/internal/suppressions/reconcile'
@@ -506,6 +526,8 @@ export interface FileRouteTypes {
     | '/webhooks/email/broadcasts'
     | '/webhooks/email/outbound'
     | '/api/calendar/feeds/$token'
+    | '/api/github/app/callback'
+    | '/api/github/app/start'
     | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
     | '/api/internal/suppressions/reconcile'
@@ -552,6 +574,8 @@ export interface FileRouteTypes {
     | '/webhooks/email/broadcasts'
     | '/webhooks/email/outbound'
     | '/api/calendar/feeds/$token'
+    | '/api/github/app/callback'
+    | '/api/github/app/start'
     | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
     | '/api/internal/suppressions/reconcile'
@@ -597,6 +621,8 @@ export interface RootRouteChildren {
   WebhooksEmailBroadcastsRoute: typeof WebhooksEmailBroadcastsRoute
   WebhooksEmailOutboundRoute: typeof WebhooksEmailOutboundRoute
   ApiCalendarFeedsTokenRoute: typeof ApiCalendarFeedsTokenRoute
+  ApiGithubAppCallbackRoute: typeof ApiGithubAppCallbackRoute
+  ApiGithubAppStartRoute: typeof ApiGithubAppStartRoute
   ApiInboxGmailPushRoute: typeof ApiInboxGmailPushRoute
   ApiInboxGoogleCallbackRoute: typeof ApiInboxGoogleCallbackRoute
   ApiInternalSuppressionsReconcileRoute: typeof ApiInternalSuppressionsReconcileRoute
@@ -839,6 +865,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiCalendarFeedsTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/github/app/callback': {
+      id: '/api/github/app/callback'
+      path: '/api/github/app/callback'
+      fullPath: '/api/github/app/callback'
+      preLoaderRoute: typeof ApiGithubAppCallbackRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/github/app/start': {
+      id: '/api/github/app/start'
+      path: '/api/github/app/start'
+      fullPath: '/api/github/app/start'
+      preLoaderRoute: typeof ApiGithubAppStartRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/inbox/gmail/push': {
       id: '/api/inbox/gmail/push'
       path: '/api/inbox/gmail/push'
@@ -1005,6 +1045,8 @@ const rootRouteChildren: RootRouteChildren = {
   WebhooksEmailBroadcastsRoute: WebhooksEmailBroadcastsRoute,
   WebhooksEmailOutboundRoute: WebhooksEmailOutboundRoute,
   ApiCalendarFeedsTokenRoute: ApiCalendarFeedsTokenRoute,
+  ApiGithubAppCallbackRoute: ApiGithubAppCallbackRoute,
+  ApiGithubAppStartRoute: ApiGithubAppStartRoute,
   ApiInboxGmailPushRoute: ApiInboxGmailPushRoute,
   ApiInboxGoogleCallbackRoute: ApiInboxGoogleCallbackRoute,
   ApiInternalSuppressionsReconcileRoute: ApiInternalSuppressionsReconcileRoute,

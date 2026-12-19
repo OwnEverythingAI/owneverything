@@ -13,6 +13,31 @@ import {
 import type { Actor } from "@owneverything/contracts";
 import type { z } from "zod";
 
+/** Connected GitHub App installations scoped to a workspace. Credentials stay on the server. */
+export const installations = pgTable(
+  "github_installations",
+  {
+    organizationId: text("organization_id").notNull(),
+    id: uuid("id").notNull(),
+    githubInstallationId: text("github_installation_id").notNull(),
+    accountLogin: text("account_login"),
+    accountType: text("account_type"),
+    repositorySelection: text("repository_selection").notNull().default("selected"),
+    syncPrsEnabled: boolean("sync_prs_enabled").notNull().default(true),
+    suspendedAt: text("suspended_at"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    version: integer("version").notNull().default(1),
+  },
+  (t) => [
+    primaryKey({ columns: [t.organizationId, t.id] }),
+    uniqueIndex("github_installation_external_idx").on(
+      t.organizationId,
+      t.githubInstallationId,
+    ),
+  ],
+);
+
 /** Repositories a workspace owner connected. The webhook secret lives in host configuration. */
 export const repositories = pgTable(
   "github_repositories",
@@ -26,6 +51,10 @@ export const repositories = pgTable(
     hookId: text("hook_id"),
     enabled: boolean("enabled").notNull().default(true),
     autoLink: boolean("auto_link").notNull().default(true),
+    installationId: uuid("installation_id"),
+    externalId: text("external_id"),
+    installationAvailable: boolean("installation_available").notNull().default(true),
+    workspaceSelected: boolean("workspace_selected").notNull().default(true),
     createdBy: text("created_by").notNull(),
     createdAt: text("created_at").notNull(),
     version: integer("version").notNull().default(1),
@@ -33,6 +62,16 @@ export const repositories = pgTable(
   (t) => [
     primaryKey({ columns: [t.organizationId, t.id] }),
     uniqueIndex("github_repository_name_idx").on(t.organizationId, t.fullName),
+    foreignKey({
+      name: "github_repositories_installation_fk",
+      columns: [t.organizationId, t.installationId],
+      foreignColumns: [installations.organizationId, installations.id],
+    }),
+    index("github_repository_installation_idx").on(
+      t.organizationId,
+      t.installationId,
+    ),
+    index("github_repository_external_idx").on(t.organizationId, t.externalId),
   ],
 );
 
@@ -61,6 +100,7 @@ export const items = pgTable(
     target: text("target"),
     workflowName: text("workflow_name"),
     conclusion: text("conclusion"),
+    checksConclusion: text("checks_conclusion"),
     requestedReviewers: jsonb("requested_reviewers")
       .$type<string[]>()
       .notNull()
@@ -163,4 +203,18 @@ export const memberLogins = pgTable(
     updatedAt: text("updated_at").notNull(),
   },
   (t) => [primaryKey({ columns: [t.organizationId, t.memberId] })],
+);
+
+/** One-use nonces for GitHub App installation callback entitlement proofs. */
+export const entitlementNonces = pgTable(
+  "github_entitlement_nonces",
+  {
+    organizationId: text("organization_id").notNull(),
+    nonceHash: text("nonce_hash").notNull(),
+    expiresAt: text("expires_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.organizationId, t.nonceHash] }),
+    index("github_entitlement_nonce_expires_idx").on(t.expiresAt),
+  ],
 );

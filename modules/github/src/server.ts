@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
@@ -6,14 +6,25 @@ import { z } from "zod";
 import {
   ActionError,
   type ActionRegistry,
+  actionReceipts,
+  type Db,
   requireWorkspaceMember,
+  workspaceRole,
   type ActionContext,
   type ServerPlugin,
 } from "@owneverything/core";
 import {
+  type Actor,
   ChangeGitHubLink,
+  ConnectGitHubInstallation,
   ConnectGitHubRepository,
+  DisconnectGitHubInstallation,
+  DiscoverGitHubInstallationRepositories,
+  DiscoverGitHubInstallationRepositoriesResult,
   GitHubChange,
+  GitHubClientPort,
+  GitHubInstallation,
+  GitHubInstallationChange,
   GitHubItem,
   GitHubItemDetail,
   GitHubItemPage,
@@ -23,9 +34,20 @@ import {
   GitHubResult,
   GitHubSummary,
   IngestGitHubEvent,
+  IngestGitHubInstallationEvent,
+  IngestGitHubInstallationResult,
   IngestGitHubResult,
+  ListGitHubInstallations,
   ListGitHubItems,
   ListLinkedGitHubItems,
+  ScmClientPort,
+  ScmInstallationRepository,
+  ScmPullRequestSummary,
+  SelectGitHubInstallationRepositories,
+  SelectGitHubInstallationRepositoriesResult,
+  SetGitHubInstallationSync,
+  SyncGitHubPullRequests,
+  SyncGitHubPullRequestsResult,
   TaskRecord,
   TicketRecord,
   UpdateGitHubRepository,
@@ -33,16 +55,38 @@ import {
 import {
   events,
   GITHUB_EVENT_SERVICE,
+  GitHubInstallationChanged,
   GitHubItemChanged,
   GitHubPullRequestMerged,
   GitHubRepositoryChanged,
   manifest,
 } from "./index.ts";
 import { detectReferences } from "./references.ts";
-import { items, links, memberLogins, repositories, sourceEvents } from "./schema.ts";
+import {
+  entitlementNonces,
+  installations,
+  items,
+  links,
+  memberLogins,
+  repositories,
+  sourceEvents,
+} from "./schema.ts";
 import { migrateGitHub } from "./migrate.ts";
+import { verifyGitHubInstallationEntitlementProof } from "./webhook.ts";
+export {
+  createGitHubAppClient,
+  githubAppPlugin,
+  GitHubAppClientConfig,
+  parseNextLinkHeader,
+  signGitHubAppJwt,
+  type GitHubAppClient,
+  type GitHubAppClientConfigInput,
+  type GitHubAppClientDeps,
+} from "./github-app-client.ts";
 export { events, GITHUB_EVENT_SERVICE };
 
+type Installation = typeof installations.$inferSelect;
+type InstallationChange = z.infer<typeof GitHubInstallationChange>;
 type Item = typeof items.$inferSelect;
 type Repository = typeof repositories.$inferSelect;
 type Change = z.infer<typeof GitHubChange>;
@@ -144,11 +188,23 @@ function changeOf(event: EventInput, created: boolean, wasMerged: boolean): Chan
   return created ? "opened" : "updated";
 }
 
-export const serverPlugin: ServerPlugin = {
-  manifest,
-  migrate: migrateGitHub,
-  migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
-  install({ actions, bus }) {
+export interface GitHubServerPluginOptions {
+  /**
+   * When set, user-initiated `github.installation.connect` calls must carry
+   * a valid one-use HMAC entitlement proof minted by the verified callback.
+   */
+  entitlementSecret?: string;
+}
+
+export function createGitHubServerPlugin(
+  options: GitHubServerPluginOptions = {},
+): ServerPlugin {
+  return {
+    manifest,
+    migrate: migrateGitHub,
+    migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
+    install({ actions, bus, ports }) {
+    const entitlementSecret = options.entitlementSecret?.trim() || undefined;
     const scope = (table: { organizationId: AnyPgColumn }, ctx: ActionContext) =>
       eq(table.organizationId, ctx.organizationId);
     async function member(ctx: ActionContext, write = false) {
@@ -163,6 +219,64 @@ export const serverPlugin: ServerPlugin = {
           "FORBIDDEN",
           "Only a workspace owner may connect GitHub repositories",
         );
+    }
+    async function requireOwnerOutsideTx(
+      db: Db,
+      organizationId: string,
+      actor: Actor,
+    ) {
+      const role =
+        actor.kind === "user"
+          ? await workspaceRole(db, organizationId, actor.id)
+          : null;
+      if (role !== "owner")
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only a workspace owner may manage GitHub installations",
+        );
+    }
+    async function requireWriterOutsideTx(
+      db: Db,
+      organizationId: string,
+      actor: Actor,
+    ) {
+      const role =
+        actor.kind === "user"
+          ? await workspaceRole(db, organizationId, actor.id)
+          : null;
+      if (!role)
+        throw new ActionError(
+          "FORBIDDEN",
+          "Current workspace membership is required",
+        );
+      if (role === "viewer")
+        throw new ActionError("FORBIDDEN", "An owner or editor is required");
+    }
+    function requireScmClient() {
+      const scm = ports.get(ScmClientPort) ?? ports.get(GitHubClientPort);
+      if (!scm)
+        throw new ActionError(
+          "INVALID_INPUT",
+          "GitHub App is not configured on this server",
+        );
+      return scm;
+    }
+    async function hasReceiptOutsideTx(
+      db: Db,
+      organizationId: string,
+      idempotencyKey: string | undefined,
+    ): Promise<boolean> {
+      if (!idempotencyKey) return false;
+      const [receipt] = await db
+        .select({ key: actionReceipts.key })
+        .from(actionReceipts)
+        .where(
+          and(
+            eq(actionReceipts.organizationId, organizationId),
+            eq(actionReceipts.key, idempotencyKey),
+          ),
+        );
+      return Boolean(receipt);
     }
     /** Users must be current members; trusted services and agents rely on their explicit grant. */
     async function reader(ctx: ActionContext) {
@@ -201,6 +315,22 @@ export const serverPlugin: ServerPlugin = {
         GitHubRepositoryChanged.type,
         row.id,
         { id: row.id, version: row.version, enabled: row.enabled },
+        ctx,
+      );
+    const installationChanged = (
+      row: Installation,
+      change: InstallationChange,
+      ctx: ActionContext,
+    ) =>
+      publish(
+        GitHubInstallationChanged.type,
+        row.id,
+        {
+          id: row.id,
+          githubInstallationId: row.githubInstallationId,
+          version: row.version,
+          change,
+        },
         ctx,
       );
 
@@ -438,10 +568,22 @@ export const serverPlugin: ServerPlugin = {
           throw new ActionError("NOT_FOUND", "Repository is not connected in this workspace");
         if (current.version !== expectedVersion)
           throw new ActionError("CONFLICT", "Repository changed; reload before saving");
+        if (
+          fields.enabled === true &&
+          current.installationId !== null &&
+          !current.installationAvailable
+        ) {
+          throw new ActionError(
+            "CONFLICT",
+            "Repository is no longer accessible on the connected GitHub installation",
+          );
+        }
         const [row] = await ctx.tx
           .update(repositories)
           .set({
-            ...(fields.enabled !== undefined ? { enabled: fields.enabled } : {}),
+            ...(fields.enabled !== undefined
+              ? { enabled: fields.enabled, workspaceSelected: fields.enabled }
+              : {}),
             ...(fields.autoLink !== undefined
               ? { autoLink: fields.autoLink }
               : {}),
@@ -470,8 +612,1248 @@ export const serverPlugin: ServerPlugin = {
             .from(repositories)
             .where(scope(repositories, ctx))
             .orderBy(repositories.fullName)
-            .limit(100),
+            .limit(1000),
         ),
+    });
+    actions.register("github", {
+      name: "github.installation.connect",
+      description:
+        "Owner only: connect or update a GitHub App installation verified outside the database transaction through the ScmClient port. Never stores or returns private keys or access tokens.",
+      permission: "github:configure",
+      mutation: true,
+      riskTier: "admin",
+      input: ConnectGitHubInstallation,
+      output: GitHubInstallation,
+      prepareOutsideTx: async (
+        input,
+        { db, organizationId, actor, idempotencyKey },
+      ) => {
+        await requireOwnerOutsideTx(db, organizationId, actor);
+        if (await hasReceiptOutsideTx(db, organizationId, idempotencyKey))
+          return { repos: [] };
+        if (entitlementSecret && actor.kind === "user") {
+          const verified = verifyGitHubInstallationEntitlementProof({
+            secret: entitlementSecret,
+            organizationId,
+            userId: actor.id,
+            githubInstallationId: input.githubInstallationId,
+            proof: input.entitlementProof,
+          });
+          if (!verified)
+            throw new ActionError(
+              "FORBIDDEN",
+              "A verified GitHub App callback proof is required to connect an installation",
+            );
+        }
+        const scm = requireScmClient();
+        if (!scm.listInstallationRepositories)
+          throw new ActionError(
+            "INVALID_INPUT",
+            "GitHub App is not configured on this server",
+          );
+        const repos = z.array(ScmInstallationRepository).parse(
+          await scm.listInstallationRepositories({
+            organizationId,
+            installationId: input.githubInstallationId,
+          }),
+        );
+        return { repos };
+      },
+      authorize: async (_, ctx) => owner(ctx),
+      handler: async (input, ctx) => {
+        const prepared = z
+          .object({ repos: z.array(ScmInstallationRepository) })
+          .safeParse(ctx.prepared);
+        if (!prepared.success)
+          throw new ActionError(
+            "CONFLICT",
+            "GitHub installation must be verified outside transaction",
+          );
+        const now = new Date().toISOString();
+        if (entitlementSecret && ctx.actor.kind === "user") {
+          const verified = verifyGitHubInstallationEntitlementProof({
+            secret: entitlementSecret,
+            organizationId: ctx.organizationId,
+            userId: ctx.actor.id,
+            githubInstallationId: input.githubInstallationId,
+            proof: input.entitlementProof,
+          });
+          if (!verified)
+            throw new ActionError(
+              "FORBIDDEN",
+              "A verified GitHub App callback proof is required to connect an installation",
+            );
+          await ctx.tx
+            .delete(entitlementNonces)
+            .where(lt(entitlementNonces.expiresAt, now));
+          const nonceHash = createHash("sha256")
+            .update(verified.nonce, "utf8")
+            .digest("hex");
+          const [consumed] = await ctx.tx
+            .insert(entitlementNonces)
+            .values({
+              organizationId: ctx.organizationId,
+              nonceHash,
+              expiresAt: new Date(verified.exp * 1000).toISOString(),
+            })
+            .onConflictDoNothing()
+            .returning();
+          if (!consumed)
+            throw new ActionError(
+              "FORBIDDEN",
+              "GitHub App installation proof has already been used",
+            );
+        }
+        await ctx.tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify([
+            "github_installation",
+            ctx.organizationId,
+            input.githubInstallationId,
+          ])}, 0))`,
+        );
+        const [existing] = await ctx.tx
+          .select()
+          .from(installations)
+          .where(
+            and(
+              scope(installations, ctx),
+              eq(installations.githubInstallationId, input.githubInstallationId),
+            ),
+          )
+          .for("update");
+        const inferredLogin = prepared.data.repos[0]?.owner ?? null;
+        if (existing) {
+          const allowCallbackUpdate = input.setupAction === "update";
+          if (!allowCallbackUpdate) {
+            if (
+              input.expectedVersion === undefined ||
+              existing.version !== input.expectedVersion
+            )
+              throw new ActionError(
+                "CONFLICT",
+                "GitHub installation is already connected; reload before saving",
+              );
+          } else if (
+            input.expectedVersion !== undefined &&
+            existing.version !== input.expectedVersion
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "GitHub installation is already connected; reload before saving",
+            );
+          }
+          const [updated] = await ctx.tx
+            .update(installations)
+            .set({
+              accountLogin:
+                input.accountLogin !== undefined
+                  ? input.accountLogin
+                  : (existing.accountLogin ?? inferredLogin),
+              accountType:
+                input.accountType !== undefined
+                  ? input.accountType
+                  : existing.accountType,
+              repositorySelection: input.repositorySelection,
+              ...(input.syncPrsEnabled !== undefined
+                ? { syncPrsEnabled: input.syncPrsEnabled }
+                : {}),
+              updatedAt: now,
+              version: existing.version + 1,
+            })
+            .where(
+              and(scope(installations, ctx), eq(installations.id, existing.id)),
+            )
+            .returning();
+          await installationChanged(updated!, "updated", ctx);
+          return GitHubInstallation.parse(updated!);
+        }
+        const [created] = await ctx.tx
+          .insert(installations)
+          .values({
+            organizationId: ctx.organizationId,
+            id: randomUUID(),
+            githubInstallationId: input.githubInstallationId,
+            accountLogin: input.accountLogin ?? inferredLogin,
+            accountType: input.accountType ?? null,
+            repositorySelection: input.repositorySelection,
+            syncPrsEnabled: input.syncPrsEnabled ?? true,
+            suspendedAt: null,
+            createdAt: now,
+            updatedAt: now,
+            version: 1,
+          })
+          .returning();
+        await installationChanged(created!, "connected", ctx);
+        return GitHubInstallation.parse(created!);
+      },
+    });
+    actions.register("github", {
+      name: "github.installation.list",
+      description:
+        "List this workspace's connected GitHub App installations. Never returns secrets or tokens.",
+      permission: "github:read",
+      mutation: false,
+      riskTier: "read",
+      input: ListGitHubInstallations,
+      output: z.array(GitHubInstallation),
+      authorize: async (_, ctx) => reader(ctx),
+      handler: async (_, ctx) =>
+        z.array(GitHubInstallation).parse(
+          await ctx.tx
+            .select()
+            .from(installations)
+            .where(scope(installations, ctx))
+            .orderBy(installations.createdAt, installations.id)
+            .limit(50),
+        ),
+    });
+    actions.register("github", {
+      name: "github.installation.discover",
+      description:
+        "Owner only: discover paginated repositories accessible to a connected GitHub App installation without truncation.",
+      permission: "github:configure",
+      mutation: false,
+      riskTier: "admin",
+      agentInvocable: false,
+      input: DiscoverGitHubInstallationRepositories,
+      output: DiscoverGitHubInstallationRepositoriesResult,
+      prepareOutsideTx: async (input, { db, organizationId, actor }) => {
+        await requireOwnerOutsideTx(db, organizationId, actor);
+        const offset = input.cursor ? Number.parseInt(input.cursor, 10) : 0;
+        if (!Number.isSafeInteger(offset) || offset < 0)
+          throw new ActionError("INVALID_INPUT", "Invalid discovery cursor");
+        const [inst] = await db
+          .select()
+          .from(installations)
+          .where(
+            and(
+              eq(installations.organizationId, organizationId),
+              eq(installations.id, input.id),
+            ),
+          );
+        if (!inst)
+          throw new ActionError(
+            "NOT_FOUND",
+            "GitHub installation is not connected in this workspace",
+          );
+        if (inst.suspendedAt)
+          throw new ActionError("FORBIDDEN", "GitHub installation is suspended");
+        const scm = requireScmClient();
+        if (!scm.listInstallationRepositories)
+          throw new ActionError(
+            "INVALID_INPUT",
+            "GitHub App is not configured on this server",
+          );
+        const allRepos = z.array(ScmInstallationRepository).parse(
+          await scm.listInstallationRepositories({
+            organizationId,
+            installationId: inst.githubInstallationId,
+          }),
+        );
+        const sorted = [...allRepos].sort((a, b) => {
+          const cmp = a.fullName.toLowerCase().localeCompare(b.fullName.toLowerCase());
+          return cmp !== 0 ? cmp : a.externalId.localeCompare(b.externalId);
+        });
+        const page = sorted.slice(offset, offset + input.limit);
+        const nextOffset = offset + page.length;
+        return {
+          installationId: inst.id,
+          repositories: page,
+          nextCursor: nextOffset < sorted.length ? String(nextOffset) : null,
+          totalCount: sorted.length,
+        };
+      },
+      authorize: async (_, ctx) => owner(ctx),
+      handler: async (input, ctx) => {
+        const parsed = DiscoverGitHubInstallationRepositoriesResult.safeParse(
+          ctx.prepared,
+        );
+        if (!parsed.success || parsed.data.installationId !== input.id)
+          throw new ActionError(
+            "CONFLICT",
+            "GitHub installation repositories must be discovered outside transaction",
+          );
+        const [inst] = await ctx.tx
+          .select()
+          .from(installations)
+          .where(and(scope(installations, ctx), eq(installations.id, input.id)));
+        if (!inst)
+          throw new ActionError(
+            "NOT_FOUND",
+            "GitHub installation is not connected in this workspace",
+          );
+        if (inst.suspendedAt)
+          throw new ActionError("FORBIDDEN", "GitHub installation is suspended");
+        return parsed.data;
+      },
+    });
+    actions.register("github", {
+      name: "github.installation.setSync",
+      description:
+        "Owner only: enable or disable automatic/manual PR status syncing for a connected GitHub App installation.",
+      permission: "github:configure",
+      mutation: true,
+      riskTier: "admin",
+      input: SetGitHubInstallationSync,
+      output: GitHubInstallation,
+      authorize: async (_, ctx) => owner(ctx),
+      handler: async ({ id, expectedVersion, syncPrsEnabled }, ctx) => {
+        const [inst] = await ctx.tx
+          .select()
+          .from(installations)
+          .where(and(scope(installations, ctx), eq(installations.id, id)))
+          .for("update");
+        if (!inst)
+          throw new ActionError(
+            "NOT_FOUND",
+            "GitHub installation is not connected in this workspace",
+          );
+        if (inst.version !== expectedVersion)
+          throw new ActionError(
+            "CONFLICT",
+            "GitHub installation changed; reload before saving",
+          );
+        const [updated] = await ctx.tx
+          .update(installations)
+          .set({
+            syncPrsEnabled,
+            updatedAt: new Date().toISOString(),
+            version: inst.version + 1,
+          })
+          .where(and(scope(installations, ctx), eq(installations.id, inst.id)))
+          .returning();
+        await installationChanged(updated!, "updated", ctx);
+        return GitHubInstallation.parse(updated!);
+      },
+    });
+    actions.register("github", {
+      name: "github.installation.selectRepositories",
+      description:
+        "Owner only: select or incrementally patch which repositories from a connected GitHub App installation are enabled in this workspace.",
+      permission: "github:configure",
+      mutation: true,
+      riskTier: "admin",
+      input: SelectGitHubInstallationRepositories,
+      output: SelectGitHubInstallationRepositoriesResult,
+      prepareOutsideTx: async (
+        input,
+        { db, organizationId, actor, idempotencyKey },
+      ) => {
+        await requireOwnerOutsideTx(db, organizationId, actor);
+        const isPatch =
+          input.addRepositoryIds !== undefined ||
+          input.removeRepositoryIds !== undefined;
+        if (isPatch && input.externalIds !== undefined)
+          throw new ActionError(
+            "INVALID_INPUT",
+            "Provide either externalIds replacement or addRepositoryIds/removeRepositoryIds patch, not both",
+          );
+        if (await hasReceiptOutsideTx(db, organizationId, idempotencyKey))
+          return {
+            installationId: input.id,
+            mode: isPatch ? ("patch" as const) : ("replace" as const),
+            selected: [],
+            removeIds: [],
+          };
+        const [inst] = await db
+          .select()
+          .from(installations)
+          .where(
+            and(
+              eq(installations.organizationId, organizationId),
+              eq(installations.id, input.id),
+            ),
+          );
+        if (!inst)
+          throw new ActionError(
+            "NOT_FOUND",
+            "GitHub installation is not connected in this workspace",
+          );
+        if (inst.suspendedAt)
+          throw new ActionError("FORBIDDEN", "GitHub installation is suspended");
+        const scm = requireScmClient();
+        if (!scm.listInstallationRepositories)
+          throw new ActionError(
+            "INVALID_INPUT",
+            "GitHub App is not configured on this server",
+          );
+        const remoteRepos = z.array(ScmInstallationRepository).parse(
+          await scm.listInstallationRepositories({
+            organizationId,
+            installationId: inst.githubInstallationId,
+          }),
+        );
+        const byId = new Map(remoteRepos.map((r) => [r.externalId, r]));
+        if (isPatch) {
+          const addIds = [...new Set(input.addRepositoryIds ?? [])];
+          const removeIds = [...new Set(input.removeRepositoryIds ?? [])];
+          const overlap = addIds.filter((id) => removeIds.includes(id));
+          if (overlap.length > 0)
+            throw new ActionError(
+              "INVALID_INPUT",
+              "Repository IDs cannot be in both addRepositoryIds and removeRepositoryIds",
+            );
+          const selected: z.infer<typeof ScmInstallationRepository>[] = [];
+          for (const extId of addIds) {
+            const match = byId.get(extId);
+            if (!match)
+              throw new ActionError(
+                "INVALID_INPUT",
+                "Selected repository is not accessible by this GitHub installation",
+              );
+            selected.push(match);
+          }
+          return {
+            installationId: inst.id,
+            mode: "patch" as const,
+            selected,
+            removeIds,
+          };
+        }
+
+        let selected: z.infer<typeof ScmInstallationRepository>[];
+        if (
+          input.repositorySelection === "all" &&
+          input.externalIds === undefined
+        ) {
+          selected = remoteRepos;
+        } else {
+          const requested = [...new Set(input.externalIds ?? [])];
+          selected = [];
+          for (const extId of requested) {
+            const match = byId.get(extId);
+            if (!match)
+              throw new ActionError(
+                "INVALID_INPUT",
+                "Selected repository is not accessible by this GitHub installation",
+              );
+            selected.push(match);
+          }
+        }
+        return {
+          installationId: inst.id,
+          mode: "replace" as const,
+          selected,
+          removeIds: [],
+        };
+      },
+      authorize: async (_, ctx) => owner(ctx),
+      handler: async (input, ctx) => {
+        const prepared = z
+          .object({
+            installationId: z.uuid(),
+            mode: z.enum(["replace", "patch"]),
+            selected: z.array(ScmInstallationRepository),
+            removeIds: z.array(z.string()),
+          })
+          .safeParse(ctx.prepared);
+        if (!prepared.success || prepared.data.installationId !== input.id)
+          throw new ActionError(
+            "CONFLICT",
+            "GitHub installation repositories must be loaded outside transaction",
+          );
+        // Lock order: always lock github_installations BEFORE github_repositories.
+        const [inst] = await ctx.tx
+          .select()
+          .from(installations)
+          .where(and(scope(installations, ctx), eq(installations.id, input.id)))
+          .for("update");
+        if (!inst)
+          throw new ActionError(
+            "NOT_FOUND",
+            "GitHub installation is not connected in this workspace",
+          );
+        if (inst.version !== input.expectedVersion)
+          throw new ActionError(
+            "CONFLICT",
+            "GitHub installation changed; reload before saving",
+          );
+        if (inst.suspendedAt)
+          throw new ActionError("FORBIDDEN", "GitHub installation is suspended");
+
+        const now = new Date().toISOString();
+        const nextSelection =
+          input.repositorySelection ?? inst.repositorySelection;
+        const [updatedInst] = await ctx.tx
+          .update(installations)
+          .set({
+            repositorySelection: nextSelection,
+            updatedAt: now,
+            version: inst.version + 1,
+          })
+          .where(and(scope(installations, ctx), eq(installations.id, inst.id)))
+          .returning();
+
+        // Lock all existing repositories linked to this installation in one query.
+        const instRepos = await ctx.tx
+          .select()
+          .from(repositories)
+          .where(
+            and(
+              scope(repositories, ctx),
+              eq(repositories.installationId, inst.id),
+            ),
+          )
+          .for("update");
+        const byExtId = new Map<string, Repository>();
+        for (const r of instRepos) {
+          if (r.externalId) byExtId.set(r.externalId, r);
+        }
+
+        const selectedRows: Repository[] = [];
+        const selectedIds = new Set<string>();
+        for (const remote of prepared.data.selected) {
+          const fullName = remote.fullName.toLowerCase();
+          let existing = byExtId.get(remote.externalId);
+          if (!existing) {
+            [existing] = await ctx.tx
+              .select()
+              .from(repositories)
+              .where(
+                and(
+                  scope(repositories, ctx),
+                  eq(repositories.fullName, fullName),
+                ),
+              )
+              .for("update");
+          }
+          if (
+            existing &&
+            existing.installationId !== null &&
+            existing.installationId !== inst.id
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              `Repository ${remote.fullName} is already connected to another GitHub installation`,
+            );
+          }
+          if (existing) {
+            const [updated] = await ctx.tx
+              .update(repositories)
+              .set({
+                owner: remote.owner,
+                name: remote.name,
+                fullName,
+                installationId: inst.id,
+                externalId: remote.externalId,
+                installationAvailable: true,
+                workspaceSelected: true,
+                enabled: true,
+                autoLink: input.autoLink,
+                version: existing.version + 1,
+              })
+              .where(
+                and(
+                  scope(repositories, ctx),
+                  eq(repositories.id, existing.id),
+                ),
+              )
+              .returning();
+            await repositoryChanged(updated!, ctx);
+            selectedRows.push(updated!);
+            selectedIds.add(updated!.id);
+          } else {
+            const [created] = await ctx.tx
+              .insert(repositories)
+              .values({
+                organizationId: ctx.organizationId,
+                id: randomUUID(),
+                owner: remote.owner,
+                name: remote.name,
+                fullName,
+                hookId: null,
+                enabled: true,
+                autoLink: input.autoLink,
+                installationId: inst.id,
+                externalId: remote.externalId,
+                installationAvailable: true,
+                workspaceSelected: true,
+                createdBy: ctx.actor.id,
+                createdAt: now,
+                version: 1,
+              })
+              .returning();
+            await repositoryChanged(created!, ctx);
+            selectedRows.push(created!);
+            selectedIds.add(created!.id);
+          }
+        }
+
+        if (prepared.data.mode === "patch") {
+          for (const removeExtId of prepared.data.removeIds) {
+            const repo = byExtId.get(removeExtId);
+            if (!repo) continue;
+            if (!repo.workspaceSelected && !repo.enabled) continue;
+            const [disabled] = await ctx.tx
+              .update(repositories)
+              .set({
+                workspaceSelected: false,
+                enabled: false,
+                version: repo.version + 1,
+              })
+              .where(
+                and(
+                  scope(repositories, ctx),
+                  eq(repositories.id, repo.id),
+                  eq(repositories.installationId, inst.id),
+                ),
+              )
+              .returning();
+            if (disabled) await repositoryChanged(disabled, ctx);
+          }
+          // Return all currently enabled/selected repos for this installation plus added ones.
+          const currentActive = await ctx.tx
+            .select()
+            .from(repositories)
+            .where(
+              and(
+                scope(repositories, ctx),
+                eq(repositories.installationId, inst.id),
+                eq(repositories.workspaceSelected, true),
+              ),
+            )
+            .orderBy(repositories.fullName);
+          await installationChanged(updatedInst!, "repositories_selected", ctx);
+          return SelectGitHubInstallationRepositoriesResult.parse({
+            installation: updatedInst!,
+            repositories: currentActive,
+          });
+        }
+
+        // Replacement mode: only disable repositories scoped strictly to THIS installation.
+        for (const repo of instRepos) {
+          if (selectedIds.has(repo.id)) continue;
+          if (!repo.workspaceSelected && !repo.enabled) continue;
+          const [disabled] = await ctx.tx
+            .update(repositories)
+            .set({
+              workspaceSelected: false,
+              enabled: false,
+              version: repo.version + 1,
+            })
+            .where(
+              and(
+                scope(repositories, ctx),
+                eq(repositories.id, repo.id),
+                eq(repositories.installationId, inst.id),
+              ),
+            )
+            .returning();
+          if (disabled) await repositoryChanged(disabled, ctx);
+        }
+
+        await installationChanged(updatedInst!, "repositories_selected", ctx);
+        return SelectGitHubInstallationRepositoriesResult.parse({
+          installation: updatedInst!,
+          repositories: selectedRows,
+        });
+      },
+    });
+    actions.register("github", {
+      name: "github.installation.disconnect",
+      description:
+        "Owner only: disconnect a GitHub App installation from this workspace and disable its linked repositories.",
+      permission: "github:configure",
+      mutation: true,
+      riskTier: "admin",
+      input: DisconnectGitHubInstallation,
+      output: GitHubResult,
+      authorize: async (_, ctx) => owner(ctx),
+      handler: async ({ id, expectedVersion }, ctx) => {
+        const [inst] = await ctx.tx
+          .select()
+          .from(installations)
+          .where(and(scope(installations, ctx), eq(installations.id, id)))
+          .for("update");
+        if (!inst)
+          throw new ActionError(
+            "NOT_FOUND",
+            "GitHub installation is not connected in this workspace",
+          );
+        if (inst.version !== expectedVersion)
+          throw new ActionError(
+            "CONFLICT",
+            "GitHub installation changed; reload before disconnecting",
+          );
+        const linkedRepos = await ctx.tx
+          .select()
+          .from(repositories)
+          .where(
+            and(
+              scope(repositories, ctx),
+              eq(repositories.installationId, inst.id),
+            ),
+          )
+          .for("update");
+        for (const repo of linkedRepos) {
+          const [detached] = await ctx.tx
+            .update(repositories)
+            .set({
+              installationId: null,
+              installationAvailable: false,
+              workspaceSelected: false,
+              enabled: false,
+              version: repo.version + 1,
+            })
+            .where(and(scope(repositories, ctx), eq(repositories.id, repo.id)))
+            .returning();
+          await repositoryChanged(detached!, ctx);
+        }
+        await ctx.tx
+          .delete(installations)
+          .where(and(scope(installations, ctx), eq(installations.id, inst.id)));
+        const nextVersion = inst.version + 1;
+        await installationChanged(
+          { ...inst, version: nextVersion },
+          "disconnected",
+          ctx,
+        );
+        return { id: inst.id, version: nextVersion };
+      },
+    });
+    actions.register("github", {
+      name: "github.installation.syncPrs",
+      description:
+        "Sync pull request status for one branch of an installation-linked repository via ScmClient outside the database transaction.",
+      permission: "github:write",
+      mutation: true,
+      riskTier: "internal_write",
+      input: SyncGitHubPullRequests,
+      output: SyncGitHubPullRequestsResult,
+      prepareOutsideTx: async (
+        input,
+        { db, organizationId, actor, idempotencyKey },
+      ) => {
+        await requireWriterOutsideTx(db, organizationId, actor);
+        if (await hasReceiptOutsideTx(db, organizationId, idempotencyKey)) {
+          return {
+            repositoryId: input.repositoryId,
+            installationId: "00000000-0000-0000-0000-000000000000",
+            expectedRepositoryVersion: 1,
+            fetchedHeadSha: null,
+            fetchedAt: new Date(0).toISOString(),
+            prs: [],
+          };
+        }
+        const [repo] = await db
+          .select()
+          .from(repositories)
+          .where(
+            and(
+              eq(repositories.organizationId, organizationId),
+              eq(repositories.id, input.repositoryId),
+            ),
+          );
+        if (!repo)
+          throw new ActionError(
+            "NOT_FOUND",
+            "Repository is not connected in this workspace",
+          );
+        if (
+          !repo.enabled ||
+          !repo.installationAvailable ||
+          !repo.workspaceSelected
+        )
+          throw new ActionError("FORBIDDEN", "Repository is disabled");
+        if (!repo.installationId)
+          throw new ActionError(
+            "INVALID_INPUT",
+            "Repository is not linked to a GitHub App installation",
+          );
+        const [inst] = await db
+          .select()
+          .from(installations)
+          .where(
+            and(
+              eq(installations.organizationId, organizationId),
+              eq(installations.id, repo.installationId),
+            ),
+          );
+        if (!inst)
+          throw new ActionError(
+            "NOT_FOUND",
+            "GitHub installation is not connected in this workspace",
+          );
+        if (inst.suspendedAt)
+          throw new ActionError("FORBIDDEN", "GitHub installation is suspended");
+        if (!inst.syncPrsEnabled)
+          throw new ActionError(
+            "FORBIDDEN",
+            "Pull request sync is disabled for this GitHub installation",
+          );
+        const scm = requireScmClient();
+        if (!scm.listPullRequestsByBranch)
+          throw new ActionError(
+            "INVALID_INPUT",
+            "GitHub App is not configured on this server",
+          );
+        const prs = z.array(ScmPullRequestSummary).parse(
+          await scm.listPullRequestsByBranch({
+            organizationId,
+            installationId: inst.githubInstallationId,
+            repository: { owner: repo.owner, name: repo.name },
+            headRef: input.headRef,
+          }),
+        );
+        const fetchedAt = new Date().toISOString();
+        return {
+          repositoryId: repo.id,
+          installationId: inst.id,
+          expectedRepositoryVersion: repo.version,
+          fetchedHeadSha: prs[0]?.headSha ?? null,
+          fetchedAt,
+          prs,
+        };
+      },
+      authorize: async (_, ctx) => {
+        await member(ctx, true);
+      },
+      handler: async (input, ctx) => {
+        const prepared = z
+          .object({
+            repositoryId: z.uuid(),
+            installationId: z.uuid(),
+            expectedRepositoryVersion: z.number().int().positive(),
+            fetchedHeadSha: z.string().nullable(),
+            fetchedAt: z.iso.datetime({ offset: true }),
+            prs: z.array(ScmPullRequestSummary),
+          })
+          .safeParse(ctx.prepared);
+        if (!prepared.success || prepared.data.repositoryId !== input.repositoryId)
+          throw new ActionError(
+            "CONFLICT",
+            "Pull requests must be fetched outside transaction",
+          );
+        // Lock order: always lock github_installations BEFORE github_repositories.
+        const [inst] = await ctx.tx
+          .select()
+          .from(installations)
+          .where(
+            and(
+              scope(installations, ctx),
+              eq(installations.id, prepared.data.installationId),
+            ),
+          )
+          .for("share");
+        if (!inst)
+          throw new ActionError(
+            "NOT_FOUND",
+            "GitHub installation is not connected in this workspace",
+          );
+        if (inst.suspendedAt)
+          throw new ActionError("FORBIDDEN", "GitHub installation is suspended");
+        if (!inst.syncPrsEnabled)
+          throw new ActionError(
+            "FORBIDDEN",
+            "Pull request sync is disabled for this GitHub installation",
+          );
+        const [repo] = await ctx.tx
+          .select()
+          .from(repositories)
+          .where(
+            and(
+              scope(repositories, ctx),
+              eq(repositories.id, input.repositoryId),
+            ),
+          )
+          .for("update");
+        if (!repo)
+          throw new ActionError(
+            "NOT_FOUND",
+            "Repository is not connected in this workspace",
+          );
+        if (repo.installationId !== inst.id)
+          throw new ActionError(
+            "CONFLICT",
+            "Repository installation changed while syncing; retry",
+          );
+        if (repo.version !== prepared.data.expectedRepositoryVersion)
+          throw new ActionError(
+            "CONFLICT",
+            "Repository changed while syncing; reload and retry",
+          );
+        if (
+          input.expectedVersion !== undefined &&
+          repo.version !== input.expectedVersion
+        )
+          throw new ActionError(
+            "CONFLICT",
+            "Repository changed; reload before syncing",
+          );
+        if (
+          !repo.enabled ||
+          !repo.installationAvailable ||
+          !repo.workspaceSelected
+        )
+          throw new ActionError("FORBIDDEN", "Repository is disabled");
+
+        const now = new Date().toISOString();
+        let syncedCount = 0;
+        for (const pr of prepared.data.prs) {
+          const externalKey = String(pr.number);
+          const match = and(
+            scope(items, ctx),
+            eq(items.repositoryId, repo.id),
+            eq(items.kind, "pull_request"),
+            eq(items.externalKey, externalKey),
+          );
+          const [existing] = await ctx.tx
+            .select()
+            .from(items)
+            .where(match)
+            .for("update");
+          const isMerged = pr.state === "merged";
+          if (!existing) {
+            const [created] = await ctx.tx
+              .insert(items)
+              .values({
+                organizationId: ctx.organizationId,
+                id: randomUUID(),
+                repositoryId: repo.id,
+                kind: "pull_request",
+                externalKey,
+                number: pr.number,
+                title: pr.title,
+                body: null,
+                bodyTruncated: false,
+                state: pr.state,
+                draft: pr.draft,
+                merged: isMerged,
+                authorLogin: null,
+                url: pr.url,
+                headRef: pr.headRef,
+                headSha: pr.headSha,
+                tag: null,
+                target: null,
+                workflowName: null,
+                conclusion: null,
+                checksConclusion: pr.checksConclusion,
+                requestedReviewers: [],
+                occurredAt: prepared.data.fetchedAt,
+                createdAt: now,
+                updatedAt: now,
+              })
+              .returning();
+            if (repo.autoLink) await autoLink(created!, ctx);
+            await notifyMerged(created!, ctx);
+            await itemChanged(created!, isMerged ? "merged" : "opened", ctx);
+            syncedCount++;
+          } else {
+            // Never overwrite fresher webhook/sync state with an older pre-tx PR snapshot.
+            if (
+              existing.occurredAt > prepared.data.fetchedAt ||
+              existing.updatedAt > prepared.data.fetchedAt
+            ) {
+              continue;
+            }
+            const merged = existing.merged || isMerged;
+            const state = existing.merged ? "merged" : pr.state;
+            const changed =
+              existing.title !== pr.title ||
+              existing.state !== state ||
+              existing.draft !== pr.draft ||
+              existing.merged !== merged ||
+              existing.headRef !== pr.headRef ||
+              existing.headSha !== pr.headSha ||
+              existing.url !== pr.url ||
+              existing.checksConclusion !== pr.checksConclusion;
+            if (changed) {
+              const [updated] = await ctx.tx
+                .update(items)
+                .set({
+                  title: pr.title,
+                  state,
+                  draft: pr.draft,
+                  merged,
+                  headRef: pr.headRef,
+                  headSha: pr.headSha,
+                  url: pr.url,
+                  checksConclusion: pr.checksConclusion,
+                  occurredAt: prepared.data.fetchedAt,
+                  updatedAt: now,
+                  version: existing.version + 1,
+                })
+                .where(match)
+                .returning();
+              if (repo.autoLink) await autoLink(updated!, ctx);
+              await notifyMerged(updated!, ctx);
+              const change: Change =
+                !existing.merged && merged
+                  ? "merged"
+                  : state === "closed" && existing.state !== "closed"
+                    ? "closed"
+                    : "updated";
+              await itemChanged(updated!, change, ctx);
+              syncedCount++;
+            }
+          }
+        }
+
+        return {
+          repositoryId: repo.id,
+          headRef: input.headRef,
+          pullRequests: prepared.data.prs,
+          syncedCount,
+        };
+      },
+    });
+    actions.register("github", {
+      name: "github.installation.webhook",
+      description:
+        "Trusted GitHub webhook adapter only: apply signed installation and installation_repositories events to an already-connected installation.",
+      permission: "github:ingest",
+      mutation: true,
+      riskTier: "admin",
+      input: IngestGitHubInstallationEvent,
+      output: IngestGitHubInstallationResult,
+      authorize: async (_, ctx) => {
+        if (ctx.actor.kind !== "service" || ctx.actor.id !== GITHUB_EVENT_SERVICE)
+          throw new ActionError("FORBIDDEN", "GitHub intake service required");
+      },
+      handler: async ({ event }, ctx) => {
+        const [inst] = await ctx.tx
+          .select()
+          .from(installations)
+          .where(
+            and(
+              scope(installations, ctx),
+              eq(installations.githubInstallationId, event.githubInstallationId),
+            ),
+          )
+          .for("update");
+        if (!inst)
+          return { installationId: null, applied: false, change: null };
+
+        const now = new Date().toISOString();
+        if (event.kind === "installation") {
+          if (event.action === "deleted") {
+            const linkedRepos = await ctx.tx
+              .select()
+              .from(repositories)
+              .where(
+                and(
+                  scope(repositories, ctx),
+                  eq(repositories.installationId, inst.id),
+                ),
+              )
+              .for("update");
+            for (const repo of linkedRepos) {
+              const [detached] = await ctx.tx
+                .update(repositories)
+                .set({
+                  installationId: null,
+                  installationAvailable: false,
+                  workspaceSelected: false,
+                  enabled: false,
+                  version: repo.version + 1,
+                })
+                .where(
+                  and(scope(repositories, ctx), eq(repositories.id, repo.id)),
+                )
+                .returning();
+              await repositoryChanged(detached!, ctx);
+            }
+            await ctx.tx
+              .delete(installations)
+              .where(
+                and(scope(installations, ctx), eq(installations.id, inst.id)),
+              );
+            const nextVersion = inst.version + 1;
+            await installationChanged(
+              { ...inst, version: nextVersion },
+              "disconnected",
+              ctx,
+            );
+            return {
+              installationId: inst.id,
+              applied: true,
+              change: "disconnected" as const,
+            };
+          }
+          if (event.action === "suspend") {
+            const [updated] = await ctx.tx
+              .update(installations)
+              .set({
+                suspendedAt: event.suspendedAt ?? now,
+                updatedAt: now,
+                version: inst.version + 1,
+              })
+              .where(
+                and(scope(installations, ctx), eq(installations.id, inst.id)),
+              )
+              .returning();
+            await installationChanged(updated!, "suspended", ctx);
+            return {
+              installationId: updated!.id,
+              applied: true,
+              change: "suspended" as const,
+            };
+          }
+          if (event.action === "unsuspend") {
+            const [updated] = await ctx.tx
+              .update(installations)
+              .set({
+                suspendedAt: null,
+                updatedAt: now,
+                version: inst.version + 1,
+              })
+              .where(
+                and(scope(installations, ctx), eq(installations.id, inst.id)),
+              )
+              .returning();
+            await installationChanged(updated!, "unsuspended", ctx);
+            return {
+              installationId: updated!.id,
+              applied: true,
+              change: "unsuspended" as const,
+            };
+          }
+          const [updated] = await ctx.tx
+            .update(installations)
+            .set({
+              accountLogin: event.accountLogin ?? inst.accountLogin,
+              accountType: event.accountType ?? inst.accountType,
+              repositorySelection:
+                event.repositorySelection ?? inst.repositorySelection,
+              updatedAt: now,
+              version: inst.version + 1,
+            })
+            .where(
+              and(scope(installations, ctx), eq(installations.id, inst.id)),
+            )
+            .returning();
+          await installationChanged(updated!, "updated", ctx);
+          return {
+            installationId: updated!.id,
+            applied: true,
+            change: "updated" as const,
+          };
+        }
+
+        const nextSelection =
+          event.repositorySelection ?? inst.repositorySelection;
+        const [updatedInst] = await ctx.tx
+          .update(installations)
+          .set({
+            repositorySelection: nextSelection,
+            updatedAt: now,
+            version: inst.version + 1,
+          })
+          .where(and(scope(installations, ctx), eq(installations.id, inst.id)))
+          .returning();
+
+        for (const removed of event.repositoriesRemoved) {
+          const [repo] = await ctx.tx
+            .select()
+            .from(repositories)
+            .where(
+              and(
+                scope(repositories, ctx),
+                eq(repositories.installationId, inst.id),
+                or(
+                  eq(repositories.externalId, removed.externalId),
+                  eq(repositories.fullName, removed.fullName.toLowerCase()),
+                ),
+              ),
+            )
+            .for("update");
+          if (repo && (repo.installationAvailable || repo.enabled)) {
+            const [disabled] = await ctx.tx
+              .update(repositories)
+              .set({
+                installationAvailable: false,
+                enabled: false,
+                version: repo.version + 1,
+              })
+              .where(
+                and(scope(repositories, ctx), eq(repositories.id, repo.id)),
+              )
+              .returning();
+            await repositoryChanged(disabled!, ctx);
+          }
+        }
+
+        for (const added of event.repositoriesAdded) {
+          const fullName = added.fullName.toLowerCase();
+          // Scope lookup to this installation first, or unattached matching fullName.
+          let [repo] = await ctx.tx
+            .select()
+            .from(repositories)
+            .where(
+              and(
+                scope(repositories, ctx),
+                eq(repositories.installationId, inst.id),
+                or(
+                  eq(repositories.externalId, added.externalId),
+                  eq(repositories.fullName, fullName),
+                ),
+              ),
+            )
+            .for("update");
+          if (!repo) {
+            [repo] = await ctx.tx
+              .select()
+              .from(repositories)
+              .where(
+                and(
+                  scope(repositories, ctx),
+                  isNull(repositories.installationId),
+                  eq(repositories.fullName, fullName),
+                ),
+              )
+              .for("update");
+          }
+          if (repo && repo.installationId === inst.id) {
+            // Preserve owner's workspaceSelected intent: only re-enable if workspaceSelected is true.
+            const nextEnabled = repo.workspaceSelected;
+            const [restored] = await ctx.tx
+              .update(repositories)
+              .set({
+                owner: added.owner,
+                name: added.name,
+                fullName,
+                externalId: added.externalId,
+                installationAvailable: true,
+                enabled: nextEnabled,
+                version: repo.version + 1,
+              })
+              .where(
+                and(scope(repositories, ctx), eq(repositories.id, repo.id)),
+              )
+              .returning();
+            await repositoryChanged(restored!, ctx);
+          } else if (!repo && nextSelection === "all") {
+            const [created] = await ctx.tx
+              .insert(repositories)
+              .values({
+                organizationId: ctx.organizationId,
+                id: randomUUID(),
+                owner: added.owner,
+                name: added.name,
+                fullName,
+                hookId: null,
+                enabled: false,
+                autoLink: true,
+                installationId: inst.id,
+                externalId: added.externalId,
+                installationAvailable: true,
+                workspaceSelected: false,
+                createdBy: ctx.actor.id,
+                createdAt: now,
+                version: 1,
+              })
+              .returning();
+            await repositoryChanged(created!, ctx);
+          }
+        }
+
+        await installationChanged(updatedInst!, "repositories_selected", ctx);
+        return {
+          installationId: updatedInst!.id,
+          applied: true,
+          change: "repositories_selected" as const,
+        };
+      },
     });
     actions.register("github", {
       name: "github.event.ingest",
@@ -487,23 +1869,45 @@ export const serverPlugin: ServerPlugin = {
           throw new ActionError("FORBIDDEN", "GitHub intake service required");
       },
       handler: async ({ deliveryId, repository, hookId, event }, ctx) => {
+        const fullName = `${repository.owner}/${repository.name}`.toLowerCase();
+        // Check installationId before locking so global lock order stays installations -> repositories.
+        const [repoMeta] = await ctx.tx
+          .select({ installationId: repositories.installationId })
+          .from(repositories)
+          .where(and(scope(repositories, ctx), eq(repositories.fullName, fullName)));
+        if (!repoMeta)
+          throw new ActionError("NOT_FOUND", "Repository is not connected in this workspace");
+        if (repoMeta.installationId) {
+          const [inst] = await ctx.tx
+            .select()
+            .from(installations)
+            .where(
+              and(
+                scope(installations, ctx),
+                eq(installations.id, repoMeta.installationId),
+              ),
+            )
+            .for("share");
+          if (!inst)
+            throw new ActionError("FORBIDDEN", "GitHub installation is not connected");
+          if (inst.suspendedAt)
+            throw new ActionError("FORBIDDEN", "GitHub installation is suspended");
+        }
         // A share lock lets deliveries proceed together while an owner's disable waits for them.
         const [repo] = await ctx.tx
           .select()
           .from(repositories)
-          .where(
-            and(
-              scope(repositories, ctx),
-              eq(
-                repositories.fullName,
-                `${repository.owner}/${repository.name}`.toLowerCase(),
-              ),
-            ),
-          )
+          .where(and(scope(repositories, ctx), eq(repositories.fullName, fullName)))
           .for("share");
         if (!repo)
           throw new ActionError("NOT_FOUND", "Repository is not connected in this workspace");
-        if (!repo.enabled) throw new ActionError("FORBIDDEN", "Repository is disabled");
+        if (
+          !repo.enabled ||
+          (repo.installationId !== null &&
+            (!repo.installationAvailable || !repo.workspaceSelected))
+        ) {
+          throw new ActionError("FORBIDDEN", "Repository is disabled");
+        }
         if (repo.hookId && repo.hookId !== hookId)
           throw new ActionError("FORBIDDEN", "Delivery came from an unexpected hook");
         const duplicate = {
@@ -897,4 +2301,7 @@ export const serverPlugin: ServerPlugin = {
       },
     });
   },
-};
+  };
+}
+
+export const serverPlugin: ServerPlugin = createGitHubServerPlugin();

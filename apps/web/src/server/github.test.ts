@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, like } from "drizzle-orm";
 import { z } from "zod";
 import {
+  GitHubInstallation,
   GitHubItem,
   GitHubItemDetail,
   GitHubItemPage,
@@ -11,9 +12,14 @@ import {
   GitHubResult,
   GitHubSummary,
   IngestGitHubResult,
+  PLUGIN_API_VERSION,
   ProjectRecord,
+  ScmClientPort,
+  SelectGitHubInstallationRepositoriesResult,
+  SyncGitHubPullRequestsResult,
   TaskRecord,
   TicketRecord,
+  type ScmClient,
 } from "@owneverything/contracts";
 import {
   actionReceipts,
@@ -21,8 +27,16 @@ import {
   type Principal,
   type ServerPlugin,
 } from "@owneverything/core";
-import { serverPlugin as github } from "@owneverything/mod-github/server";
-import { createGitHubWebhookHandler, signGitHub } from "@owneverything/mod-github/webhook";
+import {
+  createGitHubServerPlugin,
+  serverPlugin as github,
+} from "@owneverything/mod-github/server";
+import {
+  createGitHubAppCallbackHandler,
+  createGitHubWebhookHandler,
+  signGitHub,
+  signGitHubAppState,
+} from "@owneverything/mod-github/webhook";
 import { serverPlugin as projects } from "@owneverything/mod-projects/server";
 import { serverPlugin as support } from "@owneverything/mod-support/server";
 import {
@@ -722,6 +736,362 @@ test(
       assert.equal(current?.enabled, false);
       assert.equal(current?.autoLink, false);
       assert.equal(current?.hookId, null);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+test(
+  "two installations isolate selection (101+ repos), preserve workspaceSelected across removal/re-addition, guard webhook intake, reject stale PR snapshots, and replay setup_action=update",
+  skipWithoutDatabase(),
+  async () => {
+    const entitlementSecret = "web-test-entitlement-secret-32-bytes";
+    const callbackSecret = "web-test-callback-secret-32-bytes-long";
+    let injectFresherWebhook: (() => Promise<void>) | null = null;
+    let currentPrTitle = "Stale title from before webhook";
+    const reposInst1 = Array.from({ length: 102 }, (_, i) => ({
+      externalId: String(10000 + i),
+      owner: "org-one",
+      name: `app-${String(i).padStart(3, "0")}`,
+      fullName: `org-one/app-${String(i).padStart(3, "0")}`,
+      defaultBranch: "main",
+      isPrivate: true,
+      cloneUrlHttps: `https://github.com/org-one/app-${String(i).padStart(3, "0")}.git`,
+    }));
+    const reposInst2 = [
+      {
+        externalId: "20001",
+        owner: "org-two",
+        name: "service-b",
+        fullName: "org-two/service-b",
+        defaultBranch: "main",
+        isPrivate: false,
+        cloneUrlHttps: "https://github.com/org-two/service-b.git",
+      },
+    ];
+    const scm: ScmClient = {
+      async comment() {
+        return { url: "https://github.com/org-one/app-000/pull/1#issuecomment-1" };
+      },
+      async listInstallationRepositories({ installationId }) {
+        return installationId === "111001" ? reposInst1 : reposInst2;
+      },
+      async listPullRequestsByBranch({ headRef }) {
+        if (injectFresherWebhook) {
+          const fn = injectFresherWebhook;
+          injectFresherWebhook = null;
+          await fn();
+        }
+        return [
+          {
+            number: 7,
+            title: currentPrTitle,
+            state: "open",
+            draft: false,
+            headRef,
+            headSha: sha,
+            url: "https://github.com/org-one/app-000/pull/7",
+            checksConclusion: "pending",
+          },
+        ];
+      },
+    };
+    const scmPlugin: ServerPlugin = {
+      manifest: {
+        name: "web-scm-test",
+        version: "0.1.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        permissions: [],
+        provides: [ScmClientPort.key],
+      },
+      install(ctx) {
+        ctx.ports.provide("web-scm-test", ScmClientPort, scm);
+      },
+    };
+    const f = await fixture([
+      createGitHubServerPlugin({ entitlementSecret }),
+      scmPlugin,
+      projects,
+      support,
+    ]);
+    try {
+      const cb = createGitHubAppCallbackHandler(
+        f.platform.runtime,
+        {
+          organizationId: f.organizationId,
+          secret: callbackSecret,
+          entitlementSecret,
+          baseURL: "https://workspace.example.test",
+        },
+        () => Date.now(),
+        {
+          async exchangeUserOAuthCode({ code }) {
+            return { accessToken: `tok:${code}` };
+          },
+          async verifyUserInstallationAccess({ userAccessToken, githubInstallationId }) {
+            return (
+              userAccessToken === "tok:ok" &&
+              (githubInstallationId === "111001" || githubInstallationId === "222002")
+            );
+          },
+        },
+      );
+
+      // Connect Installation 1 via callback, then replay setup_action=update
+      const s1 = signGitHubAppState({
+        secret: callbackSecret,
+        organizationId: f.organizationId,
+        userId: f.owner.principal.actor.id,
+        nonce: "inst1-install-nonce-123456",
+      });
+      assert.equal(
+        (
+          await cb(
+            new Request(
+              `https://workspace.example.test/api/github/app/callback?installation_id=111001&setup_action=install&code=ok&state=${encodeURIComponent(s1)}`,
+            ),
+            f.owner.principal,
+          )
+        ).status,
+        303,
+      );
+
+      const updateState = signGitHubAppState({
+        secret: callbackSecret,
+        organizationId: f.organizationId,
+        userId: f.owner.principal.actor.id,
+        nonce: "inst1-update-nonce-123456",
+      });
+      const updateUrl = `https://workspace.example.test/api/github/app/callback?installation_id=111001&setup_action=update&state=${encodeURIComponent(updateState)}`;
+      assert.equal((await cb(new Request(updateUrl), f.owner.principal)).status, 303);
+      assert.equal((await cb(new Request(updateUrl), f.owner.principal)).status, 303);
+
+      // Connect Installation 2 via callback
+      const s2 = signGitHubAppState({
+        secret: callbackSecret,
+        organizationId: f.organizationId,
+        userId: f.owner.principal.actor.id,
+        nonce: "inst2-install-nonce-123456",
+      });
+      assert.equal(
+        (
+          await cb(
+            new Request(
+              `https://workspace.example.test/api/github/app/callback?installation_id=222002&setup_action=install&code=ok&state=${encodeURIComponent(s2)}`,
+            ),
+            f.owner.principal,
+          )
+        ).status,
+        303,
+      );
+
+      const installations = z
+        .array(GitHubInstallation)
+        .parse(await f.asOwner("github.installation.list", {}));
+      const inst1 = installations.find((i) => i.githubInstallationId === "111001")!;
+      const inst2 = installations.find((i) => i.githubInstallationId === "222002")!;
+      assert.ok(inst1 && inst2);
+
+      // Select repo on Inst 2 first
+      const selInst2 = SelectGitHubInstallationRepositoriesResult.parse(
+        await f.asOwner("github.installation.selectRepositories", {
+          id: inst2.id,
+          expectedVersion: inst2.version,
+          externalIds: ["20001"],
+        }),
+      );
+      assert.equal(selInst2.repositories.length, 1);
+
+      // Select all 102 repos on Inst 1; Inst 2's repo must remain enabled and untouched
+      const selInst1All = SelectGitHubInstallationRepositoriesResult.parse(
+        await f.asOwner("github.installation.selectRepositories", {
+          id: inst1.id,
+          expectedVersion: inst1.version,
+          repositorySelection: "all",
+        }),
+      );
+      assert.equal(selInst1All.repositories.length, 102);
+
+      // Patch-deselect app-001 on Inst 1, then verify webhook removal/re-addition preserves workspaceSelected=false
+      const selInst1Patch = SelectGitHubInstallationRepositoriesResult.parse(
+        await f.asOwner("github.installation.selectRepositories", {
+          id: inst1.id,
+          expectedVersion: selInst1All.installation.version,
+          removeRepositoryIds: ["10001"],
+        }),
+      );
+      assert.equal(selInst1Patch.repositories.length, 101);
+
+      let allRepos = z
+        .array(GitHubRepository)
+        .parse(await f.asOwner("github.repository.list", {}));
+      assert.equal(allRepos.length, 103);
+      assert.equal(
+        allRepos.find((r) => r.externalId === "20001")?.enabled,
+        true,
+      );
+      const repo001AfterDeselect = allRepos.find((r) => r.externalId === "10001")!;
+      assert.equal(repo001AfterDeselect.workspaceSelected, false);
+      assert.equal(repo001AfterDeselect.enabled, false);
+
+      // Webhook removes & re-adds app-001 -> must NOT overwrite workspaceSelected=false
+      await f.platform.runtime.execute(
+        "github.installation.webhook",
+        {
+          deliveryId: randomUUID(),
+          event: {
+            kind: "installation_repositories",
+            action: "removed",
+            githubInstallationId: "111001",
+            repositorySelection: "selected",
+            repositoriesAdded: [],
+            repositoriesRemoved: [
+              { externalId: "10001", owner: "org-one", name: "app-001", fullName: "org-one/app-001" },
+            ],
+          },
+        },
+        f.service,
+        randomUUID(),
+      );
+      await f.platform.runtime.execute(
+        "github.installation.webhook",
+        {
+          deliveryId: randomUUID(),
+          event: {
+            kind: "installation_repositories",
+            action: "added",
+            githubInstallationId: "111001",
+            repositorySelection: "selected",
+            repositoriesAdded: [
+              { externalId: "10001", owner: "org-one", name: "app-001", fullName: "org-one/app-001" },
+            ],
+            repositoriesRemoved: [],
+          },
+        },
+        f.service,
+        randomUUID(),
+      );
+      allRepos = z
+        .array(GitHubRepository)
+        .parse(await f.asOwner("github.repository.list", {}));
+      const repo001AfterRestore = allRepos.find((r) => r.externalId === "10001")!;
+      assert.equal(repo001AfterRestore.installationAvailable, true);
+      assert.equal(repo001AfterRestore.workspaceSelected, false);
+      assert.equal(repo001AfterRestore.enabled, false);
+
+      // Webhook adding a new repo under repositorySelection="all" records availability without auto-enabling workspaceSelected
+      await f.platform.runtime.execute(
+        "github.installation.webhook",
+        {
+          deliveryId: randomUUID(),
+          event: {
+            kind: "installation_repositories",
+            action: "added",
+            githubInstallationId: "111001",
+            repositorySelection: "all",
+            repositoriesAdded: [
+              { externalId: "10999", owner: "org-one", name: "app-999", fullName: "org-one/app-999" },
+            ],
+            repositoriesRemoved: [],
+          },
+        },
+        f.service,
+        randomUUID(),
+      );
+      const afterNewAdded = z
+        .array(GitHubRepository)
+        .parse(await f.asOwner("github.repository.list", {}))
+        .find((r) => r.externalId === "10999")!;
+      assert.equal(afterNewAdded.installationAvailable, true);
+      assert.equal(afterNewAdded.workspaceSelected, false);
+      assert.equal(afterNewAdded.enabled, false);
+
+      // Webhook intake rejects disabled/unselected repo (app-001)
+      await expectActionError(
+        f.ingest(pr({ number: 77 }), { repo: { owner: "org-one", name: "app-001" } }),
+        "FORBIDDEN",
+        /disabled/,
+      );
+
+      // Webhook intake rejects suspended installation even on enabled repo (app-000)
+      await f.platform.runtime.execute(
+        "github.installation.webhook",
+        {
+          deliveryId: randomUUID(),
+          event: {
+            kind: "installation",
+            action: "suspend",
+            githubInstallationId: "111001",
+            accountLogin: "org-one",
+            accountType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: new Date().toISOString(),
+          },
+        },
+        f.service,
+        randomUUID(),
+      );
+      await expectActionError(
+        f.ingest(pr({ number: 78 }), { repo: { owner: "org-one", name: "app-000" } }),
+        "FORBIDDEN",
+        /suspended/,
+      );
+      await f.platform.runtime.execute(
+        "github.installation.webhook",
+        {
+          deliveryId: randomUUID(),
+          event: {
+            kind: "installation",
+            action: "unsuspend",
+            githubInstallationId: "111001",
+            accountLogin: "org-one",
+            accountType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+          },
+        },
+        f.service,
+        randomUUID(),
+      );
+
+      // Stale PR snapshot guard: fresher webhook commits while syncPrs fetch is in flight -> syncPrs must not overwrite it
+      const repo000 = allRepos.find((r) => r.externalId === "10000")!;
+      await f.ingest(
+        pr({
+          number: 7,
+          title: "Initial PR",
+          headRef: "feat/stale-check",
+          occurredAt: "2026-12-19T10:00:00Z",
+        }),
+        { repo: { owner: "org-one", name: "app-000" } },
+      );
+      currentPrTitle = "Stale title from before webhook";
+      injectFresherWebhook = async () => {
+        await f.ingest(
+          pr({
+            action: "edited",
+            number: 7,
+            title: "Fresher webhook title",
+            headRef: "feat/stale-check",
+            occurredAt: new Date(Date.now() + 60_000).toISOString(),
+          }),
+          { repo: { owner: "org-one", name: "app-000" } },
+        );
+      };
+      const staleSyncRes = SyncGitHubPullRequestsResult.parse(
+        await f.asEditor("github.installation.syncPrs", {
+          repositoryId: repo000.id,
+          headRef: "feat/stale-check",
+        }),
+      );
+      assert.equal(staleSyncRes.syncedCount, 0);
+      const listedPr = (await f.list({ repositoryId: repo000.id })).rows[0]!;
+      assert.equal(listedPr.title, "Fresher webhook title");
     } finally {
       await f.close();
     }

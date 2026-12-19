@@ -8,6 +8,27 @@
       "when": 1793486194084,
       "tag": "0000_mean_zaladane",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797704944778,
+      "tag": "0001_bouncy_rattler",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797711669722,
+      "tag": "0002_late_norrin_radd",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797713889115,
+      "tag": "0003_sync_workspace_selected",
+      "breakpoints": true
     }
   ]
 }

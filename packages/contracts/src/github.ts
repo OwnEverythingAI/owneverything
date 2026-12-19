@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { Actor } from "./entities.ts";
 import { definePort } from "./ports.ts";
-import type { ScmClient } from "./scm.ts";
+import {
+  ScmInstallationRepository,
+  ScmPullRequestSummary,
+  type ScmClient,
+} from "./scm.ts";
 
 /** Maximum stored length of an issue or pull request body. Longer bodies are truncated. */
 export const GITHUB_BODY_LIMIT = 4000;
@@ -169,9 +173,14 @@ export const GitHubRepository = z
     hookId: z.string().nullable(),
     enabled: z.boolean(),
     autoLink: z.boolean(),
+    installationId: z.uuid().nullable().default(null),
+    externalId: z.string().nullable().default(null),
+    installationAvailable: z.boolean().default(true),
+    workspaceSelected: z.boolean().default(true),
     version: z.number().int().positive(),
   })
   .strip();
+export type GitHubRepository = z.infer<typeof GitHubRepository>;
 export const GitHubLinkTarget = z.strictObject({
   type: z.enum(["task", "ticket"]),
   id: z.uuid(),
@@ -205,6 +214,7 @@ export const GitHubItem = z
     target: z.string().nullable(),
     workflowName: z.string().nullable(),
     conclusion: GitHubWorkflowConclusion.nullable(),
+    checksConclusion: z.string().nullable().default(null),
     requestedReviewers: z.array(z.string()),
     occurredAt: z.iso.datetime(),
     updatedAt: z.iso.datetime(),
@@ -255,6 +265,179 @@ export const GitHubSummary = z.strictObject({
   /** Null when the member has not set a GitHub login. */
   awaitingYourReview: z.number().int().nonnegative().nullable(),
 });
+
+export const GitHubInstallationId = z.string().regex(/^\d{1,20}$/);
+export const GitHubInstallationAccountType = z.enum(["Organization", "User"]);
+export const GitHubRepositorySelection = z.enum(["all", "selected"]);
+export const GitHubInstallationChange = z.enum([
+  "connected",
+  "repositories_selected",
+  "disconnected",
+  "suspended",
+  "unsuspended",
+  "updated",
+]);
+
+export const GitHubInstallation = z
+  .object({
+    id: z.uuid(),
+    githubInstallationId: GitHubInstallationId,
+    accountLogin: z.string().nullable(),
+    accountType: GitHubInstallationAccountType.nullable(),
+    repositorySelection: GitHubRepositorySelection,
+    syncPrsEnabled: z.boolean().default(true),
+    suspendedAt: timestamp.nullable(),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    version: z.number().int().positive(),
+  })
+  .strip();
+export type GitHubInstallation = z.infer<typeof GitHubInstallation>;
+
+export const ConnectGitHubInstallation = z.strictObject({
+  githubInstallationId: GitHubInstallationId,
+  accountLogin: GitHubLogin.nullable().optional(),
+  accountType: GitHubInstallationAccountType.nullable().optional(),
+  repositorySelection: GitHubRepositorySelection.default("selected"),
+  syncPrsEnabled: z.boolean().optional(),
+  expectedVersion: z.number().int().positive().optional(),
+  setupAction: z.enum(["install", "update"]).optional(),
+  entitlementProof: z.string().min(1).max(4096).optional(),
+});
+export type ConnectGitHubInstallation = z.infer<typeof ConnectGitHubInstallation>;
+
+export const ListGitHubInstallations = z.strictObject({});
+export type ListGitHubInstallations = z.infer<typeof ListGitHubInstallations>;
+
+export const DiscoverGitHubInstallationRepositories = z.strictObject({
+  id: z.uuid(),
+  cursor: z.string().regex(/^\d{1,9}$/).optional(),
+  limit: z.number().int().min(1).max(100).default(100),
+});
+export type DiscoverGitHubInstallationRepositories = z.infer<
+  typeof DiscoverGitHubInstallationRepositories
+>;
+
+export const DiscoverGitHubInstallationRepositoriesResult = z.strictObject({
+  installationId: z.uuid(),
+  repositories: z.array(ScmInstallationRepository),
+  nextCursor: z.string().nullable(),
+  totalCount: z.number().int().nonnegative(),
+});
+export type DiscoverGitHubInstallationRepositoriesResult = z.infer<
+  typeof DiscoverGitHubInstallationRepositoriesResult
+>;
+
+export const SetGitHubInstallationSync = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+  syncPrsEnabled: z.boolean(),
+});
+export type SetGitHubInstallationSync = z.infer<
+  typeof SetGitHubInstallationSync
+>;
+
+export const SelectGitHubInstallationRepositories = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+  repositorySelection: GitHubRepositorySelection.optional(),
+  externalIds: z.array(z.string().trim().min(1).max(200)).max(2000).optional(),
+  addRepositoryIds: z.array(z.string().trim().min(1).max(200)).max(2000).optional(),
+  removeRepositoryIds: z.array(z.string().trim().min(1).max(200)).max(2000).optional(),
+  autoLink: z.boolean().default(true),
+});
+export type SelectGitHubInstallationRepositories = z.infer<
+  typeof SelectGitHubInstallationRepositories
+>;
+
+export const SelectGitHubInstallationRepositoriesResult = z.strictObject({
+  installation: GitHubInstallation,
+  repositories: z.array(GitHubRepository),
+});
+export type SelectGitHubInstallationRepositoriesResult = z.infer<
+  typeof SelectGitHubInstallationRepositoriesResult
+>;
+
+export const DisconnectGitHubInstallation = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+});
+export type DisconnectGitHubInstallation = z.infer<
+  typeof DisconnectGitHubInstallation
+>;
+
+export const SyncGitHubPullRequests = z.strictObject({
+  repositoryId: z.uuid(),
+  headRef: ref,
+  expectedVersion: z.number().int().positive().optional(),
+});
+export type SyncGitHubPullRequests = z.infer<typeof SyncGitHubPullRequests>;
+
+export const SyncGitHubPullRequestsResult = z.strictObject({
+  repositoryId: z.uuid(),
+  headRef: ref,
+  pullRequests: z.array(ScmPullRequestSummary),
+  syncedCount: z.number().int().nonnegative(),
+});
+export type SyncGitHubPullRequestsResult = z.infer<
+  typeof SyncGitHubPullRequestsResult
+>;
+
+export const GitHubInstallationWebhookRepository = z.strictObject({
+  externalId: GitHubInstallationId,
+  owner: GitHubLogin,
+  name: GitHubRepositoryName,
+  fullName: z.string().trim().min(3).max(202),
+});
+export type GitHubInstallationWebhookRepository = z.infer<
+  typeof GitHubInstallationWebhookRepository
+>;
+
+export const GitHubInstallationEventInput = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("installation"),
+    action: z.enum([
+      "created",
+      "deleted",
+      "suspend",
+      "unsuspend",
+      "new_permissions_accepted",
+    ]),
+    githubInstallationId: GitHubInstallationId,
+    accountLogin: GitHubLogin.nullable(),
+    accountType: GitHubInstallationAccountType.nullable(),
+    repositorySelection: GitHubRepositorySelection.nullable(),
+    suspendedAt: timestamp.nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal("installation_repositories"),
+    action: z.enum(["added", "removed"]),
+    githubInstallationId: GitHubInstallationId,
+    repositorySelection: GitHubRepositorySelection.nullable(),
+    repositoriesAdded: z.array(GitHubInstallationWebhookRepository).max(500),
+    repositoriesRemoved: z.array(GitHubInstallationWebhookRepository).max(500),
+  }),
+]);
+export type GitHubInstallationEventInput = z.infer<
+  typeof GitHubInstallationEventInput
+>;
+
+export const IngestGitHubInstallationEvent = z.strictObject({
+  deliveryId: GitHubDeliveryId,
+  event: GitHubInstallationEventInput,
+});
+export type IngestGitHubInstallationEvent = z.infer<
+  typeof IngestGitHubInstallationEvent
+>;
+
+export const IngestGitHubInstallationResult = z.strictObject({
+  installationId: z.uuid().nullable(),
+  applied: z.boolean(),
+  change: GitHubInstallationChange.nullable(),
+});
+export type IngestGitHubInstallationResult = z.infer<
+  typeof IngestGitHubInstallationResult
+>;
 
 /**
  * Future outbound GitHub boundary (ADR 0049). No adapter ships and no action
