@@ -11,9 +11,21 @@ import type {
   AttentionEventKind,
   ByokProviderId,
   CapabilityProfile,
+  ChildOutcomeSummary,
   ComposeDraftState,
   CreateAndSendInput,
   CreateAndSendResult,
+  DelegationBatch,
+  DelegationBatchChildStatus,
+  DesktopGitHubAvailabilityMode,
+  DesktopGitHubConnectStartResult,
+  DesktopGitHubDiscoveredRepositoryItem,
+  DesktopGitHubInstallationSummary,
+  DesktopGitHubPrBadge,
+  DesktopGitHubRepositoryItem,
+  DesktopGitHubStatusResult,
+  DesktopGitHubSyncThreadPrResult,
+  DraftEnvironmentSelection,
   DriverAuthStatus,
   DriverCapabilities,
   DriverDiscoveryStatus,
@@ -24,6 +36,8 @@ import type {
   EnvironmentKind,
   EnvironmentUpdatedEvent,
   ExecutionPolicy,
+  GhProbeResult,
+  GhRepoEntry,
   InteractionDecision,
   InteractionExpiredEvent,
   InteractionKind,
@@ -31,6 +45,8 @@ import type {
   InteractionResolvedEvent,
   InteractionStatus,
   LocalApprovalMode,
+  LocalCheckoutValidationState,
+  LocalRepositoryCheckout,
   MessageBlockKind,
   MessageContentBlock,
   MessageRole,
@@ -49,13 +65,21 @@ import type {
   QueuedInputUpdatedEvent,
   RateLimitUpdatedEvent,
   RecordAttachedEvent,
+  ReferenceIsolationKind,
   RememberedComposerDefaults,
+  RepoRootAccess,
+  RepoRootRole,
+  RepositoryKind,
   RiskTier,
+  ScopedGrantedFolder,
   SendTurnResult,
+  SpawnChildThreadSpec,
   StreamDeltaPayload,
   ThreadArchivedEvent,
   ThreadAttachment,
   ThreadCreatedEvent,
+  ThreadEnvironmentRevision,
+  ThreadEnvironmentRoot,
   ThreadEvent,
   ThreadEventBase,
   ThreadGetEventsResult,
@@ -65,6 +89,8 @@ import type {
   ThreadMessage,
   ThreadMessageContent,
   ThreadRecord,
+  ThreadRecordLinkRole,
+  ThreadResolutionState,
   ThreadRpcContractMap,
   ThreadSearchHit,
   ThreadSearchMatchKind,
@@ -91,6 +117,8 @@ import type {
   TurnStatus,
   TurnUnknownOutcomeEvent,
   TurnWaitingEvent,
+  WorkspaceRepository,
+  WorkspaceRepositoryWithCheckout,
   WorkspaceSubscribeResult,
   WorkspaceStreamEvent,
 } from "../shared/thread-contract.ts";
@@ -107,9 +135,21 @@ export type {
   AttentionEventKind,
   ByokProviderId,
   CapabilityProfile,
+  ChildOutcomeSummary,
   ComposeDraftState,
   CreateAndSendInput,
   CreateAndSendResult,
+  DelegationBatch,
+  DelegationBatchChildStatus,
+  DesktopGitHubAvailabilityMode,
+  DesktopGitHubConnectStartResult,
+  DesktopGitHubDiscoveredRepositoryItem,
+  DesktopGitHubInstallationSummary,
+  DesktopGitHubPrBadge,
+  DesktopGitHubRepositoryItem,
+  DesktopGitHubStatusResult,
+  DesktopGitHubSyncThreadPrResult,
+  DraftEnvironmentSelection,
   DriverAuthStatus,
   DriverCapabilities,
   DriverDiscoveryStatus,
@@ -120,6 +160,8 @@ export type {
   EnvironmentKind,
   EnvironmentUpdatedEvent,
   ExecutionPolicy,
+  GhProbeResult,
+  GhRepoEntry,
   InteractionDecision,
   InteractionExpiredEvent,
   InteractionKind,
@@ -127,6 +169,8 @@ export type {
   InteractionResolvedEvent,
   InteractionStatus,
   LocalApprovalMode,
+  LocalCheckoutValidationState,
+  LocalRepositoryCheckout,
   MessageBlockKind,
   MessageContentBlock,
   MessageRole,
@@ -145,13 +189,21 @@ export type {
   QueuedInputUpdatedEvent,
   RateLimitUpdatedEvent,
   RecordAttachedEvent,
+  ReferenceIsolationKind,
   RememberedComposerDefaults,
+  RepoRootAccess,
+  RepoRootRole,
+  RepositoryKind,
   RiskTier,
+  ScopedGrantedFolder,
   SendTurnResult,
+  SpawnChildThreadSpec,
   StreamDeltaPayload,
   ThreadArchivedEvent,
   ThreadAttachment,
   ThreadCreatedEvent,
+  ThreadEnvironmentRevision,
+  ThreadEnvironmentRoot,
   ThreadEvent,
   ThreadEventBase,
   ThreadGetEventsResult,
@@ -161,6 +213,8 @@ export type {
   ThreadMessage,
   ThreadMessageContent,
   ThreadRecord,
+  ThreadRecordLinkRole,
+  ThreadResolutionState,
   ThreadRpcContractMap,
   ThreadSearchHit,
   ThreadSearchMatchKind,
@@ -187,6 +241,8 @@ export type {
   TurnStatus,
   TurnUnknownOutcomeEvent,
   TurnWaitingEvent,
+  WorkspaceRepository,
+  WorkspaceRepositoryWithCheckout,
   WorkspaceStreamEvent,
   WorkspaceSubscribeResult,
 };
@@ -377,6 +433,7 @@ export interface InitializeParams {
   readonly providerOverrides?: Readonly<Record<string, string>>;
   readonly workspaces?: readonly PairedWorkspaceConfig[];
   readonly grantedFolders?: readonly string[];
+  readonly scopedGrantedFolders?: readonly ScopedGrantedFolder[];
   readonly byokCredentials?: Partial<Record<ByokProviderId, string | null>>;
 }
 
@@ -501,6 +558,7 @@ export type SidecarCommand =
         readonly executionPolicy?: ExecutionPolicy;
         readonly environmentKind?: EnvironmentKind;
         readonly environmentConfig?: Record<string, unknown>;
+        readonly environmentSelection?: DraftEnvironmentSelection | null;
         readonly confirmEscalation?: boolean;
         readonly originKind?: string;
         readonly originRef?: string | null;
@@ -524,6 +582,7 @@ export type SidecarCommand =
         readonly environmentKind: EnvironmentKind;
         readonly localApprovalMode?: LocalApprovalMode;
         readonly environmentConfig?: Record<string, unknown>;
+        readonly environmentSelection?: DraftEnvironmentSelection | null;
         readonly confirmEscalation?: boolean;
       };
     }
@@ -533,6 +592,7 @@ export type SidecarCommand =
       readonly params: {
         readonly folderPath: string;
         readonly includeStatus?: boolean;
+        readonly workspaceConnectionId?: string;
       };
     }
   | {
@@ -674,6 +734,14 @@ export type SidecarCommand =
     }
   | {
       readonly id: string;
+      readonly method: "thread.retargetQueuedInput";
+      readonly params: {
+        readonly threadId: string;
+        readonly inputId: string;
+      };
+    }
+  | {
+      readonly id: string;
       readonly method: "thread.resolveInteraction";
       readonly params: {
         readonly threadId: string;
@@ -760,6 +828,7 @@ export type SidecarCommand =
         readonly folderPath?: string | null;
         readonly useWorktree?: boolean;
         readonly localApprovalMode?: LocalApprovalMode;
+        readonly environmentSelection?: DraftEnvironmentSelection | null;
       };
     }
   | {
@@ -802,7 +871,108 @@ export type SidecarCommand =
         readonly preferWorktree?: boolean;
         readonly localApprovalMode?: LocalApprovalMode;
         readonly autoAcceptEditsOptIn?: boolean;
+        readonly environmentSelection?: DraftEnvironmentSelection | null;
       };
+    }
+  | {
+      readonly id: string;
+      readonly method: "repo.list";
+      readonly params: ThreadRpcContractMap["repo.list"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "repo.registerLocal";
+      readonly params: ThreadRpcContractMap["repo.registerLocal"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "repo.update";
+      readonly params: ThreadRpcContractMap["repo.update"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "repo.removeCheckout";
+      readonly params: ThreadRpcContractMap["repo.removeCheckout"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "repo.ghProbe";
+      readonly params: ThreadRpcContractMap["repo.ghProbe"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "repo.ghList";
+      readonly params: ThreadRpcContractMap["repo.ghList"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "repo.ghClone";
+      readonly params: ThreadRpcContractMap["repo.ghClone"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.spawnChild";
+      readonly params: ThreadRpcContractMap["thread.spawnChild"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.spawnBatch";
+      readonly params: ThreadRpcContractMap["thread.spawnBatch"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.setLead";
+      readonly params: ThreadRpcContractMap["thread.setLead"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.setResolution";
+      readonly params: ThreadRpcContractMap["thread.setResolution"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.listChildren";
+      readonly params: ThreadRpcContractMap["thread.listChildren"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.attachRecord";
+      readonly params: ThreadRpcContractMap["thread.attachRecord"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "github.status";
+      readonly params: ThreadRpcContractMap["github.status"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "github.connectStart";
+      readonly params: ThreadRpcContractMap["github.connectStart"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "github.selectRepos";
+      readonly params: ThreadRpcContractMap["github.selectRepos"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "github.setSync";
+      readonly params: ThreadRpcContractMap["github.setSync"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "github.disconnect";
+      readonly params: ThreadRpcContractMap["github.disconnect"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "github.syncThreadPr";
+      readonly params: ThreadRpcContractMap["github.syncThreadPr"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "github.discover";
+      readonly params: ThreadRpcContractMap["github.discover"]["params"];
     }
   | {
       readonly id: string;
@@ -810,6 +980,7 @@ export type SidecarCommand =
       readonly params: {
         readonly workspaces: readonly PairedWorkspaceConfig[];
         readonly grantedFolders: readonly string[];
+        readonly scopedGrantedFolders?: readonly ScopedGrantedFolder[];
       };
     }
   | {
@@ -817,6 +988,7 @@ export type SidecarCommand =
       readonly method: "set_granted_folders";
       readonly params: {
         readonly grantedFolders: readonly string[];
+        readonly scopedGrantedFolders?: readonly ScopedGrantedFolder[];
       };
     }
   | {

@@ -698,6 +698,17 @@ export async function evaluateClaudeCanUseTool(params: {
 
   if (
     capabilityProfile === "code-execution" &&
+    (toolName === "Read" || toolName === "Glob" || toolName === "Grep")
+  ) {
+    return {
+      behavior: "deny",
+      message: `Tool '${toolName}' targeting out-of-folder path is denied`,
+      toolUseID: options.toolUseID,
+    };
+  }
+
+  if (
+    capabilityProfile === "code-execution" &&
     CLAUDE_FOLDER_WRITE_TOOLS.has(toolName) &&
     !isWriteFolderToolContained(toolName, input, options, cwd)
   ) {
@@ -1015,6 +1026,10 @@ export class ClaudeCodeDriver implements ProviderDriver {
         "code-execution",
       ],
       supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+      supportsReferenceRepos: true,
+      maxWritableRoots: 1,
+      referenceIsolation: "host-mediated",
+      shellSandboxEnforced: false,
       streaming: true,
       durableResume: true,
       cooperativeInterrupt: true,

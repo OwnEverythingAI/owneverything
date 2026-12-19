@@ -7,14 +7,21 @@ import { FakeDriver } from "../sidecar/providers/fake-driver.ts";
 import { ThreadStore } from "../sidecar/store/thread-store.ts";
 import { ThreadHost } from "../sidecar/thread-host.ts";
 import { WorkspaceConnectionRegistry } from "../sidecar/workspace-connection.ts";
-import { isHiddenLegacyEmptyThread } from "./components/Sidebar.tsx";
+import {
+  buildSidebarSections,
+  getExplicitProjectLabelForThread,
+  isHiddenLegacyEmptyThread,
+} from "./components/Sidebar.tsx";
 import { buildTimelineRows } from "./components/timeline.ts";
+import { buildChangeSetKey } from "./extensions/code/CodePanel.tsx";
+import { formatIpcError } from "./ipc.ts";
 import { createCockpitStore, type CockpitTransport } from "./store/cockpitStore.ts";
-import type {
-  LocalModeStatus,
-  ThreadStreamEvent,
-  ThreadSummary,
-  WorkspaceSummary,
+import {
+  hasThreadChangesPanel,
+  type LocalModeStatus,
+  type ThreadStreamEvent,
+  type ThreadSummary,
+  type WorkspaceSummary,
 } from "./types.ts";
 
 const tempDirs: string[] = [];
@@ -654,5 +661,175 @@ describe("Stage 2 Frontend Challenger Regressions", () => {
     } finally {
       cockpit._disposeTimers();
     }
+  });
+
+  it("M2B/M3C Challenger: preserves raw Tauri IPC string rejections verbatim (Trap 7), scopes SearchPalette to activeWorkspaceId (Trap 6), excludes referenced records from Project grouping (Trap 5), and separates same-repo child change sets", async () => {
+    // 1. Trap 7: ThreadCanvas must never collapse raw Tauri string rejections via `err instanceof Error`
+    const srcDir = path.dirname(new URL(import.meta.url).pathname);
+    const canvasSource = fs.readFileSync(
+      path.join(srcDir, "components/ThreadCanvas.tsx"),
+      "utf8",
+    );
+    assert.equal(
+      /instanceof Error/.test(canvasSource),
+      false,
+      "ThreadCanvas.tsx must use formatIpcError rather than err instanceof Error",
+    );
+    assert.match(canvasSource, /formatIpcError/);
+    assert.equal(
+      formatIpcError("Use a Git repository for worktree mode.", "Fallback"),
+      "Use a Git repository for worktree mode.",
+    );
+    assert.equal(
+      canvasSource.includes("grantedFolders[0]"),
+      false,
+      "ThreadCanvas.tsx must not silently preselect grantedFolders[0]",
+    );
+    assert.match(canvasSource, /zeroPrimary:\s*true/);
+
+    // 2. Trap 7 at store layer: updateThreadEnvironment surfaces string rejection verbatim
+    const rawRejection = "Cannot update environment while a turn is active.";
+    const cockpit = createCockpitStore(
+      makeBaseTransport(async (method, params) => {
+        if (method === "thread.updateEnvironment") {
+          throw rawRejection;
+        }
+        if (method === "thread.search") {
+          return {
+            hits: [],
+            receivedWorkspaceId: params?.["workspaceConnectionId"] ?? null,
+          } as never;
+        }
+        return {} as never;
+      }),
+      { flushIntervalMs: 10 },
+    );
+
+    try {
+      await assert.rejects(
+        () =>
+          cockpit.updateThreadEnvironment({
+            threadId: "th_env_err",
+            capabilityProfile: "code-execution",
+            environmentKind: "git-worktree",
+            confirmEscalation: true,
+          }),
+        (err: unknown) => {
+          assert.equal(
+            formatIpcError(err, "fallback"),
+            rawRejection,
+          );
+          return true;
+        },
+      );
+
+      // 3. Trap 6: App.tsx passes activeWorkspaceId to searchThreads, and store forwards it
+      const appSource = fs.readFileSync(path.join(srcDir, "App.tsx"), "utf8");
+      assert.match(
+        appSource,
+        /cockpitStore\.searchThreads\(q,\s*activeWorkspaceId\)/,
+      );
+      let seenWorkspaceArg: unknown = null;
+      const searchCockpit = createCockpitStore(
+        makeBaseTransport(async (method, params) => {
+          if (method === "thread.search") {
+            seenWorkspaceArg = params?.["workspaceConnectionId"];
+            return { hits: [] } as never;
+          }
+          return {} as never;
+        }),
+        { flushIntervalMs: 10 },
+      );
+      try {
+        await searchCockpit.searchThreads("oauth", "ws_scoped_1");
+        assert.equal(seenWorkspaceArg, "ws_scoped_1");
+      } finally {
+        searchCockpit._disposeTimers();
+      }
+    } finally {
+      cockpit._disposeTimers();
+    }
+
+    // 4. Trap 5: Project grouping excludes incidental "referenced" reads
+    const baseThread: ThreadSummary = {
+      id: "th_proj_1",
+      title: "Ops audit",
+      workspaceConnectionId: "ws_1",
+      archivedAt: null,
+      pinned: false,
+      section: "default",
+      executionPolicy: {
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "business",
+        localApprovalMode: "standard",
+      },
+      environmentKind: "workspace-only",
+      environmentConfig: {},
+      originKind: "user",
+      originRef: null,
+      scheduleId: null,
+      scheduleRunId: null,
+      agentRunId: null,
+      threadKey: null,
+      createdAt: "2026-12-19T00:00:00.000Z",
+      updatedAt: "2026-12-19T10:00:00.000Z",
+      status: "idle",
+      activeTurnId: null,
+      providerId: "claude",
+      model: null,
+      lastSeq: 1,
+      lastReadSeq: 1,
+      unreadCount: 0,
+      pendingInteractionCount: 0,
+      queuedInputCount: 0,
+      hasTurns: true,
+    };
+    const referencedOnly = [
+      {
+        threadId: baseThread.id,
+        workspaceId: "ws_1",
+        module: "projects",
+        entity: "project",
+        recordId: "p1",
+        label: "Secret Mentioned Project",
+        linkRole: "referenced" as const,
+        createdAt: "2026-12-19T00:00:00.000Z",
+      },
+    ];
+    assert.equal(getExplicitProjectLabelForThread(referencedOnly), null);
+    const { sections } = buildSidebarSections({
+      filterMode: "all",
+      threads: [baseThread],
+      groupMode: "project",
+      workspaceRepositories: [],
+      recordsByThread: { [baseThread.id]: referencedOnly },
+    });
+    assert.equal(sections.length, 1);
+    assert.equal(sections[0]?.heading, "No project");
+
+    // 5. Same-repo child change sets stay distinct & 0-primary Lead mounts Changes panel
+    assert.notEqual(
+      buildChangeSetKey("th_child_1", "repo_shared"),
+      buildChangeSetKey("th_child_2", "repo_shared"),
+    );
+    const leadParent: ThreadSummary = { ...baseThread, id: "th_lead", isLead: true };
+    const codeChild: ThreadSummary = {
+      ...baseThread,
+      id: "th_child_code",
+      parentThreadId: "th_lead",
+      environmentKind: "git-worktree",
+      executionPolicy: {
+        ...baseThread.executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+    };
+    assert.equal(hasThreadChangesPanel(leadParent, []), false);
+    assert.equal(hasThreadChangesPanel(leadParent, [codeChild]), true);
   });
 });

@@ -846,6 +846,10 @@ export class GeminiAcpDriver implements ProviderDriver {
           ? ["business", "folder-read", "folder-write", "code-execution"]
           : ["folder-read", "folder-write", "code-execution"]),
       supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+      supportsReferenceRepos: true,
+      maxWritableRoots: 1,
+      referenceIsolation: "host-mediated",
+      shellSandboxEnforced: false,
       streaming: true,
       durableResume: true,
       cooperativeInterrupt: true,

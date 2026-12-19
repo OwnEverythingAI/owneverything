@@ -130,11 +130,215 @@ export interface DriverModelOption {
   readonly source?: "live" | "cached" | "fallback" | "static";
 }
 
+export type RepositoryKind = "git" | "folder";
+export type RepoRootRole = "primary" | "reference";
+export type RepoRootAccess = "ro" | "rw";
+
+export interface WorkspaceRepository {
+  readonly id: string;
+  readonly workspaceConnectionId: string;
+  readonly kind: RepositoryKind;
+  readonly name: string;
+  readonly shortTag: string;
+  readonly normalizedRemoteUrl: string | null;
+  readonly scmHost: string | null;
+  readonly externalRepoFullName: string | null;
+  readonly externalRepoId: string | null;
+  readonly archivedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type LocalCheckoutValidationState =
+  | "valid"
+  | "missing"
+  | "grant_revoked"
+  | "remote_mismatch";
+
+export interface LocalRepositoryCheckout {
+  readonly id: string;
+  readonly repositoryId: string;
+  readonly workspaceConnectionId: string;
+  readonly memberId: string;
+  readonly canonicalPath: string;
+  readonly grantRef: string;
+  readonly isPrimaryCheckout: boolean;
+  readonly validationState: LocalCheckoutValidationState;
+  readonly detectedRemoteUrl: string | null;
+  readonly currentBranch: string | null;
+  readonly headSha: string | null;
+  readonly dirtyFileCount: number;
+  readonly activeWorktreeCount: number;
+  readonly lastInspectedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface WorkspaceRepositoryWithCheckout {
+  readonly repository: WorkspaceRepository;
+  readonly checkouts: readonly LocalRepositoryCheckout[];
+  readonly activeCheckout: LocalRepositoryCheckout | null;
+}
+
+export interface GhRepoEntry {
+  readonly nameWithOwner: string;
+  readonly url: string;
+  readonly isPrivate: boolean;
+  readonly defaultBranch: string | null;
+}
+
+export interface GhProbeResult {
+  readonly installed: boolean;
+  readonly authenticated: boolean;
+  readonly username: string | null;
+  readonly error?: string;
+}
+
+export type DesktopGitHubAvailabilityMode =
+  | "connected"
+  | "disconnected"
+  | "local"
+  | "module_disabled"
+  | "offline";
+
+export interface DesktopGitHubInstallationSummary {
+  readonly id: string;
+  readonly githubInstallationId: string;
+  readonly accountLogin: string | null;
+  readonly accountType: "Organization" | "User" | null;
+  readonly repositorySelection: "all" | "selected";
+  readonly suspendedAt: string | null;
+  readonly version: number;
+}
+
+export interface DesktopGitHubRepositoryItem {
+  readonly id: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly fullName: string;
+  readonly enabled: boolean;
+  readonly autoLink: boolean;
+  readonly installationId: string | null;
+  readonly externalId: string | null;
+  readonly version: number;
+  readonly matchedLocalRepositoryId: string | null;
+  readonly matchedLocalCheckoutPath: string | null;
+  readonly cloneUrlHttps: string;
+}
+
+export interface DesktopGitHubDiscoveredRepositoryItem {
+  readonly externalId: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly fullName: string;
+  readonly defaultBranch: string | null;
+  readonly isPrivate: boolean;
+  readonly cloneUrlHttps: string;
+  readonly enabled: boolean;
+  readonly matchedLocalRepositoryId: string | null;
+  readonly matchedLocalCheckoutPath: string | null;
+}
+
+export interface DesktopGitHubStatusResult {
+  readonly workspaceConnectionId: string;
+  readonly available: boolean;
+  readonly mode: DesktopGitHubAvailabilityMode;
+  readonly connected: boolean;
+  readonly syncEnabled: boolean;
+  readonly installation: DesktopGitHubInstallationSummary | null;
+  readonly repositories: readonly DesktopGitHubRepositoryItem[];
+  readonly discoveredRepositories?: readonly DesktopGitHubDiscoveredRepositoryItem[];
+  readonly nextCursor?: string | null;
+  readonly totalCount?: number;
+  readonly message: string | null;
+}
+
+export interface DesktopGitHubConnectStartResult {
+  readonly workspaceConnectionId: string;
+  readonly connectUrl: string;
+  readonly returnTo: string;
+}
+
+export interface DesktopGitHubPrBadge {
+  readonly repositoryId: string;
+  readonly repositoryFullName: string;
+  readonly number: number;
+  readonly title: string;
+  readonly state: "open" | "closed" | "merged";
+  readonly draft: boolean;
+  readonly headRef: string;
+  readonly headSha: string;
+  readonly url: string;
+  readonly checksConclusion: string | null;
+  readonly syncedAt: string;
+}
+
+export interface DesktopGitHubSyncThreadPrResult {
+  readonly workspaceConnectionId: string;
+  readonly threadId: string;
+  readonly repositoryId: string | null;
+  readonly headRef: string | null;
+  readonly syncedCount: number;
+  readonly pullRequests: readonly DesktopGitHubPrBadge[];
+  readonly available: boolean;
+  readonly message: string | null;
+}
+
+export interface ScopedGrantedFolder {
+  readonly workspaceConnectionId: string;
+  readonly memberId: string;
+  readonly path: string;
+}
+
+export interface DraftEnvironmentSelection {
+  readonly mode: "workspace" | "repos";
+  readonly primaryRepositoryId: string | null;
+  readonly worktree: boolean;
+  readonly branchName?: string | null;
+  readonly baseRef?: string | null;
+  readonly referenceRepositoryIds: readonly string[];
+}
+
+export interface ThreadEnvironmentRoot {
+  readonly id: string;
+  readonly revisionId: string;
+  readonly threadId: string;
+  readonly repositoryId: string | null;
+  readonly checkoutId: string | null;
+  readonly role: RepoRootRole;
+  readonly access: RepoRootAccess;
+  readonly resolvedRootPath: string;
+  readonly repoRootPath: string | null;
+  readonly worktreePath: string | null;
+  readonly worktreeBranch: string | null;
+  readonly baseRef: string | null;
+  readonly managedWorktree: boolean;
+  readonly worktreeRemovedAt: string | null;
+}
+
+export interface ThreadEnvironmentRevision {
+  readonly id: string;
+  readonly threadId: string;
+  readonly revisionNumber: number;
+  readonly environmentKind: EnvironmentKind;
+  readonly capabilityProfile: CapabilityProfile;
+  readonly localApprovalMode: LocalApprovalMode;
+  readonly primaryRepositoryId: string | null;
+  readonly roots: readonly ThreadEnvironmentRoot[];
+  readonly createdAt: string;
+}
+
+export type ReferenceIsolationKind = "host-mediated" | "none";
+
 export interface DriverCapabilities {
   readonly id: string;
   readonly displayName: string;
   readonly supportedProfiles: readonly CapabilityProfile[];
   readonly supportedApprovalModes?: readonly LocalApprovalMode[];
+  readonly supportsReferenceRepos?: boolean;
+  readonly maxWritableRoots?: number;
+  readonly referenceIsolation?: ReferenceIsolationKind;
+  readonly shellSandboxEnforced?: boolean;
   readonly streaming: boolean;
   readonly durableResume: boolean;
   readonly cooperativeInterrupt: boolean;
@@ -241,9 +445,12 @@ export interface ProviderSession {
   readonly model: string | null;
   readonly effort: string | null;
   readonly configGeneration: number;
+  readonly connectionGeneration?: number | null;
+  readonly grantEpoch?: number;
   readonly capabilityProfile: CapabilityProfile | null;
   readonly environmentKind: EnvironmentKind;
   readonly cwd: string;
+  readonly environmentRevisionId?: string | null;
   readonly status: ProviderSessionStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -413,6 +620,7 @@ export interface QueuedInput {
   readonly modelSpecified?: boolean;
   readonly effortSpecified?: boolean;
   readonly executionPolicy?: ExecutionPolicy | null;
+  readonly originatingEnvironmentRevisionId?: string | null;
   readonly status: QueuedInputStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -449,6 +657,19 @@ export interface ToolExecution {
   readonly updatedAt: string;
 }
 
+export type ThreadResolutionState = "open" | "resolved" | "reopened";
+export type ThreadRecordLinkRole = "primary" | "linked" | "referenced";
+
+export interface ChildOutcomeSummary {
+  readonly resolutionState: ThreadResolutionState;
+  readonly summary: string;
+  readonly artifacts: readonly string[];
+  readonly decisions: readonly string[];
+  readonly blockers: readonly string[];
+  readonly nextActions: readonly string[];
+  readonly updatedAt: string;
+}
+
 export interface ThreadRecord {
   readonly threadId: string;
   readonly workspaceId: string;
@@ -456,6 +677,7 @@ export interface ThreadRecord {
   readonly entity: string;
   readonly recordId: string;
   readonly label: string;
+  readonly linkRole?: ThreadRecordLinkRole;
   readonly createdAt: string;
 }
 
@@ -505,6 +727,60 @@ export interface ThreadSummary {
   readonly pendingInteractionCount: number;
   readonly queuedInputCount: number;
   readonly hasTurns?: boolean;
+  readonly parentThreadId?: string | null;
+  readonly originPrompt?: string | null;
+  readonly isLead?: boolean;
+  readonly resolutionState?: ThreadResolutionState;
+  readonly childOutcome?: ChildOutcomeSummary | null;
+  readonly activeEnvironmentRevisionId?: string | null;
+  readonly environmentRoots?: readonly ThreadEnvironmentRoot[];
+  readonly explicitRecords?: readonly ThreadRecord[];
+  readonly aggregatedWaitingCount?: number;
+  readonly childCount?: number;
+}
+
+export interface SpawnChildThreadSpec {
+  readonly clientRequestId: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly providerId?: string;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly repositoryId?: string | null;
+  readonly useWorktree?: boolean;
+  readonly branchName?: string;
+  readonly baseRef?: string;
+  readonly referenceRepositoryIds?: readonly string[];
+  readonly localApprovalMode?: "standard" | "accept-edits";
+  readonly linkedRecords?: readonly {
+    readonly module: string;
+    readonly entity: string;
+    readonly recordId: string;
+    readonly label: string;
+    readonly linkRole: "primary" | "linked";
+  }[];
+}
+
+export interface DelegationBatchChildStatus {
+  readonly status: "pending" | "launched" | "completed" | "failed";
+  readonly threadId?: string | null;
+  readonly errorCode?: string | null;
+  readonly errorMessage?: string | null;
+}
+
+export interface DelegationBatch {
+  readonly id: string;
+  readonly parentThreadId: string;
+  readonly workspaceConnectionId: string;
+  readonly idempotencyKey: string;
+  readonly status: "confirmed" | "launching" | "partial" | "completed" | "failed";
+  readonly maxConcurrency: number;
+  readonly specsHash?: string | null;
+  readonly childSpecs: readonly SpawnChildThreadSpec[];
+  readonly childThreadIds: readonly string[];
+  readonly perChildStatus?: Readonly<Record<string, DelegationBatchChildStatus>>;
+  readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
 export interface ComposeDraftState {
@@ -519,6 +795,7 @@ export interface ComposeDraftState {
   readonly folderPath: string | null;
   readonly useWorktree: boolean;
   readonly localApprovalMode: LocalApprovalMode;
+  readonly environmentSelection?: DraftEnvironmentSelection | null;
   readonly updatedAt: string;
 }
 
@@ -535,6 +812,7 @@ export interface RememberedComposerDefaults {
   readonly localApprovalMode: "standard" | "accept-edits";
   readonly autoAcceptEditsOptIn: boolean;
   readonly folderStaleReason?: string | null;
+  readonly environmentSelection?: DraftEnvironmentSelection | null;
   readonly updatedAt: string;
 }
 
@@ -553,6 +831,7 @@ export interface CreateAndSendInput {
   readonly executionPolicy?: ExecutionPolicy;
   readonly environmentKind?: EnvironmentKind;
   readonly environmentConfig?: Record<string, unknown>;
+  readonly environmentSelection?: DraftEnvironmentSelection | null;
   readonly confirmEscalation?: boolean;
   readonly originKind?: string;
   readonly originRef?: string | null;
@@ -1029,6 +1308,7 @@ export interface ThreadRpcContractMap {
       readonly environmentKind: EnvironmentKind;
       readonly localApprovalMode?: LocalApprovalMode;
       readonly environmentConfig?: Record<string, unknown>;
+      readonly environmentSelection?: DraftEnvironmentSelection | null;
       readonly confirmEscalation?: boolean;
     };
     readonly result: { readonly thread: ThreadSummary };
@@ -1080,6 +1360,7 @@ export interface ThreadRpcContractMap {
       readonly folderPath?: string | null;
       readonly useWorktree?: boolean;
       readonly localApprovalMode?: LocalApprovalMode;
+      readonly environmentSelection?: DraftEnvironmentSelection | null;
     };
     readonly result: { readonly draft: ComposeDraftState };
   };
@@ -1118,8 +1399,160 @@ export interface ThreadRpcContractMap {
       readonly preferWorktree?: boolean;
       readonly localApprovalMode?: LocalApprovalMode;
       readonly autoAcceptEditsOptIn?: boolean;
+      readonly environmentSelection?: DraftEnvironmentSelection | null;
     };
     readonly result: { readonly defaults: RememberedComposerDefaults };
+  };
+  "repo.list": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+    };
+    readonly result: {
+      readonly repositories: readonly WorkspaceRepositoryWithCheckout[];
+    };
+  };
+  "repo.registerLocal": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly folderPath: string;
+      readonly name?: string;
+      readonly shortTag?: string;
+      readonly confirmAmbiguousRemote?: boolean;
+      readonly selectedRemoteName?: string;
+    };
+    readonly result: {
+      readonly repository: WorkspaceRepository | null;
+      readonly checkout: LocalRepositoryCheckout | null;
+      readonly ambiguousMatches?: readonly string[];
+    };
+  };
+  "repo.update": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly repositoryId: string;
+      readonly name?: string;
+      readonly shortTag?: string;
+      readonly archive?: boolean;
+    };
+    readonly result: {
+      readonly repository: WorkspaceRepository;
+    };
+  };
+  "repo.removeCheckout": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly checkoutId: string;
+    };
+    readonly result: {
+      readonly ok: true;
+    };
+  };
+  "repo.ghProbe": {
+    readonly params: Record<string, never>;
+    readonly result: GhProbeResult;
+  };
+  "repo.ghList": {
+    readonly params: {
+      readonly org?: string;
+      readonly query?: string;
+      readonly limit?: number;
+    };
+    readonly result: {
+      readonly repositories: readonly GhRepoEntry[];
+    };
+  };
+  "repo.ghClone": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly ownerWithName: string;
+      readonly targetParentDir: string;
+      readonly targetDir?: string;
+      readonly name?: string;
+      readonly shortTag?: string;
+    };
+    readonly result: {
+      readonly repository: WorkspaceRepository;
+      readonly checkout: LocalRepositoryCheckout;
+    };
+  };
+  "thread.spawnChild": {
+    readonly params: {
+      readonly parentThreadId: string;
+      readonly spec: SpawnChildThreadSpec;
+      readonly confirmEscalation: true;
+    };
+    readonly result: CreateAndSendResult;
+  };
+  "thread.spawnBatch": {
+    readonly params: {
+      readonly parentThreadId: string;
+      readonly idempotencyKey: string;
+      readonly specs: readonly SpawnChildThreadSpec[];
+      readonly maxConcurrency?: number;
+      readonly confirmEscalation: true;
+    };
+    readonly result: {
+      readonly batch: DelegationBatch;
+      readonly children: readonly CreateAndSendResult[];
+    };
+  };
+  "thread.setLead": {
+    readonly params: {
+      readonly threadId: string;
+      readonly isLead: boolean;
+    };
+    readonly result: {
+      readonly thread: ThreadSummary;
+    };
+  };
+  "thread.setResolution": {
+    readonly params: {
+      readonly threadId: string;
+      readonly resolutionState: ThreadResolutionState;
+      readonly outcome?: Partial<ChildOutcomeSummary>;
+    };
+    readonly result: {
+      readonly thread: ThreadSummary;
+    };
+  };
+  "thread.listChildren": {
+    readonly params: {
+      readonly parentThreadId: string;
+      readonly includeArchived?: boolean;
+    };
+    readonly result: {
+      readonly children: readonly ThreadSummary[];
+    };
+  };
+  "thread.attachRecord": {
+    readonly params: {
+      readonly threadId: string;
+      readonly module: string;
+      readonly entity: string;
+      readonly recordId: string;
+      readonly label: string;
+      readonly linkRole: "primary" | "linked";
+    };
+    readonly result: {
+      readonly record: ThreadRecord;
+    };
+  };
+  "thread.retargetQueuedInput": {
+    readonly params: {
+      readonly threadId: string;
+      readonly inputId: string;
+    };
+    readonly result: {
+      readonly queuedInput: QueuedInput;
+    };
+  };
+  "git.inspectRepo": {
+    readonly params: {
+      readonly folderPath: string;
+      readonly includeStatus?: boolean;
+      readonly workspaceConnectionId?: string;
+    };
+    readonly result: Record<string, unknown>;
   };
   "thread.subscribe": {
     readonly params: {
@@ -1213,5 +1646,64 @@ export interface ThreadRpcContractMap {
       readonly catalogs: Readonly<Record<string, ProviderModelDiscoveryEntry>>;
       readonly providers: readonly DriverCapabilities[];
     };
+  };
+  "github.status": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+    };
+    readonly result: DesktopGitHubStatusResult;
+  };
+  "github.connectStart": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly returnTo?: string;
+    };
+    readonly result: DesktopGitHubConnectStartResult;
+  };
+  "github.selectRepos": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly installationId?: string;
+      readonly expectedVersion?: number;
+      readonly repositorySelection?: "all" | "selected";
+      readonly externalIds?: readonly string[];
+      readonly addRepositoryIds?: readonly string[];
+      readonly removeRepositoryIds?: readonly string[];
+      readonly autoLink?: boolean;
+    };
+    readonly result: DesktopGitHubStatusResult;
+  };
+  "github.setSync": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly syncEnabled: boolean;
+    };
+    readonly result: DesktopGitHubStatusResult;
+  };
+  "github.disconnect": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly installationId: string;
+      readonly expectedVersion: number;
+    };
+    readonly result: DesktopGitHubStatusResult;
+  };
+  "github.syncThreadPr": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly threadId: string;
+      readonly repositoryId?: string;
+      readonly headRef?: string;
+    };
+    readonly result: DesktopGitHubSyncThreadPrResult;
+  };
+  "github.discover": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly installationId?: string;
+      readonly cursor?: string | null;
+      readonly limit?: number;
+    };
+    readonly result: DesktopGitHubStatusResult;
   };
 }

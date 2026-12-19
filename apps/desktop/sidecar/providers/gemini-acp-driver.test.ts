@@ -2696,4 +2696,206 @@ rl.on("line", (line) => {
       await rejLegHandle.close();
     }
   });
+
+  it("declares honest multi-root capabilities, allows oe_ref_* MCP permissions, and keeps native tools confined to cwd", async () => {
+    const base = makeTempDir("oe-acp-m3b-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch");
+    const refRepoDir = path.join(base, "ref-repo");
+    const capturePath = path.join(base, "acp-m3b.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+    fs.mkdirSync(refRepoDir, { recursive: true });
+    const refFile = path.join(refRepoDir, "ref.ts");
+    fs.writeFileSync(refFile, "export const x = 1;\n");
+
+    const agyDriver = new GeminiAcpDriver({ kind: "agy" });
+    const geminiDriver = new GeminiAcpDriver({ kind: "gemini" });
+
+    for (const drv of [agyDriver, geminiDriver]) {
+      assert.equal(drv.capabilities.supportsReferenceRepos, true);
+      assert.equal(drv.capabilities.maxWritableRoots, 1);
+      assert.equal(drv.capabilities.referenceIsolation, "host-mediated");
+      assert.equal(drv.capabilities.shellSandboxEnforced, false);
+    }
+    assert.deepEqual(agyDriver.capabilities.supportedProfiles, [
+      "business",
+      "folder-read",
+      "folder-write",
+      "code-execution",
+    ]);
+    assert.deepEqual(geminiDriver.capabilities.supportedProfiles, [
+      "folder-read",
+      "folder-write",
+      "code-execution",
+    ]);
+
+    const opts = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+      { optionId: "deny", name: "Deny", kind: "reject_once" as const },
+    ];
+    for (const oeRefTool of [
+      "oe_ref_list_files",
+      "oe_ref_read_file",
+      "oe_ref_search",
+    ]) {
+      assert.equal(
+        isOwnEverythingMcpPermission({
+          sessionId: "s-m3b",
+          toolCall: {
+            toolCallId: `tc-${oeRefTool}`,
+            kind: "execute",
+            title: `MCP Tool ${oeRefTool}`,
+            rawInput: {
+              Arguments: { repoTagOrId: "ref" },
+              ServerName: "owneverything",
+              ToolName: oeRefTool,
+            },
+          },
+          options: opts,
+        }),
+        true,
+      );
+    }
+
+    // Shell execute must NEVER match isOwnEverythingMcpPermission
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s-m3b",
+        toolCall: {
+          toolCallId: "tc-shell",
+          kind: "execute",
+          title: "cat ../ref-repo/ref.ts",
+          rawInput: {
+            CommandLine: "cat ../ref-repo/ref.ts",
+            ServerName: "owneverything",
+          },
+        },
+        options: opts,
+      }),
+      false,
+    );
+
+    // Live 0-primary folder-read ACP session allows oe_ref_* MCP while denying native read outside scratchCwd
+    writeMockAgyBinary(
+      binDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const state = { outcomes: [] };
+let promptId = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    state.outcomes.push({ id: msg.id, result: msg.result });
+    fs.writeFileSync(capturePath, JSON.stringify(state));
+    if (msg.id === 1) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/request_permission",
+        params: {
+          sessionId: "gem-m3b",
+          toolCall: {
+            toolCallId: "tc-native-out",
+            kind: "read",
+            title: "Read ref",
+            locations: [{ path: ${JSON.stringify(refFile)} }],
+            rawInput: { Path: ${JSON.stringify(refFile)} }
+          },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 2) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: promptId,
+        result: { stopReason: "end_turn" }
+      }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "gemini", version: "0.2.0" } }
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "gem-m3b" }
+    }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/request_permission",
+      params: {
+        sessionId: "gem-m3b",
+        toolCall: {
+          toolCallId: "tc-oe-ref",
+          kind: "execute",
+          title: "MCP Tool oe_ref_read_file",
+          rawInput: {
+            Arguments: { repoTagOrId: "ref", relativePath: "ref.ts" },
+            ServerName: "owneverything",
+            ToolName: "oe_ref_read_file"
+          }
+        },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+      }
+    }) + "\\n");
+  }
+});
+`,
+      { name: "gemini", versionOutput: "0.2.0" },
+    );
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await geminiDriver.startOrResumeSession(
+      {
+        sessionId: "ps-gem-m3b",
+        threadId: "th-gem-m3b",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        cwd: scratchCwd,
+        gatewayUrl: "http://127.0.0.1:43212/mcp/m3b",
+        gatewayToken: "tok-gem-m3b",
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+    try {
+      await handle.sendTurn({
+        turnId: "t-gem-m3b",
+        prompt: "inspect ref",
+        executionPolicy: {
+          capabilityProfile: "folder-read",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-gem-m3b"),
+      );
+    } finally {
+      await handle.close();
+    }
+
+    const captured = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+      outcomes: Array<{ id: number; result: { outcome: { optionId?: string } } }>;
+    };
+    assert.equal(captured.outcomes.find((o) => o.id === 1)?.result.outcome.optionId, "allow");
+    assert.equal(captured.outcomes.find((o) => o.id === 2)?.result.outcome.optionId, "deny");
+  });
 });

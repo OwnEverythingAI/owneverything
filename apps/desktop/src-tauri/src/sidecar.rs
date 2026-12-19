@@ -72,6 +72,15 @@ impl fmt::Debug for LocalCredentialsPayload {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedGrantedFolder {
+    pub workspace_connection_id: String,
+    #[serde(default)]
+    pub member_id: String,
+    pub path: String,
+}
+
 #[derive(Clone, Default)]
 pub struct SidecarInitContext {
     pub app_data_dir: PathBuf,
@@ -79,6 +88,7 @@ pub struct SidecarInitContext {
     pub provider_overrides: HashMap<String, String>,
     pub workspaces: Vec<SidecarWorkspacePayload>,
     pub granted_folders: Vec<String>,
+    pub scoped_granted_folders: Vec<ScopedGrantedFolder>,
     pub local_credentials: Option<LocalCredentialsPayload>,
     pub byok_credentials: HashMap<String, String>,
 }
@@ -96,6 +106,7 @@ impl fmt::Debug for SidecarInitContext {
             .field("provider_overrides", &self.provider_overrides)
             .field("workspaces", &self.workspaces)
             .field("granted_folders", &self.granted_folders)
+            .field("scoped_granted_folders", &self.scoped_granted_folders)
             .field("local_credentials", &self.local_credentials)
             .field("byok_credentials", &redacted_byok)
             .finish()
@@ -1017,6 +1028,7 @@ impl SidecarInner {
             "providerOverrides": init_ctx.provider_overrides,
             "workspaces": init_ctx.workspaces,
             "grantedFolders": init_ctx.granted_folders,
+            "scopedGrantedFolders": init_ctx.scoped_granted_folders,
             "localCredentials": init_ctx.local_credentials,
             "byokCredentials": init_ctx.byok_credentials,
         });
@@ -1752,6 +1764,40 @@ impl SidecarSupervisor {
             Err(err) if err.contains("Unknown sidecar method") => Ok(()),
             Err(err) => Err(err),
         }
+    }
+
+    pub async fn set_granted_folders(
+        &self,
+        granted_folders: &[String],
+        scoped_granted_folders: &[ScopedGrantedFolder],
+    ) -> Result<(), String> {
+        self.send_command(
+            "set_granted_folders",
+            serde_json::json!({
+                "grantedFolders": granted_folders,
+                "scopedGrantedFolders": scoped_granted_folders,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn sync_workspaces(
+        &self,
+        workspaces: &[SidecarWorkspacePayload],
+        granted_folders: &[String],
+        scoped_granted_folders: &[ScopedGrantedFolder],
+    ) -> Result<(), String> {
+        self.send_command(
+            "sync_workspaces",
+            serde_json::json!({
+                "workspaces": workspaces,
+                "grantedFolders": granted_folders,
+                "scopedGrantedFolders": scoped_granted_folders,
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     pub fn script_path(&self) -> &Path {
@@ -2519,6 +2565,11 @@ rl.on("line", (line) => {{
                 token: "oe_user_secret".to_string(),
             }],
             granted_folders: vec!["/tmp".to_string()],
+            scoped_granted_folders: vec![super::ScopedGrantedFolder {
+                workspace_connection_id: "ws-1".to_string(),
+                member_id: "mem-1".to_string(),
+                path: "/tmp".to_string(),
+            }],
             local_credentials: None,
             byok_credentials: HashMap::new(),
         }));
@@ -4118,6 +4169,169 @@ rl.on("line", (line) => {
             w_msgs.lock().unwrap().is_empty(),
             "revoked pending workspace channel must receive zero frames: {:?}",
             *w_msgs.lock().unwrap()
+        );
+
+        sup.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delivers_scoped_granted_folders_in_initialize_sync_workspaces_and_set_granted_folders() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("scoped-grants-delivery");
+        let script = base.join("scoped-grants-sidecar.mjs");
+        let log_file = base.join("seen-grants.json");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import fs from "node:fs";
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({{ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }}) + "\n");
+const seen = {{ init: null, syncWorkspaces: [], setGrantedFolders: [] }};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    seen.init = {{
+      grantedFolders: msg.params.grantedFolders ?? null,
+      scopedGrantedFolders: msg.params.scopedGrantedFolders ?? null,
+    }};
+    fs.writeFileSync({log_path}, JSON.stringify(seen));
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    return;
+  }}
+  if (msg.method === "sync_workspaces") {{
+    seen.syncWorkspaces.push({{
+      grantedFolders: msg.params.grantedFolders ?? null,
+      scopedGrantedFolders: msg.params.scopedGrantedFolders ?? null,
+    }});
+    fs.writeFileSync({log_path}, JSON.stringify(seen));
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    return;
+  }}
+  if (msg.method === "set_granted_folders") {{
+    seen.setGrantedFolders.push({{
+      grantedFolders: msg.params.grantedFolders ?? null,
+      scopedGrantedFolders: msg.params.scopedGrantedFolders ?? null,
+    }});
+    fs.writeFileSync({log_path}, JSON.stringify(seen));
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    return;
+  }}
+  if (msg.method === "shutdown") {{
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    process.exit(0);
+  }}
+}});
+"#,
+                log_path = serde_json::to_string(&log_file.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let sup = SidecarSupervisor::new(script, Arc::new(|_, _| {}));
+        let base_for_ctx = base.clone();
+        let initial_scoped = vec![super::ScopedGrantedFolder {
+            workspace_connection_id: "ws-1".to_string(),
+            member_id: "mem-1".to_string(),
+            path: "/Users/alice/repo-a".to_string(),
+        }];
+        let initial_scoped_clone = initial_scoped.clone();
+        sup.set_init_context_provider(Arc::new(move || SidecarInitContext {
+            app_data_dir: base_for_ctx.clone(),
+            data_dir: base_for_ctx.clone(),
+            workspaces: vec![SidecarWorkspacePayload {
+                id: "ws-1".to_string(),
+                name: "Alpha".to_string(),
+                base_url: "https://alpha.example.com".to_string(),
+                token: "oe_user_tok_1".to_string(),
+            }],
+            granted_folders: vec!["/Users/alice/legacy".to_string()],
+            scoped_granted_folders: initial_scoped_clone.clone(),
+            ..Default::default()
+        }));
+
+        let updated_scoped = vec![
+            super::ScopedGrantedFolder {
+                workspace_connection_id: "ws-1".to_string(),
+                member_id: "mem-1".to_string(),
+                path: "/Users/alice/repo-a".to_string(),
+            },
+            super::ScopedGrantedFolder {
+                workspace_connection_id: "ws-2".to_string(),
+                member_id: String::new(),
+                path: "/Users/alice/repo-b".to_string(),
+            },
+        ];
+        sup.sync_workspaces(
+            &[SidecarWorkspacePayload {
+                id: "ws-1".to_string(),
+                name: "Alpha".to_string(),
+                base_url: "https://alpha.example.com".to_string(),
+                token: "oe_user_tok_1".to_string(),
+            }],
+            &["/Users/alice/legacy".to_string()],
+            &updated_scoped,
+        )
+        .await
+        .unwrap();
+
+        sup.set_granted_folders(
+            &["/Users/alice/legacy".to_string()],
+            &updated_scoped[1..],
+        )
+        .await
+        .unwrap();
+
+        let recorded: Value = serde_json::from_str(&fs::read_to_string(&log_file).unwrap()).unwrap();
+        assert_eq!(recorded["init"]["grantedFolders"], serde_json::json!(["/Users/alice/legacy"]));
+        assert_eq!(
+            recorded["init"]["scopedGrantedFolders"],
+            serde_json::json!([{
+                "workspaceConnectionId": "ws-1",
+                "memberId": "mem-1",
+                "path": "/Users/alice/repo-a",
+            }])
+        );
+        assert_eq!(
+            recorded["syncWorkspaces"][0]["grantedFolders"],
+            serde_json::json!(["/Users/alice/legacy"])
+        );
+        assert_eq!(
+            recorded["syncWorkspaces"][0]["scopedGrantedFolders"],
+            serde_json::json!([
+                {
+                    "workspaceConnectionId": "ws-1",
+                    "memberId": "mem-1",
+                    "path": "/Users/alice/repo-a",
+                },
+                {
+                    "workspaceConnectionId": "ws-2",
+                    "memberId": "",
+                    "path": "/Users/alice/repo-b",
+                }
+            ])
+        );
+        assert_eq!(
+            recorded["setGrantedFolders"][0]["grantedFolders"],
+            serde_json::json!(["/Users/alice/legacy"])
+        );
+        assert_eq!(
+            recorded["setGrantedFolders"][0]["scopedGrantedFolders"],
+            serde_json::json!([{
+                "workspaceConnectionId": "ws-2",
+                "memberId": "",
+                "path": "/Users/alice/repo-b",
+            }])
         );
 
         sup.shutdown().await;

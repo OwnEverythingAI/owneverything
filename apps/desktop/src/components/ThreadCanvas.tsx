@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { formatIpcError } from "../ipc.ts";
 import {
   ALLOWED_ATTACHMENT_MIME_TYPES,
   MAX_ATTACHMENTS_PER_TURN,
@@ -17,7 +18,11 @@ import {
   resolveEffectiveLocalApprovalMode,
   type ApprovalWithWorkspace,
   type CapabilityProfile,
+  type ChildOutcomeSummary,
   type ComposeDraftState,
+  type CreateAndSendResult,
+  type DelegationBatch,
+  type DraftEnvironmentSelection,
   type DriverCapabilities,
   type DriverHealth,
   type EnvironmentKind,
@@ -28,19 +33,31 @@ import {
   type ProviderModelDiscoveryEntry,
   type QueuedInput,
   type RememberedComposerDefaults,
+  type SpawnChildThreadSpec,
   type ThreadAttachment,
   type ThreadComposerSelection,
   type ThreadInteraction,
   type ThreadMessage,
+  type ThreadMessageContent,
   type ThreadRateLimitState,
   type ThreadRecord,
+  type ThreadResolutionState,
   type ThreadSummary,
   type ThreadToolCallRecord,
   type ThreadTurn,
   type ToolExecution,
+  type WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
+import {
+  ChildOutcomeCard,
+  ResolutionBadge,
+} from "./ContextRail.tsx";
 import { CockpitIcon, providerIconName } from "./Rail.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
+import {
+  resolvePrimaryRepositoryForThread,
+  resolveReferenceRepositoriesForThread,
+} from "./Sidebar.tsx";
 import { buildTimelineProjection, type TimelineToolStep } from "./timeline.ts";
 
 export interface ThreadCanvasProps {
@@ -48,6 +65,35 @@ export interface ThreadCanvasProps {
   readonly workspaceId: string;
   readonly composeMode?: "draft" | "thread";
   readonly thread: ThreadSummary | null;
+  readonly parentThread?: ThreadSummary | null;
+  readonly childThreads?: readonly ThreadSummary[];
+  readonly workspaceRepositories?: readonly WorkspaceRepositoryWithCheckout[];
+  readonly panelHasChanges?: boolean;
+  readonly panelRepoCount?: number;
+  readonly requestEditEnvironmentNonce?: number;
+  readonly onSelectThread?: (threadId: string) => void;
+  readonly onOpenPanelTab?: (tab: "subs" | "changes" | "context") => void;
+  readonly onOpenChildPeek?: (childThreadId: string) => void;
+  readonly onOpenNewSubthread?: () => void;
+  readonly onSetThreadLead?: (threadId: string, isLead: boolean) => Promise<void>;
+  readonly onSpawnChildBatch?: (params: {
+    readonly parentThreadId: string;
+    readonly idempotencyKey: string;
+    readonly specs: readonly SpawnChildThreadSpec[];
+    readonly confirmEscalation?: true;
+  }) => Promise<{
+    readonly batch: DelegationBatch;
+    readonly children: readonly CreateAndSendResult[];
+  }>;
+  readonly onSetThreadResolution?: (params: {
+    readonly threadId: string;
+    readonly resolutionState: ThreadResolutionState;
+    readonly outcome?: Partial<ChildOutcomeSummary>;
+  }) => Promise<void>;
+  readonly onOpenReposSettings?: () => void;
+  readonly onAddLocalRepo?: () => Promise<
+    { readonly repositoryId?: string; readonly folderPath: string } | string | null
+  >;
   readonly draftComposer?: ComposeDraftState | null;
   readonly rememberedDefaults?: RememberedComposerDefaults | null;
   readonly draftEscalationConfirmedById?: Readonly<Record<string, boolean>>;
@@ -103,6 +149,7 @@ export interface ThreadCanvasProps {
     readonly capabilityProfile: CapabilityProfile;
     readonly localApprovalMode: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
     readonly confirmEscalation?: boolean;
   }) => Promise<void>;
   readonly onUpdateDraftComposer?: (
@@ -117,6 +164,7 @@ export interface ThreadCanvasProps {
         | "folderPath"
         | "useWorktree"
         | "localApprovalMode"
+        | "environmentSelection"
       >
     >,
   ) => void;
@@ -135,6 +183,7 @@ export interface ThreadCanvasProps {
         | "preferWorktree"
         | "localApprovalMode"
         | "autoAcceptEditsOptIn"
+        | "environmentSelection"
       >
     >,
   ) => Promise<unknown>;
@@ -161,11 +210,13 @@ export interface ThreadCanvasProps {
     readonly environmentKind: EnvironmentKind;
     readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
     readonly confirmEscalation: boolean;
   }) => Promise<void>;
   readonly onEditQueuedInput: (inputId: string, text: string) => Promise<void>;
   readonly onReorderQueuedInput: (orderedIds: readonly string[]) => Promise<void>;
   readonly onCancelQueuedInput: (inputId: string) => Promise<void>;
+  readonly onRetargetQueuedInput?: (inputId: string) => Promise<void>;
   readonly onInterruptTurn: () => Promise<void>;
   readonly onResolveInteraction: (
     interactionId: string,
@@ -321,7 +372,7 @@ function renderInlineMarkdown(
   return nodes;
 }
 
-function SafeMarkdown({
+export function SafeMarkdown({
   text,
   onOpenExternalUrl,
 }: {
@@ -450,6 +501,1110 @@ function SafeMarkdown({
   }
 
   return <>{blocks}</>;
+}
+
+export interface CoordinatorBriefItem {
+  readonly repoId?: string | null;
+  readonly repoTag: string;
+  readonly repoName?: string | null;
+  readonly useWorktree?: boolean;
+  readonly summary: string;
+  readonly refs?: readonly string[];
+}
+
+export interface CoordinatorBriefBlock {
+  readonly items: readonly CoordinatorBriefItem[];
+}
+
+export interface SuggestedSubthreadItem {
+  readonly id?: string;
+  readonly title: string;
+  readonly description: string;
+  readonly prompt?: string;
+  readonly repositoryId?: string | null;
+  readonly repoTag?: string | null;
+  readonly repoName?: string | null;
+  readonly useWorktree?: boolean;
+  readonly branchName?: string | null;
+  readonly baseRef?: string | null;
+  readonly referenceRepositoryIds?: readonly string[];
+  readonly task?: string | null;
+  readonly project?: string | null;
+  readonly providerId?: string | null;
+  readonly localApprovalMode?: LocalApprovalMode | string | null;
+  readonly linkedRecords?: SpawnChildThreadSpec["linkedRecords"];
+}
+
+export type AssistantCoordinatorSegment =
+  | { readonly kind: "markdown"; readonly text: string }
+  | { readonly kind: "brief"; readonly brief: CoordinatorBriefBlock }
+  | {
+      readonly kind: "suggestions";
+      readonly suggestions: readonly SuggestedSubthreadItem[];
+    };
+
+export function clampChildBatchApprovalMode(
+  requested?: string | null,
+): "standard" | "accept-edits" {
+  // ADR 0096: child batch subthreads NEVER inherit "full-access".
+  return requested === "accept-edits" ? "accept-edits" : "standard";
+}
+
+function matchWorkspaceRepo(
+  workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[],
+  opts: {
+    readonly repositoryId?: string | null | undefined;
+    readonly repoTag?: string | null | undefined;
+    readonly repoName?: string | null | undefined;
+  },
+): WorkspaceRepositoryWithCheckout | null {
+  if (opts.repositoryId) {
+    const byId = workspaceRepositories.find(
+      (r) => r.repository.id === opts.repositoryId,
+    );
+    if (byId) return byId;
+  }
+  if (opts.repoTag) {
+    const needle = opts.repoTag.trim().toLowerCase();
+    const byTag = workspaceRepositories.find(
+      (r) =>
+        r.repository.shortTag.toLowerCase() === needle ||
+        r.repository.name.toLowerCase() === needle,
+    );
+    if (byTag) return byTag;
+  }
+  if (opts.repoName) {
+    const needle = opts.repoName.trim().toLowerCase();
+    const byName = workspaceRepositories.find(
+      (r) => r.repository.name.toLowerCase() === needle,
+    );
+    if (byName) return byName;
+  }
+  return null;
+}
+
+export function buildConfirmedChildBatchSpecs(params: {
+  readonly suggestions: readonly SuggestedSubthreadItem[];
+  readonly selectedIndices: readonly boolean[];
+  readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
+  readonly defaultProviderId?: string | null;
+  readonly batchKey: string;
+}): SpawnChildThreadSpec[] {
+  const {
+    suggestions,
+    selectedIndices,
+    workspaceRepositories,
+    defaultProviderId,
+    batchKey,
+  } = params;
+  const safeBatchPrefix = batchKey.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32);
+  const specs: SpawnChildThreadSpec[] = [];
+
+  suggestions.forEach((item, idx) => {
+    if (!selectedIndices[idx]) return;
+    const matchedRepo = matchWorkspaceRepo(workspaceRepositories, {
+      repositoryId: item.repositoryId,
+      repoTag: item.repoTag,
+      repoName: item.repoName,
+    });
+    const resolvedRepoId =
+      matchedRepo?.repository.id ??
+      (item.repositoryId ? item.repositoryId : null);
+    const hasWritableRepo = Boolean(resolvedRepoId);
+    const useWorktree = Boolean(
+      hasWritableRepo &&
+        (matchedRepo ? matchedRepo.repository.kind === "git" : true) &&
+        (item.useWorktree ?? true),
+    );
+    const clampedMode = hasWritableRepo
+      ? clampChildBatchApprovalMode(item.localApprovalMode)
+      : "standard";
+    const providerId =
+      typeof item.providerId === "string" && item.providerId.trim()
+        ? item.providerId.trim()
+        : (defaultProviderId ?? undefined);
+
+    specs.push({
+      clientRequestId: `${safeBatchPrefix || "batch"}-${idx}-${(item.id ?? "sub").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 20)}`,
+      title: item.title.trim() || `Subthread ${idx + 1}`,
+      prompt: (item.prompt ?? item.description ?? item.title).trim(),
+      ...(providerId ? { providerId } : {}),
+      ...(resolvedRepoId ? { repositoryId: resolvedRepoId } : {}),
+      useWorktree,
+      ...(useWorktree && item.branchName?.trim()
+        ? { branchName: item.branchName.trim() }
+        : {}),
+      ...(useWorktree && item.baseRef?.trim()
+        ? { baseRef: item.baseRef.trim() }
+        : {}),
+      ...(item.referenceRepositoryIds && item.referenceRepositoryIds.length > 0
+        ? {
+            referenceRepositoryIds: item.referenceRepositoryIds.filter(
+              (id) => id !== resolvedRepoId,
+            ),
+          }
+        : {}),
+      localApprovalMode: clampedMode,
+      ...(item.linkedRecords && item.linkedRecords.length > 0
+        ? { linkedRecords: item.linkedRecords }
+        : {}),
+    });
+  });
+
+  return specs;
+}
+
+function normalizeBriefBlock(raw: unknown): CoordinatorBriefBlock | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const rawItems = Array.isArray(obj["items"])
+    ? obj["items"]
+    : Array.isArray(raw)
+      ? raw
+      : null;
+  if (!rawItems) return null;
+  const items: CoordinatorBriefItem[] = [];
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const summary = typeof rec["summary"] === "string" ? rec["summary"].trim() : "";
+    const repoTag =
+      typeof rec["repoTag"] === "string"
+        ? rec["repoTag"].trim()
+        : typeof rec["repo"] === "string"
+          ? rec["repo"].trim()
+          : "";
+    if (!summary || !repoTag) continue;
+    items.push({
+      repoTag,
+      summary,
+      ...(typeof rec["repoId"] === "string" ? { repoId: rec["repoId"] } : {}),
+      ...(typeof rec["repoName"] === "string"
+        ? { repoName: rec["repoName"] }
+        : {}),
+      ...(typeof rec["useWorktree"] === "boolean"
+        ? { useWorktree: rec["useWorktree"] }
+        : {}),
+      ...(Array.isArray(rec["refs"])
+        ? {
+            refs: rec["refs"].filter(
+              (r): r is string => typeof r === "string" && r.trim().length > 0,
+            ),
+          }
+        : {}),
+    });
+  }
+  return items.length > 0 ? { items } : null;
+}
+
+function normalizeSuggestedItems(
+  raw: unknown,
+): readonly SuggestedSubthreadItem[] | null {
+  if (!raw) return null;
+  const rawList = Array.isArray(raw)
+    ? raw
+    : typeof raw === "object" && Array.isArray((raw as Record<string, unknown>)["suggestions"])
+      ? ((raw as Record<string, unknown>)["suggestions"] as unknown[])
+      : typeof raw === "object" && Array.isArray((raw as Record<string, unknown>)["items"])
+        ? ((raw as Record<string, unknown>)["items"] as unknown[])
+        : null;
+  if (!rawList) return null;
+  const out: SuggestedSubthreadItem[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const title = typeof rec["title"] === "string" ? rec["title"].trim() : "";
+    if (!title) continue;
+    const description =
+      typeof rec["description"] === "string"
+        ? rec["description"].trim()
+        : typeof rec["desc"] === "string"
+          ? rec["desc"].trim()
+          : "";
+    out.push({
+      title,
+      description,
+      ...(typeof rec["id"] === "string" ? { id: rec["id"] } : {}),
+      ...(typeof rec["prompt"] === "string" ? { prompt: rec["prompt"] } : {}),
+      ...(typeof rec["repositoryId"] === "string"
+        ? { repositoryId: rec["repositoryId"] }
+        : {}),
+      ...(typeof rec["repoTag"] === "string"
+        ? { repoTag: rec["repoTag"] }
+        : typeof rec["repo"] === "string"
+          ? { repoTag: rec["repo"] }
+          : {}),
+      ...(typeof rec["repoName"] === "string"
+        ? { repoName: rec["repoName"] }
+        : {}),
+      ...(typeof rec["useWorktree"] === "boolean"
+        ? { useWorktree: rec["useWorktree"] }
+        : {}),
+      ...(typeof rec["branchName"] === "string"
+        ? { branchName: rec["branchName"] }
+        : typeof rec["branch"] === "string"
+          ? { branchName: rec["branch"] }
+          : {}),
+      ...(typeof rec["baseRef"] === "string" ? { baseRef: rec["baseRef"] } : {}),
+      ...(Array.isArray(rec["referenceRepositoryIds"])
+        ? {
+            referenceRepositoryIds: rec["referenceRepositoryIds"].filter(
+              (s): s is string => typeof s === "string" && s.trim().length > 0,
+            ),
+          }
+        : {}),
+      ...(typeof rec["task"] === "string" ? { task: rec["task"] } : {}),
+      ...(typeof rec["project"] === "string" ? { project: rec["project"] } : {}),
+      ...(typeof rec["providerId"] === "string"
+        ? { providerId: rec["providerId"] }
+        : typeof rec["prov"] === "string"
+          ? { providerId: rec["prov"] }
+          : {}),
+      ...(typeof rec["localApprovalMode"] === "string"
+        ? { localApprovalMode: rec["localApprovalMode"] }
+        : {}),
+      ...(Array.isArray(rec["linkedRecords"])
+        ? {
+            linkedRecords:
+              rec["linkedRecords"] as SpawnChildThreadSpec["linkedRecords"],
+          }
+        : {}),
+    });
+  }
+  return out.length > 0 ? out : null;
+}
+
+export function parseAssistantCoordinatorSegments(
+  text: string,
+  content?: ThreadMessageContent | null,
+): readonly AssistantCoordinatorSegment[] {
+  const segments: AssistantCoordinatorSegment[] = [];
+  const fenceRe = /```(oe-brief|oe-subthreads|json)\s*\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = fenceRe.exec(text)) !== null) {
+    const lang = match[1];
+    const body = match[2] ?? "";
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      continue;
+    }
+
+    let brief: CoordinatorBriefBlock | null = null;
+    let suggestions: readonly SuggestedSubthreadItem[] | null = null;
+
+    if (lang === "oe-brief") {
+      brief = normalizeBriefBlock(parsed);
+    } else if (lang === "oe-subthreads") {
+      suggestions = normalizeSuggestedItems(parsed);
+    } else if (lang === "json" && parsed && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      if (obj["type"] === "oe_brief" || obj["brief"]) {
+        brief = normalizeBriefBlock(obj["brief"] ?? obj);
+      }
+      if (
+        obj["type"] === "oe_suggested_subthreads" ||
+        obj["suggestions"]
+      ) {
+        suggestions = normalizeSuggestedItems(obj["suggestions"] ?? obj);
+      }
+    }
+
+    if (!brief && !suggestions) {
+      continue;
+    }
+
+    const before = text.slice(lastIndex, match.index).trim();
+    if (before) {
+      segments.push({ kind: "markdown", text: before });
+    }
+    if (brief) {
+      segments.push({ kind: "brief", brief });
+    }
+    if (suggestions) {
+      segments.push({ kind: "suggestions", suggestions });
+    }
+    lastIndex = match.index + match[0].length;
+  }
+
+  const tail = text.slice(lastIndex).trim();
+  if (tail) {
+    segments.push({ kind: "markdown", text: tail });
+  }
+
+  if (content) {
+    const structuredBrief = normalizeBriefBlock(content["coordinatorBrief"]);
+    if (
+      structuredBrief &&
+      !segments.some((s) => s.kind === "brief")
+    ) {
+      segments.push({ kind: "brief", brief: structuredBrief });
+    }
+    const structuredSuggestions = normalizeSuggestedItems(
+      content["suggestedSubthreads"],
+    );
+    if (
+      structuredSuggestions &&
+      !segments.some((s) => s.kind === "suggestions")
+    ) {
+      segments.push({
+        kind: "suggestions",
+        suggestions: structuredSuggestions,
+      });
+    }
+  }
+
+  return segments;
+}
+
+export function CoordinatorBriefCard({
+  brief,
+  workspaceRepositories,
+}: {
+  readonly brief: CoordinatorBriefBlock;
+  readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
+}) {
+  return (
+    <div className="card brief">
+      {brief.items.map((item, idx) => {
+        const matched = matchWorkspaceRepo(workspaceRepositories, {
+          repositoryId: item.repoId,
+          repoTag: item.repoTag,
+          repoName: item.repoName,
+        });
+        const displayRepo =
+          matched?.repository.shortTag ?? item.repoName ?? item.repoTag;
+        return (
+          <div key={`${displayRepo}-${idx}`} className="br">
+            <span className="rtag">
+              {item.useWorktree && (
+                <CockpitIcon name="branch" size={9} strokeWidth={1.5} />
+              )}
+              {displayRepo}
+            </span>
+            <span className="br-t">
+              {item.summary}
+              {item.refs && item.refs.length > 0 && (
+                <>
+                  {" "}
+                  {item.refs.map((ref) => (
+                    <span key={ref} className="tk" style={{ marginLeft: 4 }}>
+                      {ref}
+                    </span>
+                  ))}
+                </>
+              )}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function formatSugProviderLabel(providerId: string | null | undefined): string {
+  if (providerId === "claude") return "Claude Code";
+  if (providerId === "codex") return "Codex";
+  if (providerId === "gemini") return "Gemini";
+  if (providerId === "agy") return "Antigravity";
+  return providerId ?? "Agent";
+}
+
+function normalizeRepoIdList(ids: readonly string[] | undefined): string[] {
+  if (!ids || ids.length === 0) return [];
+  return Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean))).sort();
+}
+
+function getChildPrimaryBranch(child: ThreadSummary): string | null {
+  const rootBranch = child.environmentRoots?.find(
+    (r) => r.role === "primary",
+  )?.worktreeBranch;
+  if (typeof rootBranch === "string" && rootBranch.trim()) {
+    return rootBranch.trim();
+  }
+  const cfgBranchName = child.environmentConfig["branchName"];
+  if (typeof cfgBranchName === "string" && cfgBranchName.trim()) {
+    return cfgBranchName.trim();
+  }
+  const cfgBranch = child.environmentConfig["branch"];
+  if (typeof cfgBranch === "string" && cfgBranch.trim()) {
+    return cfgBranch.trim();
+  }
+  return null;
+}
+
+function getChildReferenceRepoIds(child: ThreadSummary): {
+  readonly known: boolean;
+  readonly ids: string[];
+} {
+  if (Array.isArray(child.environmentRoots)) {
+    const ids = child.environmentRoots
+      .filter((r) => r.role === "reference")
+      .map((r) => r.repositoryId)
+      .filter((id): id is string => typeof id === "string");
+    return { known: true, ids: normalizeRepoIdList(ids) };
+  }
+  if (Array.isArray(child.environmentConfig["referenceRepositoryIds"])) {
+    const ids = (
+      child.environmentConfig["referenceRepositoryIds"] as unknown[]
+    ).filter((v): v is string => typeof v === "string");
+    return { known: true, ids: normalizeRepoIdList(ids) };
+  }
+  return { known: false, ids: [] };
+}
+
+function scoreSuggestionChildMatch(
+  item: SuggestedSubthreadItem,
+  child: ThreadSummary,
+  workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[],
+): number | null {
+  if (child.archivedAt) return null;
+  if (child.title.trim().toLowerCase() !== item.title.trim().toLowerCase()) {
+    return null;
+  }
+
+  const matchedRepo = matchWorkspaceRepo(workspaceRepositories, {
+    repositoryId: item.repositoryId,
+    repoTag: item.repoTag,
+    repoName: item.repoName,
+  });
+  const targetRepoId = matchedRepo?.repository.id ?? item.repositoryId ?? null;
+  const childPrimary = resolvePrimaryRepositoryForThread(
+    child,
+    workspaceRepositories,
+  );
+  const childRepoId =
+    childPrimary?.repository.id ??
+    (typeof child.environmentConfig["repositoryId"] === "string"
+      ? child.environmentConfig["repositoryId"]
+      : null);
+
+  if (targetRepoId) {
+    if (childRepoId !== targetRepoId) return null;
+    if (child.environmentKind === "workspace-only") return null;
+    if (item.useWorktree !== undefined || matchedRepo !== null) {
+      const expectedWorktree = Boolean(
+        (matchedRepo ? matchedRepo.repository.kind === "git" : true) &&
+          (item.useWorktree ?? true),
+      );
+      const childIsWorktree = child.environmentKind === "git-worktree";
+      if (childIsWorktree !== expectedWorktree) return null;
+    }
+  } else {
+    if (childRepoId) return null;
+  }
+
+  let score = 100;
+
+  const itemProvider = item.providerId?.trim() || null;
+  if (itemProvider && child.providerId) {
+    if (child.providerId !== itemProvider) return null;
+    score += 20;
+  } else if (itemProvider && !child.providerId) {
+    score -= 5;
+  }
+
+  const itemBranch = item.branchName?.trim() || null;
+  const childBranch = getChildPrimaryBranch(child);
+  if (itemBranch && childBranch) {
+    if (childBranch !== itemBranch) return null;
+    score += 20;
+  } else if (itemBranch && !childBranch) {
+    score -= 5;
+  } else if (!itemBranch && childBranch && !childBranch.startsWith("oe/")) {
+    score -= 5;
+  }
+
+  const expectedRefs = normalizeRepoIdList(
+    (item.referenceRepositoryIds ?? []).filter((id) => id !== targetRepoId),
+  );
+  const childRefs = getChildReferenceRepoIds(child);
+  if (childRefs.known) {
+    const refsEqual =
+      expectedRefs.length === childRefs.ids.length &&
+      expectedRefs.every((id, i) => id === childRefs.ids[i]);
+    if (item.referenceRepositoryIds !== undefined) {
+      if (!refsEqual) return null;
+      if (expectedRefs.length > 0) score += 20;
+    } else if (childRefs.ids.length > 0) {
+      return null;
+    }
+  } else if (expectedRefs.length > 0) {
+    score -= 5;
+  }
+
+  const itemTask = item.task?.trim().toLowerCase() || null;
+  const childExplicit = child.explicitRecords ?? [];
+  if (itemTask) {
+    if (childExplicit.length > 0) {
+      const taskHit = childExplicit.some(
+        (rec) =>
+          rec.recordId.toLowerCase() === itemTask ||
+          rec.label.toLowerCase() === itemTask,
+      );
+      if (!taskHit) return null;
+      score += 20;
+    } else {
+      score -= 5;
+    }
+  } else if (childExplicit.length > 0 && !item.linkedRecords?.length) {
+    score -= 5;
+  }
+
+  if (
+    item.linkedRecords &&
+    item.linkedRecords.length > 0 &&
+    childExplicit.length > 0
+  ) {
+    const anyLinkedHit = item.linkedRecords.some((req) =>
+      childExplicit.some(
+        (rec) =>
+          rec.recordId === req.recordId &&
+          rec.module === req.module &&
+          rec.entity === req.entity,
+      ),
+    );
+    if (!anyLinkedHit) return null;
+    score += 15;
+  }
+
+  if (item.localApprovalMode && child.executionPolicy?.localApprovalMode) {
+    const expectedMode = targetRepoId
+      ? clampChildBatchApprovalMode(item.localApprovalMode)
+      : "standard";
+    if (child.executionPolicy.localApprovalMode !== expectedMode) return null;
+    score += 10;
+  }
+
+  const itemPrompt = (item.prompt ?? item.description ?? item.title).trim();
+  const childPrompt = child.originPrompt?.trim() || "";
+  if (childPrompt && itemPrompt) {
+    if (childPrompt !== itemPrompt) return null;
+    score += 50;
+  }
+
+  if (item.id && child.originRef === item.id) {
+    score += 25;
+  }
+
+  return score;
+}
+
+function matchBestSuggestionChildPairs(params: {
+  readonly indices: readonly number[];
+  readonly suggestions: readonly SuggestedSubthreadItem[];
+  readonly candidates: readonly ThreadSummary[];
+  readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
+}): Array<{ readonly idx: number; readonly child: ThreadSummary }> {
+  const { indices, suggestions, candidates, workspaceRepositories } = params;
+  const scored: Array<{
+    readonly idx: number;
+    readonly child: ThreadSummary;
+    readonly childPos: number;
+    readonly score: number;
+  }> = [];
+
+  for (const idx of indices) {
+    const item = suggestions[idx];
+    if (!item) continue;
+    for (let cPos = 0; cPos < candidates.length; cPos += 1) {
+      const child = candidates[cPos]!;
+      const score = scoreSuggestionChildMatch(
+        item,
+        child,
+        workspaceRepositories,
+      );
+      if (score !== null) {
+        scored.push({ idx, child, childPos: cPos, score });
+      }
+    }
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score || a.idx - b.idx || a.childPos - b.childPos,
+  );
+
+  const usedIndices = new Set<number>();
+  const usedChildren = new Set<string>();
+  const matches: Array<{ readonly idx: number; readonly child: ThreadSummary }> =
+    [];
+
+  for (const pair of scored) {
+    if (usedIndices.has(pair.idx) || usedChildren.has(pair.child.id)) continue;
+    usedIndices.add(pair.idx);
+    usedChildren.add(pair.child.id);
+    matches.push({ idx: pair.idx, child: pair.child });
+  }
+
+  return matches;
+}
+
+function findStartedChildForSuggestion(
+  item: SuggestedSubthreadItem,
+  workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[],
+  childThreads: readonly ThreadSummary[],
+): ThreadSummary | null {
+  let best: ThreadSummary | null = null;
+  let bestScore = -Infinity;
+  for (const child of childThreads) {
+    const score = scoreSuggestionChildMatch(
+      item,
+      child,
+      workspaceRepositories,
+    );
+    if (score !== null && score > bestScore) {
+      bestScore = score;
+      best = child;
+    }
+  }
+  return best;
+}
+
+export function correlateBatchChildrenToSuggestions(params: {
+  readonly suggestions: readonly SuggestedSubthreadItem[];
+  readonly selectedIndices: readonly boolean[];
+  readonly specs: readonly SpawnChildThreadSpec[];
+  readonly batch: DelegationBatch;
+  readonly createdChildren: readonly ThreadSummary[];
+  readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
+}): Record<number, ThreadSummary> {
+  const {
+    suggestions,
+    selectedIndices,
+    specs,
+    batch,
+    createdChildren,
+    workspaceRepositories,
+  } = params;
+  const out: Record<number, ThreadSummary> = {};
+  const consumedChildIds = new Set<string>();
+  const selectedOrigIndices = suggestions
+    .map((_, idx) => idx)
+    .filter((idx) => Boolean(selectedIndices[idx]));
+
+  // 1. Exact clientRequestId -> perChildStatus.threadId correlation when present
+  if (batch.perChildStatus) {
+    selectedOrigIndices.forEach((origIdx, specPos) => {
+      const spec = specs[specPos];
+      if (!spec) return;
+      const entry = batch.perChildStatus?.[spec.clientRequestId];
+      if (!entry?.threadId) return;
+      if (entry.status === "failed") return;
+      const hit = createdChildren.find(
+        (c) => c.id === entry.threadId && !consumedChildIds.has(c.id),
+      );
+      if (hit) {
+        out[origIdx] = hit;
+        consumedChildIds.add(hit.id);
+      }
+    });
+  }
+
+  // 2. Fallback global best-score matching across discriminating attributes — never positional
+  const unassignedIndices = selectedOrigIndices.filter(
+    (origIdx) => !out[origIdx],
+  );
+  if (unassignedIndices.length > 0) {
+    const remaining = createdChildren.filter(
+      (c) => !consumedChildIds.has(c.id),
+    );
+    const bestPairs = matchBestSuggestionChildPairs({
+      indices: unassignedIndices,
+      suggestions,
+      candidates: remaining,
+      workspaceRepositories,
+    });
+    for (const pair of bestPairs) {
+      out[pair.idx] = pair.child;
+      consumedChildIds.add(pair.child.id);
+    }
+  }
+
+  return out;
+}
+
+export function resolveStartedChildrenForSuggestions(params: {
+  readonly suggestions: readonly SuggestedSubthreadItem[];
+  readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
+  readonly childThreads: readonly ThreadSummary[];
+  readonly startedByIndex?: Readonly<Record<number, ThreadSummary>>;
+}): (ThreadSummary | null)[] {
+  const {
+    suggestions,
+    workspaceRepositories,
+    childThreads,
+    startedByIndex = {},
+  } = params;
+  const consumedChildIds = new Set<string>();
+  const resolved: (ThreadSummary | null)[] = suggestions.map(() => null);
+
+  for (let idx = 0; idx < suggestions.length; idx += 1) {
+    const explicit = startedByIndex[idx];
+    if (!explicit) continue;
+    const live =
+      childThreads.find((c) => c.id === explicit.id && !c.archivedAt) ??
+      explicit;
+    if (live.archivedAt || consumedChildIds.has(live.id)) continue;
+    resolved[idx] = live;
+    consumedChildIds.add(live.id);
+  }
+
+  const unassignedIndices = suggestions
+    .map((_, idx) => idx)
+    .filter((idx) => !resolved[idx]);
+  if (unassignedIndices.length > 0) {
+    const remaining = childThreads.filter(
+      (c) => !c.archivedAt && !consumedChildIds.has(c.id),
+    );
+    const bestPairs = matchBestSuggestionChildPairs({
+      indices: unassignedIndices,
+      suggestions,
+      candidates: remaining,
+      workspaceRepositories,
+    });
+    for (const pair of bestPairs) {
+      resolved[pair.idx] = pair.child;
+      consumedChildIds.add(pair.child.id);
+    }
+  }
+
+  return resolved;
+}
+
+export function SuggestedSubthreadsCard({
+  cardKey,
+  parentThread,
+  suggestions,
+  workspaceRepositories,
+  childThreads,
+  defaultProviderId,
+  disabled = false,
+  onSpawnChildBatch,
+  onOpenChildPeek,
+}: {
+  readonly cardKey: string;
+  readonly parentThread: ThreadSummary;
+  readonly suggestions: readonly SuggestedSubthreadItem[];
+  readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
+  readonly childThreads: readonly ThreadSummary[];
+  readonly defaultProviderId?: string | null;
+  readonly disabled?: boolean;
+  readonly onSpawnChildBatch?: ThreadCanvasProps["onSpawnChildBatch"];
+  readonly onOpenChildPeek?: (childThreadId: string) => void;
+}) {
+  const [startedByIndex, setStartedByIndex] = useState<
+    Readonly<Record<number, ThreadSummary>>
+  >({});
+
+  const effectiveStarted = useMemo(
+    () =>
+      resolveStartedChildrenForSuggestions({
+        suggestions,
+        workspaceRepositories,
+        childThreads,
+        startedByIndex,
+      }),
+    [suggestions, workspaceRepositories, childThreads, startedByIndex],
+  );
+
+  const [selected, setSelected] = useState<boolean[]>(() =>
+    effectiveStarted.map((c) => !c),
+  );
+  const [launching, setLaunching] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+
+  // Sync selection array length and uncheck rows that are now persisted as started
+  useEffect(() => {
+    setSelected((prev) =>
+      suggestions.map((_, idx) =>
+        effectiveStarted[idx]
+          ? false
+          : prev[idx] !== undefined
+            ? prev[idx]!
+            : true,
+      ),
+    );
+  }, [suggestions.length, effectiveStarted]);
+  const unstartedIndices = suggestions
+    .map((_, idx) => idx)
+    .filter((idx) => !effectiveStarted[idx]);
+  const selectedUnstarted = selected.map(
+    (isChecked, idx) => Boolean(isChecked) && !effectiveStarted[idx],
+  );
+  const selectedCount = selectedUnstarted.filter(Boolean).length;
+  const startedList = effectiveStarted.filter(
+    (c): c is ThreadSummary => c !== null,
+  );
+  const anyRequestedFullAccess =
+    parentThread.executionPolicy.localApprovalMode === "full-access" ||
+    suggestions.some((s) => s.localApprovalMode === "full-access");
+
+  async function handleStartBatch() {
+    if (
+      launching ||
+      disabled ||
+      selectedCount === 0 ||
+      !onSpawnChildBatch
+    ) {
+      return;
+    }
+    setBatchError(null);
+    setLaunching(true);
+    const launchIdempotencyKey = `sug-${cardKey.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 18)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    try {
+      const specs = buildConfirmedChildBatchSpecs({
+        suggestions,
+        selectedIndices: selectedUnstarted,
+        workspaceRepositories,
+        defaultProviderId: defaultProviderId ?? parentThread.providerId,
+        batchKey: launchIdempotencyKey,
+      });
+      const res = await onSpawnChildBatch({
+        parentThreadId: parentThread.id,
+        idempotencyKey: launchIdempotencyKey,
+        specs,
+        confirmEscalation: true,
+      });
+      const created = res.children.map((c) => c.thread);
+      const correlated = correlateBatchChildrenToSuggestions({
+        suggestions,
+        selectedIndices: selectedUnstarted,
+        specs,
+        batch: res.batch,
+        createdChildren: created,
+        workspaceRepositories,
+      });
+      if (Object.keys(correlated).length > 0) {
+        setStartedByIndex((prev) => ({
+          ...prev,
+          ...correlated,
+        }));
+      }
+      if (res.batch.status === "partial" || res.batch.status === "failed") {
+        setBatchError(
+          res.batch.status === "failed"
+            ? "Could not start the selected subthreads."
+            : `Started ${created.length} of ${specs.length} subthreads; remaining items stay selectable to retry.`,
+        );
+      }
+    } catch (err) {
+      setBatchError(formatIpcError(err, "Failed to start subthreads"));
+    } finally {
+      setLaunching(false);
+    }
+  }
+
+  return (
+    <div className={unstartedIndices.length === 0 ? "card sug started" : "card sug"}>
+      <div className="lab">
+        {unstartedIndices.length === 0
+          ? `Started ${startedList.length} subthread${startedList.length === 1 ? "" : "s"}`
+          : startedList.length > 0
+            ? `Suggested subthreads (${startedList.length} started · ${unstartedIndices.length} remaining)`
+            : "Suggested subthreads"}
+      </div>
+      {startedList.length > 0 && (
+        <div className="sug-started-list" style={{ marginBottom: unstartedIndices.length > 0 ? 8 : 0 }}>
+          {startedList.map((child) => {
+            const live =
+              childThreads.find((c) => c.id === child.id) ?? child;
+            const matched = resolvePrimaryRepositoryForThread(
+              live,
+              workspaceRepositories,
+            );
+            const isWt = live.environmentKind === "git-worktree";
+            return (
+              <button
+                key={`started-${live.id}`}
+                type="button"
+                className="subref"
+                onClick={() => onOpenChildPeek?.(live.id)}
+              >
+                <span className="elb" aria-hidden="true" />
+                <span className="st">
+                  {live.status === "running" ? (
+                    <span className="spin" aria-label="Running" />
+                  ) : live.status === "waiting_interaction" ||
+                    live.pendingInteractionCount > 0 ? (
+                    <span className="ind w" aria-label="Needs you" />
+                  ) : live.resolutionState === "resolved" ? (
+                    <span className="okc" aria-label="Resolved">
+                      <CockpitIcon name="check" size={12} strokeWidth={1.7} />
+                    </span>
+                  ) : (
+                    <span className="ind o" aria-label="Open" />
+                  )}
+                </span>
+                <span className="tt">{live.title}</span>
+                {matched && (
+                  <span className="rtag">
+                    {isWt && (
+                      <CockpitIcon name="branch" size={9} strokeWidth={1.5} />
+                    )}
+                    {matched.repository.shortTag}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {suggestions.map((item, idx) => {
+        if (effectiveStarted[idx]) return null;
+        const isSelected = Boolean(selectedUnstarted[idx]);
+        const matched = matchWorkspaceRepo(workspaceRepositories, {
+          repositoryId: item.repositoryId,
+          repoTag: item.repoTag,
+          repoName: item.repoName,
+        });
+        const repoLabel =
+          matched?.repository.name ?? item.repoName ?? item.repoTag ?? null;
+        const hasRepo = Boolean(matched || item.repositoryId);
+        const isWorktree = Boolean(
+          hasRepo &&
+            (matched ? matched.repository.kind === "git" : true) &&
+            (item.useWorktree ?? true),
+        );
+        const clampedMode = hasRepo
+          ? clampChildBatchApprovalMode(item.localApprovalMode)
+          : "standard";
+        const fullAccessBlocked = item.localApprovalMode === "full-access";
+        const provId =
+          item.providerId ?? defaultProviderId ?? parentThread.providerId;
+        const resolvedPrompt = (
+          item.prompt ??
+          item.description ??
+          item.title
+        ).trim();
+        const refTags = (item.referenceRepositoryIds ?? [])
+          .filter((id) => id !== (matched?.repository.id ?? item.repositoryId))
+          .map((id) => {
+            const refEntry = workspaceRepositories.find(
+              (r) => r.repository.id === id,
+            );
+            return refEntry?.repository.shortTag ?? id;
+          });
+
+        return (
+          <button
+            key={`${item.id ?? item.title}-${idx}`}
+            type="button"
+            className={`sug-row ${isSelected ? "" : "off"}`}
+            aria-pressed={isSelected}
+            disabled={launching || disabled}
+            onClick={() => {
+              setSelected((prev) =>
+                prev.map((v, i) => (i === idx ? !v : v)),
+              );
+            }}
+          >
+            <span className={`ck ${isSelected ? "on" : ""}`}>
+              <CockpitIcon name="check" size={11} strokeWidth={2} />
+            </span>
+            <span className="sug-b">
+              <span className="sug-t">{item.title}</span>
+              {item.description && (
+                <span className="sug-d">{item.description}</span>
+              )}
+              <span className="sug-prompt" title={resolvedPrompt}>
+                <span className="faint">Prompt:</span> {resolvedPrompt}
+              </span>
+              <span className="sug-m">
+                {repoLabel ? (
+                  <span className="rtag">
+                    {isWorktree && (
+                      <CockpitIcon name="branch" size={9} strokeWidth={1.5} />
+                    )}
+                    {repoLabel}
+                  </span>
+                ) : refTags.length > 0 ? (
+                  <span className="tk">Reference only (0 primary)</span>
+                ) : (
+                  <span className="tk">Workspace only</span>
+                )}
+                {hasRepo && (
+                  <span
+                    className={`tk ${!isWorktree ? "warn" : ""}`}
+                    title={
+                      isWorktree
+                        ? "Isolated Git worktree"
+                        : "Runs directly in shared checkout without worktree isolation"
+                    }
+                  >
+                    {isWorktree
+                      ? item.branchName?.trim()
+                        ? `Worktree (${item.branchName.trim()})`
+                        : "Worktree (oe/<threadId>)"
+                      : "Direct checkout"}
+                  </span>
+                )}
+                {isWorktree && item.baseRef?.trim() && (
+                  <span className="tk">base {item.baseRef.trim()}</span>
+                )}
+                {refTags.map((tag) => (
+                  <span key={tag} className="rtag">
+                    {tag}
+                    <span className="k">ro</span>
+                  </span>
+                ))}
+                {item.task && <span className="tk">{item.task}</span>}
+                {provId && (
+                  <span className="prov">
+                    <CockpitIcon
+                      name={providerIconName(provId)}
+                      size={12}
+                    />
+                    {formatSugProviderLabel(provId)}
+                  </span>
+                )}
+                <span className="tk">
+                  {clampedMode === "accept-edits" ? "Accept edits" : "Standard"}
+                  {fullAccessBlocked ? " (full-access blocked)" : ""}
+                </span>
+              </span>
+            </span>
+          </button>
+        );
+      })}
+      {batchError && (
+        <div
+          className="muted"
+          role="alert"
+          style={{ color: "var(--danger)", padding: "6px 8px 0" }}
+        >
+          {batchError}
+        </div>
+      )}
+      {unstartedIndices.length > 0 && (
+        <div className="acts">
+          <button
+            type="button"
+            className="btn p"
+            disabled={
+              launching ||
+              disabled ||
+              selectedCount === 0 ||
+              !onSpawnChildBatch
+            }
+            onClick={() => void handleStartBatch()}
+          >
+            {launching
+              ? "Starting…"
+              : `Start ${selectedCount} subthread${selectedCount === 1 ? "" : "s"}`}
+          </button>
+          <span className="hint">
+            {anyRequestedFullAccess
+              ? "Confirming specs above · Full access is never inherited"
+              : "Confirming exact specs above · commands still ask"}
+          </span>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ToolStepsRow({
@@ -870,6 +2025,21 @@ export function ThreadCanvas({
   workspaceId,
   composeMode = "thread",
   thread,
+  parentThread = null,
+  childThreads = [],
+  workspaceRepositories = [],
+  panelHasChanges = false,
+  panelRepoCount = 0,
+  requestEditEnvironmentNonce = 0,
+  onSelectThread,
+  onOpenPanelTab,
+  onOpenChildPeek,
+  onOpenNewSubthread,
+  onSetThreadLead,
+  onSpawnChildBatch,
+  onSetThreadResolution,
+  onOpenReposSettings,
+  onAddLocalRepo,
   draftComposer = null,
   rememberedDefaults = null,
   draftEscalationConfirmedById = {},
@@ -915,6 +2085,7 @@ export function ThreadCanvas({
   onEditQueuedInput,
   onReorderQueuedInput,
   onCancelQueuedInput,
+  onRetargetQueuedInput,
   onInterruptTurn,
   onResolveInteraction,
   onDraftChange,
@@ -971,8 +2142,11 @@ export function ThreadCanvas({
   const [envAttachKind, setEnvAttachKind] = useState<
     "workspace-only" | "local-folder"
   >("workspace-only");
+  const [envPrimaryRepoId, setEnvPrimaryRepoId] = useState<string | null>(null);
+  const [envRefRepoIds, setEnvRefRepoIds] = useState<readonly string[]>([]);
   const [envFolder, setEnvFolder] = useState<string>("");
   const [envUseWorktree, setEnvUseWorktree] = useState<boolean>(false);
+  const [envTouchedWt, setEnvTouchedWt] = useState<boolean>(false);
   const [envBranchName, setEnvBranchName] = useState<string>("");
   const [envBaseRef, setEnvBaseRef] = useState<string>("HEAD");
   const [envApprovalMode, setEnvApprovalMode] =
@@ -999,6 +2173,7 @@ export function ThreadCanvas({
     readonly capabilityProfile: CapabilityProfile;
     readonly localApprovalMode: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
   } | null>(null);
   const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
   const [fullAccessBusy, setFullAccessBusy] = useState(false);
@@ -1276,6 +2451,9 @@ export function ThreadCanvas({
   const sendError = thread
     ? (operationsByKey[`thread:send:${thread.id}`]?.error ?? null)
     : (operationsByKey[`thread:create:${workspaceId}`]?.error ?? null);
+  const sendErrorCode = thread
+    ? (operationsByKey[`thread:send:${thread.id}`]?.errorCode ?? null)
+    : (operationsByKey[`thread:create:${workspaceId}`]?.errorCode ?? null);
 
   const timeline = buildTimelineProjection({
     thread,
@@ -1363,40 +2541,74 @@ export function ThreadCanvas({
         currentCount += 1;
       } catch (err) {
         setAttachError(
-          err instanceof Error ? err.message : `Failed to attach "${file.name}"`,
+          formatIpcError(err, `Failed to attach "${file.name}"`),
         );
       }
     }
   }
 
+  const activeWorkspaceRepos = workspaceRepositories.filter(
+    (r) => !r.repository.archivedAt,
+  );
+  const effectiveDraftSelection: DraftEnvironmentSelection | null =
+    draftComposer?.environmentSelection ?? null;
   const effectiveDraftEnvKind: EnvironmentKind =
-    draftComposer?.environmentKind ??
-    rememberedDefaults?.environmentKind ??
-    "workspace-only";
+    draftComposer?.environmentKind ?? "workspace-only";
   const effectiveDraftFolder: string | null =
     effectiveDraftEnvKind === "workspace-only"
       ? null
-      : (draftComposer?.folderPath ?? rememberedDefaults?.folderPath ?? null);
-  const rawRememberedMode: LocalApprovalMode =
-    rememberedDefaults?.localApprovalMode ?? "standard";
+      : (draftComposer?.folderPath ?? null);
   const effectiveDraftMode: LocalApprovalMode =
     effectiveDraftEnvKind === "workspace-only"
       ? "standard"
-      : (draftComposer?.localApprovalMode ?? rawRememberedMode);
+      : (draftComposer?.localApprovalMode ?? "standard");
 
   const effectiveEnvKind: EnvironmentKind = thread
     ? thread.environmentKind
     : effectiveDraftEnvKind;
+  const effectiveIsZeroPrimary: boolean = thread
+    ? thread.environmentKind !== "workspace-only" &&
+      (thread.environmentConfig["zeroPrimary"] === true ||
+        (!resolvePrimaryRepositoryForThread(thread, activeWorkspaceRepos) &&
+          resolveReferenceRepositoriesForThread(thread, activeWorkspaceRepos)
+            .length > 0))
+    : effectiveDraftEnvKind !== "workspace-only" &&
+      effectiveDraftSelection?.mode === "repos" &&
+      effectiveDraftSelection.primaryRepositoryId === null &&
+      effectiveDraftSelection.referenceRepositoryIds.length > 0;
   const effectiveProfile: CapabilityProfile = thread
     ? thread.executionPolicy.capabilityProfile
-    : resolveEffectiveLocalApprovalMode(
-        effectiveDraftEnvKind,
-        effectiveDraftMode,
-      ).capabilityProfile;
+    : effectiveIsZeroPrimary
+      ? "folder-read"
+      : resolveEffectiveLocalApprovalMode(
+          effectiveDraftEnvKind,
+          effectiveDraftMode,
+        ).capabilityProfile;
   const effectiveApprovalMode: LocalApprovalMode = thread
     ? (thread.executionPolicy.localApprovalMode ??
       clampLocalApprovalMode(thread.executionPolicy.capabilityProfile, "standard"))
-    : clampLocalApprovalMode(effectiveProfile, effectiveDraftMode);
+    : effectiveIsZeroPrimary
+      ? "standard"
+      : clampLocalApprovalMode(effectiveProfile, effectiveDraftMode);
+
+  const effectivePrimaryRepo: WorkspaceRepositoryWithCheckout | null = thread
+    ? resolvePrimaryRepositoryForThread(thread, activeWorkspaceRepos)
+    : effectiveDraftSelection?.mode === "repos" &&
+        effectiveDraftSelection.primaryRepositoryId
+      ? (activeWorkspaceRepos.find(
+          (r) => r.repository.id === effectiveDraftSelection.primaryRepositoryId,
+        ) ?? null)
+      : null;
+  const effectiveReferenceRepos: readonly WorkspaceRepositoryWithCheckout[] =
+    thread
+      ? resolveReferenceRepositoriesForThread(thread, activeWorkspaceRepos)
+      : effectiveDraftSelection?.mode === "repos"
+        ? effectiveDraftSelection.referenceRepositoryIds
+            .map((id) =>
+              activeWorkspaceRepos.find((r) => r.repository.id === id),
+            )
+            .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r))
+        : [];
 
   const supportedApprovalModes: readonly LocalApprovalMode[] =
     activeProvider.supportedApprovalModes &&
@@ -1410,6 +2622,15 @@ export function ThreadCanvas({
 
   const showPermissionPill =
     effectiveEnvKind !== "workspace-only" &&
+    (effectivePrimaryRepo !== null ||
+      effectiveReferenceRepos.length > 0 ||
+      Boolean(
+        thread
+          ? thread.environmentConfig["cwd"] ||
+              thread.environmentConfig["folderPath"] ||
+              thread.environmentConfig["repoDir"]
+          : effectiveDraftFolder,
+      )) &&
     supportedApprovalModes.length > 1;
 
   function formatApprovalModeCompact(mode: LocalApprovalMode): string {
@@ -1460,6 +2681,7 @@ export function ThreadCanvas({
     readonly capabilityProfile: CapabilityProfile;
     readonly localApprovalMode: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
     readonly confirmEscalation: boolean;
   }) {
     if (!onCreateAndSend) return;
@@ -1477,6 +2699,9 @@ export function ThreadCanvas({
       ...(submitPayload.environmentConfig
         ? { environmentConfig: submitPayload.environmentConfig }
         : {}),
+      ...(submitPayload.environmentSelection !== undefined
+        ? { environmentSelection: submitPayload.environmentSelection }
+        : {}),
       ...(submitPayload.confirmEscalation ? { confirmEscalation: true } : {}),
     });
     setComposerValue((cur: string) =>
@@ -1493,15 +2718,39 @@ export function ThreadCanvas({
       activeStagedAttachments.length > 0 ? activeStagedAttachments : undefined;
     if (!thread && onCreateAndSend) {
       const envKind = effectiveDraftEnvKind;
-      const resolved = resolveEffectiveLocalApprovalMode(
-        envKind,
-        effectiveDraftMode,
-      );
-      const envConfig =
-        envKind !== "workspace-only" && effectiveDraftFolder
+      const isZeroPrimaryDraft =
+        envKind !== "workspace-only" &&
+        effectiveDraftSelection?.mode === "repos" &&
+        effectiveDraftSelection.primaryRepositoryId === null &&
+        effectiveDraftSelection.referenceRepositoryIds.length > 0;
+      const resolved = isZeroPrimaryDraft
+        ? {
+            capabilityProfile: "folder-read" as const,
+            localApprovalMode: "standard" as const,
+          }
+        : resolveEffectiveLocalApprovalMode(envKind, effectiveDraftMode);
+      const envConfig = isZeroPrimaryDraft
+        ? {
+            zeroPrimary: true,
+            cwd: "",
+            referenceRepositoryIds: [
+              ...effectiveDraftSelection!.referenceRepositoryIds,
+            ],
+          }
+        : envKind !== "workspace-only" && effectiveDraftFolder
           ? {
               cwd: effectiveDraftFolder,
               folderPath: effectiveDraftFolder,
+              ...(effectivePrimaryRepo
+                ? { repositoryId: effectivePrimaryRepo.repository.id }
+                : {}),
+              ...(effectiveReferenceRepos.length > 0
+                ? {
+                    referenceRepositoryIds: effectiveReferenceRepos.map(
+                      (r) => r.repository.id,
+                    ),
+                  }
+                : {}),
               ...(envKind === "git-worktree"
                 ? {
                     repoDir: effectiveDraftFolder,
@@ -1538,6 +2787,9 @@ export function ThreadCanvas({
           capabilityProfile: resolved.capabilityProfile,
           localApprovalMode: resolved.localApprovalMode,
           ...(envConfig ? { environmentConfig: envConfig } : {}),
+          ...(effectiveDraftSelection !== null
+            ? { environmentSelection: effectiveDraftSelection }
+            : {}),
         });
         setDraftSubmitConfirmOpen(true);
         return;
@@ -1558,6 +2810,9 @@ export function ThreadCanvas({
           capabilityProfile: resolved.capabilityProfile,
           localApprovalMode: resolved.localApprovalMode,
           ...(envConfig ? { environmentConfig: envConfig } : {}),
+          ...(effectiveDraftSelection !== null
+            ? { environmentSelection: effectiveDraftSelection }
+            : {}),
           confirmEscalation: resolved.capabilityProfile !== "business",
         });
       } catch {
@@ -1688,7 +2943,7 @@ export function ThreadCanvas({
     } catch (err) {
       setRepoInspection(null);
       setRepoInspectError(
-        err instanceof Error ? err.message : "Failed to inspect folder",
+        formatIpcError(err, "Failed to inspect folder"),
       );
     } finally {
       setRepoInspecting(false);
@@ -1704,18 +2959,25 @@ export function ThreadCanvas({
       opts?.forceAttach || effectiveEnvKind !== "workspace-only"
         ? "local-folder"
         : "workspace-only";
+    const initialPrimaryRepoId = opts?.folder
+      ? (activeWorkspaceRepos.find((r) =>
+          r.checkouts.some((c) => c.canonicalPath === opts.folder),
+        )?.repository.id ?? null)
+      : (effectivePrimaryRepo?.repository.id ?? null);
+    const initialRefIds = effectiveReferenceRepos.map((r) => r.repository.id);
     const initialFolder =
       opts?.folder ??
-      (rawFolderPath || grantedFolders[0]) ??
-      "";
+      (initialPrimaryRepoId
+        ? (activeWorkspaceRepos.find(
+            (r) => r.repository.id === initialPrimaryRepoId,
+          )?.activeCheckout?.canonicalPath ?? rawFolderPath ?? "")
+        : (rawFolderPath ?? ""));
     const initialUseWorktree =
       opts?.useWorktree ??
       (thread
         ? thread.environmentKind === "git-worktree"
         : Boolean(
-            draftComposer?.useWorktree ??
-              rememberedDefaults?.preferWorktree ??
-              effectiveEnvKind === "git-worktree",
+            draftComposer?.useWorktree ?? effectiveEnvKind === "git-worktree",
           ));
     const initialMode: LocalApprovalMode =
       initialAttachKind === "workspace-only"
@@ -1723,8 +2985,11 @@ export function ThreadCanvas({
         : effectiveApprovalMode;
 
     setEnvAttachKind(initialAttachKind);
+    setEnvPrimaryRepoId(initialPrimaryRepoId);
+    setEnvRefRepoIds(initialRefIds);
     setEnvFolder(initialFolder);
     setEnvUseWorktree(initialUseWorktree);
+    setEnvTouchedWt(false);
     setEnvBranchName(
       !thread && draftWorktreeConfig.branchName
         ? draftWorktreeConfig.branchName
@@ -1747,9 +3012,35 @@ export function ThreadCanvas({
     }
   }
 
+  const prevEditEnvNonceRef = useRef(requestEditEnvironmentNonce);
+  useEffect(() => {
+    if (requestEditEnvironmentNonce !== prevEditEnvNonceRef.current) {
+      prevEditEnvNonceRef.current = requestEditEnvironmentNonce;
+      if (requestEditEnvironmentNonce > 0) {
+        openEnvironmentModal();
+      }
+    }
+  }, [requestEditEnvironmentNonce]);
+
   async function handleGrantFolderInline() {
     setEnvError(null);
     try {
+      if (onAddLocalRepo) {
+        const res = await onAddLocalRepo();
+        if (res) {
+          const pickedPath = typeof res === "string" ? res : res.folderPath;
+          const pickedRepoId =
+            typeof res === "string" ? undefined : res.repositoryId;
+          setEnvAttachKind("local-folder");
+          if (pickedRepoId) {
+            setEnvPrimaryRepoId(pickedRepoId);
+            setEnvRefRepoIds((prev) => prev.filter((id) => id !== pickedRepoId));
+          }
+          setEnvFolder(pickedPath);
+          void probeFolderForModal(pickedPath);
+        }
+        return;
+      }
       const picked = await onAddGrantedFolder();
       if (picked) {
         setEnvFolder(picked);
@@ -1758,7 +3049,7 @@ export function ThreadCanvas({
       }
     } catch (err) {
       setEnvError(
-        err instanceof Error ? err.message : "Failed to grant folder",
+        formatIpcError(err, "Failed to grant folder"),
       );
     }
   }
@@ -1768,6 +3059,7 @@ export function ThreadCanvas({
     environmentKind: EnvironmentKind;
     localApprovalMode: LocalApprovalMode;
     environmentConfig: Record<string, unknown>;
+    environmentSelection: DraftEnvironmentSelection;
   } {
     if (envAttachKind === "workspace-only") {
       return {
@@ -1775,8 +3067,91 @@ export function ThreadCanvas({
         environmentKind: "workspace-only",
         localApprovalMode: "standard",
         environmentConfig: {},
+        environmentSelection: {
+          mode: "workspace",
+          primaryRepositoryId: null,
+          worktree: false,
+          referenceRepositoryIds: [],
+        },
       };
     }
+
+    const selectedPrimaryRepo = envPrimaryRepoId
+      ? activeWorkspaceRepos.find((r) => r.repository.id === envPrimaryRepoId) ??
+        null
+      : null;
+    const filteredRefIds = envRefRepoIds.filter(
+      (id) =>
+        id !== envPrimaryRepoId &&
+        activeWorkspaceRepos.some((r) => r.repository.id === id),
+    );
+
+    if (selectedPrimaryRepo) {
+      const primaryPath =
+        selectedPrimaryRepo.activeCheckout?.canonicalPath ??
+        selectedPrimaryRepo.checkouts[0]?.canonicalPath ??
+        envFolder;
+      const isGit = selectedPrimaryRepo.repository.kind === "git";
+      const useWt = Boolean(envUseWorktree && isGit);
+      const nextEnvKind: EnvironmentKind = useWt
+        ? "git-worktree"
+        : "granted-folder";
+      const resolved = resolveEffectiveLocalApprovalMode(
+        nextEnvKind,
+        envApprovalMode,
+      );
+      return {
+        capabilityProfile: resolved.capabilityProfile,
+        environmentKind: nextEnvKind,
+        localApprovalMode: resolved.localApprovalMode,
+        environmentConfig: {
+          cwd: primaryPath,
+          ...(useWt
+            ? {
+                repoDir: primaryPath,
+                ...(envBranchName.trim()
+                  ? { branchName: envBranchName.trim() }
+                  : {}),
+                ...(envBaseRef.trim() ? { baseRef: envBaseRef.trim() } : {}),
+              }
+            : { folderPath: primaryPath }),
+          repositoryId: selectedPrimaryRepo.repository.id,
+          ...(filteredRefIds.length > 0
+            ? { referenceRepositoryIds: filteredRefIds }
+            : {}),
+        },
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: selectedPrimaryRepo.repository.id,
+          worktree: useWt,
+          ...(useWt && envBranchName.trim()
+            ? { branchName: envBranchName.trim() }
+            : {}),
+          ...(useWt && envBaseRef.trim() ? { baseRef: envBaseRef.trim() } : {}),
+          referenceRepositoryIds: filteredRefIds,
+        },
+      };
+    }
+
+    if (filteredRefIds.length > 0 && !envFolder) {
+      return {
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        localApprovalMode: "standard",
+        environmentConfig: {
+          zeroPrimary: true,
+          cwd: "",
+          referenceRepositoryIds: filteredRefIds,
+        },
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: null,
+          worktree: false,
+          referenceRepositoryIds: filteredRefIds,
+        },
+      };
+    }
+
     const useWt = Boolean(envUseWorktree && repoInspection?.isGitRepo);
     const nextEnvKind: EnvironmentKind = useWt
       ? "git-worktree"
@@ -1797,6 +3172,17 @@ export function ThreadCanvas({
             ? { branchName: envBranchName.trim() }
             : {}),
           ...(envBaseRef.trim() ? { baseRef: envBaseRef.trim() } : {}),
+          ...(filteredRefIds.length > 0
+            ? { referenceRepositoryIds: filteredRefIds }
+            : {}),
+        },
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: null,
+          worktree: true,
+          ...(envBranchName.trim() ? { branchName: envBranchName.trim() } : {}),
+          ...(envBaseRef.trim() ? { baseRef: envBaseRef.trim() } : {}),
+          referenceRepositoryIds: filteredRefIds,
         },
       };
     }
@@ -1807,6 +3193,15 @@ export function ThreadCanvas({
       environmentConfig: {
         cwd: envFolder,
         folderPath: envFolder,
+        ...(filteredRefIds.length > 0
+          ? { referenceRepositoryIds: filteredRefIds }
+          : {}),
+      },
+      environmentSelection: {
+        mode: "repos",
+        primaryRepositoryId: null,
+        worktree: false,
+        referenceRepositoryIds: filteredRefIds,
       },
     };
   }
@@ -1823,7 +3218,9 @@ export function ThreadCanvas({
       return (
         !isDraftEscalationConfirmed ||
         selection.environmentKind !== effectiveDraftEnvKind ||
-        (Boolean(envFolder) && envFolder !== (effectiveDraftFolder ?? ""))
+        (Boolean(envFolder) && envFolder !== (effectiveDraftFolder ?? "")) ||
+        JSON.stringify(selection.environmentSelection) !==
+          JSON.stringify(effectiveDraftSelection)
       );
     }
     const curRank = PROFILE_RANK[thread.executionPolicy.capabilityProfile];
@@ -1847,8 +3244,18 @@ export function ThreadCanvas({
             : typeof thread.environmentConfig["cwd"] === "string"
               ? thread.environmentConfig["cwd"]
               : "";
-      if (envFolder && envFolder !== curFolder) return true;
+      const nextPrimaryCwd =
+        typeof selection.environmentConfig["cwd"] === "string"
+          ? selection.environmentConfig["cwd"]
+          : "";
+      if (nextPrimaryCwd && nextPrimaryCwd !== curFolder) return true;
       if (selection.environmentKind !== thread.environmentKind) return true;
+      const curRefIds = effectiveReferenceRepos
+        .map((r) => r.repository.id)
+        .join(",");
+      const nextRefIds =
+        selection.environmentSelection.referenceRepositoryIds.join(",");
+      if (curRefIds !== nextRefIds) return true;
     }
     return false;
   }
@@ -1916,8 +3323,7 @@ export function ThreadCanvas({
         confirmEscalation: true,
       });
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "Failed to update permission mode";
+      const msg = formatIpcError(err, "Failed to update permission mode");
       if (confirmedFullAccess) {
         throw err;
       }
@@ -1931,8 +3337,14 @@ export function ThreadCanvas({
 
   async function submitEnvironmentModal(confirmed = false) {
     setEnvError(null);
-    if (envAttachKind === "local-folder" && !envFolder) {
-      setEnvError("Select or grant a local folder first.");
+    const hasReposSelected =
+      Boolean(envPrimaryRepoId) || envRefRepoIds.length > 0 || Boolean(envFolder);
+    if (envAttachKind === "local-folder" && !hasReposSelected) {
+      setEnvError(
+        activeWorkspaceRepos.length > 0
+          ? "Pick a primary repository or enable at least one read-only repo."
+          : "Select or grant a local folder first.",
+      );
       return;
     }
     const selection = computeEnvironmentSelection();
@@ -1942,6 +3354,12 @@ export function ThreadCanvas({
       return;
     }
 
+    const selectedPrimaryPath =
+      typeof selection.environmentConfig["cwd"] === "string" &&
+      selection.environmentConfig["cwd"]
+        ? selection.environmentConfig["cwd"]
+        : null;
+
     if (!thread) {
       const chosenProviderId = resolveProviderForProfile(
         selection.capabilityProfile,
@@ -1949,9 +3367,12 @@ export function ThreadCanvas({
       const nextDraftPatch = {
         environmentKind: selection.environmentKind,
         folderPath:
-          selection.environmentKind === "workspace-only" ? null : envFolder,
+          selection.environmentKind === "workspace-only"
+            ? null
+            : selectedPrimaryPath,
         useWorktree: selection.environmentKind === "git-worktree",
         localApprovalMode: selection.localApprovalMode,
+        environmentSelection: selection.environmentSelection,
         ...(chosenProviderId !== activeProvider.id
           ? { providerId: chosenProviderId, model: null, effort: null }
           : {}),
@@ -1980,10 +3401,13 @@ export function ThreadCanvas({
         void onUpdateRememberedDefaults?.({
           environmentKind: selection.environmentKind,
           folderPath:
-            selection.environmentKind === "workspace-only" ? null : envFolder,
+            selection.environmentKind === "workspace-only"
+              ? null
+              : selectedPrimaryPath,
           preferWorktree: selection.environmentKind === "git-worktree",
           localApprovalMode: selection.localApprovalMode,
           autoAcceptEditsOptIn: selection.localApprovalMode === "accept-edits",
+          environmentSelection: selection.environmentSelection,
           ...(chosenProviderId !== activeProvider.id
             ? { providerId: chosenProviderId, model: null, effort: null }
             : {}),
@@ -2001,24 +3425,289 @@ export function ThreadCanvas({
         environmentKind: selection.environmentKind,
         localApprovalMode: selection.localApprovalMode,
         environmentConfig: selection.environmentConfig,
+        environmentSelection: selection.environmentSelection,
         confirmEscalation: confirmed || needsConfirm,
       });
       setEnvModalOpen(false);
       setPendingEscalationConfirm(false);
     } catch (err) {
       setEnvError(
-        err instanceof Error ? err.message : "Failed to update environment",
+        formatIpcError(err, "Failed to update environment"),
       );
     } finally {
       setEnvBusy(false);
     }
   }
 
+  const activeChildren = childThreads.filter((c) => !c.archivedAt);
+  const explicitTopbarRecord =
+    records.find(
+      (r) =>
+        (r.linkRole === "primary" || r.linkRole === "linked") &&
+        r.entity === "task",
+    ) ??
+    records.find((r) => r.linkRole === "primary" || r.linkRole === "linked") ??
+    null;
+
+  const rememberedLastUsed = (() => {
+    if (!rememberedDefaults) return null;
+    const sel = rememberedDefaults.environmentSelection;
+    if (sel?.mode === "repos") {
+      const prim = sel.primaryRepositoryId
+        ? activeWorkspaceRepos.find(
+            (r) => r.repository.id === sel.primaryRepositoryId,
+          ) ?? null
+        : null;
+      const refs = sel.referenceRepositoryIds
+        .map((id) => activeWorkspaceRepos.find((r) => r.repository.id === id))
+        .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r));
+      if (!prim && refs.length === 0) return null;
+      const label = prim
+        ? `${prim.repository.name}${sel.worktree && prim.repository.kind === "git" ? " (wt)" : ""}${
+            refs.length > 0 ? ` +${refs.length} ro` : ""
+          }`
+        : refs.length === 1
+          ? `${refs[0]!.repository.name} (read-only)`
+          : `${refs.length} repos (read-only)`;
+      const folderPath =
+        prim?.activeCheckout?.canonicalPath ??
+        prim?.checkouts[0]?.canonicalPath ??
+        rememberedDefaults.folderPath ??
+        null;
+      const envKind: EnvironmentKind =
+        prim && sel.worktree && prim.repository.kind === "git"
+          ? "git-worktree"
+          : "granted-folder";
+      const pillKind: "git" | "folder" =
+        prim?.repository.kind === "git" ? "git" : "folder";
+      const isSelected =
+        effectiveDraftEnvKind !== "workspace-only" &&
+        JSON.stringify(effectiveDraftSelection) === JSON.stringify(sel);
+      return {
+        label,
+        kind: pillKind,
+        isSelected,
+        apply: () => {
+          if (isSelected) {
+            onUpdateDraftComposer?.({
+              environmentKind: "workspace-only",
+              folderPath: null,
+              useWorktree: false,
+              localApprovalMode: "standard",
+              environmentSelection: null,
+            });
+            return;
+          }
+          const targetProfile: CapabilityProfile = !prim
+            ? "folder-read"
+            : resolveEffectiveLocalApprovalMode(
+                envKind,
+                rememberedDefaults.localApprovalMode,
+              ).capabilityProfile;
+          const compatibleProvider = resolveProviderForProfile(targetProfile);
+          onUpdateDraftComposer?.({
+            environmentKind: envKind,
+            folderPath,
+            useWorktree: envKind === "git-worktree",
+            localApprovalMode: !prim
+              ? "standard"
+              : rememberedDefaults.localApprovalMode,
+            environmentSelection: sel,
+            ...(compatibleProvider !== activeProvider.id
+              ? { providerId: compatibleProvider, model: null, effort: null }
+              : {}),
+          });
+          if (compatibleProvider !== activeProvider.id) {
+            setSelectedProviderId(compatibleProvider);
+            setSelectedModel(null);
+            setSelectedEffort(null);
+          }
+        },
+      };
+    }
+    if (
+      rememberedDefaults.environmentKind !== "workspace-only" &&
+      rememberedDefaults.folderPath
+    ) {
+      const base =
+        rememberedDefaults.folderPath.split("/").filter(Boolean).pop() ??
+        rememberedDefaults.folderPath;
+      const isSelected =
+        effectiveDraftEnvKind === rememberedDefaults.environmentKind &&
+        effectiveDraftFolder === rememberedDefaults.folderPath;
+      return {
+        label: `${base}${rememberedDefaults.preferWorktree ? " (wt)" : ""}`,
+        kind: (rememberedDefaults.environmentKind === "git-worktree"
+          ? "git"
+          : "folder") as "git" | "folder",
+        isSelected,
+        apply: () => {
+          if (isSelected) {
+            onUpdateDraftComposer?.({
+              environmentKind: "workspace-only",
+              folderPath: null,
+              useWorktree: false,
+              localApprovalMode: "standard",
+              environmentSelection: null,
+            });
+            return;
+          }
+          onUpdateDraftComposer?.({
+            environmentKind: rememberedDefaults.environmentKind,
+            folderPath: rememberedDefaults.folderPath,
+            useWorktree: rememberedDefaults.preferWorktree,
+            localApprovalMode: rememberedDefaults.localApprovalMode,
+          });
+        },
+      };
+    }
+    return null;
+  })();
+
+  const modalSelection = envModalOpen ? computeEnvironmentSelection() : null;
+  const modalHasReferenceRepos =
+    envAttachKind === "local-folder" && envRefRepoIds.length > 0;
+  const modalShowHonestBanner =
+    modalSelection !== null &&
+    modalHasReferenceRepos &&
+    modalSelection.capabilityProfile === "code-execution";
+  const modalIsZeroPrimary =
+    envAttachKind === "local-folder" &&
+    activeWorkspaceRepos.length > 0 &&
+    !envPrimaryRepoId;
+
   return (
     <section className="main" aria-label="Conversation">
       <header className="topbar">
-        <h2>{thread ? thread.title : workspaceName}</h2>
+        <h2>
+          {thread ? (
+            <>
+              {parentThread && (
+                <>
+                  <button
+                    type="button"
+                    className="crumb"
+                    onClick={() => onSelectThread?.(parentThread.id)}
+                  >
+                    {parentThread.title}
+                  </button>
+                  <span className="crumb"> › </span>
+                </>
+              )}
+              {thread.title}
+            </>
+          ) : (
+            "New thread"
+          )}
+        </h2>
+        {thread?.isLead && <span className="badge">Lead</span>}
+        {thread && !thread.parentThreadId && onSetThreadLead && (
+          <button
+            type="button"
+            className={`btn small lead-toggle ${thread.isLead ? "on" : ""}`}
+            aria-pressed={Boolean(thread.isLead)}
+            aria-label={
+              thread.isLead ? "Unset Lead coordinator" : "Make Lead coordinator"
+            }
+            disabled={
+              isRevoked ||
+              Boolean(operationsByKey[`thread:setLead:${thread.id}`]?.busy)
+            }
+            title={
+              thread.isLead
+                ? "Unset Lead coordinator mode"
+                : "Pin as Lead coordinator thread"
+            }
+            onClick={() => void onSetThreadLead(thread.id, !thread.isLead)}
+          >
+            {thread.isLead ? "Unset Lead" : "Make Lead"}
+          </button>
+        )}
+        {thread?.parentThreadId && (
+          <>
+            <ResolutionBadge
+              resolutionState={thread.resolutionState ?? "open"}
+            />
+            {onSetThreadResolution && (
+              <button
+                type="button"
+                className="btn small"
+                disabled={
+                  isRevoked ||
+                  Boolean(
+                    operationsByKey[`thread:setResolution:${thread.id}`]?.busy,
+                  )
+                }
+                onClick={() =>
+                  void onSetThreadResolution({
+                    threadId: thread.id,
+                    resolutionState:
+                      thread.resolutionState === "resolved"
+                        ? "reopened"
+                        : "resolved",
+                    ...(thread.childOutcome
+                      ? { outcome: thread.childOutcome }
+                      : {}),
+                  })
+                }
+              >
+                {thread.resolutionState === "resolved"
+                  ? "Reopen"
+                  : "Mark resolved"}
+              </button>
+            )}
+          </>
+        )}
+        {thread && explicitTopbarRecord && (
+          <button
+            type="button"
+            className="tchip"
+            title={`${explicitTopbarRecord.entity} · ${explicitTopbarRecord.label}`}
+            onClick={() => onOpenRecord(explicitTopbarRecord)}
+          >
+            {explicitTopbarRecord.label}
+          </button>
+        )}
         <span className="sp" />
+        {thread && !thread.parentThreadId && onOpenNewSubthread && (
+          <button
+            type="button"
+            className="btn small"
+            disabled={isRevoked}
+            onClick={onOpenNewSubthread}
+          >
+            + New subthread
+          </button>
+        )}
+        {thread && !contextRailOpen && thread.isLead && (
+          <button
+            type="button"
+            className="pchip"
+            onClick={() => {
+              onOpenPanelTab?.("subs");
+              onToggleContextRail();
+            }}
+          >
+            Subthreads <span className="n">{activeChildren.length}</span>
+          </button>
+        )}
+        {thread && !contextRailOpen && !thread.isLead && panelHasChanges && (
+          <button
+            type="button"
+            className="pchip"
+            onClick={() => {
+              onOpenPanelTab?.("changes");
+              onToggleContextRail();
+            }}
+          >
+            Changes
+            {panelRepoCount > 0 && (
+              <span className="n">
+                {panelRepoCount} {panelRepoCount === 1 ? "repo" : "repos"}
+              </span>
+            )}
+          </button>
+        )}
         {thread && (
           <button
             type="button"
@@ -2033,17 +3722,65 @@ export function ThreadCanvas({
         )}
       </header>
 
-      {timelineRows.length === 0 && !sendError ? (
+      {timelineRows.length === 0 &&
+      activeChildren.length === 0 &&
+      !(thread?.parentThreadId && thread?.childOutcome) &&
+      !sendError ? (
         <div className="empty">
-          <div>
-            <CockpitIcon
-              name={providerIconName(activeProvider.id)}
-              size={22}
-              strokeWidth={1.1}
-            />
-            <b>What should we work on?</b>
-            Anything you ask here stays in {workspaceName}.
-          </div>
+          {!thread ? (
+            <div className="em">
+              <CockpitIcon
+                name="threads"
+                size={24}
+                strokeWidth={1.1}
+              />
+              <div className="em-t">New thread in {workspaceName}</div>
+              <div>
+                Starts as Workspace only: OwnEverything data, no local files.
+              </div>
+              <div className="em-c">
+                <span className="faint">Add code</span>
+                {rememberedLastUsed && (
+                  <button
+                    type="button"
+                    className={`meta-env-btn lg ${rememberedLastUsed.isSelected ? "sel" : ""}`}
+                    aria-pressed={rememberedLastUsed.isSelected}
+                    onClick={rememberedLastUsed.apply}
+                  >
+                    <CockpitIcon
+                      name={rememberedLastUsed.kind === "git" ? "branch" : "folder"}
+                      size={12}
+                    />
+                    <span>{rememberedLastUsed.label}</span>
+                    <span className="x">last used</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="meta-env-btn lg"
+                  onClick={() => openEnvironmentModal({ forceAttach: true })}
+                >
+                  Choose repos…
+                </button>
+              </div>
+              {effectiveDraftEnvKind !== "workspace-only" && (
+                <div className="em-n">
+                  You confirm local access once when you send. Full access is
+                  never remembered.
+                </div>
+              )}
+            </div>
+          ) : (
+            <div>
+              <CockpitIcon
+                name={providerIconName(activeProvider.id)}
+                size={22}
+                strokeWidth={1.1}
+              />
+              <b>What should we work on?</b>
+              Anything you ask here stays in {workspaceName}.
+            </div>
+          )}
         </div>
       ) : (
         <div className="chat" ref={chatRef} onScroll={handleChatScroll}>
@@ -2224,11 +3961,57 @@ export function ThreadCanvas({
                       msg.content.toolCalls.length > 0 && (
                         <ToolStepsRow calls={msg.content.toolCalls} />
                       )}
-                    {mergedText ? (
-                      <SafeMarkdown
-                        text={mergedText}
-                        onOpenExternalUrl={onOpenExternalUrl}
-                      />
+                    {mergedText ||
+                    msg?.content["coordinatorBrief"] ||
+                    msg?.content["suggestedSubthreads"] ? (
+                      thread?.isLead && !thread?.parentThreadId ? (
+                        parseAssistantCoordinatorSegments(
+                          mergedText,
+                          msg?.content ?? null,
+                        ).map((seg, segIdx) => {
+                          if (seg.kind === "brief") {
+                            return (
+                              <CoordinatorBriefCard
+                                key={`${row.id}-brief-${segIdx}`}
+                                brief={seg.brief}
+                                workspaceRepositories={activeWorkspaceRepos}
+                              />
+                            );
+                          }
+                          if (seg.kind === "suggestions" && thread) {
+                            return (
+                              <SuggestedSubthreadsCard
+                                key={`${row.id}-sug-${segIdx}`}
+                                cardKey={`${row.id}-${segIdx}`}
+                                parentThread={thread}
+                                suggestions={seg.suggestions}
+                                workspaceRepositories={activeWorkspaceRepos}
+                                childThreads={activeChildren}
+                                defaultProviderId={activeProvider.id}
+                                disabled={isRevoked}
+                                {...(onSpawnChildBatch
+                                  ? { onSpawnChildBatch }
+                                  : {})}
+                                {...(onOpenChildPeek
+                                  ? { onOpenChildPeek }
+                                  : {})}
+                              />
+                            );
+                          }
+                          return (
+                            <SafeMarkdown
+                              key={`${row.id}-md-${segIdx}`}
+                              text={seg.kind === "markdown" ? seg.text : ""}
+                              onOpenExternalUrl={onOpenExternalUrl}
+                            />
+                          );
+                        })
+                      ) : (
+                        <SafeMarkdown
+                          text={mergedText}
+                          onOpenExternalUrl={onOpenExternalUrl}
+                        />
+                      )
                     ) : (matchingDelta || !msg) && row.isRunning ? (
                       <div className="stream">
                         <span className="spin" aria-hidden="true" />
@@ -2495,13 +4278,155 @@ export function ThreadCanvas({
                 );
             }
           })}
+
+          {thread?.parentThreadId && thread.childOutcome && (
+            <ChildOutcomeCard
+              thread={thread}
+              busy={
+                operationsByKey[`thread:setResolution:${thread.id}`]?.busy ??
+                false
+              }
+              error={
+                operationsByKey[`thread:setResolution:${thread.id}`]?.error ??
+                null
+              }
+              {...(onSetThreadResolution ? { onSetThreadResolution } : {})}
+            />
+          )}
+
+          {thread &&
+            (() => {
+              const startedSuggestionIds = new Set<string>();
+              if (thread.isLead && !thread.parentThreadId) {
+                for (const m of messages) {
+                  if (m.role !== "assistant") continue;
+                  const txt = m.content.text ?? m.content.preview ?? "";
+                  const segs = parseAssistantCoordinatorSegments(
+                    txt,
+                    m.content,
+                  );
+                  for (const seg of segs) {
+                    if (seg.kind !== "suggestions") continue;
+                    const resolvedHits = resolveStartedChildrenForSuggestions({
+                      suggestions: seg.suggestions,
+                      workspaceRepositories: activeWorkspaceRepos,
+                      childThreads: activeChildren,
+                    });
+                    for (const hit of resolvedHits) {
+                      if (hit) startedSuggestionIds.add(hit.id);
+                    }
+                  }
+                }
+              }
+              const rollupChildren = activeChildren.filter(
+                (c) => !startedSuggestionIds.has(c.id),
+              );
+              if (rollupChildren.length === 0) return null;
+              return (
+                <div className="child-rollups" aria-label="Subthread updates">
+                  {rollupChildren.map((child) => {
+                const hasOutcome =
+                  Boolean(child.childOutcome) ||
+                  child.resolutionState === "resolved" ||
+                  child.resolutionState === "reopened";
+                const childRepo = resolvePrimaryRepositoryForThread(
+                  child,
+                  activeWorkspaceRepos,
+                );
+                const isWt = child.environmentKind === "git-worktree";
+                if (hasOutcome) {
+                  return (
+                    <button
+                      key={`roll-${child.id}`}
+                      type="button"
+                      className="done"
+                      onClick={() =>
+                        onOpenChildPeek
+                          ? onOpenChildPeek(child.id)
+                          : onSelectThread?.(child.id)
+                      }
+                    >
+                      {child.resolutionState === "reopened" ? (
+                        <span className="ind w" aria-hidden="true" />
+                      ) : (
+                        <CockpitIcon
+                          name="check"
+                          size={14}
+                          strokeWidth={1.6}
+                        />
+                      )}
+                      <span>
+                        ↳ <b>{child.title}</b>{" "}
+                        {child.childOutcome?.summary
+                          ? child.childOutcome.summary
+                          : child.resolutionState === "resolved"
+                            ? "resolved."
+                            : "reopened."}
+                      </span>
+                      <ResolutionBadge
+                        resolutionState={child.resolutionState ?? "open"}
+                      />
+                    </button>
+                  );
+                }
+                return (
+                  <button
+                    key={`subref-${child.id}`}
+                    type="button"
+                    className="subref"
+                    title="Open in panel"
+                    onClick={() =>
+                      onOpenChildPeek
+                        ? onOpenChildPeek(child.id)
+                        : onSelectThread?.(child.id)
+                    }
+                  >
+                    <span className="elb" aria-hidden="true" />
+                    <span className="st">
+                      {child.status === "running" ? (
+                        <span className="spin" aria-label="Running" />
+                      ) : child.status === "waiting_interaction" ||
+                        child.pendingInteractionCount > 0 ? (
+                        <span className="ind w" aria-label="Needs you" />
+                      ) : (
+                        <span className="ind o" aria-label="Open" />
+                      )}
+                    </span>
+                    <span className="tt">{child.title}</span>
+                    {childRepo && (
+                      <span className="rtag">
+                        {isWt && (
+                          <CockpitIcon
+                            name="branch"
+                            size={9}
+                            strokeWidth={1.5}
+                          />
+                        )}
+                        {childRepo.repository.shortTag}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+                </div>
+              );
+            })()}
         </div>
       )}
 
       <div className="comp" ref={compRef}>
         {activeQueued.length > 0 && (
           <div className="queue-pills" aria-label="Queued follow-ups">
-            {activeQueued.map((item, idx) => (
+            {activeQueued.map((item, idx) => {
+              const isEnvMismatch = Boolean(
+                (thread &&
+                  item.originatingEnvironmentRevisionId !== undefined &&
+                  thread.activeEnvironmentRevisionId !== undefined &&
+                  (item.originatingEnvironmentRevisionId ?? null) !==
+                    (thread.activeEnvironmentRevisionId ?? null)) ||
+                  (idx === 0 && sendErrorCode === "ENVIRONMENT_CHANGED"),
+              );
+              return (
               <div key={item.id} className="qpill">
                 {editingQueueId === item.id ? (
                   <form
@@ -2534,8 +4459,20 @@ export function ThreadCanvas({
                   </form>
                 ) : (
                   <>
-                    <span className="qpill-tag">Queued</span>
+                    <span className="qpill-tag">
+                      {isEnvMismatch ? "Env changed" : "Queued"}
+                    </span>
                     <span className="qpill-text">{item.text}</span>
+                    {isEnvMismatch && onRetargetQueuedInput && (
+                      <button
+                        type="button"
+                        className="qpill-act"
+                        disabled={isRevoked}
+                        onClick={() => void onRetargetQueuedInput(item.id)}
+                      >
+                        Retarget to current environment
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="qpill-act"
@@ -2593,17 +4530,18 @@ export function ThreadCanvas({
                     <button
                       type="button"
                       className="qpill-act"
-                      title="Cancel queued follow-up"
+                      title={isEnvMismatch ? "Cancel" : "Cancel queued follow-up"}
                       aria-label="Cancel queued follow-up"
                       disabled={isRevoked}
                       onClick={() => void onCancelQueuedInput(item.id)}
                     >
-                      ×
+                      {isEnvMismatch ? "Cancel" : "×"}
                     </button>
                   </>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -2621,6 +4559,35 @@ export function ThreadCanvas({
             role="alert"
           >
             <span>{attachError ?? permError ?? sendError}</span>
+            {thread &&
+              !attachError &&
+              sendErrorCode === "ENVIRONMENT_CHANGED" &&
+              activeQueued[0] && (
+                <>
+                  {onRetargetQueuedInput && (
+                    <button
+                      type="button"
+                      className="btn small p"
+                      disabled={isRevoked}
+                      onClick={() =>
+                        void onRetargetQueuedInput(activeQueued[0]!.id)
+                      }
+                    >
+                      Retarget to current environment
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={isRevoked}
+                    onClick={() =>
+                      void onCancelQueuedInput(activeQueued[0]!.id)
+                    }
+                  >
+                    Cancel
+                  </button>
+                </>
+              )}
             {thread &&
               !attachError &&
               sendError &&
@@ -2892,13 +4859,17 @@ export function ThreadCanvas({
                 ] as const
               )
                 .filter((opt) => supportedApprovalModes.includes(opt.id))
-                .map((opt) => (
+                .map((opt) => {
+                  const disabledOpt =
+                    effectiveIsZeroPrimary && opt.id !== "standard";
+                  return (
                   <button
                     key={opt.id}
                     type="button"
                     className="pi perm-item"
                     role="menuitemradio"
                     aria-checked={effectiveApprovalMode === opt.id}
+                    disabled={disabledOpt}
                     onClick={() => {
                       setPopMenu(null);
                       void applyLocalApprovalModeSelection(opt.id);
@@ -2914,7 +4885,8 @@ export function ThreadCanvas({
                       </span>
                     )}
                   </button>
-                ))}
+                  );
+                })}
             </div>
           )}
 
@@ -3123,7 +5095,42 @@ export function ThreadCanvas({
             disabled={isRevoked}
             onClick={() => openEnvironmentModal()}
           >
-            {folderName ? (
+            {effectiveEnvKind === "workspace-only" ? (
+              <span>Workspace only</span>
+            ) : effectivePrimaryRepo ? (
+              <>
+                <CockpitIcon
+                  name={
+                    effectivePrimaryRepo.repository.kind === "git"
+                      ? "branch"
+                      : "folder"
+                  }
+                  size={12}
+                />
+                <span>
+                  {effectivePrimaryRepo.repository.shortTag}
+                  {effectiveEnvKind === "git-worktree" &&
+                  effectivePrimaryRepo.repository.kind === "git"
+                    ? " (wt)"
+                    : ""}
+                </span>
+                {effectiveReferenceRepos.length > 0 && (
+                  <span className="x">
+                    +{effectiveReferenceRepos.length} ro
+                  </span>
+                )}
+              </>
+            ) : effectiveReferenceRepos.length > 0 ? (
+              <>
+                <CockpitIcon name="folder" size={12} />
+                <span>
+                  {effectiveReferenceRepos.length === 1
+                    ? effectiveReferenceRepos[0]!.repository.shortTag
+                    : `${effectiveReferenceRepos.length} repos`}
+                </span>
+                <span className="x">ro</span>
+              </>
+            ) : folderName ? (
               <>
                 <CockpitIcon name="folder" size={12} />
                 <span>
@@ -3135,11 +5142,15 @@ export function ThreadCanvas({
               <span>Workspace only</span>
             )}
           </button>
-          {branchName && (
-            <span>
+          {(branchName ||
+            (effectiveEnvKind !== "workspace-only" &&
+              effectivePrimaryRepo?.repository.kind === "git")) && (
+            <span className="meta-br">
               <CockpitIcon name="branch" size={12} />
               <span className="mono" style={{ fontSize: "11px" }}>
-                {branchName}
+                {branchName ??
+                  effectivePrimaryRepo?.activeCheckout?.currentBranch ??
+                  (effectiveEnvKind === "git-worktree" ? "worktree" : "HEAD")}
               </span>
             </span>
           )}
@@ -3246,7 +5257,7 @@ export function ThreadCanvas({
                     >
                       <strong>Workspace only</strong>
                       <span className="muted">
-                        OwnEverything workspace data only, isolated scratch folder
+                        OwnEverything data only, isolated scratch folder.
                       </span>
                     </button>
                     <button
@@ -3257,167 +5268,523 @@ export function ThreadCanvas({
                       onClick={() => {
                         setEnvAttachKind("local-folder");
                         setEnvError(null);
-                        const targetFolder = envFolder || grantedFolders[0] || "";
-                        if (targetFolder) {
-                          setEnvFolder(targetFolder);
-                          void probeFolderForModal(targetFolder);
+                        if (envFolder) {
+                          void probeFolderForModal(envFolder);
                         }
                       }}
                     >
-                      <strong>Attach folder / repo…</strong>
+                      <strong>Workspace repos &amp; folders</strong>
                       <span className="muted">
-                        Scope one granted local folder or Git repository
+                        One primary to work in. Others read-only.
                       </span>
                     </button>
                   </div>
 
                   {envAttachKind === "local-folder" && (
                     <>
-                      <div
-                        className="actions-inline"
-                        style={{ justifyContent: "space-between", marginTop: 6 }}
-                      >
-                        <label className="field-label" style={{ flex: 1 }}>
-                          Granted local folder
-                          <select
-                            value={envFolder}
-                            onChange={(e) => {
-                              const next = e.target.value;
-                              setEnvFolder(next);
-                              if (next) {
-                                void probeFolderForModal(next);
-                              } else {
-                                setRepoInspection(null);
-                                setRepoInspectError(null);
-                              }
+                      {activeWorkspaceRepos.length > 0 ? (
+                        <>
+                          <div className="fl">
+                            <span>
+                              Repos in {workspaceName} · {activeWorkspaceRepos.length}
+                            </span>
+                          </div>
+                          {envFolder &&
+                            !activeWorkspaceRepos.some((entry) =>
+                              entry.checkouts.some(
+                                (c) => c.canonicalPath === envFolder,
+                              ),
+                            ) && (
+                              <div
+                                className="card"
+                                style={{
+                                  margin: "0 0 8px",
+                                  padding: "8px 10px",
+                                }}
+                              >
+                                <div className="actions-inline" style={{ justifyContent: "space-between" }}>
+                                  <div>
+                                    <div className="ct" style={{ margin: 0, fontSize: 12 }}>
+                                      Legacy folder attached
+                                    </div>
+                                    <div className="mono faint" style={{ fontSize: 11 }}>
+                                      {envFolder}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="btn small"
+                                    onClick={() => setEnvFolder("")}
+                                  >
+                                    Clear
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          <div className="erl">
+                            {activeWorkspaceRepos.map((entry) => {
+                              const r = entry.repository;
+                              const checkout =
+                                entry.activeCheckout ?? entry.checkouts[0] ?? null;
+                              const isPrimary = envPrimaryRepoId === r.id;
+                              const isRef =
+                                !isPrimary && envRefRepoIds.includes(r.id);
+                              const isGit = r.kind === "git";
+                              const existingSameRepoBranch =
+                                thread?.environmentKind === "git-worktree" &&
+                                thread.environmentConfig["primaryRepositoryId"] ===
+                                  r.id &&
+                                typeof thread.environmentConfig["branchName"] ===
+                                  "string" &&
+                                thread.environmentConfig["branchName"].trim()
+                                  ? thread.environmentConfig["branchName"].trim()
+                                  : null;
+                              const defaultAutoBranchPreview = thread
+                                ? existingSameRepoBranch ??
+                                  `oe/${thread.id}-<suffix>`
+                                : "oe/<threadId>";
+                              const previewBranch =
+                                envBranchName.trim() || defaultAutoBranchPreview;
+                              const curBranch =
+                                checkout?.currentBranch ?? "current HEAD";
+
+                              return (
+                                <div key={r.id}>
+                                  <div
+                                    className={`er ${isPrimary ? "prim" : ""} ${
+                                      !isPrimary && !isRef ? "off" : ""
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      className={`rad ${isPrimary ? "on" : ""}`}
+                                      aria-label={`Set ${r.name} as primary`}
+                                      aria-pressed={isPrimary}
+                                      title={
+                                        isPrimary
+                                          ? "Primary: working directory. Click to demote to Read-only (0-primary)."
+                                          : "Set as primary"
+                                      }
+                                      onClick={() => {
+                                        if (isPrimary) {
+                                          setEnvPrimaryRepoId(null);
+                                          setEnvRefRepoIds((prev) =>
+                                            prev.includes(r.id)
+                                              ? prev
+                                              : [...prev, r.id],
+                                          );
+                                          setEnvFolder("");
+                                          setEnvUseWorktree(false);
+                                          setEnvApprovalMode("standard");
+                                        } else {
+                                          const priorPrimary = envPrimaryRepoId;
+                                          setEnvPrimaryRepoId(r.id);
+                                          setEnvRefRepoIds((prev) => {
+                                            const withoutNext = prev.filter(
+                                              (id) => id !== r.id,
+                                            );
+                                            return priorPrimary &&
+                                              priorPrimary !== r.id &&
+                                              !withoutNext.includes(
+                                                priorPrimary,
+                                              )
+                                              ? [...withoutNext, priorPrimary]
+                                              : withoutNext;
+                                          });
+                                          setEnvFolder(
+                                            checkout?.canonicalPath ?? "",
+                                          );
+                                          if (!isGit) {
+                                            setEnvUseWorktree(false);
+                                          } else if (!envTouchedWt) {
+                                            setEnvUseWorktree(true);
+                                          }
+                                        }
+                                      }}
+                                    />
+                                    <div className="er-b">
+                                      <div className="er-n">
+                                        <span className="mono">{r.name}</span>
+                                        {isPrimary && (
+                                          <span className="badge acc">
+                                            Primary
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="er-s">
+                                        {isGit && checkout
+                                          ? `${checkout.currentBranch ?? "detached"} · ${
+                                              checkout.headSha?.slice(0, 7) ??
+                                              "git"
+                                            } · ${checkout.dirtyFileCount} uncommitted`
+                                          : isGit
+                                            ? "Git repository"
+                                            : "Folder · no Git"}
+                                      </div>
+                                    </div>
+                                    {isPrimary ? (
+                                      <span className="er-fixed">
+                                        Working directory
+                                      </span>
+                                    ) : (
+                                      <div
+                                        className="seg sm"
+                                        role="group"
+                                        aria-label={`Reference access for ${r.name}`}
+                                      >
+                                        <button
+                                          type="button"
+                                          className={!isRef ? "on" : ""}
+                                          aria-pressed={!isRef}
+                                          onClick={() =>
+                                            setEnvRefRepoIds((prev) =>
+                                              prev.filter((id) => id !== r.id),
+                                            )
+                                          }
+                                        >
+                                          Off
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className={isRef ? "on" : ""}
+                                          aria-pressed={isRef}
+                                          onClick={() =>
+                                            setEnvRefRepoIds((prev) =>
+                                              prev.includes(r.id)
+                                                ? prev
+                                                : [...prev, r.id],
+                                            )
+                                          }
+                                        >
+                                          Read-only
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                  {isPrimary && isGit && (
+                                    <div className="er-x prim">
+                                      <div className="actions-inline" style={{ width: "100%", justifyContent: "space-between", flexWrap: "wrap" }}>
+                                        <button
+                                          type="button"
+                                          className="ckl"
+                                          aria-pressed={envUseWorktree}
+                                          onClick={() => {
+                                            setEnvTouchedWt(true);
+                                            setEnvUseWorktree((prev) => !prev);
+                                          }}
+                                        >
+                                          <span
+                                            className={`ck ${
+                                              envUseWorktree ? "on" : ""
+                                            }`}
+                                          >
+                                            <CockpitIcon
+                                              name="check"
+                                              size={11}
+                                              strokeWidth={2}
+                                            />
+                                          </span>
+                                          <span>Use isolated Git worktree</span>
+                                        </button>
+                                        <span
+                                          className="mono"
+                                          style={{ fontSize: 11 }}
+                                        >
+                                          {envUseWorktree
+                                            ? `${curBranch} → ${previewBranch}`
+                                            : `edits ${curBranch} in your checkout`}
+                                        </span>
+                                      </div>
+                                      {envUseWorktree && (
+                                        <div className="onboarding-grid" style={{ width: "100%", marginTop: 6 }}>
+                                          <label className="field-label">
+                                            Branch name (optional)
+                                            <input
+                                              type="text"
+                                              placeholder={defaultAutoBranchPreview}
+                                              value={envBranchName}
+                                              onChange={(e) =>
+                                                setEnvBranchName(e.target.value)
+                                              }
+                                            />
+                                          </label>
+                                          <label className="field-label">
+                                            Base ref
+                                            <input
+                                              type="text"
+                                              placeholder="HEAD"
+                                              value={envBaseRef}
+                                              onChange={(e) =>
+                                                setEnvBaseRef(e.target.value)
+                                              }
+                                            />
+                                          </label>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                  {isPrimary && !isGit && (
+                                    <div className="er-x prim">
+                                      No Git here, so no worktree and no Code
+                                      panel.
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {!envPrimaryRepoId && (
+                            <div className="perm-d">
+                              {envRefRepoIds.length > 0
+                                ? "No primary. The thread runs in a scratch folder and can only read the repos you turned on."
+                                : "Nothing attached yet. Pick a primary or turn a repo on."}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <div
+                            className="actions-inline"
+                            style={{
+                              justifyContent: "space-between",
+                              marginTop: 6,
                             }}
                           >
-                            <option value="">Select a folder…</option>
-                            {grantedFolders.map((f) => (
-                              <option key={f} value={f}>
-                                {f}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ marginTop: 18 }}
-                          onClick={() => void handleGrantFolderInline()}
-                        >
-                          Grant folder…
-                        </button>
-                      </div>
-
-                      {repoInspecting && (
-                        <div className="muted">Inspecting folder…</div>
-                      )}
-                      {repoInspectError && (
-                        <div className="muted" style={{ color: "var(--danger)" }}>
-                          {repoInspectError}
-                        </div>
-                      )}
-
-                      {repoInspection && (
-                        <div
-                          className="card"
-                          style={{ margin: "4px 0", padding: "10px 12px" }}
-                        >
-                          {!repoInspection.isGitRepo ? (
-                            <div className="muted">
-                              Selected folder is not a Git repository. Local
-                              folder mode will run directly inside{" "}
-                              <code>{envFolder}</code>.
-                            </div>
-                          ) : (
-                            <div className="row-list">
-                              <div
-                                className="actions-inline"
-                                style={{ justifyContent: "space-between" }}
-                              >
-                                <span className="mono" style={{ fontSize: 12 }}>
-                                  {repoInspection.currentBranch ?? "detached"} ·{" "}
-                                  {repoInspection.headSha?.slice(0, 7) ?? ""}
-                                </span>
-                                <span className="badge">
-                                  {repoInspection.dirtyFileCount} uncommitted
-                                </span>
-                              </div>
-                              <label className="toggle-row">
-                                <input
-                                  type="checkbox"
-                                  checked={envUseWorktree}
-                                  onChange={(e) =>
-                                    setEnvUseWorktree(e.target.checked)
+                            <label className="field-label" style={{ flex: 1 }}>
+                              Granted local folder
+                              <select
+                                value={envFolder}
+                                onChange={(e) => {
+                                  const next = e.target.value;
+                                  setEnvFolder(next);
+                                  if (next) {
+                                    void probeFolderForModal(next);
+                                  } else {
+                                    setRepoInspection(null);
+                                    setRepoInspectError(null);
                                   }
-                                />
-                                <span>Use isolated Git worktree</span>
-                              </label>
-                              {envUseWorktree && (
-                                <div className="onboarding-grid">
-                                  <label className="field-label">
-                                    Branch name (optional)
+                                }}
+                              >
+                                <option value="">Select a folder…</option>
+                                {grantedFolders.map((f) => (
+                                  <option key={f} value={f}>
+                                    {f}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ marginTop: 18 }}
+                              onClick={() => void handleGrantFolderInline()}
+                            >
+                              + Add local folder
+                            </button>
+                          </div>
+
+                          {repoInspecting && (
+                            <div className="muted">Inspecting folder…</div>
+                          )}
+                          {repoInspectError && (
+                            <div
+                              className="muted"
+                              style={{ color: "var(--danger)" }}
+                            >
+                              {repoInspectError}
+                            </div>
+                          )}
+
+                          {repoInspection && (
+                            <div
+                              className="card"
+                              style={{
+                                margin: "4px 0",
+                                padding: "10px 12px",
+                              }}
+                            >
+                              {!repoInspection.isGitRepo ? (
+                                <div className="muted">
+                                  Selected folder is not a Git repository. Local
+                                  folder mode will run directly inside{" "}
+                                  <code>{envFolder}</code>.
+                                </div>
+                              ) : (
+                                <div className="row-list">
+                                  <div
+                                    className="actions-inline"
+                                    style={{ justifyContent: "space-between" }}
+                                  >
+                                    <span
+                                      className="mono"
+                                      style={{ fontSize: 12 }}
+                                    >
+                                      {repoInspection.currentBranch ??
+                                        "detached"}{" "}
+                                      ·{" "}
+                                      {repoInspection.headSha?.slice(0, 7) ??
+                                        ""}
+                                    </span>
+                                    <span className="badge">
+                                      {repoInspection.dirtyFileCount}{" "}
+                                      uncommitted
+                                    </span>
+                                  </div>
+                                  <label className="toggle-row">
                                     <input
-                                      type="text"
-                                      placeholder="oe/<threadId>"
-                                      value={envBranchName}
+                                      type="checkbox"
+                                      checked={envUseWorktree}
                                       onChange={(e) =>
-                                        setEnvBranchName(e.target.value)
+                                        setEnvUseWorktree(e.target.checked)
                                       }
                                     />
+                                    <span>Use isolated Git worktree</span>
                                   </label>
-                                  <label className="field-label">
-                                    Base ref
-                                    <select
-                                      value={envBaseRef}
-                                      onChange={(e) =>
-                                        setEnvBaseRef(e.target.value)
-                                      }
-                                    >
-                                      <option value="HEAD">HEAD</option>
-                                      {repoInspection.branches.map((b) => (
-                                        <option key={b} value={b}>
-                                          {b}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </label>
+                                  {envUseWorktree && (
+                                    <div className="onboarding-grid">
+                                      <label className="field-label">
+                                        Branch name (optional)
+                                        <input
+                                          type="text"
+                                          placeholder={
+                                            thread
+                                              ? `oe/${thread.id}-<suffix>`
+                                              : "oe/<threadId>"
+                                          }
+                                          value={envBranchName}
+                                          onChange={(e) =>
+                                            setEnvBranchName(e.target.value)
+                                          }
+                                        />
+                                      </label>
+                                      <label className="field-label">
+                                        Base ref
+                                        <select
+                                          value={envBaseRef}
+                                          onChange={(e) =>
+                                            setEnvBaseRef(e.target.value)
+                                          }
+                                        >
+                                          <option value="HEAD">HEAD</option>
+                                          {repoInspection.branches.map((b) => (
+                                            <option key={b} value={b}>
+                                              {b}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </label>
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>
                           )}
-                        </div>
+                        </>
                       )}
 
                       {supportedApprovalModes.length > 1 && (
-                        <label className="field-label">
-                          Permission mode
-                          <select
-                            value={envApprovalMode}
-                            onChange={(e) =>
-                              setEnvApprovalMode(
-                                e.target.value as LocalApprovalMode,
+                        <>
+                          <div className="fl">
+                            <span>Permission mode</span>
+                          </div>
+                          <div className="seg" role="group" aria-label="Permission mode">
+                            {(
+                              [
+                                ["standard", "Standard"],
+                                ["accept-edits", "Accept edits"],
+                                ["full-access", "Full access"],
+                              ] as const
+                            )
+                              .filter(([id]) =>
+                                supportedApprovalModes.includes(id),
                               )
-                            }
+                              .map(([id, label]) => {
+                                const dis =
+                                  modalIsZeroPrimary && id !== "standard";
+                                const currentMode = modalIsZeroPrimary
+                                  ? "standard"
+                                  : envApprovalMode;
+                                return (
+                                  <button
+                                    key={id}
+                                    type="button"
+                                    className={currentMode === id ? "on" : ""}
+                                    aria-pressed={currentMode === id}
+                                    disabled={dis}
+                                    onClick={() => setEnvApprovalMode(id)}
+                                  >
+                                    {label}
+                                  </button>
+                                );
+                              })}
+                          </div>
+                          <div className="perm-d">
+                            {(modalIsZeroPrimary
+                              ? "standard"
+                              : envApprovalMode) === "standard"
+                              ? "Ask before edits and commands."
+                              : envApprovalMode === "accept-edits"
+                                ? "Edit files in the primary repo without asking. Commands still ask."
+                                : "Run edits and commands without asking. Confirmed each time and never remembered. External actions still need approval."}
+                          </div>
+                        </>
+                      )}
+
+                      {modalShowHonestBanner && (
+                        <div className="honest" role="note">
+                          <svg
+                            width="14"
+                            height="14"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            aria-hidden="true"
                           >
-                            {supportedApprovalModes.includes("standard") && (
-                              <option value="standard">
-                                Standard (ask before edits/commands)
-                              </option>
-                            )}
-                            {supportedApprovalModes.includes("accept-edits") && (
-                              <option value="accept-edits">
-                                Accept edits (auto-accept contained file edits)
-                              </option>
-                            )}
-                            {supportedApprovalModes.includes("full-access") && (
-                              <option value="full-access">
-                                Full access (auto-accept edits & local commands)
-                              </option>
-                            )}
-                          </select>
-                        </label>
+                            <circle
+                              cx="8"
+                              cy="8"
+                              r="6.25"
+                              stroke="currentColor"
+                              strokeWidth="1.25"
+                            />
+                            <path
+                              d="M8 7.2v4.1M8 4.8h.01"
+                              stroke="currentColor"
+                              strokeWidth="1.35"
+                              strokeLinecap="round"
+                            />
+                          </svg>
+                          <span>
+                            {activeProvider.shellSandboxEnforced === true
+                              ? "Reference tools read only the attached repos; Codex's OS sandbox prevents writes outside your primary repo/worktree (with temp-dir and Full-access escalation caveats)."
+                              : `Read-only is enforced on file tools. ${activeProvider.displayName} runs shell commands as your OS user, so treat read-only here as a guardrail and not a sandbox.`}
+                          </span>
+                        </div>
+                      )}
+
+                      {(activeWorkspaceRepos.length > 0 || onOpenReposSettings) && (
+                        <div className="env-links">
+                          {activeWorkspaceRepos.length > 0 && (
+                            <button
+                              type="button"
+                              className="lnk"
+                              onClick={() => void handleGrantFolderInline()}
+                            >
+                              + Add local folder
+                            </button>
+                          )}
+                          {onOpenReposSettings && (
+                            <button
+                              type="button"
+                              className="lnk"
+                              onClick={() => {
+                                setEnvModalOpen(false);
+                                onOpenReposSettings();
+                              }}
+                            >
+                              Manage
+                            </button>
+                          )}
+                        </div>
                       )}
                     </>
                   )}
@@ -3428,7 +5795,20 @@ export function ThreadCanvas({
                     </div>
                   )}
 
-                  <div className="acts" style={{ marginTop: 6 }}>
+                  <div className="modal-f">
+                    {modalSelection && (
+                      <div className="res">
+                        Resolves to{" "}
+                        <code>{modalSelection.capabilityProfile}</code> ·{" "}
+                        <code>{modalSelection.environmentKind}</code>
+                        {envAttachKind === "workspace-only"
+                          ? ""
+                          : ` · ${formatApprovalModeLabel(
+                              modalSelection.localApprovalMode,
+                            )}`}
+                        .
+                      </div>
+                    )}
                     <button
                       type="button"
                       className="btn"
@@ -3443,7 +5823,12 @@ export function ThreadCanvas({
                       disabled={
                         envBusy ||
                         (envAttachKind === "local-folder" &&
-                          (!envFolder || repoInspecting))
+                          ((activeWorkspaceRepos.length > 0 &&
+                            !envPrimaryRepoId &&
+                            envRefRepoIds.length === 0 &&
+                            !envFolder) ||
+                            (activeWorkspaceRepos.length === 0 &&
+                              (!envFolder || repoInspecting))))
                       }
                       onClick={() => void submitEnvironmentModal(false)}
                     >
@@ -3530,9 +5915,7 @@ export function ThreadCanvas({
                       })
                       .catch((err) => {
                         setFullAccessError(
-                          err instanceof Error
-                            ? err.message
-                            : "Failed to enable Full access",
+                          formatIpcError(err, "Failed to enable Full access"),
                         );
                       })
                       .finally(() => {
@@ -3616,6 +5999,7 @@ export function ThreadCanvas({
                       folderPath: null,
                       useWorktree: false,
                       localApprovalMode: "standard",
+                      environmentSelection: null,
                     });
                     setDraftWorktreeConfig({});
                     setDraftFullAccessConfirmed(false);

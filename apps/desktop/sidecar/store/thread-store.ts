@@ -10,17 +10,28 @@ import type {
   ThreadAttachment,
 } from "../providers/types.ts";
 import type {
+  ChildOutcomeSummary,
   ChildProcessRecord,
   ComposeDraftState,
+  DelegationBatch,
+  DelegationBatchChildStatus,
   DeviceExecutionGrant,
+  DraftEnvironmentSelection,
   InteractionKind,
   InteractionStatus,
   LocalApprovalMode,
+  LocalCheckoutValidationState,
+  LocalRepositoryCheckout,
   MessageRole,
   PausedCheckpointEntry,
   ProviderSession,
   QueuedInput,
   RememberedComposerDefaults,
+  RepoRootAccess,
+  RepoRootRole,
+  RepositoryKind,
+  SpawnChildThreadSpec,
+  ThreadEnvironmentRevision,
   ThreadEvent,
   ThreadGetEventsResult,
   ThreadGetMessageBlobResult,
@@ -29,6 +40,7 @@ import type {
   ThreadMessage,
   ThreadMessageContent,
   ThreadRecord,
+  ThreadResolutionState,
   ThreadSearchHit,
   ThreadSnapshot,
   ThreadSummary,
@@ -39,7 +51,24 @@ import type {
   ToolExecutionStatus,
   TurnStatus,
   WorkspaceConnection,
+  WorkspaceRepository,
+  WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
+
+export interface ThreadEnvironmentRootInput {
+  readonly id?: string;
+  readonly repositoryId?: string | null;
+  readonly checkoutId?: string | null;
+  readonly role: RepoRootRole;
+  readonly access: RepoRootAccess;
+  readonly resolvedRootPath: string;
+  readonly repoRootPath?: string | null;
+  readonly worktreePath?: string | null;
+  readonly worktreeBranch?: string | null;
+  readonly baseRef?: string | null;
+  readonly managedWorktree?: boolean;
+  readonly worktreeRemovedAt?: string | null;
+}
 
 export interface ThreadStoreOptions {
   readonly dbPath: string;
@@ -229,6 +258,9 @@ export class ThreadStore {
     readonly threadKey?: string | null;
     readonly section?: string;
     readonly pinned?: boolean;
+    readonly parentThreadId?: string | null;
+    readonly primaryRepositoryId?: string | null;
+    readonly environmentRoots?: readonly ThreadEnvironmentRootInput[];
     readonly connection?: WorkspaceConnection | null;
   }): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
     return this.#call("create_thread", params);
@@ -539,8 +571,155 @@ export class ThreadStore {
     readonly environmentKind: string;
     readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentConfig: Record<string, unknown>;
+    readonly primaryRepositoryId?: string | null;
+    readonly environmentRoots?: readonly ThreadEnvironmentRootInput[];
   }): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
     return this.#call("update_thread_environment", params);
+  }
+
+  getActiveEnvironmentRevision(
+    threadId: string,
+  ): Promise<ThreadEnvironmentRevision | null> {
+    return this.#call("get_active_environment_revision", { threadId });
+  }
+
+  listEnvironmentRevisions(
+    threadId: string,
+  ): Promise<ThreadEnvironmentRevision[]> {
+    return this.#call("list_environment_revisions", { threadId });
+  }
+
+  listChildThreads(params: {
+    readonly parentThreadId: string;
+    readonly includeArchived?: boolean;
+  }): Promise<ThreadSummary[]> {
+    return this.#call("list_child_threads", params);
+  }
+
+  setThreadLead(params: {
+    readonly threadId: string;
+    readonly isLead: boolean;
+  }): Promise<{ readonly thread: ThreadSummary; readonly event: ThreadEvent }> {
+    return this.#call("set_thread_lead", params);
+  }
+
+  setThreadResolution(params: {
+    readonly threadId: string;
+    readonly resolutionState: ThreadResolutionState;
+    readonly outcome?: Partial<ChildOutcomeSummary> | null;
+  }): Promise<{ readonly thread: ThreadSummary; readonly event: ThreadEvent }> {
+    return this.#call("set_thread_resolution", params);
+  }
+
+  createOrGetDelegationBatch(params: {
+    readonly id?: string;
+    readonly parentThreadId: string;
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly idempotencyKey: string;
+    readonly status?: DelegationBatch["status"];
+    readonly maxConcurrency?: number;
+    readonly specsHash?: string | null;
+    readonly childSpecs: readonly SpawnChildThreadSpec[];
+  }): Promise<{
+    readonly batch: DelegationBatch;
+    readonly existing: boolean;
+    readonly conflict?: boolean;
+  }> {
+    return this.#call("create_or_get_delegation_batch", params);
+  }
+
+  updateDelegationBatch(params: {
+    readonly id: string;
+    readonly status?: DelegationBatch["status"];
+    readonly childThreadIds?: readonly string[];
+    readonly addChildThreadId?: string;
+    readonly perChildStatusPatch?: Record<string, DelegationBatchChildStatus>;
+  }): Promise<DelegationBatch> {
+    return this.#call("update_delegation_batch", params);
+  }
+
+  listDelegationBatches(parentThreadId: string): Promise<DelegationBatch[]> {
+    return this.#call("list_delegation_batches", { parentThreadId });
+  }
+
+  listLaunchingDelegationBatches(): Promise<DelegationBatch[]> {
+    return this.#call("list_launching_delegation_batches", {});
+  }
+
+  getGrantEpoch(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+  }): Promise<{ readonly grantEpoch: number }> {
+    return this.#call("get_grant_epoch", params);
+  }
+
+  bumpGrantEpoch(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+  }): Promise<{ readonly grantEpoch: number }> {
+    return this.#call("bump_grant_epoch", params);
+  }
+
+  retireProviderSessionsForWorkspace(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId?: string;
+  }): Promise<{ readonly retired: number }> {
+    return this.#call("retire_provider_sessions_for_workspace", params);
+  }
+
+  retireProviderSessionsForCheckout(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly checkoutId: string;
+    readonly repositoryId?: string;
+  }): Promise<{ readonly retired: number }> {
+    return this.#call("retire_provider_sessions_for_checkout", params);
+  }
+
+  getLocalCheckout(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly checkoutId: string;
+  }): Promise<LocalRepositoryCheckout | null> {
+    return this.#call("get_local_checkout", params);
+  }
+
+  listPrincipalGrantPins(principalKey?: string): Promise<
+    Array<{
+      readonly principalKey: string;
+      readonly grantPath: string;
+      readonly pinnedRealPath: string;
+      readonly dev: number;
+      readonly ino: number;
+      readonly pinError: string | null;
+      readonly updatedAt: string;
+    }>
+  > {
+    return this.#call("list_principal_grant_pins", {
+      ...(principalKey !== undefined ? { principalKey } : {}),
+    });
+  }
+
+  upsertPrincipalGrantPin(params: {
+    readonly principalKey: string;
+    readonly grantPath: string;
+    readonly pinnedRealPath: string;
+    readonly dev: number;
+    readonly ino: number;
+    readonly pinError?: string | null;
+  }): Promise<{ readonly ok: true }> {
+    return this.#call("upsert_principal_grant_pin", params);
+  }
+
+  deletePrincipalGrantPin(
+    principalKey: string,
+    grantPath: string,
+  ): Promise<{ readonly ok: true }> {
+    return this.#call("delete_principal_grant_pin", {
+      principalKey,
+      grantPath,
+    });
   }
 
   createThreadAndAcceptTurn(params: {
@@ -560,6 +739,17 @@ export class ThreadStore {
     readonly threadKey?: string | null;
     readonly section?: string;
     readonly pinned?: boolean;
+    readonly parentThreadId?: string | null;
+    readonly primaryRepositoryId?: string | null;
+    readonly environmentRoots?: readonly ThreadEnvironmentRootInput[];
+    readonly linkedRecords?: readonly {
+      readonly workspaceId: string;
+      readonly module: string;
+      readonly entity: string;
+      readonly recordId: string;
+      readonly label: string;
+      readonly linkRole: "primary" | "linked";
+    }[];
     readonly connection?: WorkspaceConnection | null;
     readonly memberId?: string;
     readonly draftId?: string;
@@ -623,6 +813,7 @@ export class ThreadStore {
     readonly folderPath?: string | null;
     readonly useWorktree?: boolean;
     readonly localApprovalMode?: LocalApprovalMode;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
   }): Promise<ComposeDraftState> {
     return this.#call("set_compose_draft", params);
   }
@@ -696,6 +887,7 @@ export class ThreadStore {
     readonly preferWorktree?: boolean;
     readonly localApprovalMode?: LocalApprovalMode;
     readonly autoAcceptEditsOptIn?: boolean;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
   }): Promise<RememberedComposerDefaults> {
     return this.#call("set_composer_defaults", params);
   }
@@ -708,6 +900,83 @@ export class ThreadStore {
       workspaceConnectionId,
       ...(memberId !== undefined ? { memberId } : {}),
     });
+  }
+
+  listWorkspaceRepositories(
+    workspaceConnectionId: string,
+    memberId = "",
+    options?: { readonly includeArchived?: boolean },
+  ): Promise<WorkspaceRepositoryWithCheckout[]> {
+    return this.#call("list_workspace_repositories", {
+      workspaceConnectionId,
+      memberId,
+      ...(options?.includeArchived !== undefined
+        ? { includeArchived: options.includeArchived }
+        : {}),
+    });
+  }
+
+  upsertWorkspaceRepositoryAndCheckout(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly repositoryId?: string;
+    readonly kind: RepositoryKind;
+    readonly name: string;
+    readonly shortTag: string;
+    readonly normalizedRemoteUrl?: string | null;
+    readonly scmHost?: string | null;
+    readonly externalRepoFullName?: string | null;
+    readonly externalRepoId?: string | null;
+    readonly canonicalPath: string;
+    readonly grantRef: string;
+    readonly isPrimaryCheckout?: boolean;
+    readonly validationState?: LocalCheckoutValidationState;
+    readonly detectedRemoteUrl?: string | null;
+    readonly currentBranch?: string | null;
+    readonly headSha?: string | null;
+    readonly dirtyFileCount?: number;
+    readonly activeWorktreeCount?: number;
+    readonly lastInspectedAt?: string | null;
+  }): Promise<{
+    readonly repository: WorkspaceRepository;
+    readonly checkout: LocalRepositoryCheckout;
+    readonly createdRepository: boolean;
+    readonly createdCheckout: boolean;
+  }> {
+    return this.#call("upsert_workspace_repository_and_checkout", params);
+  }
+
+  updateWorkspaceRepository(params: {
+    readonly workspaceConnectionId: string;
+    readonly repositoryId: string;
+    readonly name?: string;
+    readonly shortTag?: string;
+    readonly archive?: boolean;
+  }): Promise<WorkspaceRepository> {
+    return this.#call("update_workspace_repository", params);
+  }
+
+  removeLocalCheckout(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly checkoutId: string;
+  }): Promise<{ readonly ok: true; readonly deleted: boolean }> {
+    return this.#call("remove_local_checkout", params);
+  }
+
+  updateLocalCheckoutValidation(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly checkoutId: string;
+    readonly validationState: LocalCheckoutValidationState;
+    readonly detectedRemoteUrl?: string | null;
+    readonly currentBranch?: string | null;
+    readonly headSha?: string | null;
+    readonly dirtyFileCount?: number;
+    readonly activeWorktreeCount?: number;
+    readonly lastInspectedAt?: string | null;
+  }): Promise<LocalRepositoryCheckout | null> {
+    return this.#call("update_local_checkout_validation", params);
   }
 
   listEmptyLegacyThreads(
@@ -918,6 +1187,13 @@ export class ThreadStore {
     readonly text: string;
   }): Promise<{ queuedInput: QueuedInput; event: ThreadEvent }> {
     return this.#call("edit_queued_input", params);
+  }
+
+  retargetQueuedInput(params: {
+    readonly threadId: string;
+    readonly inputId: string;
+  }): Promise<{ queuedInput: QueuedInput; event: ThreadEvent }> {
+    return this.#call("retarget_queued_input", params);
   }
 
   reorderQueuedInputs(params: {

@@ -44,7 +44,7 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 11);
+      assert.equal(info.migrations.length, 17);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
@@ -56,6 +56,12 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[8]!.version, 9);
       assert.equal(info.migrations[9]!.version, 10);
       assert.equal(info.migrations[10]!.version, 11);
+      assert.equal(info.migrations[11]!.version, 12);
+      assert.equal(info.migrations[12]!.version, 13);
+      assert.equal(info.migrations[13]!.version, 14);
+      assert.equal(info.migrations[14]!.version, 15);
+      assert.equal(info.migrations[15]!.version, 16);
+      assert.equal(info.migrations[16]!.version, 17);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -76,13 +82,17 @@ describe("ThreadStore + SQLite worker", () => {
       const expectedTables = [
         "child_processes",
         "compose_drafts",
+        "delegation_batches",
         "device_execution_grants",
         "interactions",
+        "local_repository_checkouts",
         "messages",
         "paused_checkpoints",
         "provider_sessions",
         "queued_inputs",
         "schema_migrations",
+        "thread_environment_revisions",
+        "thread_environment_roots",
         "thread_events",
         "thread_records",
         "thread_view_state",
@@ -92,6 +102,7 @@ describe("ThreadStore + SQLite worker", () => {
         "turns",
         "workspace_composer_defaults",
         "workspace_connections",
+        "workspace_repositories",
       ];
       for (const table of expectedTables) {
         assert.ok(info.tables.includes(table), `Missing table: ${table}`);
@@ -1867,9 +1878,15 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 11);
+      assert.equal(info.migrations.length, 17);
       assert.equal(info.migrations[9]!.version, 10);
       assert.equal(info.migrations[10]!.version, 11);
+      assert.equal(info.migrations[11]!.version, 12);
+      assert.equal(info.migrations[12]!.version, 13);
+      assert.equal(info.migrations[13]!.version, 14);
+      assert.equal(info.migrations[14]!.version, 15);
+      assert.equal(info.migrations[15]!.version, 16);
+      assert.equal(info.migrations[16]!.version, 17);
     } finally {
       await store2.close();
     }
@@ -2288,8 +2305,14 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 11);
+      assert.equal(info.migrations.length, 17);
       assert.equal(info.migrations[10]!.version, 11);
+      assert.equal(info.migrations[11]!.version, 12);
+      assert.equal(info.migrations[12]!.version, 13);
+      assert.equal(info.migrations[13]!.version, 14);
+      assert.equal(info.migrations[14]!.version, 15);
+      assert.equal(info.migrations[15]!.version, 16);
+      assert.equal(info.migrations[16]!.version, 17);
 
       const snap = await store2.getThreadSnapshot("th-v11");
       const qOmitted = snap.queuedInputs.find((q) => q.id === "qi-legacy-omitted")!;
@@ -2408,6 +2431,1050 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(updEv2.payload.triggerKind, "queued_follow_up");
       assert.equal(drained.turn.model, null);
       assert.equal(drained.turn.effort, "high");
+    } finally {
+      await store2.close();
+    }
+  });
+
+  it("Migration v12 upgrades pre-v12 DBs idempotently, isolates workspace/member checkouts, deduplicates clones by remote, and persists environmentSelection", async () => {
+    const appDataDir = path.join(makeTempDir("oe-store-v12-"), "data");
+    const dbPath = path.join(appDataDir, "threads.db");
+
+    const store1 = await ThreadStore.open({ dbPath });
+    try {
+      // Seed pre-v12 draft & defaults rows before simulating pre-v12 schema
+      await store1.setComposeDraft({
+        workspaceConnectionId: "ws-pre12",
+        memberId: "mem-a",
+        connectionGeneration: 1,
+        draftId: "draft-pre12",
+        text: "Existing pre-v12 draft",
+      });
+      await store1.setComposerDefaults({
+        workspaceConnectionId: "ws-pre12",
+        memberId: "mem-a",
+        connectionGeneration: 1,
+        providerId: "codex",
+      });
+    } finally {
+      await store1.close();
+    }
+
+    // Simulate a pre-v12 DB (missing v12 tables/columns) and also a partial column state
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("DROP TABLE IF EXISTS local_repository_checkouts;");
+    raw.exec("DROP TABLE IF EXISTS workspace_repositories;");
+    raw.exec("ALTER TABLE compose_drafts DROP COLUMN environment_selection_json;");
+    raw.exec("DELETE FROM schema_migrations WHERE version IN (12, 16);");
+    raw.close();
+
+    const store = await ThreadStore.open({ dbPath });
+    try {
+      const info = await store.getSchemaInfo();
+      assert.equal(info.migrations.length, 17);
+      assert.equal(info.migrations[11]!.version, 12);
+      assert.equal(info.migrations[12]!.version, 13);
+      assert.equal(info.migrations[13]!.version, 14);
+      assert.equal(info.migrations[14]!.version, 15);
+      assert.equal(info.migrations[15]!.version, 16);
+      assert.equal(info.migrations[16]!.version, 17);
+      assert.ok(info.tables.includes("workspace_repositories"));
+      assert.ok(info.tables.includes("local_repository_checkouts"));
+
+      const preDraft = await store.getComposeDraft("ws-pre12", "mem-a", 1);
+      assert.equal(preDraft?.text, "Existing pre-v12 draft");
+      assert.equal(preDraft?.environmentSelection, null);
+      const preDefaults = await store.getComposerDefaults("ws-pre12", "mem-a", 1);
+      assert.equal(preDefaults?.providerId, "codex");
+      assert.equal(preDefaults?.environmentSelection, null);
+
+      // 1. Register repo + deduplicate across two local clones of the same remote
+      const clone1 = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        kind: "git",
+        name: "owneverything",
+        shortTag: "oe",
+        normalizedRemoteUrl: "github.com/owneverythingai/owneverything",
+        scmHost: "github.com",
+        externalRepoFullName: "owneverythingai/owneverything",
+        canonicalPath: "/Users/dev/code/oe-main",
+        grantRef: "/Users/dev/code",
+        detectedRemoteUrl: "git@github.com:owneverythingai/owneverything.git",
+        currentBranch: "main",
+        headSha: "abc1234",
+        dirtyFileCount: 1,
+        activeWorktreeCount: 0,
+      });
+      assert.equal(clone1.createdRepository, true);
+      assert.equal(clone1.createdCheckout, true);
+      assert.equal(clone1.checkout.isPrimaryCheckout, true);
+      assert.ok(clone1.repository.id.startsWith("wrep_"));
+
+      const clone2 = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        kind: "git",
+        name: "oe-secondary",
+        shortTag: "oe2",
+        normalizedRemoteUrl: "github.com/owneverythingai/owneverything",
+        scmHost: "github.com",
+        externalRepoFullName: "owneverythingai/owneverything",
+        canonicalPath: "/Users/dev/code/oe-secondary",
+        grantRef: "/Users/dev/code",
+        detectedRemoteUrl: "https://github.com/owneverythingai/owneverything.git",
+        currentBranch: "feature/x",
+        headSha: "def5678",
+        dirtyFileCount: 0,
+        activeWorktreeCount: 2,
+      });
+      assert.equal(clone2.createdRepository, false);
+      assert.equal(clone2.createdCheckout, true);
+      assert.equal(clone2.repository.id, clone1.repository.id);
+      // Preserves workspace repo display name & shortTag from first registration
+      assert.equal(clone2.repository.name, "owneverything");
+      assert.equal(clone2.repository.shortTag, "oe");
+      assert.equal(clone2.checkout.isPrimaryCheckout, false);
+
+      // 2. Non-git folder registration + idempotent re-registration on same path
+      const folder1 = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        kind: "folder",
+        name: "ops-docs",
+        shortTag: "docs",
+        canonicalPath: "/Users/dev/docs",
+        grantRef: "/Users/dev/docs",
+      });
+      assert.equal(folder1.createdRepository, true);
+      const folder1Again = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        kind: "folder",
+        name: "ops-docs",
+        shortTag: "docs",
+        canonicalPath: "/Users/dev/docs",
+        grantRef: "/Users/dev/docs",
+      });
+      assert.equal(folder1Again.createdRepository, false);
+      assert.equal(folder1Again.createdCheckout, false);
+      assert.equal(folder1Again.repository.id, folder1.repository.id);
+
+      // 3. Member & workspace isolation
+      const otherMemberClone = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-2",
+        kind: "git",
+        name: "oe-mem2",
+        shortTag: "oem2",
+        normalizedRemoteUrl: "github.com/owneverythingai/owneverything",
+        canonicalPath: "/Users/mem2/oe",
+        grantRef: "/Users/mem2",
+      });
+      assert.equal(otherMemberClone.repository.id, clone1.repository.id);
+      assert.equal(otherMemberClone.checkout.isPrimaryCheckout, true);
+
+      const otherWsRepo = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-2",
+        memberId: "mem-1",
+        kind: "git",
+        name: "owneverything",
+        shortTag: "oe",
+        normalizedRemoteUrl: "github.com/owneverythingai/owneverything",
+        canonicalPath: "/Users/dev/code/oe-main",
+        grantRef: "/Users/dev/code",
+      });
+      assert.notEqual(otherWsRepo.repository.id, clone1.repository.id);
+
+      const mem1Repos = await store.listWorkspaceRepositories("ws-1", "mem-1");
+      assert.equal(mem1Repos.length, 2);
+      const oeEntry = mem1Repos.find((r) => r.repository.id === clone1.repository.id)!;
+      assert.equal(oeEntry.checkouts.length, 2);
+      assert.equal(oeEntry.activeCheckout?.id, clone1.checkout.id);
+
+      const mem2Repos = await store.listWorkspaceRepositories("ws-1", "mem-2");
+      const oeMem2 = mem2Repos.find((r) => r.repository.id === clone1.repository.id)!;
+      assert.equal(oeMem2.checkouts.length, 1);
+      assert.equal(oeMem2.activeCheckout?.id, otherMemberClone.checkout.id);
+
+      // 4. Checkout validation updates & activeCheckout fallback
+      const invalidated = await store.updateLocalCheckoutValidation({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        checkoutId: clone1.checkout.id,
+        validationState: "grant_revoked",
+      });
+      assert.equal(invalidated?.validationState, "grant_revoked");
+      // Cross-member validation update must return null
+      assert.equal(
+        await store.updateLocalCheckoutValidation({
+          workspaceConnectionId: "ws-1",
+          memberId: "mem-2",
+          checkoutId: clone1.checkout.id,
+          validationState: "missing",
+        }),
+        null,
+      );
+
+      const mem1AfterInvalid = await store.listWorkspaceRepositories("ws-1", "mem-1");
+      const oeAfterInvalid = mem1AfterInvalid.find(
+        (r) => r.repository.id === clone1.repository.id,
+      )!;
+      assert.equal(oeAfterInvalid.activeCheckout?.id, clone2.checkout.id);
+
+      // 5. Checkout removal & repository rename / archive / re-register same remote
+      const wrongMemberRemove = await store.removeLocalCheckout({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-2",
+        checkoutId: clone2.checkout.id,
+      });
+      assert.equal(wrongMemberRemove.deleted, false);
+
+      const rightRemove = await store.removeLocalCheckout({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        checkoutId: clone2.checkout.id,
+      });
+      assert.equal(rightRemove.deleted, true);
+
+      const renamed = await store.updateWorkspaceRepository({
+        workspaceConnectionId: "ws-1",
+        repositoryId: clone1.repository.id,
+        name: "OwnEverything Core",
+        shortTag: "oe-core",
+      });
+      assert.equal(renamed.name, "OwnEverything Core");
+      assert.equal(renamed.shortTag, "oe-core");
+
+      const archived = await store.updateWorkspaceRepository({
+        workspaceConnectionId: "ws-1",
+        repositoryId: clone1.repository.id,
+        archive: true,
+      });
+      assert.ok(archived.archivedAt);
+      const activeOnly = await store.listWorkspaceRepositories("ws-1", "mem-1");
+      assert.deepEqual(
+        activeOnly.map((r) => r.repository.id),
+        [folder1.repository.id],
+      );
+      const withArchived = await store.listWorkspaceRepositories("ws-1", "mem-1", {
+        includeArchived: true,
+      });
+      assert.equal(withArchived.length, 2);
+
+      // Archiving releases the partial unique index so the remote can be registered cleanly again
+      const reRegistered = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        kind: "git",
+        name: "OwnEverything Fresh",
+        shortTag: "oe",
+        normalizedRemoteUrl: "github.com/owneverythingai/owneverything",
+        canonicalPath: "/Users/dev/code/oe-fresh",
+        grantRef: "/Users/dev/code",
+      });
+      assert.equal(reRegistered.createdRepository, true);
+      assert.notEqual(reRegistered.repository.id, clone1.repository.id);
+
+      // 6. Draft & defaults environmentSelection persistence (full-access still never persisted in defaults)
+      const draftSelection = {
+        mode: "repos" as const,
+        primaryRepositoryId: reRegistered.repository.id,
+        worktree: true,
+        branchName: "oe/feature",
+        baseRef: "main",
+        referenceRepositoryIds: [folder1.repository.id],
+      };
+      const savedDraft = await store.setComposeDraft({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 3,
+        draftId: "draft-repos-1",
+        text: "Coordinate across repos",
+        environmentKind: "git-worktree",
+        folderPath: "/Users/dev/code/oe-fresh",
+        useWorktree: true,
+        localApprovalMode: "full-access",
+        environmentSelection: draftSelection,
+      });
+      assert.deepEqual(savedDraft.environmentSelection, draftSelection);
+
+      const loadedDraft = await store.getComposeDraft("ws-1", "mem-1", 3);
+      assert.deepEqual(loadedDraft?.environmentSelection, draftSelection);
+
+      const savedDefaults = await store.setComposerDefaults({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 3,
+        providerId: "codex",
+        environmentKind: "git-worktree",
+        folderPath: "/Users/dev/code/oe-fresh",
+        preferWorktree: true,
+        localApprovalMode: "full-access",
+        autoAcceptEditsOptIn: true,
+        environmentSelection: draftSelection,
+      });
+      assert.equal(savedDefaults.localApprovalMode, "standard");
+      assert.deepEqual(savedDefaults.environmentSelection, draftSelection);
+
+      const loadedDefaults = await store.getComposerDefaults("ws-1", "mem-1", 3);
+      assert.equal(loadedDefaults?.localApprovalMode, "standard");
+      assert.deepEqual(loadedDefaults?.environmentSelection, draftSelection);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("M3A: migrates pre-v13 DBs with mandatory backfill, tracks monotonic environment revisions, preserves record link_role, and aggregates child waiting counts", async () => {
+    const dir = makeTempDir("oe-m3a-store-");
+    const dbPath = path.join(dir, "threads.db");
+
+    // 1. Create a v12 database and downgrade/strip v13 schema to simulate upgrading a populated pre-v13 DB
+    const seedStore = await ThreadStore.open({ dbPath });
+    await seedStore.close();
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      PRAGMA foreign_keys = OFF;
+      DROP TABLE IF EXISTS thread_environment_roots;
+      DROP TABLE IF EXISTS thread_environment_revisions;
+      DROP INDEX IF EXISTS idx_threads_parent;
+      ALTER TABLE threads DROP COLUMN parent_thread_id;
+      ALTER TABLE threads DROP COLUMN active_environment_revision_id;
+      ALTER TABLE threads DROP COLUMN primary_repository_id;
+      ALTER TABLE provider_sessions DROP COLUMN environment_revision_id;
+      ALTER TABLE thread_records DROP COLUMN link_role;
+      DELETE FROM schema_migrations WHERE version = 13;
+      PRAGMA foreign_keys = ON;
+    `);
+
+    const ts = "2026-12-01T00:00:00.000Z";
+    const insertThread = raw.prepare(`
+      INSERT INTO threads
+      (id, title, workspace_connection_id, member_id, archived_at, pinned, section, execution_policy_json, environment_kind, environment_config_json, origin_kind, origin_ref, created_at, updated_at)
+      VALUES (?, ?, 'ws-v12', 'mem-1', NULL, 0, 'default', ?, ?, ?, 'user', NULL, ?, ?)
+    `);
+    insertThread.run(
+      "th-v12-ws",
+      "WS Only",
+      JSON.stringify({
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "business",
+        localApprovalMode: "standard",
+      }),
+      "workspace-only",
+      "{}",
+      ts,
+      ts,
+    );
+    insertThread.run(
+      "th-v12-folder",
+      "Granted Folder",
+      JSON.stringify({
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "folder-read",
+        localApprovalMode: "standard",
+      }),
+      "granted-folder",
+      JSON.stringify({ cwd: "/repo/a" }),
+      ts,
+      ts,
+    );
+    insertThread.run(
+      "th-v12-wt",
+      "Worktree",
+      JSON.stringify({
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "code-execution",
+        localApprovalMode: "accept-edits",
+      }),
+      "git-worktree",
+      JSON.stringify({
+        cwd: "/wt/th-v12-wt",
+        repoDir: "/repo/b",
+        branchName: "oe/th-v12-wt",
+        baseRef: "main",
+        managedWorktree: true,
+      }),
+      ts,
+      ts,
+    );
+
+    const insertSession = raw.prepare(`
+      INSERT INTO provider_sessions
+      (id, thread_id, provider_id, provider_version, remote_session_id, model, effort, config_generation, capability_profile, environment_kind, cwd, status, created_at, updated_at)
+      VALUES (?, ?, 'codex', '1.0', ?, NULL, NULL, 1, ?, ?, ?, 'idle', ?, ?)
+    `);
+    insertSession.run("ps-match-ws", "th-v12-ws", "rem-ws", "business", "workspace-only", "/scratch/ws", ts, ts);
+    insertSession.run("ps-match-wt", "th-v12-wt", "rem-wt", "code-execution", "git-worktree", "/wt/th-v12-wt", ts, ts);
+    insertSession.run("ps-stale-wt", "th-v12-wt", "rem-stale", "folder-read", "granted-folder", "/repo/b", ts, ts);
+
+    raw
+      .prepare(
+        `INSERT INTO thread_records (thread_id, workspace_id, module, entity, record_id, label, created_at)
+         VALUES ('th-v12-ws', 'inst-1', 'projects', 'task', 'task-1', 'Pre-v13 Task', ?)`,
+      )
+      .run(ts);
+    raw.close();
+
+    // 2. Open with ThreadStore -> runs Migration 13 + backfill
+    const store = await ThreadStore.open({ dbPath });
+    try {
+      const thWs = await store.getThread("th-v12-ws");
+      const thFolder = await store.getThread("th-v12-folder");
+      const thWt = await store.getThread("th-v12-wt");
+
+      assert.equal(thWs?.activeEnvironmentRevisionId, "rev_th-v12-ws_1");
+      assert.equal(thWs?.environmentRoots?.length, 0);
+      assert.equal(thFolder?.activeEnvironmentRevisionId, "rev_th-v12-folder_1");
+      assert.equal(thFolder?.environmentRoots?.length, 1);
+      assert.equal(thFolder?.environmentRoots?.[0]?.id, "root_th-v12-folder_1");
+      assert.equal(thFolder?.environmentRoots?.[0]?.resolvedRootPath, "/repo/a");
+      assert.equal(thWt?.activeEnvironmentRevisionId, "rev_th-v12-wt_1");
+      assert.equal(thWt?.environmentRoots?.[0]?.worktreeBranch, "oe/th-v12-wt");
+      assert.equal(thWt?.environmentRoots?.[0]?.managedWorktree, true);
+
+      const wsSessions = await store.listProviderSessions("th-v12-ws");
+      assert.equal(wsSessions[0]?.environmentRevisionId, "rev_th-v12-ws_1");
+
+      const wtSessions = await store.listProviderSessions("th-v12-wt");
+      const matchWt = wtSessions.find((s) => s.id === "ps-match-wt");
+      const staleWt = wtSessions.find((s) => s.id === "ps-stale-wt");
+      assert.equal(matchWt?.environmentRevisionId, "rev_th-v12-wt_1");
+      assert.equal(staleWt?.environmentRevisionId, null);
+
+      const snapWs = await store.getThreadSnapshot("th-v12-ws");
+      assert.equal(snapWs.records[0]?.linkRole, "referenced");
+
+      // 3. Monotonic environment revisions across update_thread_environment (even A -> B -> A)
+      const rev1 = await store.getActiveEnvironmentRevision("th-v12-folder");
+      assert.equal(rev1?.revisionNumber, 1);
+
+      await store.updateThreadEnvironment({
+        threadId: "th-v12-folder",
+        executionPolicy: thFolder!.executionPolicy,
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        environmentRoots: [],
+      });
+      await store.updateThreadEnvironment({
+        threadId: "th-v12-folder",
+        executionPolicy: thFolder!.executionPolicy,
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: "/repo/a" },
+      });
+      const revs = await store.listEnvironmentRevisions("th-v12-folder");
+      assert.deepEqual(
+        revs.map((r) => r.revisionNumber),
+        [1, 2, 3],
+      );
+      assert.notEqual(revs[0]!.id, revs[2]!.id);
+
+      // 4. thread_records link_role preservation: 'primary'/'linked' never downgraded by 'referenced'
+      const upLinked = await store.upsertThreadRecord({
+        threadId: "th-v12-ws",
+        workspaceId: "inst-1",
+        module: "projects",
+        entity: "task",
+        recordId: "task-1",
+        label: "Upgraded to Linked",
+        linkRole: "linked",
+      });
+      assert.equal(upLinked.record.linkRole, "linked");
+
+      const attemptDowngrade = await store.upsertThreadRecord({
+        threadId: "th-v12-ws",
+        workspaceId: "inst-1",
+        module: "projects",
+        entity: "task",
+        recordId: "task-1",
+        label: "Auto-extracted Label",
+        linkRole: "referenced",
+      });
+      assert.equal(attemptDowngrade.record.linkRole, "linked");
+      assert.equal(attemptDowngrade.record.label, "Auto-extracted Label");
+
+      const upPrimary = await store.upsertThreadRecord({
+        threadId: "th-v12-ws",
+        workspaceId: "inst-1",
+        module: "projects",
+        entity: "task",
+        recordId: "task-1",
+        label: "Primary Task",
+        linkRole: "primary",
+      });
+      assert.equal(upPrimary.record.linkRole, "primary");
+
+      const attemptPrimaryDowngrade = await store.upsertThreadRecord({
+        threadId: "th-v12-ws",
+        workspaceId: "inst-1",
+        module: "projects",
+        entity: "task",
+        recordId: "task-1",
+        label: "Primary Task",
+        linkRole: "linked",
+      });
+      assert.equal(attemptPrimaryDowngrade.record.linkRole, "primary");
+
+      // 5. Child threads & aggregatedWaitingCount / childCount
+      await store.createThread({
+        id: "th-child-1",
+        title: "Child 1",
+        workspaceConnectionId: "ws-v12",
+        executionPolicy: thWs!.executionPolicy,
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "subthread",
+        originRef: "th-v12-ws",
+        parentThreadId: "th-v12-ws",
+      });
+      await store.createThread({
+        id: "th-child-2",
+        title: "Child 2",
+        workspaceConnectionId: "ws-v12",
+        executionPolicy: thWs!.executionPolicy,
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "subthread",
+        originRef: "th-v12-ws",
+        parentThreadId: "th-v12-ws",
+      });
+
+      await store.createInteraction({
+        id: "int-parent-1",
+        threadId: "th-v12-ws",
+        turnId: null,
+        kind: "user_question",
+        title: "Parent question",
+        payload: {},
+      });
+      await store.createInteraction({
+        id: "int-child-1",
+        threadId: "th-child-1",
+        turnId: null,
+        kind: "provider_permission",
+        title: "Child permission",
+        payload: {},
+      });
+      await store.createInteraction({
+        id: "int-child-2",
+        threadId: "th-child-2",
+        turnId: null,
+        kind: "provider_permission",
+        title: "Archived child permission",
+        payload: {},
+      });
+      await store.archiveThread("th-child-2", true);
+
+      await store.upsertMessage({
+        id: "msg-parent-1",
+        threadId: "th-v12-ws",
+        turnId: null,
+        role: "user",
+        content: { text: "Parent initial prompt" },
+        finalized: true,
+      });
+      await store.upsertMessage({
+        id: "msg-child-1",
+        threadId: "th-child-1",
+        turnId: null,
+        role: "user",
+        content: { text: "Inspect repo X carefully" },
+        finalized: true,
+      });
+      await store.upsertMessage({
+        id: "msg-child-1-followup",
+        threadId: "th-child-1",
+        turnId: null,
+        role: "user",
+        content: { text: "Follow-up prompt" },
+        finalized: true,
+      });
+
+      const parentSummary = await store.getThread("th-v12-ws");
+      assert.equal(parentSummary?.childCount, 1);
+      assert.equal(parentSummary?.aggregatedWaitingCount, 2);
+      assert.equal(parentSummary?.originPrompt, null);
+
+      const activeChildren = await store.listChildThreads({
+        parentThreadId: "th-v12-ws",
+      });
+      assert.equal(activeChildren.length, 1);
+      assert.equal(activeChildren[0]!.id, "th-child-1");
+      assert.equal(activeChildren[0]!.originPrompt, "Inspect repo X carefully");
+
+      const allChildren = await store.listChildThreads({
+        parentThreadId: "th-v12-ws",
+        includeArchived: true,
+      });
+      assert.equal(allChildren.length, 2);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("M4A: migrates pre-v14 DBs idempotently, persists isLead + resolutionState + childOutcome, and enforces delegation_batches idempotency", async () => {
+    const dir = makeTempDir("oe-m4a-store-");
+    const dbPath = path.join(dir, "threads.db");
+
+    const seedStore = await ThreadStore.open({ dbPath });
+    try {
+      await seedStore.createThread({
+        id: "th-pre14-parent",
+        title: "Pre-v14 Parent",
+        workspaceConnectionId: "ws-m4a",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+      });
+    } finally {
+      await seedStore.close();
+    }
+
+    // Simulate a pre-v14 DB (with partial recovery: is_lead retained, resolution_state + child_outcome_json + delegation_batches dropped)
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TABLE IF EXISTS delegation_batches;
+      ALTER TABLE threads DROP COLUMN resolution_state;
+      ALTER TABLE threads DROP COLUMN child_outcome_json;
+      DELETE FROM schema_migrations WHERE version IN (14, 15);
+    `);
+    raw.close();
+
+    const store = await ThreadStore.open({ dbPath });
+    try {
+      const info = await store.getSchemaInfo();
+      assert.equal(info.migrations.length, 17);
+      assert.equal(info.migrations[13]!.version, 14);
+      assert.equal(info.migrations[14]!.version, 15);
+      assert.equal(info.migrations[15]!.version, 16);
+      assert.equal(info.migrations[16]!.version, 17);
+      assert.ok(info.tables.includes("delegation_batches"));
+
+      const preParent = await store.getThread("th-pre14-parent");
+      assert.equal(preParent?.isLead, false);
+      assert.equal(preParent?.resolutionState, "open");
+      assert.equal(preParent?.childOutcome, null);
+
+      // Lead toggle on parent works, child rejection enforced
+      const leadRes = await store.setThreadLead({
+        threadId: "th-pre14-parent",
+        isLead: true,
+      });
+      assert.equal(leadRes.thread.isLead, true);
+      assert.equal(leadRes.event.kind, "thread_updated");
+
+      await store.createThread({
+        id: "th-m4a-child",
+        title: "M4A Child",
+        workspaceConnectionId: "ws-m4a",
+        executionPolicy: preParent!.executionPolicy,
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "subthread",
+        originRef: "th-pre14-parent",
+        parentThreadId: "th-pre14-parent",
+      });
+      await assert.rejects(() =>
+        store.setThreadLead({ threadId: "th-m4a-child", isLead: true }),
+      );
+
+      // Resolution lifecycle: open -> resolved (with outcome) -> reopened -> resolved
+      const resolvedRes = await store.setThreadResolution({
+        threadId: "th-m4a-child",
+        resolutionState: "resolved",
+        outcome: {
+          summary: "Implemented API route and tests",
+          artifacts: ["branch:oe/child-1", "commit:abc123"],
+          decisions: ["Keep existing schema"],
+          blockers: [],
+          nextActions: ["Review PR"],
+        },
+      });
+      assert.equal(resolvedRes.thread.resolutionState, "resolved");
+      assert.equal(
+        resolvedRes.thread.childOutcome?.summary,
+        "Implemented API route and tests",
+      );
+      assert.deepEqual(resolvedRes.thread.childOutcome?.artifacts, [
+        "branch:oe/child-1",
+        "commit:abc123",
+      ]);
+
+      const reopenedRes = await store.setThreadResolution({
+        threadId: "th-m4a-child",
+        resolutionState: "reopened",
+        outcome: {
+          blockers: ["Needs integration test"],
+        },
+      });
+      assert.equal(reopenedRes.thread.resolutionState, "reopened");
+      assert.equal(reopenedRes.thread.childOutcome?.resolutionState, "reopened");
+      assert.deepEqual(reopenedRes.thread.childOutcome?.blockers, [
+        "Needs integration test",
+      ]);
+      // Preserves prior summary when partial update omits it
+      assert.equal(
+        reopenedRes.thread.childOutcome?.summary,
+        "Implemented API route and tests",
+      );
+
+      // Delegation batch idempotency keyed by (parent_thread_id, workspace_connection_id, member_id, idempotency_key)
+      const specs = [
+        {
+          clientRequestId: "c-req-1",
+          title: "Child A",
+          prompt: "Do A",
+        },
+        {
+          clientRequestId: "c-req-2",
+          title: "Child B",
+          prompt: "Do B",
+        },
+      ];
+      const b1 = await store.createOrGetDelegationBatch({
+        parentThreadId: "th-pre14-parent",
+        workspaceConnectionId: "ws-m4a",
+        memberId: "mem-1",
+        idempotencyKey: "batch-key-1",
+        maxConcurrency: 3,
+        childSpecs: specs,
+      });
+      assert.equal(b1.existing, false);
+      assert.equal(b1.batch.status, "launching");
+      assert.equal(b1.batch.maxConcurrency, 3);
+      assert.equal(b1.batch.childSpecs.length, 2);
+      assert.deepEqual(b1.batch.childThreadIds, []);
+
+      const updatedBatch = await store.updateDelegationBatch({
+        id: b1.batch.id,
+        status: "partial",
+        childThreadIds: ["th-m4a-child"],
+      });
+      assert.equal(updatedBatch.status, "partial");
+      assert.deepEqual(updatedBatch.childThreadIds, ["th-m4a-child"]);
+
+      // Replay with same key + same principal returns existing batch
+      const replay = await store.createOrGetDelegationBatch({
+        parentThreadId: "th-pre14-parent",
+        workspaceConnectionId: "ws-m4a",
+        memberId: "mem-1",
+        idempotencyKey: "batch-key-1",
+        maxConcurrency: 1,
+        childSpecs: specs,
+      });
+      assert.equal(replay.existing, true);
+      assert.equal(replay.batch.id, b1.batch.id);
+      assert.equal(replay.batch.status, "partial");
+      assert.deepEqual(replay.batch.childThreadIds, ["th-m4a-child"]);
+
+      // Different memberId creates distinct batch
+      const otherMemberBatch = await store.createOrGetDelegationBatch({
+        parentThreadId: "th-pre14-parent",
+        workspaceConnectionId: "ws-m4a",
+        memberId: "mem-2",
+        idempotencyKey: "batch-key-1",
+        maxConcurrency: 2,
+        childSpecs: specs,
+      });
+      assert.equal(otherMemberBatch.existing, false);
+      assert.notEqual(otherMemberBatch.batch.id, b1.batch.id);
+
+      const batches = await store.listDelegationBatches("th-pre14-parent");
+      assert.equal(batches.length, 2);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("applies Migration 15 backfill (folder-read access='ro', grant epochs, queued originating revision), exposes explicitRecords on ThreadSummary, omits invalid activeCheckout, and enforces specsHash + retargeting", async () => {
+    const appDataDir = makeTempDir("oe-store-m15-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store1 = await ThreadStore.open({ dbPath });
+    let parentRevId = "";
+    try {
+      const th = await store1.createThread({
+        id: "th-m15-fr",
+        title: "Pre-v15 folder-read",
+        workspaceConnectionId: "ws-m15",
+        originKind: "manual",
+        originRef: null,
+        executionPolicy: {
+          capabilityProfile: "folder-read",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: "/tmp/m15-fr" },
+        environmentRoots: [
+          {
+            role: "primary",
+            access: "rw",
+            resolvedRootPath: "/tmp/m15-fr",
+          },
+        ],
+      });
+      parentRevId = th.thread.activeEnvironmentRevisionId ?? "";
+      assert.ok(parentRevId);
+
+      // Attach primary, linked, and referenced records
+      await store1.upsertThreadRecord({
+        threadId: "th-m15-fr",
+        workspaceId: "ws-m15",
+        module: "crm",
+        entity: "deal",
+        recordId: "deal-p",
+        label: "Primary Deal",
+        linkRole: "primary",
+      });
+      await store1.upsertThreadRecord({
+        threadId: "th-m15-fr",
+        workspaceId: "ws-m15",
+        module: "projects",
+        entity: "task",
+        recordId: "task-l",
+        label: "Linked Task",
+        linkRole: "linked",
+      });
+      await store1.upsertThreadRecord({
+        threadId: "th-m15-fr",
+        workspaceId: "ws-m15",
+        module: "crm",
+        entity: "company",
+        recordId: "comp-r",
+        label: "Auto Ref",
+        linkRole: "referenced",
+      });
+
+      const listSummary = (
+        await store1.listThreads({ workspaceConnectionId: "ws-m15" })
+      ).find((t) => t.id === "th-m15-fr");
+      assert.ok(listSummary);
+      assert.deepEqual(
+        listSummary.explicitRecords?.map((r) => `${r.linkRole}:${r.recordId}`),
+        ["primary:deal-p", "linked:task-l"],
+      );
+    } finally {
+      await store1.close();
+    }
+
+    // Simulate pre-v15 state: folder-read primary root was 'rw', queued row has NULL originating revision, session has NULL connection_generation
+    const raw = new DatabaseSync(dbPath);
+    const now = new Date().toISOString();
+    raw.exec(`
+      UPDATE thread_environment_roots SET access = 'rw' WHERE revision_id = '${parentRevId}' AND role = 'primary';
+      ALTER TABLE provider_sessions DROP COLUMN connection_generation;
+      ALTER TABLE provider_sessions DROP COLUMN grant_epoch;
+      ALTER TABLE queued_inputs DROP COLUMN originating_environment_revision_id;
+      ALTER TABLE delegation_batches DROP COLUMN specs_hash;
+      ALTER TABLE delegation_batches DROP COLUMN per_child_status_json;
+      DROP TABLE IF EXISTS principal_grant_epochs;
+      DELETE FROM schema_migrations WHERE version = 15;
+    `);
+    raw
+      .prepare(
+        `INSERT INTO provider_sessions
+         (id, thread_id, provider_id, provider_version, remote_session_id, model, effort, config_generation, environment_revision_id, capability_profile, environment_kind, cwd, status, created_at, updated_at)
+         VALUES (?, ?, 'codex', '1.0', 'rem-old', NULL, NULL, 1, ?, 'folder-read', 'granted-folder', '/tmp/m15-fr', 'idle', ?, ?)`,
+      )
+      .run("ps-pre15", "th-m15-fr", parentRevId, now, now);
+    raw
+      .prepare(
+        `INSERT INTO queued_inputs
+         (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, provider_specified, model_specified, effort_specified, execution_policy_json, status, created_at, updated_at)
+         VALUES (?, ?, 1, 'Pre-v15 queued', '[]', NULL, NULL, NULL, 0, 0, 0, NULL, 'queued', ?, ?)`,
+      )
+      .run("qi-pre15", "th-m15-fr", now, now);
+    raw.close();
+
+    const store2 = await ThreadStore.open({ dbPath });
+    try {
+      const info = await store2.getSchemaInfo();
+      assert.equal(info.migrations.length, 17);
+      assert.equal(info.migrations[14]!.version, 15);
+      assert.equal(info.migrations[15]!.version, 16);
+      assert.equal(info.migrations[16]!.version, 17);
+
+      const rev = await store2.getActiveEnvironmentRevision("th-m15-fr");
+      assert.equal(rev?.roots[0]?.access, "ro");
+
+      const snap = await store2.getThreadSnapshot("th-m15-fr");
+      const ps = snap.providerSessions.find((s) => s.id === "ps-pre15");
+      assert.equal(ps?.connectionGeneration, null);
+      assert.equal(ps?.grantEpoch, 0);
+
+      // Pre-v15 queued inputs retain NULL originating revision so explicit retargeting is required
+      const qi = snap.queuedInputs.find((q) => q.id === "qi-pre15");
+      assert.equal(qi?.originatingEnvironmentRevisionId, null);
+
+      // Updating environment and retargeting queued input updates originatingEnvironmentRevisionId
+      const upd = await store2.updateThreadEnvironment({
+        threadId: "th-m15-fr",
+        executionPolicy: snap.thread.executionPolicy,
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        environmentRoots: [],
+      });
+      const newRevId = upd.thread.activeEnvironmentRevisionId;
+      assert.notEqual(newRevId, parentRevId);
+      const retargeted = await store2.retargetQueuedInput({
+        threadId: "th-m15-fr",
+        inputId: "qi-pre15",
+      });
+      assert.equal(retargeted.queuedInput.originatingEnvironmentRevisionId, newRevId);
+
+      // listWorkspaceRepositories omits invalid checkouts from activeCheckout
+      const reg = await store2.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-m15",
+        memberId: "mem-1",
+        kind: "git",
+        name: "repo-inv",
+        shortTag: "ri",
+        canonicalPath: "/tmp/repo-inv",
+        grantRef: "/tmp",
+        validationState: "valid",
+      });
+      await store2.updateLocalCheckoutValidation({
+        workspaceConnectionId: "ws-m15",
+        memberId: "mem-1",
+        checkoutId: reg.checkout.id,
+        validationState: "grant_revoked",
+      });
+      const listed = await store2.listWorkspaceRepositories("ws-m15", "mem-1");
+      assert.equal(listed[0]?.activeCheckout, null);
+      assert.equal(listed[0]?.checkouts[0]?.validationState, "grant_revoked");
+
+      // grantEpoch + delegation batch specsHash conflict & incremental perChildStatus
+      assert.equal((await store2.getGrantEpoch({ workspaceConnectionId: "ws-m15", memberId: "mem-1" })).grantEpoch, 0);
+      assert.equal((await store2.bumpGrantEpoch({ workspaceConnectionId: "ws-m15", memberId: "mem-1" })).grantEpoch, 1);
+
+      const batch1 = await store2.createOrGetDelegationBatch({
+        parentThreadId: "th-m15-fr",
+        workspaceConnectionId: "ws-m15",
+        memberId: "mem-1",
+        idempotencyKey: "k-m15",
+        specsHash: "hash-v1",
+        childSpecs: [{ clientRequestId: "c1", title: "C1", prompt: "go" }],
+      });
+      assert.equal(batch1.conflict, false);
+      const batchConflict = await store2.createOrGetDelegationBatch({
+        parentThreadId: "th-m15-fr",
+        workspaceConnectionId: "ws-m15",
+        memberId: "mem-1",
+        idempotencyKey: "k-m15",
+        specsHash: "hash-v2",
+        childSpecs: [{ clientRequestId: "c1", title: "C1", prompt: "changed" }],
+      });
+      assert.equal(batchConflict.conflict, true);
+
+      const patched = await store2.updateDelegationBatch({
+        id: batch1.batch.id,
+        addChildThreadId: "child-1",
+        perChildStatusPatch: { c1: { status: "launched", threadId: "child-1" } },
+      });
+      assert.deepEqual(patched.childThreadIds, ["child-1"]);
+      assert.equal(patched.perChildStatus?.["c1"]?.status, "launched");
+      assert.equal((await store2.listLaunchingDelegationBatches()).length, 1);
+
+      // Migration 16: removeLocalCheckout tombstones instead of deleting, preserving thread_environment_roots.checkout_id
+      const thBound = await store2.createThread({
+        id: "th-m16-bound",
+        title: "Checkout bound",
+        workspaceConnectionId: "ws-m15",
+        originKind: "manual",
+        originRef: null,
+        executionPolicy: snap.thread.executionPolicy,
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: "/tmp/repo-inv", repositoryId: reg.repository.id },
+        primaryRepositoryId: reg.repository.id,
+        environmentRoots: [
+          {
+            repositoryId: reg.repository.id,
+            checkoutId: reg.checkout.id,
+            role: "primary",
+            access: "rw",
+            resolvedRootPath: "/tmp/repo-inv",
+          },
+        ],
+      });
+      await store2.removeLocalCheckout({
+        workspaceConnectionId: "ws-m15",
+        memberId: "mem-1",
+        checkoutId: reg.checkout.id,
+      });
+      assert.equal(
+        await store2.getLocalCheckout({
+          workspaceConnectionId: "ws-m15",
+          memberId: "mem-1",
+          checkoutId: reg.checkout.id,
+        }),
+        null,
+      );
+      const revAfterRemove = await store2.getActiveEnvironmentRevision(thBound.thread.id);
+      assert.equal(revAfterRemove?.roots[0]?.checkoutId, reg.checkout.id);
+      // Re-registering same canonical path creates a NEW checkout ID
+      const rereg = await store2.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-m15",
+        memberId: "mem-1",
+        kind: "git",
+        name: "repo-inv",
+        shortTag: "ri",
+        canonicalPath: "/tmp/repo-inv",
+        grantRef: "/tmp",
+        validationState: "valid",
+      });
+      assert.notEqual(rereg.checkout.id, reg.checkout.id);
+
+      // Migration 17: durable principal_grant_pins CRUD
+      await store2.upsertPrincipalGrantPin({
+        principalKey: "ws-m15::mem-1",
+        grantPath: "/tmp/repo-inv",
+        pinnedRealPath: "/tmp/repo-inv",
+        dev: 100,
+        ino: 200,
+        pinError: null,
+      });
+      const pins = await store2.listPrincipalGrantPins("ws-m15::mem-1");
+      assert.equal(pins.length, 1);
+      assert.equal(pins[0]?.dev, 100);
+      assert.equal(pins[0]?.ino, 200);
+      await store2.deletePrincipalGrantPin("ws-m15::mem-1", "/tmp/repo-inv");
+      assert.equal((await store2.listPrincipalGrantPins("ws-m15::mem-1")).length, 0);
     } finally {
       await store2.close();
     }

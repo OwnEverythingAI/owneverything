@@ -33,6 +33,7 @@ export interface WorktreeRequest {
   readonly baseRef?: string | undefined;
   readonly appDataDir?: string | undefined;
   readonly threadId?: string | undefined;
+  readonly repositoryId?: string | undefined;
   readonly grantedFolders: readonly string[];
 }
 
@@ -69,6 +70,7 @@ export interface InspectWorktreeRequest {
   readonly worktreePath: string;
   readonly appDataDir?: string | undefined;
   readonly threadId?: string | undefined;
+  readonly repositoryId?: string | undefined;
   readonly grantedFolders: readonly string[];
 }
 
@@ -940,23 +942,26 @@ export function validateBranchOrRef(
   return ref;
 }
 
-function assertSafeWorktreeSegment(threadId: string): string {
+function assertSafeWorktreeSegment(
+  segment: string,
+  label = "threadId",
+): string {
   if (
-    typeof threadId !== "string" ||
-    threadId.length === 0 ||
-    threadId === "." ||
-    threadId === ".." ||
-    threadId.includes("\0") ||
-    threadId.includes("/") ||
-    threadId.includes("\\") ||
-    !SAFE_SEGMENT_PATTERN.test(threadId)
+    typeof segment !== "string" ||
+    segment.length === 0 ||
+    segment === "." ||
+    segment === ".." ||
+    segment.includes("\0") ||
+    segment.includes("/") ||
+    segment.includes("\\") ||
+    !SAFE_SEGMENT_PATTERN.test(segment)
   ) {
     throw new PolicyError(
       "INVALID_PATH",
-      `Invalid threadId for managed worktree: "${String(threadId)}"`,
+      `Invalid ${label} for managed worktree: "${String(segment)}"`,
     );
   }
-  return threadId;
+  return segment;
 }
 
 export function resolveManagedWorktreePath(
@@ -964,6 +969,7 @@ export function resolveManagedWorktreePath(
   threadId: string,
   customWorktreePath?: string,
   grantedFolders?: readonly string[],
+  repositoryId?: string,
 ): string {
   if (customWorktreePath !== undefined && customWorktreePath.trim().length > 0) {
     return assertGrantedNewChildPath(
@@ -971,7 +977,11 @@ export function resolveManagedWorktreePath(
       grantedFolders ?? [],
     );
   }
-  const safeThreadId = assertSafeWorktreeSegment(threadId);
+  const safeThreadId = assertSafeWorktreeSegment(threadId, "threadId");
+  const safeRepoId =
+    repositoryId !== undefined && repositoryId.trim().length > 0
+      ? assertSafeWorktreeSegment(repositoryId.trim(), "repositoryId")
+      : null;
   if (typeof appDataDir !== "string" || !appDataDir.trim() || appDataDir.includes("\0")) {
     throw new PolicyError("INVALID_PATH", "appDataDir is required for managed worktree");
   }
@@ -996,10 +1006,10 @@ export function resolveManagedWorktreePath(
     }
   }
   const realWorktreesDir = fs.realpathSync(worktreesDir);
-  const candidate = path.join(realWorktreesDir, safeThreadId);
+  const threadWorktreeRoot = path.join(realWorktreesDir, safeThreadId);
   try {
-    const targetStat = fs.lstatSync(candidate);
-    if (targetStat.isSymbolicLink()) {
+    const rootStat = fs.lstatSync(threadWorktreeRoot);
+    if (rootStat.isSymbolicLink()) {
       throw new PolicyError(
         "SYMLINK_ESCAPE",
         "Managed worktree path must not be a symlink",
@@ -1012,15 +1022,63 @@ export function resolveManagedWorktreePath(
     }
   }
   if (
-    path.dirname(candidate) !== realWorktreesDir ||
-    !isPathContainedWithin(candidate, realWorktreesDir)
+    path.dirname(threadWorktreeRoot) !== realWorktreesDir ||
+    !isPathContainedWithin(threadWorktreeRoot, realWorktreesDir)
   ) {
     throw new PolicyError(
       "SYMLINK_ESCAPE",
       "Managed worktree path escapes worktrees root",
     );
   }
-  return candidate;
+
+  if (!safeRepoId) {
+    return threadWorktreeRoot;
+  }
+
+  if (fs.existsSync(threadWorktreeRoot)) {
+    const st = fs.lstatSync(threadWorktreeRoot);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        "Thread worktrees directory must be a non-symlink directory",
+      );
+    }
+  } else {
+    fs.mkdirSync(threadWorktreeRoot, { recursive: true, mode: 0o700 });
+  }
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(threadWorktreeRoot, 0o700);
+    } catch {
+      // ignore if unsupported
+    }
+  }
+  const realThreadWorktreeRoot = fs.realpathSync(threadWorktreeRoot);
+  const repoCandidate = path.join(realThreadWorktreeRoot, safeRepoId);
+  try {
+    const targetStat = fs.lstatSync(repoCandidate);
+    if (targetStat.isSymbolicLink()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        "Managed repo worktree path must not be a symlink",
+      );
+    }
+  } catch (err) {
+    if (err instanceof PolicyError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+  if (
+    path.dirname(repoCandidate) !== realThreadWorktreeRoot ||
+    !isPathContainedWithin(repoCandidate, realThreadWorktreeRoot)
+  ) {
+    throw new PolicyError(
+      "SYMLINK_ESCAPE",
+      "Managed repo worktree path escapes thread worktrees root",
+    );
+  }
+  return repoCandidate;
 }
 
 export function parseWorktreeListPorcelain(
@@ -1247,7 +1305,13 @@ export async function createGrantedWorktree(
   if (req.worktreePath && req.worktreePath.trim().length > 0) {
     const trimmed = req.worktreePath.trim();
     if (req.appDataDir && req.threadId) {
-      const managed = resolveManagedWorktreePath(req.appDataDir, req.threadId);
+      const managed = resolveManagedWorktreePath(
+        req.appDataDir,
+        req.threadId,
+        undefined,
+        undefined,
+        req.repositoryId,
+      );
       const resolvedCandidate = path.resolve(trimmed);
       if (resolvedCandidate === managed) {
         safeWorktreePath = managed;
@@ -1258,11 +1322,24 @@ export async function createGrantedWorktree(
       safeWorktreePath = assertGrantedNewChildPath(trimmed, req.grantedFolders);
     }
   } else if (req.appDataDir && req.threadId) {
-    safeWorktreePath = resolveManagedWorktreePath(req.appDataDir, req.threadId);
+    safeWorktreePath = resolveManagedWorktreePath(
+      req.appDataDir,
+      req.threadId,
+      undefined,
+      undefined,
+      req.repositoryId,
+    );
   } else {
     throw new PolicyError(
       "INVALID_PATH",
       "worktreePath or appDataDir + threadId is required",
+    );
+  }
+
+  if (fs.existsSync(safeWorktreePath)) {
+    throw new PolicyError(
+      "CONFLICT",
+      `Worktree path already exists: ${safeWorktreePath}`,
     );
   }
 
@@ -1290,10 +1367,11 @@ export async function createGrantedWorktree(
     allowedRoots: req.grantedFolders,
   });
   if (out.code !== 0) {
-    throw new PolicyError(
-      "GIT_WORKTREE_FAILED",
-      out.stderr || out.stdout || `git worktree add failed (${out.code})`,
-    );
+    const detail = out.stderr || out.stdout || `git worktree add failed (${out.code})`;
+    if (/already exists|already used by worktree|already checked out/i.test(detail)) {
+      throw new PolicyError("CONFLICT", detail);
+    }
+    throw new PolicyError("GIT_WORKTREE_FAILED", detail);
   }
 
   const realCreatedPath = fs.existsSync(safeWorktreePath)
@@ -1314,6 +1392,7 @@ function isAuthorizedWorktreeTarget(
   grantedFolders: readonly string[],
   appDataDir?: string,
   threadId?: string,
+  repositoryId?: string,
 ): { authorized: boolean; exists: boolean; resolvedPath: string } {
   if (typeof worktreePath !== "string" || !worktreePath.trim() || worktreePath.includes("\0")) {
     return { authorized: false, exists: false, resolvedPath: "" };
@@ -1346,7 +1425,13 @@ function isAuthorizedWorktreeTarget(
 
   if (appDataDir && threadId) {
     try {
-      const managedPath = resolveManagedWorktreePath(appDataDir, threadId);
+      const managedPath = resolveManagedWorktreePath(
+        appDataDir,
+        threadId,
+        undefined,
+        undefined,
+        repositoryId,
+      );
       if (resolvedPath === managedPath) {
         return { authorized: true, exists, resolvedPath: managedPath };
       }
@@ -1374,6 +1459,7 @@ export async function inspectGrantedWorktree(
     req.grantedFolders,
     req.appDataDir,
     req.threadId,
+    req.repositoryId,
   );
   if (!target.authorized) {
     return {
@@ -1627,7 +1713,13 @@ export async function removeGrantedWorktree(
 
   if (req.appDataDir && req.threadId) {
     try {
-      const managedPath = resolveManagedWorktreePath(req.appDataDir, req.threadId);
+      const managedPath = resolveManagedWorktreePath(
+        req.appDataDir,
+        req.threadId,
+        undefined,
+        undefined,
+        req.repositoryId,
+      );
       if (
         managedPath === inspection.worktreePath &&
         fs.existsSync(managedPath)
@@ -1635,6 +1727,12 @@ export async function removeGrantedWorktree(
         const remaining = fs.readdirSync(managedPath);
         if (remaining.length === 0) {
           fs.rmdirSync(managedPath);
+        }
+      }
+      if (req.repositoryId) {
+        const threadRoot = resolveManagedWorktreePath(req.appDataDir, req.threadId);
+        if (fs.existsSync(threadRoot) && fs.readdirSync(threadRoot).length === 0) {
+          fs.rmdirSync(threadRoot);
         }
       }
     } catch {

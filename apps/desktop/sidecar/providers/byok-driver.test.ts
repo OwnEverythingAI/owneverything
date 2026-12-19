@@ -1651,4 +1651,84 @@ describe("ByokApiDriver", () => {
       await handle.close();
     }
   });
+
+  it("declares honest multi-root capabilities and fails closed on non-business profiles in both startOrResumeSession and sendTurn", async () => {
+    const base = makeTempDir("oe-byok-m3b-");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    const driver = new ByokApiDriver({
+      initialCredentials: { anthropic: "sk-ant-m3b-key-1234" },
+      fetchFn: async () => {
+        throw new Error("Should not call vendor API for unsupported profiles");
+      },
+    });
+
+    assert.deepEqual(driver.capabilities.supportedProfiles, ["business"]);
+    assert.equal(driver.capabilities.supportsReferenceRepos, false);
+    assert.equal(driver.capabilities.maxWritableRoots, 0);
+    assert.equal(driver.capabilities.referenceIsolation, "none");
+    assert.equal(driver.capabilities.shellSandboxEnforced, false);
+
+    for (const profile of [
+      "folder-read",
+      "folder-write",
+      "code-execution",
+    ] as const) {
+      await assert.rejects(
+        () =>
+          driver.startOrResumeSession(
+            {
+              sessionId: `s-m3b-${profile}`,
+              threadId: "th-byok-m3b",
+              capabilityProfile: profile,
+              environmentKind:
+                profile === "code-execution" ? "git-worktree" : "granted-folder",
+              cwd: scratchCwd,
+              appDataDir: base,
+            },
+            () => {},
+          ),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "UNSUPPORTED_PROFILE",
+      );
+    }
+
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "s-m3b-biz",
+        threadId: "th-byok-m3b",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+      },
+      () => {},
+    );
+    try {
+      for (const profile of [
+        "folder-read",
+        "folder-write",
+        "code-execution",
+      ] as const) {
+        await assert.rejects(
+          () =>
+            handle.sendTurn({
+              turnId: `t-m3b-${profile}`,
+              prompt: "try local tool",
+              executionPolicy: {
+                ...BUSINESS_POLICY,
+                capabilityProfile: profile,
+              },
+            }),
+          (err: unknown) =>
+            err instanceof Error &&
+            (err as { code?: string }).code === "UNSUPPORTED_PROFILE",
+        );
+      }
+    } finally {
+      await handle.close();
+    }
+  });
 });

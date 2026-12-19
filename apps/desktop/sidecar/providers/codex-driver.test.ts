@@ -2309,4 +2309,148 @@ rl.on("line", (line) => {
       await handle.close();
     }
   });
+
+  it("declares honest multi-root capabilities, allows owneverything oe_ref_* MCP calls without prompting, and keeps writableRoots strictly confined to single cwd", async () => {
+    const base = makeTempDir("oe-codex-m3b-");
+    const binDir = path.join(base, "bin");
+    const primaryCwd = path.join(base, "primary-repo");
+    const refRepoDir = path.join(base, "reference-repo");
+    const capturePath = path.join(base, "m3b-capture.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(primaryCwd, { recursive: true });
+    fs.mkdirSync(refRepoDir, { recursive: true });
+    const refFile = path.join(refRepoDir, "ref.ts");
+    fs.writeFileSync(refFile, "export const r = 1;\n");
+
+    const driver = new CodexDriver({ sourceCodexHome: path.join(base, "none") });
+    assert.equal(driver.capabilities.supportsReferenceRepos, true);
+    assert.equal(driver.capabilities.maxWritableRoots, 1);
+    assert.equal(driver.capabilities.referenceIsolation, "host-mediated");
+    assert.equal(driver.capabilities.shellSandboxEnforced, true);
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const state = { turnStarts: [], serverResponses: [] };
+fs.writeFileSync(capturePath, JSON.stringify(state));
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    state.serverResponses.push(msg);
+    fs.writeFileSync(capturePath, JSON.stringify(state));
+    if (msg.id === 200) {
+      process.stdout.write(JSON.stringify({
+        id: 201,
+        method: "item/fileChange/requestApproval",
+        params: {
+          threadId: "t-m3b",
+          turnId: "rt-m3b",
+          itemId: "fc-ref",
+          filePath: ${JSON.stringify(refFile)}
+        }
+      }) + "\\n");
+    } else if (msg.id === 201) {
+      process.stdout.write(JSON.stringify({
+        method: "turn/completed",
+        params: { threadId: "t-m3b", turn: { id: "rt-m3b", status: "completed", error: null } }
+      }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex-cli 0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: {
+        thread: { id: "t-m3b" },
+        approvalPolicy: msg.params.approvalPolicy,
+        sandbox: { type: "workspaceWrite", writableRoots: [msg.params.cwd] },
+        cwd: msg.params.cwd
+      }
+    }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    state.turnStarts.push(msg.params);
+    fs.writeFileSync(capturePath, JSON.stringify(state));
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "rt-m3b" } } }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      id: 200,
+      method: "mcpServer/elicitation/request",
+      params: {
+        serverName: "owneverything",
+        toolName: "oe_ref_read_file",
+        _meta: { codex_approval_kind: "mcp_tool_call" }
+      }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-codex-m3b",
+        threadId: "th-codex-m3b",
+        capabilityProfile: "code-execution",
+        localApprovalMode: "accept-edits",
+        environmentKind: "git-worktree",
+        cwd: primaryCwd,
+        gatewayUrl: "http://127.0.0.1:43211/mcp/m3b",
+        gatewayToken: "tok-m3b",
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+    try {
+      await handle.sendTurn({
+        turnId: "turn-codex-m3b",
+        prompt: "inspect reference repo",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "accept-edits",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "turn-codex-m3b"),
+      );
+    } finally {
+      await handle.close();
+    }
+
+    assert.equal(
+      events.some((e) => e.type === "interaction_requested"),
+      false,
+    );
+    const captured = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+      turnStarts: Array<{
+        cwd: string;
+        sandboxPolicy: { type: string; writableRoots?: string[] };
+      }>;
+      serverResponses: Array<{ id: number; result: Record<string, unknown> }>;
+    };
+    assert.deepEqual(captured.turnStarts[0]?.sandboxPolicy.writableRoots, [
+      primaryCwd,
+    ]);
+    assert.equal(
+      captured.serverResponses.find((r) => r.id === 200)?.result?.["action"],
+      "accept",
+    );
+    assert.equal(
+      captured.serverResponses.find((r) => r.id === 201)?.result?.["decision"],
+      "decline",
+    );
+  });
 });

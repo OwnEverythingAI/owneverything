@@ -12,7 +12,7 @@ import {
   isLocalWorkspaceRunning,
 } from "./components/AppViewport.tsx";
 import { AutomationsView } from "./components/AutomationsView.tsx";
-import { ContextRail } from "./components/ContextRail.tsx";
+import { ContextRail, type ContextRailTab } from "./components/ContextRail.tsx";
 import { PairWorkspaceModal } from "./components/PairWorkspaceModal.tsx";
 import { CockpitIcon, Rail } from "./components/Rail.tsx";
 import { SearchPalette } from "./components/SearchPalette.tsx";
@@ -21,18 +21,22 @@ import {
   Sidebar,
   buildWorkspaceOptions,
   isHiddenLegacyEmptyThread,
+  resolvePrimaryRepositoryForThread,
 } from "./components/Sidebar.tsx";
 import { ThreadCanvas } from "./components/ThreadCanvas.tsx";
-import { desktopIpc, isTauriRuntime } from "./ipc.ts";
+import { desktopIpc, formatIpcError, isTauriRuntime } from "./ipc.ts";
 import {
   cockpitStore,
   draftOptimisticKey,
   getTotalAttentionCount,
+  isAttentionThread,
   requiresDirectHumanConfirmation,
 } from "./store/cockpitStore.ts";
 import {
   formatApprovalStatusLabel,
   formatVetoCountdown,
+  hasCodePanelCapability,
+  hasThreadChangesPanel,
   isPendingApprovalStatus,
   isPendingVetoStatus,
   type ActiveTurnsPayload,
@@ -161,6 +165,22 @@ export function App() {
   const [pairInitialName, setPairInitialName] = useState("");
   const [showMoveToCloud, setShowMoveToCloud] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
+  const [contextTabByThread, setContextTabByThread] = useState<
+    Record<string, ContextRailTab>
+  >({});
+  const [peekThreadId, setPeekThreadId] = useState<string | null>(null);
+  const [editEnvNonce, setEditEnvNonce] = useState(0);
+  const [newSubthreadNonce, setNewSubthreadNonce] = useState(0);
+  const [legacyGlobalFolders, setLegacyGlobalFolders] = useState<string[]>([]);
+  const [legacyDismissedByWs, setLegacyDismissedByWs] = useState<
+    Record<string, boolean>
+  >({});
+  const [ambiguousRemoteModal, setAmbiguousRemoteModal] = useState<{
+    readonly folderPath: string;
+    readonly matches: readonly string[];
+    readonly selected: string;
+    readonly resolve: (choice: string | null) => void;
+  } | null>(null);
   const [appBounds, setAppBounds] = useState<InlineWebviewBounds | null>(null);
   const [inlineViewError, setInlineViewError] = useState<string | null>(null);
   const [inlineRetryNonce, setInlineRetryNonce] = useState(0);
@@ -337,6 +357,27 @@ export function App() {
 
   const activeWorkspaceId =
     state.activeWorkspaceId ?? workspaceOptions[0]?.id ?? "local";
+  const activeMemberId = useMemo(() => {
+    const raw = state.connectionsById[activeWorkspaceId]?.memberId;
+    return typeof raw === "string" && raw.trim().length > 0
+      ? raw.trim()
+      : undefined;
+  }, [state.connectionsById, activeWorkspaceId]);
+  const legacyAdoptionDismissed = useMemo(() => {
+    if (legacyDismissedByWs[activeWorkspaceId]) return true;
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        return (
+          window.localStorage.getItem(
+            `oe:legacy-adoption-dismissed:${activeWorkspaceId}`,
+          ) === "1"
+        );
+      }
+    } catch {
+      // ignore storage access issues
+    }
+    return false;
+  }, [legacyDismissedByWs, activeWorkspaceId]);
   const activeWorkspaceOption =
     workspaceOptions.find((w) => w.id === activeWorkspaceId) ??
     workspaceOptions[0] ?? {
@@ -393,6 +434,184 @@ export function App() {
   const activeThread = activeThreadId
     ? (state.threadsById[activeThreadId] ?? null)
     : null;
+
+  const parentThread = useMemo(() => {
+    if (!activeThread?.parentThreadId) return null;
+    return state.threadsById[activeThread.parentThreadId] ?? null;
+  }, [activeThread?.parentThreadId, state.threadsById]);
+
+  const childThreads = useMemo(() => {
+    if (!activeThread) return [];
+    const seen = new Set<string>();
+    const out: ThreadSummary[] = [];
+    const pushChild = (c: ThreadSummary) => {
+      const live = state.threadsById[c.id] ?? c;
+      if (live.archivedAt || seen.has(live.id)) return;
+      seen.add(live.id);
+      out.push(live);
+    };
+    const fromMap = state.childThreadsByParent[activeThread.id] ?? [];
+    for (const c of fromMap) {
+      pushChild(c);
+    }
+    for (const t of activeThreads) {
+      if (t.parentThreadId === activeThread.id) {
+        pushChild(t);
+      }
+    }
+    return out;
+  }, [activeThread, state.childThreadsByParent, state.threadsById, activeThreads]);
+
+  const panelHasChanges = useMemo(
+    () => hasThreadChangesPanel(activeThread, childThreads),
+    [activeThread, childThreads],
+  );
+
+  const panelRepoCount = useMemo(() => {
+    if (!activeThread) return 0;
+    const repoIds = new Set<string>();
+    const addAuthor = (t: ThreadSummary) => {
+      if (!hasCodePanelCapability(t)) return;
+      const primary = resolvePrimaryRepositoryForThread(
+        t,
+        state.workspaceRepositories,
+      );
+      const primaryRoot = t.environmentRoots?.find((r) => r.role === "primary");
+      const repoId =
+        primary?.repository.id ??
+        primaryRoot?.repositoryId ??
+        (typeof t.environmentConfig["repositoryId"] === "string" &&
+        t.environmentConfig["repositoryId"].trim()
+          ? t.environmentConfig["repositoryId"].trim()
+          : typeof t.environmentConfig["cwd"] === "string" &&
+              t.environmentConfig["cwd"].trim()
+            ? t.environmentConfig["cwd"].trim()
+            : "repo");
+      repoIds.add(repoId);
+    };
+    addAuthor(activeThread);
+    for (const c of childThreads) {
+      if (!c.archivedAt) addAuthor(c);
+    }
+    return repoIds.size;
+  }, [activeThread, childThreads, state.workspaceRepositories]);
+
+  useEffect(() => {
+    if (!activeThread) return;
+    if (activeThread.isLead || (activeThread.childCount ?? 0) > 0) {
+      void cockpitStore.loadChildThreads(activeThread.id);
+    }
+  }, [activeThread?.id, activeThread?.isLead, activeThread?.childCount]);
+
+  useEffect(() => {
+    if (!activeThread) return;
+    for (const child of childThreads) {
+      if (state.snapshotLoadedByThread[child.id]) continue;
+      if (isAttentionThread(child) || hasCodePanelCapability(child)) {
+        void cockpitStore.subscribeThread(child.id).catch(() => {});
+      }
+    }
+  }, [activeThread?.id, childThreads, state.snapshotLoadedByThread]);
+
+  useEffect(() => {
+    setPeekThreadId(null);
+  }, [activeThreadId, activeWorkspaceId]);
+
+  useEffect(() => {
+    if (!peekThreadId) return;
+    if (state.snapshotLoadedByThread[peekThreadId]) return;
+    void cockpitStore.subscribeThread(peekThreadId);
+  }, [peekThreadId, state.snapshotLoadedByThread]);
+
+  useEffect(() => {
+    if (!inTauri || state.activeInlineView !== "settings" || subNavIndex !== 1) {
+      return;
+    }
+    void cockpitStore.loadGitHubStatus(activeWorkspaceId).catch(() => {});
+  }, [inTauri, state.activeInlineView, subNavIndex, activeWorkspaceId]);
+
+  useEffect(() => {
+    if (
+      !inTauri ||
+      state.activeInlineView !== "settings" ||
+      subNavIndex !== 1 ||
+      legacyAdoptionDismissed
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void desktopIpc
+      .listGrantedFolders()
+      .then((paths) => {
+        if (cancelled) return;
+        const registeredPaths = new Set(
+          state.workspaceRepositories.flatMap((entry) => [
+            ...entry.checkouts.map((c) => c.canonicalPath),
+            ...(entry.activeCheckout
+              ? [entry.activeCheckout.canonicalPath]
+              : []),
+          ]),
+        );
+        setLegacyGlobalFolders(
+          paths.filter((p) => !registeredPaths.has(p)),
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setLegacyGlobalFolders([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    inTauri,
+    state.activeInlineView,
+    subNavIndex,
+    legacyAdoptionDismissed,
+    state.workspaceRepositories,
+  ]);
+
+  const handleAddLocalRepo = useCallback(async () => {
+    const picked = await cockpitStore.addGrantedFolder(
+      activeWorkspaceId,
+      activeMemberId,
+    );
+    if (!picked) return null;
+    let res = await cockpitStore.registerLocalRepo({
+      workspaceConnectionId: activeWorkspaceId,
+      folderPath: picked,
+    });
+    if (
+      res.ambiguousMatches &&
+      res.ambiguousMatches.length > 0 &&
+      !res.repository
+    ) {
+      const selectedRemote = await new Promise<string | null>((resolve) => {
+        setAmbiguousRemoteModal({
+          folderPath: picked,
+          matches: res.ambiguousMatches!,
+          selected: res.ambiguousMatches![0]!,
+          resolve,
+        });
+      });
+      setAmbiguousRemoteModal(null);
+      if (!selectedRemote) {
+        return null;
+      }
+      res = await cockpitStore.registerLocalRepo({
+        workspaceConnectionId: activeWorkspaceId,
+        folderPath: picked,
+        confirmAmbiguousRemote: true,
+        selectedRemoteName: selectedRemote,
+      });
+    }
+    if (!res.repository) {
+      return null;
+    }
+    return {
+      repositoryId: res.repository.id,
+      folderPath: picked,
+    };
+  }, [activeWorkspaceId, activeMemberId]);
 
   const providers = useMemo(
     () =>
@@ -618,15 +837,24 @@ export function App() {
               activeThreadId={activeThreadId}
               stagedAttachmentsByThread={state.stagedAttachmentsByThread}
               viewStateByThread={state.viewStateByThread}
+              recordsByThread={state.recordsByThread}
+              workspaceRepositories={state.workspaceRepositories}
+              groupMode={state.sidebarGroupMode}
+              onChangeGroupMode={(mode) => cockpitStore.setSidebarGroupMode(mode)}
+              onOpenReposSettings={() => {
+                setSubNavIndex(1);
+                cockpitStore.setInlineView("settings");
+              }}
               activeTurnsCount={state.activeTurnsCount}
               keepAwakeActive={state.keepAwakeActive}
               onOpenSearch={() => setShowSearch(true)}
               onCreateThread={() => {
                 void cockpitStore.startNewThreadDraft(activeWorkspaceId);
               }}
-              onSelectThread={(threadId) =>
-                void cockpitStore.selectThread(threadId)
-              }
+              onSelectThread={(threadId) => {
+                setPeekThreadId(null);
+                void cockpitStore.selectThread(threadId);
+              }}
               onArchiveThread={(threadId) =>
                 void cockpitStore.archiveThread(threadId, true)
               }
@@ -648,6 +876,76 @@ export function App() {
             workspaceId={activeWorkspaceId}
             composeMode={composeMode}
             thread={activeThread}
+            parentThread={parentThread}
+            childThreads={childThreads}
+            workspaceRepositories={state.workspaceRepositories}
+            panelHasChanges={panelHasChanges}
+            panelRepoCount={panelRepoCount}
+            requestEditEnvironmentNonce={editEnvNonce}
+            onSelectThread={(threadId) => {
+              setPeekThreadId(null);
+              void cockpitStore.selectThread(threadId);
+            }}
+            onOpenPanelTab={(tab) => {
+              if (!activeThread) return;
+              setContextTabByThread((prev) => ({
+                ...prev,
+                [activeThread.id]: tab,
+              }));
+              cockpitStore.setContextRailOpen(activeThread.id, true);
+            }}
+            onOpenChildPeek={(childId) => {
+              setPeekThreadId(childId);
+              if (activeThread) {
+                cockpitStore.setContextRailOpen(activeThread.id, true);
+              }
+            }}
+            onOpenNewSubthread={() => {
+              if (!activeThread) return;
+              setContextTabByThread((prev) => ({
+                ...prev,
+                [activeThread.id]: "subs",
+              }));
+              cockpitStore.setContextRailOpen(activeThread.id, true);
+              setNewSubthreadNonce((n) => n + 1);
+            }}
+            onSetThreadLead={async (threadId, isLead) => {
+              await cockpitStore.setThreadLead(threadId, isLead);
+              if (isLead) {
+                setContextTabByThread((prev) => ({
+                  ...prev,
+                  [threadId]: "subs",
+                }));
+                cockpitStore.setContextRailOpen(threadId, true);
+              }
+            }}
+            onSpawnChildBatch={async ({
+              parentThreadId,
+              idempotencyKey,
+              specs,
+            }) => {
+              const res = await cockpitStore.spawnChildBatch({
+                parentThreadId,
+                idempotencyKey,
+                specs,
+                confirmEscalation: true,
+              });
+              setContextTabByThread((prev) => ({
+                ...prev,
+                [parentThreadId]: "subs",
+              }));
+              setPeekThreadId(null);
+              cockpitStore.setContextRailOpen(parentThreadId, true);
+              return res;
+            }}
+            onSetThreadResolution={async (params) => {
+              await cockpitStore.setThreadResolution(params);
+            }}
+            onOpenReposSettings={() => {
+              setSubNavIndex(1);
+              cockpitStore.setInlineView("settings");
+            }}
+            onAddLocalRepo={handleAddLocalRepo}
             draftComposer={
               state.draftComposerByWorkspace[activeWorkspaceId] ?? null
             }
@@ -878,6 +1176,10 @@ export function App() {
               if (!activeThread) return;
               await cockpitStore.cancelQueuedInput(activeThread.id, inputId);
             }}
+            onRetargetQueuedInput={async (inputId) => {
+              if (!activeThread) return;
+              await cockpitStore.retargetQueuedInput(activeThread.id, inputId);
+            }}
             onInterruptTurn={async () => {
               if (!activeThread) return;
               await cockpitStore.interruptTurn(activeThread.id);
@@ -930,7 +1232,7 @@ export function App() {
             onOpenExternalUrl={(url) => {
               void cockpitStore.openExternalUrl(url).catch((err) => {
                 cockpitStore.showToast(
-                  err instanceof Error ? err.message : "Blocked external URL",
+                  formatIpcError(err, "Blocked external URL"),
                 );
               });
             }}
@@ -945,9 +1247,11 @@ export function App() {
               setSubNavIndex(0);
               cockpitStore.setInlineView("settings");
             }}
-            onAddGrantedFolder={() => cockpitStore.addGrantedFolder()}
+            onAddGrantedFolder={() =>
+              cockpitStore.addGrantedFolder(activeWorkspaceId, activeMemberId)
+            }
             onInspectGitRepo={(folderPath) =>
-              cockpitStore.inspectGitRepo(folderPath)
+              cockpitStore.inspectGitRepo(folderPath, activeWorkspaceId)
             }
             onUpdateThreadEnvironment={(params) => {
               if (!activeThread) return Promise.resolve();
@@ -980,6 +1284,9 @@ export function App() {
               )
             }
             thread={activeThread}
+            parentThread={parentThread}
+            childThreads={childThreads}
+            workspaceRepositories={state.workspaceRepositories}
             records={
               activeThread
                 ? (state.recordsByThread[activeThread.id] ?? [])
@@ -990,6 +1297,12 @@ export function App() {
                 ? (state.interactionsByThread[activeThread.id] ?? [])
                 : []
             }
+            interactionsByThread={state.interactionsByThread}
+            messagesByThread={state.messagesByThread}
+            turnsByThread={state.turnsByThread}
+            streamingDeltaByThread={state.streamingDeltaByThread}
+            toolCallsByThread={state.toolCallsByThread}
+            operationsByKey={state.operationsByKey}
             gitStatus={
               activeThread
                 ? (state.gitStatusByThread[activeThread.id] ?? null)
@@ -1000,6 +1313,27 @@ export function App() {
                 ? (state.gitDiffByThread[activeThread.id] ?? null)
                 : null
             }
+            gitStatusByThread={state.gitStatusByThread}
+            gitDiffByThread={state.gitDiffByThread}
+            githubAppStatus={state.githubAppStatus}
+            githubPrsByThreadRepo={state.githubPrsByThreadRepo}
+            onSyncThreadGitHubPr={(params) =>
+              cockpitStore.syncThreadGitHubPr({
+                workspaceConnectionId: activeWorkspaceId,
+                ...params,
+              })
+            }
+            onOpenExternalUrl={(url) => {
+              void cockpitStore.openExternalUrl(url).catch((err) => {
+                cockpitStore.showToast(
+                  formatIpcError(err, "Blocked external URL"),
+                );
+              });
+            }}
+            onOpenReposSettings={() => {
+              setSubNavIndex(1);
+              cockpitStore.setInlineView("settings");
+            }}
             gitBusy={
               activeThread
                 ? (state.operationsByKey[`git:thread:${activeThread.id}`]?.busy ??
@@ -1012,11 +1346,88 @@ export function App() {
                     ?.error ?? null)
                 : null
             }
+            activeTab={
+              activeThread ? (contextTabByThread[activeThread.id] ?? null) : null
+            }
+            onChangeTab={(tab) => {
+              if (!activeThread) return;
+              setContextTabByThread((prev) => ({
+                ...prev,
+                [activeThread.id]: tab,
+              }));
+            }}
+            peekThreadId={peekThreadId}
+            onOpenPeek={(childId) => {
+              setPeekThreadId(childId);
+              if (activeThread) {
+                cockpitStore.setContextRailOpen(activeThread.id, true);
+              }
+            }}
+            onClosePeek={() => setPeekThreadId(null)}
+            onSelectThread={(threadId) => {
+              setPeekThreadId(null);
+              void cockpitStore.selectThread(threadId);
+            }}
+            onMarkRead={(threadId, lastReadSeq) => {
+              void cockpitStore.markRead(threadId, lastReadSeq);
+            }}
+            onOpenApprovalInApp={(wsId, approvalId) => {
+              void cockpitStore.openApprovalInApp(wsId, approvalId);
+            }}
+            onSpawnChildThread={async (spec) => {
+              if (!activeThread) return;
+              const created = await cockpitStore.spawnChildThread({
+                parentThreadId: activeThread.id,
+                spec,
+                confirmEscalation: true,
+              });
+              setPeekThreadId(created.thread.id);
+              return created;
+            }}
+            requestNewSubthreadNonce={newSubthreadNonce}
+            defaultProviderId={
+              activeThread?.providerId ?? providers[0]?.id ?? null
+            }
+            onEditEnvironment={() => setEditEnvNonce((n) => n + 1)}
+            onClosePanel={() => {
+              if (!activeThread) return;
+              cockpitStore.setContextRailOpen(activeThread.id, false);
+            }}
+            onSendChildReply={async (childId, text) => {
+              const child = state.threadsById[childId];
+              if (child?.status === "running") {
+                await cockpitStore.enqueueFollowUp({ threadId: childId, text });
+              } else {
+                await cockpitStore.sendTurn({ threadId: childId, text });
+              }
+            }}
+            onSetThreadResolution={async (params) => {
+              await cockpitStore.setThreadResolution(params);
+            }}
+            onResolveChildInteraction={async (
+              childId,
+              interactionId,
+              decision,
+              input,
+            ) => {
+              await cockpitStore.resolveInteraction({
+                threadId: childId,
+                interactionId,
+                decision,
+                ...(input ? { input } : {}),
+              });
+            }}
             onRefreshGit={handleRefreshGit}
+            onRefreshThreadGit={(threadId) => {
+              void cockpitStore.refreshThreadGit(threadId);
+            }}
             onStageFile={async (filePath) => {
               if (activeThread) {
                 await cockpitStore.stageThreadFiles(activeThread.id, [filePath]);
               }
+            }}
+            onStageThreadFile={async (threadId, filePath) => {
+              await cockpitStore.stageThreadFiles(threadId, [filePath]);
             }}
             onUnstageFile={async (filePath) => {
               if (activeThread) {
@@ -1024,6 +1435,9 @@ export function App() {
                   filePath,
                 ]);
               }
+            }}
+            onUnstageThreadFile={async (threadId, filePath) => {
+              await cockpitStore.unstageThreadFiles(threadId, [filePath]);
             }}
             onRevertFile={async (filePath, includeUntracked) => {
               if (activeThread) {
@@ -1034,16 +1448,29 @@ export function App() {
                 );
               }
             }}
+            onRevertThreadFile={async (threadId, filePath, includeUntracked) => {
+              await cockpitStore.revertThreadFile(
+                threadId,
+                filePath,
+                includeUntracked,
+              );
+            }}
             onInspectWorktree={() => {
               if (!activeThread) {
                 throw new Error("No active thread");
               }
               return cockpitStore.inspectThreadWorktree(activeThread.id);
             }}
+            onInspectThreadWorktree={(threadId) =>
+              cockpitStore.inspectThreadWorktree(threadId)
+            }
             onRemoveWorktree={async (force) => {
               if (activeThread) {
                 await cockpitStore.removeThreadWorktree(activeThread.id, force);
               }
+            }}
+            onRemoveThreadWorktree={async (threadId, force) => {
+              await cockpitStore.removeThreadWorktree(threadId, force);
             }}
             onOpenRecord={(rec) => {
               void cockpitStore.openWorkspaceRoute(activeWorkspaceId, {
@@ -1133,13 +1560,31 @@ export function App() {
       ) : (
         <section className="main" aria-label="Settings">
           <header className="topbar">
-            <h2>Settings</h2>
+            <h2>
+              {subNavIndex === 1
+                ? "Settings › Repos & folders"
+                : subNavIndex === 2
+                  ? "Settings › Providers"
+                  : "Settings › Local & cloud"}
+            </h2>
+            <span className="sp" />
+            <div className="top-r">
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => cockpitStore.setInlineView("threads")}
+              >
+                Back to threads
+              </button>
+            </div>
           </header>
           <SettingsView
             inTauri={inTauri}
+            subNavIndex={subNavIndex}
             localStatus={state.localStatus}
             sidecarStatus={state.sidecarStatus}
             activeWorkspaceId={activeWorkspaceId}
+            activeWorkspaceName={activeWorkspaceOption.name}
             workspaces={workspacesList}
             connections={Object.values(state.connectionsById)}
             providers={providers}
@@ -1147,6 +1592,13 @@ export function App() {
             providerCatalogs={state.providerCatalogs}
             providerUsageById={state.providerUsageById}
             grantedFolders={state.grantedFolders}
+            workspaceRepositories={state.workspaceRepositories}
+            rememberedDefaults={state.defaultsByWorkspace[activeWorkspaceId] ?? null}
+            ghProbeResult={state.ghProbeResult}
+            githubStatus={state.githubAppStatus}
+            legacyGlobalFolders={
+              legacyAdoptionDismissed ? [] : legacyGlobalFolders
+            }
             cliProbes={state.cliProbes}
             providerOverrides={state.providerOverrides}
             deviceGrants={state.deviceGrants}
@@ -1164,15 +1616,156 @@ export function App() {
               cockpitStore.openWorkspaceRoute(wsId)
             }
             onUnpairWorkspace={(wsId) => cockpitStore.unpairWorkspace(wsId)}
-            onRefreshConnections={() =>
-              cockpitStore.forceRefreshConnections()
-            }
+            onRefreshConnections={async () => {
+              await cockpitStore.forceRefreshConnections();
+              void cockpitStore.loadGitHubStatus(activeWorkspaceId).catch(() => {});
+            }}
             onRetrySidecar={() => cockpitStore.retrySidecar()}
             onAddGrantedFolder={async () => {
-              await cockpitStore.addGrantedFolder();
+              await cockpitStore.addGrantedFolder(
+                activeWorkspaceId,
+                activeMemberId,
+              );
             }}
             onRemoveGrantedFolder={(p) =>
-              cockpitStore.removeGrantedFolder(p)
+              cockpitStore.removeGrantedFolder(
+                p,
+                activeWorkspaceId,
+                activeMemberId,
+              )
+            }
+            onChooseFolder={() =>
+              desktopIpc.pickDirectory("Choose Clone Destination Folder")
+            }
+            onAddLocalRepo={handleAddLocalRepo}
+            onUpdateRepo={({ repositoryId, name, shortTag }) =>
+              cockpitStore.updateWorkspaceRepo({
+                workspaceConnectionId: activeWorkspaceId,
+                repositoryId,
+                ...(name !== undefined ? { name } : {}),
+                ...(shortTag !== undefined ? { shortTag } : {}),
+              })
+            }
+            onArchiveRepo={(repositoryId) =>
+              cockpitStore.updateWorkspaceRepo({
+                workspaceConnectionId: activeWorkspaceId,
+                repositoryId,
+                archive: true,
+              })
+            }
+            onRemoveCheckout={(checkoutId) =>
+              cockpitStore.removeRepoCheckout({
+                workspaceConnectionId: activeWorkspaceId,
+                checkoutId,
+              })
+            }
+            onGhProbe={() => cockpitStore.ghProbe()}
+            onGhList={(params) => cockpitStore.ghList(params)}
+            onGhClone={async ({ ownerWithName, targetParentDir }) => {
+              const parentAlreadyGranted =
+                state.grantedFolders.includes(targetParentDir);
+              if (parentAlreadyGranted) {
+                return cockpitStore.ghClone({
+                  workspaceConnectionId: activeWorkspaceId,
+                  ownerWithName,
+                  targetParentDir,
+                });
+              }
+              const parts = ownerWithName.trim().split("/");
+              const repoName = parts.length === 2 ? (parts[1] ?? "").trim() : "";
+              if (!repoName) {
+                throw new Error(
+                  `Invalid GitHub repository format: "${ownerWithName}"`,
+                );
+              }
+              const prepared = await desktopIpc.prepareCloneFolder(
+                targetParentDir,
+                repoName,
+                activeWorkspaceId,
+                activeMemberId,
+              );
+              try {
+                const cloned = await cockpitStore.ghClone({
+                  workspaceConnectionId: activeWorkspaceId,
+                  ownerWithName,
+                  targetParentDir,
+                  targetDir: prepared.targetDir,
+                });
+                await cockpitStore.refreshConnections().catch(() => {});
+                return cloned;
+              } catch (err) {
+                await cockpitStore
+                  .removeGrantedFolder(
+                    prepared.targetDir,
+                    activeWorkspaceId,
+                    activeMemberId,
+                  )
+                  .catch(() => {});
+                throw err;
+              }
+            }}
+            onAdoptLegacyFolder={async (folderPath) => {
+              await desktopIpc.addGrantedFolder(
+                folderPath,
+                activeWorkspaceId,
+                activeMemberId,
+              );
+              await cockpitStore.registerLocalRepo({
+                workspaceConnectionId: activeWorkspaceId,
+                folderPath,
+                confirmAmbiguousRemote: true,
+              });
+              setLegacyGlobalFolders((prev) =>
+                prev.filter((p) => p !== folderPath),
+              );
+            }}
+            onDismissLegacyAdoption={() => {
+              setLegacyDismissedByWs((prev) => ({
+                ...prev,
+                [activeWorkspaceId]: true,
+              }));
+              try {
+                if (typeof window !== "undefined" && window.localStorage) {
+                  window.localStorage.setItem(
+                    `oe:legacy-adoption-dismissed:${activeWorkspaceId}`,
+                    "1",
+                  );
+                }
+              } catch {
+                // ignore storage errors
+              }
+            }}
+            onLoadGitHubStatus={() =>
+              cockpitStore.loadGitHubStatus(activeWorkspaceId)
+            }
+            onDiscoverGitHub={(params) =>
+              cockpitStore.discoverGitHub({
+                workspaceConnectionId: activeWorkspaceId,
+                ...params,
+              })
+            }
+            onConnectGitHubApp={() =>
+              cockpitStore.startGitHubConnect({
+                workspaceConnectionId: activeWorkspaceId,
+              })
+            }
+            onSelectGitHubRepos={(params) =>
+              cockpitStore.selectGitHubRepos({
+                workspaceConnectionId: activeWorkspaceId,
+                ...params,
+              })
+            }
+            onSetGitHubSync={(syncEnabled) =>
+              cockpitStore.setGitHubSync({
+                workspaceConnectionId: activeWorkspaceId,
+                syncEnabled,
+              })
+            }
+            onDisconnectGitHub={(params) =>
+              cockpitStore.disconnectGitHub({
+                workspaceConnectionId: activeWorkspaceId,
+                ...params,
+              })
             }
             onSaveProviderOverrides={(o) =>
               cockpitStore.saveProviderOverrides(o)
@@ -1263,14 +1856,70 @@ export function App() {
         onCompleted={handleMigrationCompleted}
       />
 
+      {ambiguousRemoteModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Choose repository remote"
+        >
+          <div className="modal-card">
+            <h2 style={{ marginTop: 0 }}>
+              Multiple remotes detected — choose which remote identifies this repo
+            </h2>
+            <p className="muted">
+              Folder <code className="mono">{ambiguousRemoteModal.folderPath}</code>{" "}
+              has multiple Git remotes. Pick the remote to register for{" "}
+              <strong>{activeWorkspaceOption.name}</strong>:
+            </p>
+            <div className="row-list" role="radiogroup" aria-label="Git remotes">
+              {ambiguousRemoteModal.matches.map((remoteName) => (
+                <label key={remoteName} className="toggle-row">
+                  <input
+                    type="radio"
+                    name="ambiguous-remote"
+                    checked={ambiguousRemoteModal.selected === remoteName}
+                    onChange={() =>
+                      setAmbiguousRemoteModal((prev) =>
+                        prev ? { ...prev, selected: remoteName } : prev,
+                      )
+                    }
+                  />
+                  <span className="mono">{remoteName}</span>
+                </label>
+              ))}
+            </div>
+            <div className="acts" style={{ marginTop: 14 }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => ambiguousRemoteModal.resolve(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn p"
+                onClick={() =>
+                  ambiguousRemoteModal.resolve(ambiguousRemoteModal.selected)
+                }
+              >
+                Register repository
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <SearchPalette
         open={showSearch}
         query={state.searchQuery}
         results={state.searchResults}
         searching={state.operationsByKey["threads:search"]?.busy ?? false}
         error={state.operationsByKey["threads:search"]?.error ?? null}
+        activeWorkspaceName={activeWorkspaceOption.name}
         workspacesById={state.workspacesById}
-        onSearch={(q) => void cockpitStore.searchThreads(q)}
+        onSearch={(q) => void cockpitStore.searchThreads(q, activeWorkspaceId)}
         onSelectHit={(hit) => {
           setShowSearch(false);
           cockpitStore.clearSearch();

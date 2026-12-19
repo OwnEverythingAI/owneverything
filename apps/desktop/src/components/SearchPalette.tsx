@@ -8,6 +8,7 @@ export interface SearchPaletteProps {
   readonly results: readonly ThreadSearchHit[];
   readonly searching: boolean;
   readonly error?: string | null;
+  readonly activeWorkspaceName?: string | null;
   readonly workspacesById: Readonly<Record<string, WorkspaceSummary>>;
   readonly onSearch: (query: string) => void;
   readonly onSelectHit: (hit: ThreadSearchHit) => void;
@@ -26,6 +27,7 @@ export function SearchPalette({
   results,
   searching,
   error,
+  activeWorkspaceName,
   workspacesById,
   onSearch,
   onSelectHit,
@@ -95,7 +97,11 @@ export function SearchPalette({
             ref={inputRef}
             type="search"
             className="search-input"
-            placeholder="Search threads, messages, and linked records..."
+            placeholder={
+              activeWorkspaceName
+                ? `Search threads in ${activeWorkspaceName}...`
+                : "Search threads, messages, and linked records..."
+            }
             aria-label="Search threads"
             value={query}
             onChange={(e) => onSearch(e.target.value)}
@@ -119,10 +125,16 @@ export function SearchPalette({
             </div>
           ) : !query.trim() ? (
             <div className="search-empty">
-              Type to search thread titles, conversation history, and linked records.
+              {activeWorkspaceName
+                ? `Type to search threads, messages, and linked records in ${activeWorkspaceName}.`
+                : "Type to search thread titles, conversation history, and linked records."}
             </div>
           ) : results.length === 0 && !searching ? (
-            <div className="search-empty">No matching threads</div>
+            <div className="search-empty">
+              {activeWorkspaceName
+                ? `No matching threads in ${activeWorkspaceName}`
+                : "No matching threads"}
+            </div>
           ) : (
             results.map((hit, idx) => {
               const wsName =

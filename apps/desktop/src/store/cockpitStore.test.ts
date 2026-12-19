@@ -34,6 +34,8 @@ import {
   buildWorkspaceExternalUrl,
   buildWorkspaceWebPath,
 } from "../components/AppViewport.tsx";
+import { SettingsView } from "../components/SettingsView.tsx";
+import { ContextRail } from "../components/ContextRail.tsx";
 import {
   type TauriChannelHandle,
   type ThreadRpcOptions,
@@ -47,6 +49,8 @@ import {
   getCapabilityBadgeLabel,
   hasCodePanelCapability,
   hasFolderGrant,
+  hasThreadChangesPanel,
+  type WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
 import {
   type CockpitState,
@@ -9725,6 +9729,1959 @@ describe("Stage 3 Integration & Live / Replay / Snapshot Equivalence", () => {
     } finally {
       storeA._disposeTimers();
       await harness.close();
+    }
+  });
+});
+
+describe("M2A: Multi-Repo Store, Scoped Folder Grants, Attention Deduplication & Search Scoping", () => {
+  it("deduplicates attention count across parent + child threads strictly from each thread's own state", () => {
+    const parentIdleWithAggregatedChild = makeThread({
+      id: "th_parent_idle",
+      status: "idle",
+      pendingInteractionCount: 0,
+      unreadCount: 0,
+      isLead: true,
+      childCount: 1,
+      aggregatedWaitingCount: 2,
+    });
+    const waitingChild = makeThread({
+      id: "th_child_wait",
+      parentThreadId: "th_parent_idle",
+      status: "waiting_interaction",
+      pendingInteractionCount: 1,
+      unreadCount: 0,
+    });
+    const multiSignalChild = makeThread({
+      id: "th_child_multi",
+      parentThreadId: "th_parent_idle",
+      status: "failed",
+      pendingInteractionCount: 2,
+      unreadCount: 4,
+    });
+
+    assert.equal(isAttentionThread(parentIdleWithAggregatedChild), false);
+    assert.equal(isAttentionThread(waitingChild), true);
+    assert.equal(isAttentionThread(multiSignalChild), true);
+
+    const stateOnlyChildWaiting: Pick<
+      CockpitState,
+      "threadsById" | "interactionsByThread" | "approvalsByWorkspaceId" | "approvals"
+    > = {
+      threadsById: {
+        [parentIdleWithAggregatedChild.id]: parentIdleWithAggregatedChild,
+        [waitingChild.id]: waitingChild,
+      },
+      interactionsByThread: {},
+      approvalsByWorkspaceId: {},
+      approvals: [],
+    };
+    assert.equal(getTotalAttentionCount(stateOnlyChildWaiting), 1);
+
+    const parentWithOwnUnread = makeThread({
+      ...parentIdleWithAggregatedChild,
+      unreadCount: 1,
+    });
+    const stateParentAndTwoChildren: Pick<
+      CockpitState,
+      "threadsById" | "interactionsByThread" | "approvalsByWorkspaceId" | "approvals"
+    > = {
+      threadsById: {
+        [parentWithOwnUnread.id]: parentWithOwnUnread,
+        [waitingChild.id]: waitingChild,
+        [multiSignalChild.id]: multiSignalChild,
+      },
+      interactionsByThread: {},
+      approvalsByWorkspaceId: {},
+      approvals: [],
+    };
+    assert.equal(getTotalAttentionCount(stateParentAndTwoChildren), 3);
+  });
+
+  it("hasThreadChangesPanel surfaces Changes tab for 0-primary parent threads with active code children", () => {
+    const zeroPrimaryParent = makeThread({
+      id: "th_lead_zero",
+      isLead: true,
+      environmentKind: "granted-folder",
+      executionPolicy: {
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "folder-read",
+      },
+      environmentConfig: { zeroPrimary: true, cwd: "" },
+    });
+    const codeChild = makeThread({
+      id: "th_child_wt",
+      parentThreadId: "th_lead_zero",
+      environmentKind: "git-worktree",
+      executionPolicy: {
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "code-execution",
+      },
+    });
+    const archivedCodeChild = makeThread({
+      ...codeChild,
+      id: "th_child_arch",
+      archivedAt: "2026-12-19T00:00:00.000Z",
+    });
+
+    assert.equal(hasCodePanelCapability(zeroPrimaryParent), false);
+    assert.equal(hasThreadChangesPanel(zeroPrimaryParent, []), false);
+    assert.equal(
+      hasThreadChangesPanel(zeroPrimaryParent, [archivedCodeChild]),
+      false,
+    );
+    assert.equal(
+      hasThreadChangesPanel(zeroPrimaryParent, [archivedCodeChild, codeChild]),
+      true,
+    );
+  });
+
+  it("passes (activeWorkspaceId, activeMemberId) to folder grant IPCs and isolates repos/folders per workspace", async () => {
+    const grantCalls: Array<{
+      op: string;
+      path?: string | undefined;
+      ws?: string | undefined;
+      member?: string | undefined;
+    }> = [];
+    const foldersByScope = new Map<string, string[]>([
+      ["ws_a:mem_a", ["/repos/alpha"]],
+      ["ws_b:mem_b", ["/repos/beta"]],
+    ]);
+    const repoA: WorkspaceRepositoryWithCheckout = {
+      repository: {
+        id: "wrep_a",
+        workspaceConnectionId: "ws_a",
+        kind: "git",
+        name: "Alpha",
+        shortTag: "alpha",
+        normalizedRemoteUrl: "github.com/org/alpha",
+        scmHost: "github.com",
+        externalRepoFullName: "org/alpha",
+        externalRepoId: null,
+        archivedAt: null,
+        createdAt: "2026-12-19T00:00:00.000Z",
+        updatedAt: "2026-12-19T00:00:00.000Z",
+      },
+      checkouts: [],
+      activeCheckout: null,
+    };
+    const repoB: WorkspaceRepositoryWithCheckout = {
+      repository: {
+        ...repoA.repository,
+        id: "wrep_b",
+        workspaceConnectionId: "ws_b",
+        name: "Beta",
+        shortTag: "beta",
+      },
+      checkouts: [],
+      activeCheckout: null,
+    };
+
+    const connections: WorkspaceConnection[] = [
+      {
+        id: "ws_a",
+        kind: "paired",
+        name: "Workspace A",
+        baseUrl: "https://a.example",
+        installationId: "inst_a",
+        memberId: "mem_a",
+        memberRole: "owner",
+        generation: 1,
+        status: "connected",
+      },
+      {
+        id: "ws_b",
+        kind: "paired",
+        name: "Workspace B",
+        baseUrl: "https://b.example",
+        installationId: "inst_b",
+        memberId: "mem_b",
+        memberRole: "editor",
+        generation: 1,
+        status: "connected",
+      },
+    ];
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          if (method === "connection.list") return { connections };
+          if (method === "provider.list") return { providers: [] };
+          if (method === "thread.list") return { threads: [] };
+          if (method === "workspace.subscribe") {
+            return {
+              subscriptionId: `wsub_${String(params["workspaceConnectionId"])}`,
+              epoch: 1,
+              threads: [],
+            };
+          }
+          if (method === "repo.list") {
+            return {
+              repositories:
+                params["workspaceConnectionId"] === "ws_b" ? [repoB] : [repoA],
+            };
+          }
+          return {};
+        },
+        {
+          pickDirectory: async () => "/repos/alpha-extra",
+          listGrantedFolders: async (ws, member) => {
+            grantCalls.push({ op: "list", ws, member });
+            return foldersByScope.get(`${ws ?? ""}:${member ?? ""}`) ?? [];
+          },
+          addGrantedFolder: async (folderPath, ws, member) => {
+            grantCalls.push({ op: "add", path: folderPath, ws, member });
+            const key = `${ws ?? ""}:${member ?? ""}`;
+            const next = [...(foldersByScope.get(key) ?? []), folderPath];
+            foldersByScope.set(key, next);
+            return next;
+          },
+          removeGrantedFolder: async (folderPath, ws, member) => {
+            grantCalls.push({ op: "remove", path: folderPath, ws, member });
+            const key = `${ws ?? ""}:${member ?? ""}`;
+            const next = (foldersByScope.get(key) ?? []).filter(
+              (p) => p !== folderPath,
+            );
+            foldersByScope.set(key, next);
+            return next;
+          },
+        },
+      ),
+    );
+
+    try {
+      await store.initialize();
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_a");
+      assert.deepEqual(store.getSnapshot().grantedFolders, ["/repos/alpha"]);
+      assert.deepEqual(
+        store.getSnapshot().workspaceRepositories.map((r) => r.repository.id),
+        ["wrep_a"],
+      );
+      assert.ok(
+        grantCalls.some(
+          (c) => c.op === "list" && c.ws === "ws_a" && c.member === "mem_a",
+        ),
+      );
+
+      await store.addGrantedFolder();
+      assert.deepEqual(store.getSnapshot().grantedFolders, [
+        "/repos/alpha",
+        "/repos/alpha-extra",
+      ]);
+      assert.ok(
+        grantCalls.some(
+          (c) =>
+            c.op === "add" &&
+            c.path === "/repos/alpha-extra" &&
+            c.ws === "ws_a" &&
+            c.member === "mem_a",
+        ),
+      );
+
+      await store.selectWorkspace("ws_b");
+      assert.deepEqual(store.getSnapshot().grantedFolders, ["/repos/beta"]);
+      assert.deepEqual(
+        store.getSnapshot().workspaceRepositories.map((r) => r.repository.id),
+        ["wrep_b"],
+      );
+
+      await store.removeGrantedFolder("/repos/beta");
+      assert.deepEqual(store.getSnapshot().grantedFolders, []);
+      assert.ok(
+        grantCalls.some(
+          (c) =>
+            c.op === "remove" &&
+            c.path === "/repos/beta" &&
+            c.ws === "ws_b" &&
+            c.member === "mem_b",
+        ),
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("supports repo registry actions, ghProbe/ghList/ghClone, sidebarGroupMode, environmentSelection, subthread helpers, string error surfacing, and searchThreads workspace scoping", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> =
+      [];
+    const repoEntry: WorkspaceRepositoryWithCheckout = {
+      repository: {
+        id: "wrep_1",
+        workspaceConnectionId: "ws_north",
+        kind: "git",
+        name: "OwnEverything",
+        shortTag: "oe",
+        normalizedRemoteUrl: "github.com/owneverythingai/owneverything",
+        scmHost: "github.com",
+        externalRepoFullName: "owneverythingai/owneverything",
+        externalRepoId: null,
+        archivedAt: null,
+        createdAt: "2026-12-19T00:00:00.000Z",
+        updatedAt: "2026-12-19T00:00:00.000Z",
+      },
+      checkouts: [],
+      activeCheckout: null,
+    };
+    let reposList: WorkspaceRepositoryWithCheckout[] = [];
+
+    const parentThread = makeThread({
+      id: "th_parent",
+      workspaceConnectionId: "ws_north",
+      title: "Coordinate release",
+      isLead: true,
+    });
+    const childThread = makeThread({
+      id: "th_child_1",
+      parentThreadId: "th_parent",
+      workspaceConnectionId: "ws_north",
+      title: "Fix API",
+      environmentKind: "git-worktree",
+      executionPolicy: {
+        workspaceAuthority: parentThread.executionPolicy.workspaceAuthority,
+        capabilityProfile: "code-execution",
+        localApprovalMode: "accept-edits",
+      },
+    });
+
+    const store = createCockpitStore(
+      makeMockTransport(async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "connection.list") {
+          return {
+            connections: [
+              {
+                id: "ws_north",
+                kind: "paired",
+                name: "Northstar",
+                baseUrl: "https://north.example",
+                installationId: "inst_1",
+                memberId: "mem_1",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+              },
+            ],
+          };
+        }
+        if (method === "provider.list") return { providers: [] };
+        if (method === "thread.list") return { threads: [parentThread] };
+        if (method === "thread.subscribe") {
+          return makeSubscribeResult(makeSnapshot(parentThread, 1));
+        }
+        if (method === "workspace.subscribe") {
+          return { subscriptionId: "wsub_1", epoch: 1, threads: [parentThread] };
+        }
+        if (method === "repo.list") {
+          return { repositories: reposList };
+        }
+        if (method === "repo.registerLocal") {
+          reposList = [repoEntry];
+          return {
+            repository: repoEntry.repository,
+            checkout: {
+              id: "chk_1",
+              repositoryId: "wrep_1",
+              workspaceConnectionId: "ws_north",
+              memberId: "mem_1",
+              canonicalPath: String(params["folderPath"]),
+              grantRef: String(params["folderPath"]),
+              isPrimaryCheckout: true,
+              validationState: "valid",
+              detectedRemoteUrl: "github.com/owneverythingai/owneverything",
+              currentBranch: "main",
+              headSha: "abc123",
+              dirtyFileCount: 0,
+              activeWorktreeCount: 0,
+              lastInspectedAt: "2026-12-19T00:00:00.000Z",
+              createdAt: "2026-12-19T00:00:00.000Z",
+              updatedAt: "2026-12-19T00:00:00.000Z",
+            },
+          };
+        }
+        if (method === "repo.update") {
+          const updated = {
+            ...repoEntry.repository,
+            shortTag: String(params["shortTag"] ?? repoEntry.repository.shortTag),
+          };
+          reposList = [{ ...repoEntry, repository: updated }];
+          return { repository: updated };
+        }
+        if (method === "repo.removeCheckout") {
+          reposList = [];
+          return { ok: true };
+        }
+        if (method === "repo.ghProbe") {
+          return { installed: true, authenticated: true, username: "octocat" };
+        }
+        if (method === "repo.ghList") {
+          return {
+            repositories: [
+              {
+                nameWithOwner: "owneverythingai/owneverything",
+                url: "https://github.com/owneverythingai/owneverything",
+                isPrivate: false,
+                defaultBranch: "main",
+              },
+            ],
+          };
+        }
+        if (method === "repo.ghClone") {
+          reposList = [repoEntry];
+          return {
+            repository: repoEntry.repository,
+            checkout: {
+              id: "chk_clone",
+              repositoryId: "wrep_1",
+              workspaceConnectionId: "ws_north",
+              memberId: "mem_1",
+              canonicalPath: "/repos/owneverything",
+              grantRef: "/repos",
+              isPrimaryCheckout: true,
+              validationState: "valid",
+              detectedRemoteUrl: "github.com/owneverythingai/owneverything",
+              currentBranch: "main",
+              headSha: "def456",
+              dirtyFileCount: 0,
+              activeWorktreeCount: 0,
+              lastInspectedAt: "2026-12-19T00:00:00.000Z",
+              createdAt: "2026-12-19T00:00:00.000Z",
+              updatedAt: "2026-12-19T00:00:00.000Z",
+            },
+          };
+        }
+        if (method === "thread.spawnChild") {
+          return {
+            thread: childThread,
+            snapshot: makeSnapshot(childThread, 1),
+            sendResult: {
+              threadId: childThread.id,
+              turnId: "turn_c1",
+              acceptedSeq: 1,
+              queued: false,
+            },
+            idempotentHit: false,
+          };
+        }
+        if (method === "thread.spawnBatch") {
+          return {
+            batch: {
+              id: "batch_1",
+              parentThreadId: "th_parent",
+              workspaceConnectionId: "ws_north",
+              idempotencyKey: String(params["idempotencyKey"]),
+              status: "completed",
+              maxConcurrency: 2,
+              childSpecs: [],
+              childThreadIds: [childThread.id],
+              createdAt: "2026-12-19T00:00:00.000Z",
+              updatedAt: "2026-12-19T00:00:00.000Z",
+            },
+            children: [
+              {
+                thread: childThread,
+                snapshot: makeSnapshot(childThread, 1),
+                sendResult: {
+                  threadId: childThread.id,
+                  turnId: "turn_c1",
+                  acceptedSeq: 1,
+                  queued: false,
+                },
+                idempotentHit: false,
+              },
+            ],
+          };
+        }
+        if (method === "thread.setLead") {
+          return { thread: { ...parentThread, isLead: Boolean(params["isLead"]) } };
+        }
+        if (method === "thread.setResolution") {
+          return {
+            thread: {
+              ...childThread,
+              resolutionState: "resolved",
+              childOutcome: {
+                resolutionState: "resolved",
+                summary: "Fixed",
+                artifacts: [],
+                decisions: [],
+                blockers: [],
+                nextActions: [],
+                updatedAt: "2026-12-19T00:00:00.000Z",
+              },
+            },
+          };
+        }
+        if (method === "thread.listChildren") {
+          return { children: [childThread] };
+        }
+        if (method === "thread.attachRecord") {
+          return {
+            record: {
+              threadId: String(params["threadId"]),
+              workspaceId: "ws_north",
+              module: String(params["module"]),
+              entity: String(params["entity"]),
+              recordId: String(params["recordId"]),
+              label: String(params["label"]),
+              linkRole: params["linkRole"] as "primary" | "linked",
+              createdAt: "2026-12-19T00:00:00.000Z",
+            },
+          };
+        }
+        if (method === "thread.updateEnvironment") {
+          throw "NOT_A_GIT_REPO: /tmp/plain is not a git repository";
+        }
+        if (method === "thread.search") {
+          return { results: [] };
+        }
+        if (method === "defaults.set") {
+          return {
+            defaults: {
+              workspaceConnectionId: "ws_north",
+              memberId: "mem_1",
+              connectionGeneration: 1,
+              providerId: "claude",
+              model: null,
+              effort: null,
+              environmentKind: String(params["environmentKind"]),
+              folderPath: (params["folderPath"] as string | null) ?? null,
+              preferWorktree: Boolean(params["preferWorktree"]),
+              localApprovalMode: "standard",
+              autoAcceptEditsOptIn: false,
+              environmentSelection: params["environmentSelection"] ?? null,
+              updatedAt: "2026-12-19T00:00:00.000Z",
+            },
+          };
+        }
+        if (method === "thread.createAndSend") {
+          const created = makeThread({
+            id: "th_zero_primary",
+            workspaceConnectionId: "ws_north",
+            environmentKind: "granted-folder",
+            executionPolicy: {
+              workspaceAuthority: parentThread.executionPolicy.workspaceAuthority,
+              capabilityProfile: "folder-read",
+              localApprovalMode: "standard",
+            },
+          });
+          return {
+            thread: created,
+            snapshot: makeSnapshot(created, 1),
+            sendResult: {
+              threadId: created.id,
+              turnId: "turn_zp",
+              acceptedSeq: 1,
+              queued: false,
+            },
+            idempotentHit: false,
+          };
+        }
+        return {};
+      }),
+      { draftDebounceMs: 20 },
+    );
+
+    try {
+      await store.initialize();
+
+      // Sidebar group mode
+      assert.equal(store.getSnapshot().sidebarGroupMode, "recent");
+      store.setSidebarGroupMode("repo");
+      assert.equal(store.getSnapshot().sidebarGroupMode, "repo");
+
+      // Repo & gh actions
+      await store.registerLocalRepo({ folderPath: "/repos/oe", shortTag: "oe" });
+      assert.equal(store.getSnapshot().workspaceRepositories.length, 1);
+      await store.updateWorkspaceRepo({ repositoryId: "wrep_1", shortTag: "oe2" });
+      assert.equal(
+        store.getSnapshot().workspaceRepositories[0]?.repository.shortTag,
+        "oe2",
+      );
+      await store.removeRepoCheckout({ checkoutId: "chk_1" });
+      assert.equal(store.getSnapshot().workspaceRepositories.length, 0);
+
+      const probe = await store.ghProbe();
+      assert.equal(probe.authenticated, true);
+      assert.equal(store.getSnapshot().ghProbeResult?.username, "octocat");
+      const ghRepos = await store.ghList({ org: "owneverythingai" });
+      assert.equal(ghRepos.length, 1);
+      await store.ghClone({
+        ownerWithName: "owneverythingai/owneverything",
+        targetParentDir: "/repos",
+      });
+      assert.equal(store.getSnapshot().workspaceRepositories.length, 1);
+
+      // 0-primary + reference repos selection preserved in draft, defaults, and createAndSend
+      const zeroPrimarySel = {
+        mode: "repos" as const,
+        primaryRepositoryId: null,
+        worktree: false,
+        referenceRepositoryIds: ["wrep_1"],
+      };
+      store.updateDraftComposer("ws_north", {
+        text: "Investigate across reference repo",
+        environmentKind: "granted-folder",
+        folderPath: null,
+        localApprovalMode: "standard",
+        environmentSelection: zeroPrimarySel,
+      });
+      await store.updateRememberedDefaults("ws_north", {
+        environmentKind: "granted-folder",
+        folderPath: null,
+        environmentSelection: zeroPrimarySel,
+      });
+      await store.createAndSend({
+        workspaceConnectionId: "ws_north",
+        text: "Investigate across reference repo",
+        environmentKind: "granted-folder",
+        capabilityProfile: "folder-read",
+        localApprovalMode: "standard",
+        environmentSelection: zeroPrimarySel,
+      });
+      const createCall = rpcCalls.find(
+        (c) => c.method === "thread.createAndSend",
+      );
+      assert.deepEqual(
+        createCall?.params["environmentSelection"],
+        zeroPrimarySel,
+      );
+
+      // Subthread & record helpers do not wipe draft or defaults
+      store.updateDraftComposer("ws_north", { text: "Unsent draft" });
+      await store.spawnChildThread({
+        parentThreadId: "th_parent",
+        spec: {
+          clientRequestId: "req_c1",
+          title: "Fix API",
+          prompt: "Fix endpoint",
+          repositoryId: "wrep_1",
+          useWorktree: true,
+        },
+      });
+      assert.equal(
+        store.getSnapshot().draftComposerByWorkspace["ws_north"]?.text,
+        "Unsent draft",
+      );
+      assert.equal(
+        store.getSnapshot().childThreadsByParent["th_parent"]?.length,
+        1,
+      );
+
+      await store.spawnChildBatch({
+        parentThreadId: "th_parent",
+        specs: [
+          {
+            clientRequestId: "req_c2",
+            title: "Fix UI",
+            prompt: "Fix UI",
+          },
+        ],
+      });
+      await store.setThreadLead("th_parent", false);
+      assert.equal(store.getSnapshot().threadsById["th_parent"]?.isLead, false);
+      await store.setThreadResolution({
+        threadId: "th_child_1",
+        resolutionState: "resolved",
+        outcome: { summary: "Fixed" },
+      });
+      assert.equal(
+        store.getSnapshot().threadsById["th_child_1"]?.resolutionState,
+        "resolved",
+      );
+      await store.loadChildThreads("th_parent");
+      await store.attachThreadRecord({
+        threadId: "th_parent",
+        module: "projects",
+        entity: "task",
+        recordId: "task_1",
+        label: "PROD-31",
+        linkRole: "primary",
+      });
+      assert.equal(
+        store.getSnapshot().recordsByThread["th_parent"]?.[0]?.linkRole,
+        "primary",
+      );
+
+      // Raw string error surfacing via formatIpcError in operationsByKey
+      await assert.rejects(() =>
+        store.updateThreadEnvironment({
+          threadId: "th_parent",
+          capabilityProfile: "code-execution",
+          environmentKind: "git-worktree",
+          environmentSelection: zeroPrimarySel,
+        }),
+      );
+      assert.equal(
+        store.getSnapshot().operationsByKey["thread:env:th_parent"]?.error,
+        "NOT_A_GIT_REPO: /tmp/plain is not a git repository",
+      );
+      assert.equal(
+        store.getSnapshot().operationsByKey["thread:env:th_parent"]?.errorCode,
+        "NOT_A_GIT_REPO",
+      );
+
+      // searchThreads active-workspace scoping
+      await store.searchThreads("deploy");
+      await store.searchThreads("deploy", "ws_override");
+      await store.searchThreads("deploy", null);
+      const searchCalls = rpcCalls.filter((c) => c.method === "thread.search");
+      assert.equal(searchCalls[0]?.params["workspaceConnectionId"], "ws_north");
+      assert.equal(searchCalls[1]?.params["workspaceConnectionId"], "ws_override");
+      assert.equal(
+        Object.hasOwn(searchCalls[2]?.params ?? {}, "workspaceConnectionId"),
+        false,
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+});
+
+describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
+  it("loads GitHub status, opens browser connect URL, selects repos, toggles sync, syncs thread PRs, isolates across workspace switches, and clears on unpairWorkspace", async () => {
+    const openedUrls: string[] = [];
+    let pairedWorkspaces = [
+      {
+        id: "ws_1",
+        name: "Northstar",
+        baseUrl: "https://north.example",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      },
+      {
+        id: "local",
+        name: "Local Mode",
+        baseUrl: "http://127.0.0.1:4321",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      },
+    ];
+    let syncEnabledWs1 = true;
+    let selectedExternalIdsWs1 = ["1001"];
+    let connectedWs1 = true;
+    let instVersionWs1 = 1;
+
+    const th1 = makeThread({
+      id: "th_ws1",
+      workspaceConnectionId: "ws_1",
+      title: "Implement feature",
+    });
+
+    const buildWs1Status = () => ({
+      workspaceConnectionId: "ws_1",
+      available: true,
+      mode: connectedWs1 ? "connected" : "disconnected",
+      connected: connectedWs1,
+      syncEnabled: connectedWs1 ? syncEnabledWs1 : false,
+      installation: connectedWs1
+        ? {
+            id: "inst_1",
+            githubInstallationId: "777001",
+            accountLogin: "NorthstarOrg",
+            accountType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            version: instVersionWs1,
+          }
+        : null,
+      repositories: connectedWs1
+        ? [
+            {
+              id: "gh_repo_1",
+              owner: "NorthstarOrg",
+              name: "alpha",
+              fullName: "NorthstarOrg/alpha",
+              enabled: selectedExternalIdsWs1.includes("1001"),
+              autoLink: true,
+              installationId: "inst_1",
+              externalId: "1001",
+              version: 1,
+              matchedLocalRepositoryId: "wrep_1",
+              matchedLocalCheckoutPath: "/repos/alpha",
+              cloneUrlHttps: "https://github.com/NorthstarOrg/alpha.git",
+            },
+            {
+              id: "gh_repo_2",
+              owner: "NorthstarOrg",
+              name: "beta",
+              fullName: "NorthstarOrg/beta",
+              enabled: selectedExternalIdsWs1.includes("1002"),
+              autoLink: true,
+              installationId: "inst_1",
+              externalId: "1002",
+              version: 1,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+              cloneUrlHttps: "https://github.com/NorthstarOrg/beta.git",
+            },
+          ]
+        : [],
+      message: null,
+    });
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          if (method === "connection.list") {
+            return {
+              connections: pairedWorkspaces.map((w) => ({
+                id: w.id,
+                kind: w.id === "local" ? "local" : "paired",
+                name: w.name,
+                baseUrl: w.baseUrl,
+                installationId: w.id,
+                memberId: w.id === "local" ? "local-owner" : "mem_1",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+              })),
+            };
+          }
+          if (method === "provider.list") return { providers: [] };
+          if (method === "thread.list") {
+            return {
+              threads: params["workspaceConnectionId"] === "ws_1" ? [th1] : [],
+            };
+          }
+          if (method === "workspace.subscribe") {
+            return {
+              subscriptionId: `wsub_${String(params["workspaceConnectionId"])}`,
+              epoch: 1,
+              threads: params["workspaceConnectionId"] === "ws_1" ? [th1] : [],
+            };
+          }
+          if (method === "thread.subscribe") {
+            return makeSubscribeResult(makeSnapshot(th1, 1));
+          }
+          if (method === "github.status") {
+            if (params["workspaceConnectionId"] === "local") {
+              return {
+                workspaceConnectionId: "local",
+                available: false,
+                mode: "local",
+                connected: false,
+                syncEnabled: false,
+                installation: null,
+                repositories: [],
+                message:
+                  "GitHub App sync is available in paired Cloud / self-hosted workspaces. Local folders and Git work without it.",
+              };
+            }
+            return buildWs1Status();
+          }
+          if (method === "github.connectStart") {
+            return {
+              workspaceConnectionId: String(params["workspaceConnectionId"]),
+              connectUrl:
+                "https://north.example/github?view=repositories&connect=app",
+              returnTo: "/github?view=repositories",
+            };
+          }
+          if (method === "github.selectRepos") {
+            selectedExternalIdsWs1 = [
+              ...((params["externalIds"] as string[] | undefined) ?? []),
+            ];
+            instVersionWs1 += 1;
+            return buildWs1Status();
+          }
+          if (method === "github.setSync") {
+            syncEnabledWs1 = Boolean(params["syncEnabled"]);
+            return buildWs1Status();
+          }
+          if (method === "github.disconnect") {
+            connectedWs1 = false;
+            return buildWs1Status();
+          }
+          if (method === "github.syncThreadPr") {
+            return {
+              workspaceConnectionId: "ws_1",
+              threadId: String(params["threadId"]),
+              repositoryId: "gh_repo_1",
+              headRef: "feat/m5b",
+              syncedCount: 1,
+              pullRequests: [
+                {
+                  repositoryId: "gh_repo_1",
+                  repositoryFullName: "NorthstarOrg/alpha",
+                  number: 42,
+                  title: "Ship GitHub App",
+                  state: "open",
+                  draft: false,
+                  headRef: "feat/m5b",
+                  headSha: "a".repeat(40),
+                  url: "https://github.com/NorthstarOrg/alpha/pull/42",
+                  checksConclusion: "success",
+                  syncedAt: "2026-12-19T19:00:00.000Z",
+                },
+              ],
+              available: true,
+              message: null,
+            };
+          }
+          return {};
+        },
+        {
+          listWorkspaces: async () => pairedWorkspaces,
+          openExternalUrl: async (url) => {
+            openedUrls.push(url);
+          },
+          unpairWorkspace: async (wsId) => {
+            pairedWorkspaces = pairedWorkspaces.filter((w) => w.id !== wsId);
+          },
+        },
+      ),
+    );
+
+    try {
+      await store.initialize();
+      await store.loadGitHubStatus("ws_1");
+      assert.equal(store.getSnapshot().githubAppStatus?.connected, true);
+      assert.equal(
+        store.getSnapshot().githubAppStatus?.installation?.accountLogin,
+        "NorthstarOrg",
+      );
+
+      // startGitHubConnect opens browser URL
+      const connRes = await store.startGitHubConnect({
+        workspaceConnectionId: "ws_1",
+      });
+      assert.equal(
+        connRes.connectUrl,
+        "https://north.example/github?view=repositories&connect=app",
+      );
+      assert.deepEqual(openedUrls, [
+        "https://north.example/github?view=repositories&connect=app",
+      ]);
+
+      // selectGitHubRepos updates repositories
+      const afterSelect = await store.selectGitHubRepos({
+        workspaceConnectionId: "ws_1",
+        installationId: "inst_1",
+        expectedVersion: 1,
+        repositorySelection: "selected",
+        externalIds: ["1001", "1002"],
+      });
+      assert.equal(afterSelect.repositories[1]?.enabled, true);
+
+      // setGitHubSync toggles syncEnabled
+      const afterSyncOff = await store.setGitHubSync({
+        workspaceConnectionId: "ws_1",
+        syncEnabled: false,
+      });
+      assert.equal(afterSyncOff.syncEnabled, false);
+      await store.setGitHubSync({
+        workspaceConnectionId: "ws_1",
+        syncEnabled: true,
+      });
+
+      // syncThreadGitHubPr stores PRs under both server and local repo keys
+      await store.syncThreadGitHubPr({
+        workspaceConnectionId: "ws_1",
+        threadId: "th_ws1",
+        repositoryId: "wrep_1",
+      });
+      assert.equal(
+        store.getSnapshot().githubPrsByThreadRepo["th_ws1:gh_repo_1"]?.[0]
+          ?.number,
+        42,
+      );
+      assert.equal(
+        store.getSnapshot().githubPrsByThreadRepo["th_ws1:wrep_1"]?.[0]?.number,
+        42,
+      );
+
+      // Workspace switch updates githubAppStatus cleanly to Local Mode
+      await store.selectWorkspace("local");
+      await store.loadGitHubStatus("local");
+      assert.equal(store.getSnapshot().githubAppStatus?.mode, "local");
+      assert.equal(store.getSnapshot().githubAppStatus?.available, false);
+      assert.equal(
+        store.getSnapshot().githubAppStatusByWorkspace["ws_1"]?.connected,
+        true,
+      );
+
+      // Switch back and disconnect
+      await store.selectWorkspace("ws_1");
+      assert.equal(store.getSnapshot().githubAppStatus?.connected, true);
+      await store.disconnectGitHub({
+        workspaceConnectionId: "ws_1",
+        installationId: "inst_1",
+        expectedVersion: 2,
+      });
+      assert.equal(store.getSnapshot().githubAppStatus?.connected, false);
+      assert.deepEqual(store.getSnapshot().githubPrsByThreadRepo, {});
+
+      // Re-populate PR cache then unpairWorkspace clears everything for ws_1
+      connectedWs1 = true;
+      await store.syncThreadGitHubPr({
+        workspaceConnectionId: "ws_1",
+        threadId: "th_ws1",
+        repositoryId: "wrep_1",
+      });
+      assert.ok(store.getSnapshot().githubPrsByThreadRepo["th_ws1:gh_repo_1"]);
+      await store.unpairWorkspace("ws_1");
+      assert.equal(
+        store.getSnapshot().githubAppStatusByWorkspace["ws_1"],
+        undefined,
+      );
+      assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.equal(
+        store.getSnapshot().githubAppStatus?.workspaceConnectionId,
+        "local",
+      );
+      assert.equal(store.getSnapshot().githubAppStatus?.connected, false);
+      assert.deepEqual(store.getSnapshot().githubPrsByThreadRepo, {});
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("SettingsView Repos & folders renders GitHub · optional card for local mode, disconnected, and connected states", () => {
+    const baseProps = {
+      inTauri: true,
+      subNavIndex: 1,
+      localStatus: {
+        mode: "paired" as const,
+        initialized: false,
+        pgRunning: false,
+        pgPort: null,
+        localOrigin: null,
+        mcpUrl: null,
+        nodeRunning: false,
+        hasLocalKeys: false,
+        dataDir: "/tmp/oe",
+      },
+      sidecarStatus: null,
+      activeWorkspaceId: "ws_1",
+      activeWorkspaceName: "Northstar",
+      workspaces: [],
+      connections: [
+        {
+          id: "ws_1",
+          kind: "paired" as const,
+          name: "Northstar",
+          baseUrl: "https://north.example",
+          installationId: "inst_1",
+          memberId: "mem_1",
+          memberRole: "owner" as const,
+          generation: 1,
+          status: "connected" as const,
+        },
+      ],
+      providers: [],
+      providerHealthById: {},
+      providerUsageById: {},
+      grantedFolders: ["/Users/dev/Code"],
+      workspaceRepositories: [
+        {
+          repository: {
+            id: "wrep_alpha",
+            workspaceConnectionId: "ws_1",
+            kind: "git" as const,
+            name: "alpha",
+            shortTag: "alpha",
+            normalizedRemoteUrl: "github.com/northstarorg/alpha",
+            scmHost: "github.com",
+            externalRepoFullName: "northstarorg/alpha",
+            externalRepoId: null,
+            archivedAt: null,
+            createdAt: "2026-12-19T00:00:00.000Z",
+            updatedAt: "2026-12-19T00:00:00.000Z",
+          },
+          checkouts: [],
+          activeCheckout: null,
+        },
+        {
+          repository: {
+            id: "wrep_local_only",
+            workspaceConnectionId: "ws_1",
+            kind: "git" as const,
+            name: "scratch-git",
+            shortTag: "sg",
+            normalizedRemoteUrl: "github.com/northstarorg/scratch-git",
+            scmHost: "github.com",
+            externalRepoFullName: "northstarorg/scratch-git",
+            externalRepoId: null,
+            archivedAt: null,
+            createdAt: "2026-12-19T00:00:00.000Z",
+            updatedAt: "2026-12-19T00:00:00.000Z",
+          },
+          checkouts: [],
+          activeCheckout: null,
+        },
+      ],
+      cliProbes: [],
+      providerOverrides: {},
+      byokCredentials: [],
+      deviceGrants: [],
+      notificationPrefs: null,
+      keepRunningInTray: true,
+      operationsByKey: {},
+      onStartLocal: async () => {},
+      onStopLocal: async () => {},
+      onOpenLocalWindow: async () => {},
+      onOpenPairModal: () => {},
+      onOpenMoveToCloud: () => {},
+      onOpenWorkspaceWindow: async () => {},
+      onUnpairWorkspace: async () => {},
+      onRefreshConnections: async () => {},
+      onRetrySidecar: async () => {},
+      onAddGrantedFolder: async () => {},
+      onRemoveGrantedFolder: async () => {},
+      onSaveProviderOverrides: async (o: Record<string, string>) => o,
+      onProbeProviders: async () => {},
+      onRefreshUsage: async () => {},
+      onRefreshDeviceGrants: async () => {},
+      onGrantDeviceExecution: async () => {},
+      onRevokeDeviceExecution: async () => {},
+      onSaveNotificationPrefs: async () => {},
+      onSaveByokCredential: async () => {},
+      onDeleteByokCredential: async () => {},
+    };
+
+    const localHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        ...baseProps,
+        activeWorkspaceId: "local",
+        githubStatus: {
+          workspaceConnectionId: "local",
+          available: false,
+          mode: "local",
+          connected: false,
+          syncEnabled: false,
+          installation: null,
+          repositories: [],
+          message:
+            "GitHub App sync is available in paired Cloud / self-hosted workspaces. Local folders and Git work without it.",
+        },
+      }),
+    );
+    assert.match(localHtml, /GitHub · optional/);
+    assert.match(
+      localHtml,
+      /GitHub App sync is available in paired Cloud \/ self-hosted workspaces\. Local folders and Git work without it\./,
+    );
+
+    const disconnectedHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        ...baseProps,
+        githubStatus: {
+          workspaceConnectionId: "ws_1",
+          available: true,
+          mode: "disconnected",
+          connected: false,
+          syncEnabled: false,
+          installation: null,
+          repositories: [],
+          message: null,
+        },
+      }),
+    );
+    assert.match(disconnectedHtml, /Connect GitHub App/);
+    assert.match(disconnectedHtml, /Opens your browser/);
+
+    const connectedHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        ...baseProps,
+        githubStatus: {
+          workspaceConnectionId: "ws_1",
+          available: true,
+          mode: "connected",
+          connected: true,
+          syncEnabled: true,
+          installation: {
+            id: "inst_1",
+            githubInstallationId: "777001",
+            accountLogin: "NorthstarOrg",
+            accountType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            version: 1,
+          },
+          repositories: [
+            {
+              id: "gh_1",
+              owner: "NorthstarOrg",
+              name: "alpha",
+              fullName: "NorthstarOrg/alpha",
+              enabled: true,
+              autoLink: true,
+              installationId: "inst_1",
+              externalId: "1001",
+              version: 1,
+              matchedLocalRepositoryId: "wrep_alpha",
+              matchedLocalCheckoutPath: "/Users/dev/Code/alpha",
+              cloneUrlHttps: "https://github.com/NorthstarOrg/alpha.git",
+            },
+            {
+              id: "gh_2",
+              owner: "NorthstarOrg",
+              name: "beta",
+              fullName: "NorthstarOrg/beta",
+              enabled: true,
+              autoLink: true,
+              installationId: "inst_1",
+              externalId: "1002",
+              version: 1,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+              cloneUrlHttps: "https://github.com/NorthstarOrg/beta.git",
+            },
+            {
+              id: "gh_3",
+              owner: "NorthstarOrg",
+              name: "infra",
+              fullName: "NorthstarOrg/infra",
+              enabled: false,
+              autoLink: true,
+              installationId: "inst_1",
+              externalId: "1003",
+              version: 1,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+              cloneUrlHttps: "https://github.com/NorthstarOrg/infra.git",
+            },
+          ],
+          message: null,
+        },
+      }),
+    );
+    assert.match(connectedHtml, /GitHub · NorthstarOrg/);
+    assert.match(connectedHtml, /Connected/);
+    assert.match(connectedHtml, /Disconnect/);
+    assert.match(connectedHtml, /Matched local/);
+    assert.match(connectedHtml, /Local only/);
+    assert.match(connectedHtml, /Clone locally/);
+    assert.match(connectedHtml, /Not on this Mac/);
+    assert.match(connectedHtml, /Sync PRs and CI to the GitHub module/);
+  });
+
+  it("ContextRail Linked records renders PR + checks when connected/syncEnabled and clickable connect hint when disconnected", () => {
+    const wtThread = makeThread({
+      id: "th_ctx_pr",
+      workspaceConnectionId: "ws_1",
+      environmentKind: "git-worktree",
+      environmentConfig: {
+        cwd: "/wt/th_ctx_pr",
+        branch: "oe/pr-badge",
+        repositoryId: "wrep_1",
+      },
+      executionPolicy: {
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "code-execution",
+      },
+    });
+
+    const prMap = {
+      "th_ctx_pr:gh_1": [
+        {
+          repositoryId: "gh_1",
+          repositoryFullName: "NorthstarOrg/alpha",
+          number: 214,
+          title: "PR badge",
+          state: "open" as const,
+          draft: true,
+          headRef: "oe/pr-badge",
+          headSha: "abc1234",
+          url: "https://github.com/NorthstarOrg/alpha/pull/214",
+          checksConclusion: "success",
+          syncedAt: "2026-12-19T00:00:00.000Z",
+        },
+      ],
+    };
+
+    const connectedHtml = renderToStaticMarkup(
+      createElement(ContextRail, {
+        open: true,
+        thread: wtThread,
+        records: [],
+        interactions: [],
+        activeTab: "context",
+        githubAppStatus: {
+          workspaceConnectionId: "ws_1",
+          available: true,
+          mode: "connected",
+          connected: true,
+          syncEnabled: true,
+          installation: {
+            id: "inst_1",
+            githubInstallationId: "777001",
+            accountLogin: "NorthstarOrg",
+            accountType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            version: 1,
+          },
+          repositories: [],
+          message: null,
+        },
+        githubPrsByThreadRepo: prMap,
+        onOpenRecord: () => {},
+        onOpenExternalUrl: () => {},
+      }),
+    );
+    assert.match(connectedHtml, /pull request/);
+    assert.match(connectedHtml, /#214 · draft · checks passing/);
+    assert.doesNotMatch(connectedHtml, /None yet/);
+
+    const disconnectedHtml = renderToStaticMarkup(
+      createElement(ContextRail, {
+        open: true,
+        thread: wtThread,
+        records: [],
+        interactions: [],
+        activeTab: "context",
+        githubAppStatus: {
+          workspaceConnectionId: "ws_1",
+          available: true,
+          mode: "disconnected",
+          connected: false,
+          syncEnabled: false,
+          installation: null,
+          repositories: [],
+          message: null,
+        },
+        onOpenRecord: () => {},
+        onOpenReposSettings: () => {},
+      }),
+    );
+    assert.match(
+      disconnectedHtml,
+      /PR and CI status show here when GitHub is connected/,
+    );
+    assert.doesNotMatch(disconnectedHtml, /None yet/);
+  });
+
+  it("clears and switches githubAppStatus, workspaceRepositories, and grantedFolders across forceRefreshConnections revocation fallback and pairWorkspace", async () => {
+    let wsList = [
+      {
+        id: "ws_a",
+        name: "Workspace A",
+        baseUrl: "https://a.example",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      },
+      {
+        id: "ws_b",
+        name: "Workspace B",
+        baseUrl: "https://b.example",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      },
+    ];
+    let wsAStatus: "connected" | "revoked" = "connected";
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          if (method === "connection.list" || method === "connection.refresh") {
+            return {
+              connections: wsList.map((w) => ({
+                id: w.id,
+                kind: "paired",
+                name: w.name,
+                baseUrl: w.baseUrl,
+                installationId: w.id,
+                memberId: `mem_${w.id}`,
+                memberRole: "owner",
+                generation: 1,
+                status: w.id === "ws_a" ? wsAStatus : "connected",
+              })),
+            };
+          }
+          if (method === "provider.list") return { providers: [] };
+          if (method === "thread.list") return { threads: [] };
+          if (method === "workspace.subscribe") {
+            return { subscriptionId: "sub", epoch: 1, threads: [] };
+          }
+          if (method === "repo.list") {
+            return {
+              repositories:
+                params["workspaceConnectionId"] === "ws_a"
+                  ? [
+                      {
+                        repository: {
+                          id: "repo_a",
+                          workspaceConnectionId: "ws_a",
+                          kind: "git",
+                          name: "RepoA",
+                          shortTag: "ra",
+                          normalizedRemoteUrl: null,
+                          scmHost: null,
+                          externalRepoFullName: null,
+                          externalRepoId: null,
+                          archivedAt: null,
+                          createdAt: "2026-12-19T00:00:00.000Z",
+                          updatedAt: "2026-12-19T00:00:00.000Z",
+                        },
+                        checkouts: [],
+                        activeCheckout: null,
+                      },
+                    ]
+                  : [],
+            };
+          }
+          if (method === "github.status") {
+            const wsId = String(params["workspaceConnectionId"]);
+            return {
+              workspaceConnectionId: wsId,
+              available: true,
+              mode: wsId === "ws_a" ? "connected" : "disconnected",
+              connected: wsId === "ws_a",
+              syncEnabled: wsId === "ws_a",
+              installation: null,
+              repositories: [],
+              message: null,
+            };
+          }
+          return {};
+        },
+        {
+          listWorkspaces: async () => wsList,
+          listGrantedFolders: async (ws) => (ws === "ws_a" ? ["/repos/a"] : []),
+          pairWorkspace: async (input) => {
+            const created = {
+              id: "ws_c",
+              name: input.name,
+              baseUrl: input.baseUrl,
+              hasToken: true,
+              connected: true,
+              lastSyncAt: null,
+              lastError: null,
+            };
+            wsList = [...wsList, created];
+            return created;
+          },
+        },
+      ),
+    );
+
+    try {
+      await store.initialize();
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_a");
+      assert.equal(store.getSnapshot().githubAppStatus?.connected, true);
+      assert.equal(
+        store.getSnapshot().githubAppStatus?.workspaceConnectionId,
+        "ws_a",
+      );
+
+      // 1. pairWorkspace while ws_a is healthy must not leak ws_a's repos, grantedFolders, or githubAppStatus into ws_c
+      await store.pairWorkspace({
+        name: "Workspace C",
+        baseUrl: "https://c.example",
+        token: "tok_c",
+      });
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_c");
+      assert.deepEqual(store.getSnapshot().workspaceRepositories, []);
+      assert.deepEqual(store.getSnapshot().grantedFolders, []);
+      assert.notEqual(
+        store.getSnapshot().githubAppStatus?.workspaceConnectionId,
+        "ws_a",
+      );
+
+      // 2. forceRefreshConnections revocation fallback from ws_a -> ws_b must not retain ws_a's githubAppStatus
+      await store.selectWorkspace("ws_a");
+      assert.equal(
+        store.getSnapshot().githubAppStatus?.workspaceConnectionId,
+        "ws_a",
+      );
+      wsAStatus = "revoked";
+      await store.forceRefreshConnections();
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_b");
+      assert.notEqual(
+        store.getSnapshot().githubAppStatus?.workspaceConnectionId,
+        "ws_a",
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("Astra re-audit #4 & #5: forwards addRepositoryIds/removeRepositoryIds deltas, paginates discoverGitHub, and retargetQueuedInput clears ENVIRONMENT_CHANGED error", async () => {
+    const rpcCalls: Array<{
+      readonly method: string;
+      readonly params: Record<string, unknown>;
+    }> = [];
+    const store = createCockpitStore(
+      makeMockTransport(async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "github.discover") {
+          const cursor = params["cursor"];
+          if (!cursor) {
+            return {
+              workspaceConnectionId: "ws_gh",
+              available: true,
+              mode: "connected",
+              connected: true,
+              syncEnabled: true,
+              installation: {
+                id: "inst_gh",
+                githubInstallationId: "99",
+                accountLogin: "acme",
+                accountType: "Organization",
+                repositorySelection: "selected",
+                suspendedAt: null,
+                version: 1,
+              },
+              repositories: [],
+              discoveredRepositories: [
+                {
+                  externalId: "ext_1",
+                  owner: "acme",
+                  name: "repo-one",
+                  fullName: "acme/repo-one",
+                  defaultBranch: "main",
+                  isPrivate: true,
+                  cloneUrlHttps: "https://github.com/acme/repo-one.git",
+                  enabled: false,
+                  matchedLocalRepositoryId: null,
+                  matchedLocalCheckoutPath: null,
+                },
+              ],
+              nextCursor: "cur_page_2",
+            };
+          }
+          return {
+            workspaceConnectionId: "ws_gh",
+            available: true,
+            mode: "connected",
+            connected: true,
+            syncEnabled: true,
+            installation: {
+              id: "inst_gh",
+              githubInstallationId: "99",
+              accountLogin: "acme",
+              accountType: "Organization",
+              repositorySelection: "selected",
+              suspendedAt: null,
+              version: 1,
+            },
+            repositories: [],
+            discoveredRepositories: [
+              {
+                externalId: "ext_2",
+                owner: "acme",
+                name: "repo-two",
+                fullName: "acme/repo-two",
+                defaultBranch: "main",
+                isPrivate: false,
+                cloneUrlHttps: "https://github.com/acme/repo-two.git",
+                enabled: false,
+                matchedLocalRepositoryId: null,
+                matchedLocalCheckoutPath: null,
+              },
+            ],
+            nextCursor: null,
+          };
+        }
+        if (method === "github.selectRepos") {
+          return {
+            workspaceConnectionId: "ws_gh",
+            available: true,
+            mode: "connected",
+            connected: true,
+            syncEnabled: true,
+            installation: {
+              id: "inst_gh",
+              githubInstallationId: "99",
+              accountLogin: "acme",
+              accountType: "Organization",
+              repositorySelection: "selected",
+              suspendedAt: null,
+              version: 2,
+            },
+            repositories: [],
+          };
+        }
+        if (method === "thread.retargetQueuedInput") {
+          return {
+            queuedInput: {
+              id: "qin_env_1",
+              threadId: "th_env_1",
+              position: 0,
+              text: "Follow up after env change",
+              attachments: [],
+              modelOverride: null,
+              originatingEnvironmentRevisionId: "rev_2",
+              status: "queued",
+              createdAt: "2026-12-19T00:00:00.000Z",
+              updatedAt: "2026-12-19T00:00:05.000Z",
+            },
+          };
+        }
+        return {};
+      }),
+      { flushIntervalMs: 10 },
+    );
+
+    try {
+      await store.discoverGitHub({
+        workspaceConnectionId: "ws_gh",
+        installationId: "inst_gh",
+        limit: 25,
+      });
+      assert.equal(
+        store.getSnapshot().githubAppStatusByWorkspace["ws_gh"]
+          ?.discoveredRepositories?.length,
+        1,
+      );
+      await store.discoverGitHub({
+        workspaceConnectionId: "ws_gh",
+        installationId: "inst_gh",
+        cursor: "cur_page_2",
+        limit: 25,
+      });
+      const mergedDiscovered =
+        store.getSnapshot().githubAppStatusByWorkspace["ws_gh"]
+          ?.discoveredRepositories ?? [];
+      assert.deepEqual(
+        mergedDiscovered.map((d) => d.externalId),
+        ["ext_1", "ext_2"],
+      );
+      assert.equal(
+        store.getSnapshot().githubAppStatusByWorkspace["ws_gh"]?.nextCursor,
+        null,
+      );
+
+      await store.selectGitHubRepos({
+        workspaceConnectionId: "ws_gh",
+        installationId: "inst_gh",
+        expectedVersion: 1,
+        addRepositoryIds: ["ext_1"],
+        removeRepositoryIds: ["ext_2"],
+      });
+      const selectCall = rpcCalls.find((c) => c.method === "github.selectRepos");
+      assert.deepEqual(selectCall?.params["addRepositoryIds"], ["ext_1"]);
+      assert.deepEqual(selectCall?.params["removeRepositoryIds"], ["ext_2"]);
+      assert.equal(selectCall?.params["externalIds"], undefined);
+
+      const retargeted = await store.retargetQueuedInput("th_env_1", "qin_env_1");
+      assert.equal(retargeted.originatingEnvironmentRevisionId, "rev_2");
+      const retargetCall = rpcCalls.find(
+        (c) => c.method === "thread.retargetQueuedInput",
+      );
+      assert.equal(retargetCall?.params["threadId"], "th_env_1");
+      assert.equal(retargetCall?.params["inputId"], "qin_env_1");
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("Astra 6.3 P2: discoverGitHub discards stale cross-installation merge when active installation switches mid-flight", async () => {
+    let resolveSlowDiscover!: (val: unknown) => void;
+    const slowDiscoverPromise = new Promise((resolve) => {
+      resolveSlowDiscover = resolve;
+    });
+
+    const store = createCockpitStore(
+      makeMockTransport(async (method, params) => {
+        if (method === "github.status") {
+          return {
+            workspaceConnectionId: "ws_inst",
+            available: true,
+            mode: "connected",
+            connected: true,
+            syncEnabled: true,
+            installation: {
+              id: "inst_1",
+              githubInstallationId: "101",
+              accountLogin: "org-one",
+              accountType: "Organization",
+              repositorySelection: "selected",
+              suspendedAt: null,
+              version: 1,
+            },
+            repositories: [],
+            discoveredRepositories: [
+              {
+                externalId: "ext_inst1",
+                owner: "org-one",
+                name: "repo-one",
+                fullName: "org-one/repo-one",
+                defaultBranch: "main",
+                isPrivate: true,
+                cloneUrlHttps: "https://github.com/org-one/repo-one.git",
+                enabled: false,
+                matchedLocalRepositoryId: null,
+                matchedLocalCheckoutPath: null,
+              },
+            ],
+            nextCursor: "cur_inst1",
+            message: null,
+          };
+        }
+        if (method === "github.discover") {
+          if (params["installationId"] === "inst_1") {
+            return slowDiscoverPromise;
+          }
+          return {
+            workspaceConnectionId: "ws_inst",
+            available: true,
+            mode: "connected",
+            connected: true,
+            syncEnabled: true,
+            installation: {
+              id: "inst_2",
+              githubInstallationId: "202",
+              accountLogin: "org-two",
+              accountType: "Organization",
+              repositorySelection: "selected",
+              suspendedAt: null,
+              version: 1,
+            },
+            repositories: [],
+            discoveredRepositories: [
+              {
+                externalId: "ext_inst2",
+                owner: "org-two",
+                name: "repo-two",
+                fullName: "org-two/repo-two",
+                defaultBranch: "main",
+                isPrivate: false,
+                cloneUrlHttps: "https://github.com/org-two/repo-two.git",
+                enabled: false,
+                matchedLocalRepositoryId: null,
+                matchedLocalCheckoutPath: null,
+              },
+            ],
+            nextCursor: null,
+            message: null,
+          };
+        }
+        if (method === "github.selectRepos") {
+          return {
+            workspaceConnectionId: "ws_inst",
+            available: true,
+            mode: "connected",
+            connected: true,
+            syncEnabled: true,
+            installation: {
+              id: "inst_2",
+              githubInstallationId: "202",
+              accountLogin: "org-two",
+              accountType: "Organization",
+              repositorySelection: "selected",
+              suspendedAt: null,
+              version: 2,
+            },
+            repositories: [],
+            discoveredRepositories: [
+              {
+                externalId: "ext_inst2",
+                owner: "org-two",
+                name: "repo-two",
+                fullName: "org-two/repo-two",
+                defaultBranch: "main",
+                isPrivate: false,
+                cloneUrlHttps: "https://github.com/org-two/repo-two.git",
+                enabled: true,
+                matchedLocalRepositoryId: null,
+                matchedLocalCheckoutPath: null,
+              },
+            ],
+            message: null,
+          };
+        }
+        return {};
+      }),
+      { flushIntervalMs: 10 },
+    );
+
+    try {
+      await store.selectWorkspace("ws_inst");
+      await store.loadGitHubStatus("ws_inst");
+      assert.equal(
+        store.getSnapshot().githubAppStatus?.installation?.id,
+        "inst_1",
+      );
+
+      // Start a paginated discover for inst_1 (captures targetInstallationId = "inst_1")
+      const inFlight = store.discoverGitHub({
+        workspaceConnectionId: "ws_inst",
+        cursor: "cur_inst1",
+      });
+
+      // Mid-flight, active installation switches to inst_2
+      await store.discoverGitHub({
+        workspaceConnectionId: "ws_inst",
+        installationId: "inst_2",
+      });
+      assert.equal(
+        store.getSnapshot().githubAppStatus?.installation?.id,
+        "inst_2",
+      );
+
+      // Resolve slow inst_1 response -> must NOT overwrite inst_2 or merge inst_1 repos
+      resolveSlowDiscover({
+        workspaceConnectionId: "ws_inst",
+        available: true,
+        mode: "connected",
+        connected: true,
+        syncEnabled: true,
+        installation: {
+          id: "inst_1",
+          githubInstallationId: "101",
+          accountLogin: "org-one",
+          accountType: "Organization",
+          repositorySelection: "selected",
+          suspendedAt: null,
+          version: 1,
+        },
+        repositories: [],
+        discoveredRepositories: [
+          {
+            externalId: "ext_inst1_page2",
+            owner: "org-one",
+            name: "repo-one-p2",
+            fullName: "org-one/repo-one-p2",
+            defaultBranch: "main",
+            isPrivate: true,
+            cloneUrlHttps: "https://github.com/org-one/repo-one-p2.git",
+            enabled: false,
+            matchedLocalRepositoryId: null,
+            matchedLocalCheckoutPath: null,
+          },
+        ],
+        nextCursor: null,
+        message: null,
+      });
+      await inFlight;
+
+      const finalStatus = store.getSnapshot().githubAppStatus;
+      assert.equal(finalStatus?.installation?.id, "inst_2");
+      assert.deepEqual(
+        (finalStatus?.discoveredRepositories ?? []).map((d) => d.externalId),
+        ["ext_inst2"],
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("Astra 6.3 P2: selectGitHubRepos clears prior installation discoveredRepositories, nextCursor, and totalCount when installation changes", async () => {
+    const store = createCockpitStore(
+      makeMockTransport(async (method) => {
+        if (method === "github.status") {
+          return {
+            workspaceConnectionId: "ws_switch",
+            available: true,
+            mode: "connected",
+            connected: true,
+            syncEnabled: true,
+            installation: {
+              id: "inst_one",
+              githubInstallationId: "111",
+              accountLogin: "org-one",
+              accountType: "Organization",
+              repositorySelection: "selected",
+              suspendedAt: null,
+              version: 1,
+            },
+            repositories: [],
+            discoveredRepositories: [
+              {
+                externalId: "ext_one",
+                owner: "org-one",
+                name: "repo-one",
+                fullName: "org-one/repo-one",
+                defaultBranch: "main",
+                isPrivate: false,
+                cloneUrlHttps: "https://github.com/org-one/repo-one.git",
+                enabled: false,
+                matchedLocalRepositoryId: null,
+                matchedLocalCheckoutPath: null,
+              },
+            ],
+            nextCursor: "cursor_one",
+            totalCount: 42,
+            message: null,
+          };
+        }
+        if (method === "github.selectRepos") {
+          return {
+            workspaceConnectionId: "ws_switch",
+            available: true,
+            mode: "connected",
+            connected: true,
+            syncEnabled: true,
+            installation: {
+              id: "inst_two",
+              githubInstallationId: "222",
+              accountLogin: "org-two",
+              accountType: "Organization",
+              repositorySelection: "selected",
+              suspendedAt: null,
+              version: 1,
+            },
+            repositories: [
+              {
+                externalId: "ext_two",
+                owner: "org-two",
+                name: "repo-two",
+                fullName: "org-two/repo-two",
+                defaultBranch: "main",
+                isPrivate: true,
+                cloneUrlHttps: "https://github.com/org-two/repo-two.git",
+                enabled: true,
+                matchedLocalRepositoryId: null,
+                matchedLocalCheckoutPath: null,
+              },
+            ],
+            message: null,
+          };
+        }
+        return {};
+      }),
+      { flushIntervalMs: 10 },
+    );
+
+    try {
+      await store.selectWorkspace("ws_switch");
+      await store.loadGitHubStatus("ws_switch");
+      const before = store.getSnapshot().githubAppStatus;
+      assert.equal(before?.installation?.id, "inst_one");
+      assert.equal(before?.discoveredRepositories?.length, 1);
+      assert.equal(before?.nextCursor, "cursor_one");
+      assert.equal(before?.totalCount, 42);
+
+      await store.selectGitHubRepos({
+        workspaceConnectionId: "ws_switch",
+        installationId: "inst_two",
+        addRepositoryIds: ["ext_two"],
+      });
+
+      const after = store.getSnapshot().githubAppStatus;
+      assert.equal(after?.installation?.id, "inst_two");
+      assert.equal(after?.discoveredRepositories, undefined);
+      assert.equal(after?.nextCursor, undefined);
+      assert.equal(after?.totalCount, undefined);
+    } finally {
+      store._disposeTimers();
     }
   });
 });

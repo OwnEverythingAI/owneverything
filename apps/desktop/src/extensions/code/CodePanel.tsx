@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CockpitIcon } from "../../components/Rail.tsx";
+import { formatIpcError } from "../../ipc.ts";
 import {
   hasCodePanelCapability,
+  type DesktopGitHubPrBadge,
+  type DesktopGitHubStatusResult,
   type DiffFileEntry,
   type DiffHunkEntry,
   type DiffLineEntry,
@@ -12,12 +15,46 @@ import {
   type WorktreeInspection,
 } from "../../types.ts";
 
+export interface CodePanelChangeSet {
+  readonly key: string; // `${authoringThread.id}:${repositoryId}`
+  readonly authoringThread: ThreadSummary;
+  readonly repositoryId: string;
+  readonly repositoryName: string;
+  readonly gitStatus?: GitStatusResult | null;
+  readonly gitDiff?: GitDiffResult | null;
+  readonly busy?: boolean;
+  readonly error?: string | null;
+  readonly onRefresh?: () => void;
+  readonly onStageFile?: (filePath: string) => Promise<void>;
+  readonly onUnstageFile?: (filePath: string) => Promise<void>;
+  readonly onRevertFile?: (
+    filePath: string,
+    includeUntracked?: boolean,
+  ) => Promise<void>;
+  readonly onInspectWorktree?: () => Promise<WorktreeInspection>;
+  readonly onRemoveWorktree?: (force?: boolean) => Promise<void>;
+}
+
 export interface CodePanelProps {
   readonly thread: ThreadSummary;
   readonly gitStatus?: GitStatusResult | null;
   readonly gitDiff?: GitDiffResult | null;
   readonly busy?: boolean;
   readonly error?: string | null;
+  readonly changeSets?: readonly CodePanelChangeSet[];
+  readonly selectedChangeKey?: string | null;
+  readonly onSelectChangeKey?: (key: string) => void;
+  readonly onOpenPeek?: (threadId: string) => void;
+  readonly githubAppStatus?: DesktopGitHubStatusResult | null;
+  readonly githubPrsByThreadRepo?: Readonly<
+    Record<string, readonly DesktopGitHubPrBadge[]>
+  >;
+  readonly onSyncThreadGitHubPr?: (params: {
+    readonly threadId: string;
+    readonly repositoryId?: string;
+    readonly headRef?: string;
+  }) => void | Promise<unknown>;
+  readonly onOpenExternalUrl?: (url: string) => void;
   readonly onRefresh?: () => void;
   readonly onStageFile?: (filePath: string) => Promise<void>;
   readonly onUnstageFile?: (filePath: string) => Promise<void>;
@@ -176,9 +213,41 @@ export function mergeGitFiles(
   return merged;
 }
 
+function inferRepositoryKeyPart(thread: ThreadSummary): string {
+  const primaryRoot = thread.environmentRoots?.find((r) => r.role === "primary");
+  if (primaryRoot?.repositoryId) return primaryRoot.repositoryId;
+  const cfgId = thread.environmentConfig["repositoryId"];
+  if (typeof cfgId === "string" && cfgId.trim()) return cfgId.trim();
+  const repoDir = thread.environmentConfig["repoDir"] ?? thread.environmentConfig["cwd"];
+  if (typeof repoDir === "string" && repoDir.trim()) return repoDir.trim();
+  return "repo";
+}
+
+function inferRepositoryDisplayName(thread: ThreadSummary): string {
+  const repoDir =
+    typeof thread.environmentConfig["repoDir"] === "string" &&
+    thread.environmentConfig["repoDir"].trim()
+      ? thread.environmentConfig["repoDir"].trim()
+      : typeof thread.environmentConfig["cwd"] === "string" &&
+          thread.environmentConfig["cwd"].trim()
+        ? thread.environmentConfig["cwd"].trim()
+        : null;
+  if (repoDir) {
+    return repoDir.split("/").filter(Boolean).pop() ?? repoDir;
+  }
+  return "Repository";
+}
+
+export function buildChangeSetKey(
+  authoringThreadId: string,
+  repositoryId: string,
+): string {
+  return `${authoringThreadId}:${repositoryId}`;
+}
+
 /**
- * Isolated opt-in code extension panel (`ADR 0092`).
- * Strictly hidden unless `hasCodePanelCapability(thread)` holds.
+ * Isolated opt-in code extension panel (`ADR 0092` / `ADR 0097`).
+ * Mounts when `hasCodePanelCapability(thread)` holds OR child changeSets exist.
  */
 export function CodePanel({
   thread,
@@ -186,6 +255,14 @@ export function CodePanel({
   gitDiff = null,
   busy = false,
   error = null,
+  changeSets,
+  selectedChangeKey = null,
+  onSelectChangeKey,
+  onOpenPeek,
+  githubAppStatus = null,
+  githubPrsByThreadRepo,
+  onSyncThreadGitHubPr,
+  onOpenExternalUrl,
   onRefresh,
   onStageFile,
   onUnstageFile,
@@ -193,11 +270,13 @@ export function CodePanel({
   onInspectWorktree,
   onRemoveWorktree,
 }: CodePanelProps) {
+  const [uncontrolledKey, setUncontrolledKey] = useState<string | null>(null);
   const [openFileIdx, setOpenFileIdx] = useState<number>(0);
   const [revertTarget, setRevertTarget] = useState<MergedCodeFileEntry | null>(
     null,
   );
   const [revertBusy, setRevertBusy] = useState(false);
+  const [prSyncBusy, setPrSyncBusy] = useState(false);
   const [worktreeModalOpen, setWorktreeModalOpen] = useState(false);
   const [worktreeInspection, setWorktreeInspection] =
     useState<WorktreeInspection | null>(null);
@@ -205,14 +284,101 @@ export function CodePanel({
   const [worktreeError, setWorktreeError] = useState<string | null>(null);
   const [forceRemoveConfirmed, setForceRemoveConfirmed] = useState(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const onRefreshRef = useRef(onRefresh);
-  onRefreshRef.current = onRefresh;
 
-  const eligible = hasCodePanelCapability(thread);
+  const resolvedChangeSets: readonly CodePanelChangeSet[] = useMemo(() => {
+    if (changeSets && changeSets.length > 0) {
+      return changeSets;
+    }
+    if (!hasCodePanelCapability(thread)) {
+      return [];
+    }
+    const repoId = inferRepositoryKeyPart(thread);
+    return [
+      {
+        key: buildChangeSetKey(thread.id, repoId),
+        authoringThread: thread,
+        repositoryId: repoId,
+        repositoryName: inferRepositoryDisplayName(thread),
+        gitStatus,
+        gitDiff,
+        busy,
+        error,
+        ...(onRefresh ? { onRefresh } : {}),
+        ...(onStageFile ? { onStageFile } : {}),
+        ...(onUnstageFile ? { onUnstageFile } : {}),
+        ...(onRevertFile ? { onRevertFile } : {}),
+        ...(onInspectWorktree ? { onInspectWorktree } : {}),
+        ...(onRemoveWorktree ? { onRemoveWorktree } : {}),
+      },
+    ];
+  }, [
+    changeSets,
+    thread,
+    gitStatus,
+    gitDiff,
+    busy,
+    error,
+    onRefresh,
+    onStageFile,
+    onUnstageFile,
+    onRevertFile,
+    onInspectWorktree,
+    onRemoveWorktree,
+  ]);
+
+  const effectiveSelectedKey = selectedChangeKey ?? uncontrolledKey;
+  const activeChangeSet = useMemo(() => {
+    if (resolvedChangeSets.length === 0) return null;
+    if (effectiveSelectedKey) {
+      const hit = resolvedChangeSets.find((cs) => cs.key === effectiveSelectedKey);
+      if (hit) return hit;
+    }
+    return resolvedChangeSets[0]!;
+  }, [resolvedChangeSets, effectiveSelectedKey]);
+
+  const selectChangeSetKey = (key: string) => {
+    setOpenFileIdx(0);
+    if (onSelectChangeKey) {
+      onSelectChangeKey(key);
+    } else {
+      setUncontrolledKey(key);
+    }
+  };
+
+  const activeThread = activeChangeSet?.authoringThread ?? thread;
+  const activeGitStatus = activeChangeSet?.gitStatus ?? null;
+  const activeGitDiff = activeChangeSet?.gitDiff ?? null;
+  const activeBusy = activeChangeSet?.busy ?? false;
+  const activeError = activeChangeSet?.error ?? null;
+  const activeOnRefresh = activeChangeSet?.onRefresh;
+  const activeOnStageFile = activeChangeSet?.onStageFile;
+  const activeOnUnstageFile = activeChangeSet?.onUnstageFile;
+  const activeOnRevertFile = activeChangeSet?.onRevertFile;
+  const activeOnInspectWorktree = activeChangeSet?.onInspectWorktree;
+  const activeOnRemoveWorktree = activeChangeSet?.onRemoveWorktree;
+
+  const onRefreshRef = useRef(activeOnRefresh);
+  onRefreshRef.current = activeOnRefresh;
+  const eagerFetchedRef = useRef(new Set<string>());
+
+  const eligible = activeChangeSet !== null;
   const worktreeRemovedAt =
-    typeof thread.environmentConfig["worktreeRemovedAt"] === "string"
-      ? thread.environmentConfig["worktreeRemovedAt"]
+    typeof activeThread.environmentConfig["worktreeRemovedAt"] === "string"
+      ? activeThread.environmentConfig["worktreeRemovedAt"]
       : null;
+
+  useEffect(() => {
+    for (const cs of resolvedChangeSets) {
+      if (cs.gitStatus || cs.busy || cs.error || !cs.onRefresh) continue;
+      if (typeof cs.authoringThread.environmentConfig["worktreeRemovedAt"] === "string") {
+        continue;
+      }
+      const fetchToken = `${cs.key}:${cs.authoringThread.lastSeq}`;
+      if (eagerFetchedRef.current.has(fetchToken)) continue;
+      eagerFetchedRef.current.add(fetchToken);
+      cs.onRefresh();
+    }
+  }, [resolvedChangeSets]);
 
   useEffect(() => {
     if (!eligible || !onRefreshRef.current || worktreeRemovedAt) return;
@@ -232,57 +398,119 @@ export function CodePanel({
   }, [
     eligible,
     worktreeRemovedAt,
-    thread.id,
-    thread.status,
-    thread.lastSeq,
+    activeThread.id,
+    activeThread.status,
+    activeThread.lastSeq,
   ]);
 
-  const files = useMemo(
-    () => (eligible ? mergeGitFiles(thread, gitStatus, gitDiff) : []),
-    [eligible, thread, gitStatus, gitDiff],
-  );
+  const filesByKey = useMemo(() => {
+    const map = new Map<string, MergedCodeFileEntry[]>();
+    for (const cs of resolvedChangeSets) {
+      map.set(
+        cs.key,
+        mergeGitFiles(cs.authoringThread, cs.gitStatus, cs.gitDiff),
+      );
+    }
+    return map;
+  }, [resolvedChangeSets]);
 
-  if (!eligible) {
+  if (!activeChangeSet) {
     return null;
   }
 
+  const files = filesByKey.get(activeChangeSet.key) ?? [];
+  const totalFilesAcrossSets = resolvedChangeSets.reduce(
+    (sum, cs) => sum + (filesByKey.get(cs.key)?.length ?? 0),
+    0,
+  );
+
   const branch =
-    gitStatus?.branch ??
-    gitDiff?.branch ??
-    (typeof thread.environmentConfig["branchName"] === "string"
-      ? thread.environmentConfig["branchName"]
-      : typeof thread.environmentConfig["branch"] === "string"
-        ? thread.environmentConfig["branch"]
+    activeGitStatus?.branch ??
+    activeGitDiff?.branch ??
+    (typeof activeThread.environmentConfig["branchName"] === "string"
+      ? activeThread.environmentConfig["branchName"]
+      : typeof activeThread.environmentConfig["branch"] === "string"
+        ? activeThread.environmentConfig["branch"]
         : null);
-  const shortSha = gitStatus?.headSha ? gitStatus.headSha.slice(0, 7) : null;
+  const shortSha = activeGitStatus?.headSha
+    ? activeGitStatus.headSha.slice(0, 7)
+    : null;
   const totalAdditions = files.reduce((acc, f) => acc + f.additions, 0);
   const totalDeletions = files.reduce((acc, f) => acc + f.deletions, 0);
+  const isViaChild = activeThread.id !== thread.id;
+
+  const githubSyncActive = Boolean(
+    githubAppStatus?.available &&
+      githubAppStatus.connected &&
+      githubAppStatus.syncEnabled,
+  );
+  const matchedGitHubRepo = githubSyncActive
+    ? (githubAppStatus?.repositories.find(
+        (r) =>
+          r.id === activeChangeSet.repositoryId ||
+          r.matchedLocalRepositoryId === activeChangeSet.repositoryId,
+      ) ?? null)
+    : null;
+  const prLookupCandidates: readonly string[] = [
+    buildChangeSetKey(activeThread.id, activeChangeSet.repositoryId),
+    ...(matchedGitHubRepo &&
+    matchedGitHubRepo.id !== activeChangeSet.repositoryId
+      ? [buildChangeSetKey(activeThread.id, matchedGitHubRepo.id)]
+      : []),
+  ];
+  const rawPrBadges: readonly DesktopGitHubPrBadge[] = githubSyncActive &&
+    githubPrsByThreadRepo
+    ? (() => {
+        for (const candidate of prLookupCandidates) {
+          const hit = githubPrsByThreadRepo[candidate];
+          if (hit && hit.length > 0) return hit;
+        }
+        return [];
+      })()
+    : [];
+  const activePrBadges = branch
+    ? rawPrBadges.filter((pr) => pr.headRef === branch)
+    : rawPrBadges;
+  const visiblePrBadges =
+    activePrBadges.length > 0 ? activePrBadges : rawPrBadges;
+
+  async function handleSyncPr() {
+    if (!onSyncThreadGitHubPr || !branch || prSyncBusy) return;
+    setPrSyncBusy(true);
+    try {
+      await onSyncThreadGitHubPr({
+        threadId: activeThread.id,
+        repositoryId: matchedGitHubRepo?.id ?? activeChangeSet!.repositoryId,
+        headRef: branch,
+      });
+    } finally {
+      setPrSyncBusy(false);
+    }
+  }
 
   async function openWorktreeModal() {
-    if (!onInspectWorktree) return;
+    if (!activeOnInspectWorktree) return;
     setWorktreeModalOpen(true);
     setWorktreeLoading(true);
     setWorktreeError(null);
     setForceRemoveConfirmed(false);
     try {
-      const inspected = await onInspectWorktree();
+      const inspected = await activeOnInspectWorktree();
       setWorktreeInspection(inspected);
     } catch (err) {
-      setWorktreeError(
-        err instanceof Error ? err.message : "Failed to inspect worktree",
-      );
+      setWorktreeError(formatIpcError(err, "Failed to inspect worktree"));
     } finally {
       setWorktreeLoading(false);
     }
   }
 
   async function handleConfirmRevert() {
-    if (!revertTarget || !onRevertFile) return;
+    if (!revertTarget || !activeOnRevertFile) return;
     setRevertBusy(true);
     try {
       const needsIncludeUntracked =
         revertTarget.untracked || revertTarget.isBrandNewStaged;
-      await onRevertFile(revertTarget.path, needsIncludeUntracked);
+      await activeOnRevertFile(revertTarget.path, needsIncludeUntracked);
       setRevertTarget(null);
     } finally {
       setRevertBusy(false);
@@ -290,18 +518,16 @@ export function CodePanel({
   }
 
   async function handleRemoveWorktree() {
-    if (!onRemoveWorktree || !worktreeInspection) return;
+    if (!activeOnRemoveWorktree || !worktreeInspection) return;
     const requiresForce = !worktreeInspection.safeToRemove;
     if (requiresForce && !forceRemoveConfirmed) return;
     setWorktreeLoading(true);
     setWorktreeError(null);
     try {
-      await onRemoveWorktree(requiresForce);
+      await activeOnRemoveWorktree(requiresForce);
       setWorktreeModalOpen(false);
     } catch (err) {
-      setWorktreeError(
-        err instanceof Error ? err.message : "Failed to remove worktree",
-      );
+      setWorktreeError(formatIpcError(err, "Failed to remove worktree"));
     } finally {
       setWorktreeLoading(false);
     }
@@ -311,7 +537,9 @@ export function CodePanel({
     <div className="cc" data-extension="code-panel">
       <h4>
         Changes
-        {files.length > 0 && <span className="n">{files.length}</span>}
+        {totalFilesAcrossSets > 0 && (
+          <span className="n">{totalFilesAcrossSets}</span>
+        )}
         <span className="sp" />
         {files.length > 0 && (
           <span className="pm">
@@ -319,26 +547,63 @@ export function CodePanel({
             <span className="mi">&minus;{totalDeletions}</span>
           </span>
         )}
-        {onRefresh && !worktreeRemovedAt && (
+        {activeOnRefresh && !worktreeRemovedAt && (
           <button
             type="button"
             className="btn small"
-            disabled={busy}
+            disabled={activeBusy}
             title="Refresh git status and diff"
-            onClick={onRefresh}
+            onClick={activeOnRefresh}
           >
-            {busy ? "..." : "Refresh"}
+            {activeBusy ? "..." : "Refresh"}
           </button>
         )}
       </h4>
 
+      {resolvedChangeSets.length > 1 && (
+        <div className="rsw" role="tablist" aria-label="Changed repositories">
+          {(() => {
+            const nameCounts = new Map<string, number>();
+            for (const item of resolvedChangeSets) {
+              nameCounts.set(
+                item.repositoryName,
+                (nameCounts.get(item.repositoryName) ?? 0) + 1,
+              );
+            }
+            return resolvedChangeSets.map((cs) => {
+              const count = filesByKey.get(cs.key)?.length ?? 0;
+              const isSelected = cs.key === activeChangeSet.key;
+              const needsDisambiguation =
+                (nameCounts.get(cs.repositoryName) ?? 0) > 1;
+              const label = needsDisambiguation
+                ? `${cs.repositoryName} · ${cs.authoringThread.title}`
+                : cs.repositoryName;
+              return (
+                <button
+                  key={cs.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={isSelected ? "on" : undefined}
+                  title={`${cs.repositoryName} (${cs.authoringThread.title})`}
+                  onClick={() => selectChangeSetKey(cs.key)}
+                >
+                  <span>{label}</span>
+                  <span className="c">{count}</span>
+                </button>
+              );
+            });
+          })()}
+        </div>
+      )}
+
       <div className="wt">
         <CockpitIcon name="branch" size={12} />
         <span className="mono" style={{ fontSize: "11.5px" }}>
-          {branch ?? thread.environmentKind}
+          {branch ?? activeThread.environmentKind}
         </span>
         <span className="badge">
-          {thread.environmentKind === "git-worktree" ? "worktree" : "repo"}
+          {activeThread.environmentKind === "git-worktree" ? "worktree" : "repo"}
         </span>
         {shortSha && (
           <span className="mono muted" style={{ fontSize: "11px" }}>
@@ -346,8 +611,8 @@ export function CodePanel({
           </span>
         )}
         <span className="sp" />
-        {thread.environmentKind === "git-worktree" &&
-          onInspectWorktree &&
+        {activeThread.environmentKind === "git-worktree" &&
+          activeOnInspectWorktree &&
           !worktreeRemovedAt && (
             <button
               type="button"
@@ -359,6 +624,104 @@ export function CodePanel({
           )}
       </div>
 
+      {isViaChild && (
+        <button
+          type="button"
+          className="via"
+          onClick={() => onOpenPeek?.(activeThread.id)}
+          title={`Open subthread ${activeThread.title}`}
+        >
+          <span className="faint">via subthread ↳</span>
+          <span className="tt">{activeThread.title}</span>
+          <span className="sp" />
+          <span className="st">
+            {activeThread.status === "running" ? (
+              <span className="spin" aria-hidden="true" />
+            ) : activeThread.status === "waiting_interaction" ||
+              activeThread.pendingInteractionCount > 0 ? (
+              <span className="ind w" aria-hidden="true" />
+            ) : (
+              <span className="ind o" aria-hidden="true" />
+            )}
+          </span>
+        </button>
+      )}
+
+      {githubSyncActive &&
+        (visiblePrBadges.length > 0 ? (
+          visiblePrBadges.map((pr) => {
+            const checksFailed =
+              pr.checksConclusion === "failure" ||
+              pr.checksConclusion === "timed_out" ||
+              pr.checksConclusion === "cancelled" ||
+              pr.checksConclusion === "action_required";
+            const badgeClass = checksFailed
+              ? "badge warn"
+              : pr.checksConclusion === "success" || pr.state === "merged"
+                ? "badge ok"
+                : pr.draft
+                  ? "badge warn"
+                  : "badge ok";
+            const stateLabel = pr.draft ? "draft" : pr.state;
+            const checksLabel =
+              pr.checksConclusion === "success"
+                ? "checks passing"
+                : pr.checksConclusion
+                  ? `checks ${pr.checksConclusion}`
+                  : null;
+            return (
+              <div
+                key={`${pr.repositoryId}:${pr.number}`}
+                className="wt"
+                data-github-pr={pr.number}
+              >
+                {onOpenExternalUrl ? (
+                  <button
+                    type="button"
+                    className={badgeClass}
+                    title={pr.title}
+                    onClick={() => onOpenExternalUrl(pr.url)}
+                  >
+                    PR #{pr.number} · {stateLabel}
+                  </button>
+                ) : (
+                  <span className={badgeClass} title={pr.title}>
+                    PR #{pr.number} · {stateLabel}
+                  </span>
+                )}
+                {checksLabel && <span>{checksLabel}</span>}
+                <span className="sp" />
+                {onSyncThreadGitHubPr && branch && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={prSyncBusy}
+                    onClick={() => void handleSyncPr()}
+                  >
+                    {prSyncBusy ? "Syncing..." : "Sync PR"}
+                  </button>
+                )}
+              </div>
+            );
+          })
+        ) : onSyncThreadGitHubPr &&
+          branch &&
+          matchedGitHubRepo?.enabled &&
+          matchedGitHubRepo.installationId ? (
+          <div className="wt">
+            <span className="faint">No PR synced for {branch}</span>
+            <span className="sp" />
+            <button
+              type="button"
+              className="btn small"
+              disabled={prSyncBusy}
+              onClick={() => void handleSyncPr()}
+            >
+              {prSyncBusy ? "Syncing..." : "Sync PR"}
+            </button>
+          </div>
+        ) : null)}
+
       {worktreeRemovedAt && (
         <div className="cr flat" style={{ color: "var(--warn)" }}>
           Worktree removed ({new Date(worktreeRemovedAt).toLocaleString()}).
@@ -366,13 +729,13 @@ export function CodePanel({
         </div>
       )}
 
-      {error && (
+      {activeError && (
         <div className="cr flat" style={{ color: "var(--danger)" }}>
-          {error}
+          {activeError}
         </div>
       )}
 
-      {(gitStatus?.truncated || gitDiff?.truncated) && (
+      {(activeGitStatus?.truncated || activeGitDiff?.truncated) && (
         <div className="cr flat" style={{ color: "var(--warn)" }}>
           Diff output truncated to stay within desktop display limits.
         </div>
@@ -417,33 +780,35 @@ export function CodePanel({
 
               {isOpen && (
                 <div className="code-file-body">
-                  {(onStageFile || onUnstageFile || onRevertFile) && (
+                  {(activeOnStageFile ||
+                    activeOnUnstageFile ||
+                    activeOnRevertFile) && (
                     <div className="code-file-acts">
-                      {onStageFile && (file.unstaged || file.untracked) && (
+                      {activeOnStageFile && (file.unstaged || file.untracked) && (
                         <button
                           type="button"
                           className="btn small"
-                          disabled={busy}
-                          onClick={() => void onStageFile(file.path)}
+                          disabled={activeBusy}
+                          onClick={() => void activeOnStageFile(file.path)}
                         >
                           Stage
                         </button>
                       )}
-                      {onUnstageFile && file.staged && (
+                      {activeOnUnstageFile && file.staged && (
                         <button
                           type="button"
                           className="btn small"
-                          disabled={busy}
-                          onClick={() => void onUnstageFile(file.path)}
+                          disabled={activeBusy}
+                          onClick={() => void activeOnUnstageFile(file.path)}
                         >
                           Unstage
                         </button>
                       )}
-                      {onRevertFile && (
+                      {activeOnRevertFile && (
                         <button
                           type="button"
                           className="btn small danger"
-                          disabled={busy}
+                          disabled={activeBusy}
                           onClick={() => setRevertTarget(file)}
                         >
                           Revert…

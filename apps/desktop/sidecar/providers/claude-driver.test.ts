@@ -2231,4 +2231,285 @@ setTimeout(() => process.exit(0), 2500);
     assert.equal(timedOutDisc.source, "fallback");
     assert.ok(timedOutDisc.error?.includes("timed out"));
   });
+
+  it("declares honest multi-root capabilities, allows oe_ref_* MCP tools in 0-primary folder-read while confining native tools strictly to cwd without additionalDirectories", async () => {
+    const base = makeTempDir("oe-claude-m3b-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch", "th-zero-primary");
+    const primaryCwd = path.join(base, "primary-repo");
+    const refRepoDir = path.join(base, "reference-repo");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+    fs.mkdirSync(primaryCwd, { recursive: true });
+    fs.mkdirSync(refRepoDir, { recursive: true });
+    fs.writeFileSync(path.join(primaryCwd, "index.ts"), "export const ok = true;\n");
+    fs.writeFileSync(path.join(refRepoDir, "secret-ref.ts"), "export const ref = 1;\n");
+
+    writeMockClaudeBinary(binDir, "setTimeout(() => process.exit(0), 2000);");
+
+    const driver = new ClaudeCodeDriver();
+    assert.equal(driver.capabilities.supportsReferenceRepos, true);
+    assert.equal(driver.capabilities.maxWritableRoots, 1);
+    assert.equal(driver.capabilities.referenceIsolation, "host-mediated");
+    assert.equal(driver.capabilities.shellSandboxEnforced, false);
+
+    const baseOpts = {
+      signal: new AbortController().signal,
+      toolUseID: "tu-m3b",
+      requestId: "req-m3b",
+    };
+    const oeMcpOpts = {
+      ...baseOpts,
+      mcpServer: { name: "owneverything", source: "dynamic" },
+    };
+
+    // 1. In 0-primary folder-read mode (empty/scratch cwd), oe_ref_* tools are allowed
+    //    via OwnEverything MCP while native tools cannot read/write outside scratch cwd
+    //    and write/shell tools are disabled.
+    const readProfileOpts = buildClaudeProfileSdkOptions("folder-read", true);
+    assert.ok(readProfileOpts.disallowedTools?.includes("Edit"));
+    assert.ok(readProfileOpts.disallowedTools?.includes("Write"));
+    assert.ok(readProfileOpts.disallowedTools?.includes("Bash"));
+    assert.ok(readProfileOpts.disallowedTools?.includes("PowerShell"));
+
+    for (const oeRefTool of [
+      "mcp__owneverything__oe_ref_list_files",
+      "mcp__owneverything__oe_ref_read_file",
+      "mcp__owneverything__oe_ref_search",
+    ]) {
+      const allowed = await evaluateClaudeCanUseTool({
+        capabilityProfile: "folder-read",
+        cwd: scratchCwd,
+        toolName: oeRefTool,
+        input: { repoTagOrId: "ref", relativePath: "secret-ref.ts" },
+        options: oeMcpOpts,
+      });
+      assert.equal(allowed.behavior, "allow", `${oeRefTool} should be allowed`);
+
+      const deniedUntrusted = await evaluateClaudeCanUseTool({
+        capabilityProfile: "folder-read",
+        cwd: scratchCwd,
+        toolName: oeRefTool,
+        input: {},
+        options: {
+          ...baseOpts,
+          mcpServer: { name: "owneverything", source: "plugin" },
+        },
+      });
+      assert.equal(deniedUntrusted.behavior, "deny");
+    }
+
+    const refFile = path.join(refRepoDir, "secret-ref.ts");
+    for (const [toolName, input] of [
+      ["Read", { file_path: refFile }],
+      ["Glob", { pattern: "*.ts", path: refRepoDir }],
+      ["Grep", { pattern: "ref", path: refRepoDir }],
+      ["Edit", { file_path: path.join(scratchCwd, "note.txt") }],
+      ["Edit", { file_path: refFile }],
+      ["Write", { file_path: path.join(scratchCwd, "note.txt"), content: "x" }],
+      ["Write", { file_path: refFile, content: "x" }],
+      ["Bash", { command: "cat ../reference-repo/secret-ref.ts" }],
+      ["PowerShell", { command: "Get-Content ../reference-repo/secret-ref.ts" }],
+    ] as const) {
+      const denied = await evaluateClaudeCanUseTool({
+        capabilityProfile: "folder-read",
+        cwd: scratchCwd,
+        toolName,
+        input: { ...input },
+        options: baseOpts,
+      });
+      assert.equal(
+        denied.behavior,
+        "deny",
+        `${toolName} should be denied in 0-primary folder-read mode`,
+      );
+    }
+
+    // 2. With a primary cwd in folder-write and code-execution, native file tools remain
+    //    confined strictly to primaryCwd and reject reference repo paths without prompting.
+    let prompted = false;
+    for (const profile of ["folder-write", "code-execution"] as const) {
+      const readRef = await evaluateClaudeCanUseTool({
+        capabilityProfile: profile,
+        localApprovalMode: "full-access",
+        cwd: primaryCwd,
+        toolName: "Read",
+        input: { file_path: refFile },
+        options: baseOpts,
+        requestInteraction: async () => {
+          prompted = true;
+          return { decision: "approve" };
+        },
+      });
+      assert.equal(readRef.behavior, "deny");
+
+      const globRef = await evaluateClaudeCanUseTool({
+        capabilityProfile: profile,
+        localApprovalMode: "full-access",
+        cwd: primaryCwd,
+        toolName: "Glob",
+        input: { pattern: "**/*", path: refRepoDir },
+        options: baseOpts,
+      });
+      assert.equal(globRef.behavior, "deny");
+
+      const grepRef = await evaluateClaudeCanUseTool({
+        capabilityProfile: profile,
+        localApprovalMode: "full-access",
+        cwd: primaryCwd,
+        toolName: "Grep",
+        input: { pattern: "ref", path: refRepoDir },
+        options: baseOpts,
+      });
+      assert.equal(grepRef.behavior, "deny");
+
+      const editRef = await evaluateClaudeCanUseTool({
+        capabilityProfile: profile,
+        localApprovalMode: "full-access",
+        cwd: primaryCwd,
+        toolName: "Edit",
+        input: { file_path: refFile },
+        options: baseOpts,
+        requestInteraction: async () => {
+          prompted = true;
+          return { decision: "approve" };
+        },
+      });
+      assert.equal(editRef.behavior, "deny");
+
+      const writeRef = await evaluateClaudeCanUseTool({
+        capabilityProfile: profile,
+        localApprovalMode: "full-access",
+        cwd: primaryCwd,
+        toolName: "Write",
+        input: { file_path: refFile, content: "x" },
+        options: baseOpts,
+        requestInteraction: async () => {
+          prompted = true;
+          return { decision: "approve" };
+        },
+      });
+      assert.equal(writeRef.behavior, "deny");
+
+      const readPrimary = await evaluateClaudeCanUseTool({
+        capabilityProfile: profile,
+        cwd: primaryCwd,
+        toolName: "Read",
+        input: { file_path: path.join(primaryCwd, "index.ts") },
+        options: baseOpts,
+      });
+      assert.equal(readPrimary.behavior, "allow");
+    }
+    assert.equal(prompted, false);
+
+    // 3. SDK options never pass reference repos via additionalDirectories
+    const seenSdkOptions: ClaudeSdkOptions[] = [];
+    const checkDriver = new ClaudeCodeDriver({
+      queryFn: (({ prompt, options }) => {
+        seenSdkOptions.push(options ?? {});
+        const queue: SDKMessage[] = [];
+        let waiter: ((r: IteratorResult<SDKMessage, void>) => void) | null = null;
+        let done = false;
+        const pushOut = (m: SDKMessage) => {
+          if (waiter) {
+            const w = waiter;
+            waiter = null;
+            w({ value: m, done: false });
+          } else {
+            queue.push(m);
+          }
+        };
+        const finishOut = () => {
+          done = true;
+          if (waiter) {
+            const w = waiter;
+            waiter = null;
+            w({ value: undefined, done: true });
+          }
+        };
+        void (async () => {
+          if (typeof prompt !== "string") {
+            for await (const _m of prompt) {
+              pushOut({
+                type: "result",
+                subtype: "success",
+                duration_ms: 5,
+                duration_api_ms: 5,
+                is_error: false,
+                num_turns: 1,
+                result: "ok",
+                stop_reason: "end_turn",
+                total_cost_usd: 0,
+                usage: {},
+                modelUsage: {},
+                permission_denials: [],
+                uuid: "00000000-0000-0000-0000-000000000099",
+                session_id: "cl-m3b",
+              } as unknown as SDKMessage);
+              break;
+            }
+          }
+          finishOut();
+        })();
+        return {
+          interrupt: async () => {},
+          close: () => {
+            finishOut();
+          },
+          next: () => {
+            if (queue.length > 0) {
+              return Promise.resolve({ value: queue.shift()!, done: false });
+            }
+            if (done) {
+              return Promise.resolve({ value: undefined, done: true });
+            }
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+          return: async () => ({ value: undefined, done: true }),
+          throw: async () => ({ value: undefined, done: true }),
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        } as unknown as Query;
+      }) as ClaudeQueryFn,
+    });
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await checkDriver.startOrResumeSession(
+      {
+        sessionId: "cl-m3b-sess",
+        threadId: "th-m3b",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        cwd: scratchCwd,
+        gatewayUrl: "http://127.0.0.1:41234/mcp/cl-m3b",
+        gatewayToken: "tok-m3b",
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+    try {
+      await handle.sendTurn({
+        turnId: "t-m3b-1",
+        prompt: "inspect ref",
+        executionPolicy: {
+          capabilityProfile: "folder-read",
+          workspaceAuthority: BUSINESS_POLICY.workspaceAuthority,
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-m3b-1"),
+      );
+      assert.equal(seenSdkOptions.length, 1);
+      assert.equal(seenSdkOptions[0]?.cwd, scratchCwd);
+      assert.equal(
+        (seenSdkOptions[0] as Record<string, unknown>)["additionalDirectories"],
+        undefined,
+      );
+    } finally {
+      await handle.close();
+    }
+  });
 });
