@@ -255,6 +255,8 @@ export function installManagement(
     permission: "agents:manage",
     mutation: true,
     riskTier: "admin",
+    automationCallable: false,
+    governanceExcluded: true,
     input: SaveAgentConnection,
     output: AgentConnection,
     preValidate: async (i) => {

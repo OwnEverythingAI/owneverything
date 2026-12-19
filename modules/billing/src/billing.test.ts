@@ -33,6 +33,8 @@ import {
   contacts,
   createDb,
   migrateCore,
+  personalMcpTokens,
+  personalTokenHash,
   resolveAppEncryptionKey,
   sealAppSecrets,
   setWorkspaceAppEnabled,
@@ -2263,13 +2265,22 @@ test(
       actor: { kind: "user", id: secondOwnerId },
       permissions: [...rolePermissions.owner],
     };
+    const personalAiTokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: personalAiTokenId,
+      userId: ownerId,
+      name: "Billing AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
     const personalAiPrincipal: Principal = {
       organizationId: org,
       actor: {
         kind: "user",
         id: ownerId,
         personalAi: {
-          tokenId: randomUUID(),
+          tokenId: personalAiTokenId,
           name: "Billing AI",
           authMethod: "token",
         },
@@ -2505,7 +2516,7 @@ test(
     }
 
     // 4. Four-Eyes human send + Automation direct-send block when humanConfirmationForAiSends is off
-    const policyRev1 = (await platform.runtime.execute(
+    let policyRev1 = (await platform.runtime.execute(
       "workspace.approval.policy.publish",
       {
         content: { fourEyesApproval: true, humanConfirmationForAiSends: false },
@@ -2564,6 +2575,29 @@ test(
         randomUUID(),
       ),
     );
+    // With fourEyesApproval=true and humanConfirmationForAiSends=false active,
+    // an automation send is intercepted by policy into pending_approval.
+    const autoFourEyesPending = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invAutoBlocked.id, createPaymentLink: false },
+        automationPrincipal,
+        randomUUID(),
+      ),
+    );
+    assert.equal(autoFourEyesPending.status, "pending_approval");
+
+    // Once fourEyesApproval=false and humanConfirmationForAiSends=false,
+    // unapproved automation sends are rejected by the action handler.
+    policyRev1 = (await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        content: { fourEyesApproval: false, humanConfirmationForAiSends: false },
+        expectedRevision: policyRev1.revision,
+      },
+      ownerPrincipal,
+      randomUUID(),
+    )) as { revision: number };
     await assert.rejects(
       () =>
         platform.runtime.execute(

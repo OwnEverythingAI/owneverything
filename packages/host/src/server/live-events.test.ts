@@ -32,7 +32,12 @@ function makeFakeActionRuntimeDb(options: {
   return {
     select: () => ({
       from: () => ({
-        where: async () => [],
+        where: () =>
+          Object.assign(Promise.resolve([]), {
+            orderBy: () => ({
+              limit: async () => [],
+            }),
+          }),
       }),
     }),
     insert: () => ({
@@ -43,10 +48,17 @@ function makeFakeActionRuntimeDb(options: {
         execute: async () => [],
         select: () => ({
           from: () => ({
-            where: async () => {
-              if (options.receipt) return [options.receipt];
-              if (options.approval) return [options.approval];
-              return [];
+            where: () => {
+              const rows = options.receipt
+                ? [options.receipt]
+                : options.approval
+                  ? [options.approval]
+                  : [];
+              return Object.assign(Promise.resolve(rows), {
+                orderBy: () => ({
+                  limit: async () => [],
+                }),
+              });
             },
           }),
         }),

@@ -268,6 +268,9 @@ export interface CockpitState {
   readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly activeInlineView: InlineView;
   readonly activeAppModuleByWorkspace: Readonly<Record<string, string>>;
+  readonly activeAppRouteByWorkspace: Readonly<
+    Record<string, WorkspaceRouteTarget>
+  >;
   readonly enabledAppsByWorkspace: Readonly<Record<string, readonly string[]>>;
   readonly customModulesByWorkspace: Readonly<
     Record<string, readonly CustomModuleNavEntry[]>
@@ -446,6 +449,7 @@ function createInitialState(): CockpitState {
     operationsByKey: {},
     activeInlineView: "threads",
     activeAppModuleByWorkspace: {},
+    activeAppRouteByWorkspace: {},
     enabledAppsByWorkspace: {},
     customModulesByWorkspace: {},
     oauthFlow: null,
@@ -742,6 +746,32 @@ export function selectInitialActiveWorkspaceId(params: {
   }
   const firstNonRevoked = orderedIds.find((id) => !isRevoked(id));
   return firstNonRevoked ?? "local";
+}
+
+export function requiresDirectHumanConfirmation(
+  approval: ApprovalWithWorkspace["approval"],
+): boolean {
+  const extra = approval as ApprovalWithWorkspace["approval"] & {
+    readonly requireFourEyes?: unknown;
+    readonly requiredApproverRole?: unknown;
+    readonly humanConfirmationRequired?: unknown;
+  };
+  return (
+    approval.externalSend === true ||
+    extra.requireFourEyes === true ||
+    extra.requiredApproverRole === "owner_only" ||
+    extra.humanConfirmationRequired === true
+  );
+}
+
+export function isHumanOnlyApprovalError(err: unknown): boolean {
+  const { message, errorCode } = extractErrorInfo(err);
+  const isForbidden =
+    errorCode === "FORBIDDEN" || /\b403\b|\[?FORBIDDEN\]?/i.test(message);
+  if (!isForbidden) return false;
+  return /personal\s*ai|direct human confirmation|human confirmation|human[- ]only|browser or cli|four[- ]eyes|owner[-_ ]only|only workspace owners/i.test(
+    message,
+  );
 }
 
 export function createCockpitStore(
@@ -2152,6 +2182,7 @@ export function createCockpitStore(
       const normalized = module === "docs" ? "documents" : module.trim() || "home";
       const wsId =
         state.activeWorkspaceId ?? state.workspaceOrder[0] ?? "local";
+      const route: WorkspaceRouteTarget = { module: normalized };
       setState((prev) => ({
         ...prev,
         activeInlineView: "app",
@@ -2159,9 +2190,13 @@ export function createCockpitStore(
           ...prev.activeAppModuleByWorkspace,
           [wsId]: normalized,
         },
+        activeAppRouteByWorkspace: {
+          ...prev.activeAppRouteByWorkspace,
+          [wsId]: route,
+        },
         pendingAppRoute: {
           workspaceId: wsId,
-          route: { module: normalized },
+          route,
         },
       }));
     },
@@ -4591,6 +4626,27 @@ export function createCockpitStore(
                 ...(params.note ? { note: params.note } : {}),
               });
             } catch (err) {
+              const payloadRequiresHuman =
+                payload["externalSend"] === true ||
+                payload["requireFourEyes"] === true ||
+                payload["requiredApproverRole"] === "owner_only" ||
+                payload["humanConfirmationRequired"] === true;
+              if (
+                isHumanOnlyApprovalError(err) ||
+                (params.decision === "approve" &&
+                  payloadRequiresHuman &&
+                  extractErrorInfo(err).errorCode === "FORBIDDEN")
+              ) {
+                actions.showToast(
+                  "Direct human confirmation required — opening in Workspace App",
+                );
+                await actions.openApprovalInApp(workspaceId, approvalId);
+                void Promise.allSettled([
+                  actions.refreshOperationalLists(workspaceId),
+                  actions.loadThread(params.threadId),
+                ]);
+                throw err;
+              }
               await Promise.allSettled([
                 actions.refreshOperationalLists(workspaceId),
                 actions.loadThread(params.threadId),
@@ -4912,12 +4968,15 @@ export function createCockpitStore(
           delete nextCustomModulesByWs[workspaceId];
           const nextActiveAppModuleByWs = { ...prev.activeAppModuleByWorkspace };
           delete nextActiveAppModuleByWs[workspaceId];
+          const nextActiveAppRouteByWs = { ...prev.activeAppRouteByWorkspace };
+          delete nextActiveAppRouteByWs[workspaceId];
           return {
             ...prev,
             approvalsByWorkspaceId: nextApprovalsByWs,
             enabledAppsByWorkspace: nextEnabledAppsByWs,
             customModulesByWorkspace: nextCustomModulesByWs,
             activeAppModuleByWorkspace: nextActiveAppModuleByWs,
+            activeAppRouteByWorkspace: nextActiveAppRouteByWs,
             ...(prev.activeWorkspaceId === workspaceId
               ? { approvals: [], automations: [], runs: [] }
               : {}),
@@ -4963,6 +5022,12 @@ export function createCockpitStore(
         }
         const normalizedMod =
           route?.module === "docs" ? "documents" : (route?.module ?? "home");
+        const nextRoute: WorkspaceRouteTarget = route
+          ? {
+              ...route,
+              module: normalizedMod,
+            }
+          : { module: "home" };
         setState((prev) => ({
           ...prev,
           ...applyWorkspaceSwitchSlice(prev, workspaceId),
@@ -4970,6 +5035,10 @@ export function createCockpitStore(
           activeAppModuleByWorkspace: {
             ...prev.activeAppModuleByWorkspace,
             [workspaceId]: normalizedMod,
+          },
+          activeAppRouteByWorkspace: {
+            ...prev.activeAppRouteByWorkspace,
+            [workspaceId]: nextRoute,
           },
           pendingAppRoute: {
             workspaceId,
@@ -5186,6 +5255,10 @@ export function createCockpitStore(
                   ...prev.activeAppModuleByWorkspace,
                   [ws.id]: "home",
                 },
+                activeAppRouteByWorkspace: {
+                  ...prev.activeAppRouteByWorkspace,
+                  [ws.id]: { module: "home" },
+                },
                 workspacesById: {
                   ...prev.workspacesById,
                   [ws.id]: ws,
@@ -5270,17 +5343,56 @@ export function createCockpitStore(
       await transport.openExternalUrl(url);
     },
 
+    async openApprovalInApp(
+      workspaceId: string,
+      approvalId: string,
+    ): Promise<void> {
+      await actions.openWorkspaceRoute(workspaceId, {
+        module: "approvals",
+        recordType: "approval",
+        recordId: approvalId,
+      });
+    },
+
+    async openApprovalPolicyInApp(workspaceId?: string): Promise<void> {
+      const targetWs =
+        workspaceId ??
+        state.activeWorkspaceId ??
+        state.workspaceOrder[0] ??
+        "local";
+      await actions.openWorkspaceRoute(targetWs, {
+        module: "approvals",
+        recordType: "view",
+        recordId: "policy",
+      });
+    },
+
     async resolveWorkspaceApproval(
       item: ApprovalWithWorkspace,
       decision: "approve" | "reject",
     ): Promise<void> {
       await runOperation(`approval:${item.approval.id}`, async () => {
-        await transport.resolveApproval({
-          workspaceId: item.workspaceId,
-          approvalId: item.approval.id,
-          decision,
-          expectedVersion: item.approval.version,
-        });
+        try {
+          await transport.resolveApproval({
+            workspaceId: item.workspaceId,
+            approvalId: item.approval.id,
+            decision,
+            expectedVersion: item.approval.version,
+          });
+        } catch (err) {
+          if (
+            isHumanOnlyApprovalError(err) ||
+            (decision === "approve" &&
+              requiresDirectHumanConfirmation(item.approval) &&
+              extractErrorInfo(err).errorCode === "FORBIDDEN")
+          ) {
+            actions.showToast(
+              "Direct human confirmation required — opening in Workspace App",
+            );
+            await actions.openApprovalInApp(item.workspaceId, item.approval.id);
+          }
+          throw err;
+        }
         await actions.refreshOperationalLists(item.workspaceId);
         if (state.activeWorkspaceId && state.activeWorkspaceId !== item.workspaceId) {
           await actions.refreshOperationalLists(state.activeWorkspaceId);

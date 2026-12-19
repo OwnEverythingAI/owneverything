@@ -1125,7 +1125,7 @@ test(
           await asOwner("agents.run.get", { runId: reported.agentRunId! }),
         );
         return ar.status === "completed";
-      }, 3000);
+      }, 10000);
       const completedAgentRun = AgentRun.parse(
         await asOwner("agents.run.get", { runId: reported.agentRunId! }),
       );

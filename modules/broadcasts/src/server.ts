@@ -708,6 +708,8 @@ export function createBroadcastsServerPlugin(
         riskTier: "admin",
         agentInvocable: false,
         personalAiCallable: false,
+        automationCallable: false,
+        governanceExcluded: true,
         input: RegisterBroadcastSender,
         output: BroadcastSenderView,
         touches: (_, out) => [
@@ -962,6 +964,8 @@ export function createBroadcastsServerPlugin(
         riskTier: "admin",
         agentInvocable: false,
         personalAiCallable: false,
+        automationCallable: false,
+        governanceExcluded: true,
         input: UpdateBroadcastSender,
         output: BroadcastSenderView,
         touches: (_, out) => [
@@ -1927,6 +1931,14 @@ export function createBroadcastsServerPlugin(
         mutation: true,
         riskTier: "internal_write",
         agentInvocable: true,
+        editableApprovalFields: [
+          "name",
+          "subject",
+          "bodyMarkdown",
+          "bodyText",
+          "bodyHtml",
+          "previewText",
+        ],
         input: CreateBroadcastCampaign,
         output: BroadcastCampaignView,
         touches: (_, out) => [
@@ -2028,6 +2040,14 @@ export function createBroadcastsServerPlugin(
         mutation: true,
         riskTier: "internal_write",
         agentInvocable: true,
+        editableApprovalFields: [
+          "name",
+          "subject",
+          "bodyMarkdown",
+          "bodyText",
+          "bodyHtml",
+          "previewText",
+        ],
         input: UpdateBroadcastCampaign,
         output: BroadcastCampaignView,
         touches: (_, out) => [
@@ -2528,6 +2548,7 @@ export function createBroadcastsServerPlugin(
         externalSend: true,
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
+        editableApprovalFields: ["scheduledAt"],
         input: ScheduleBroadcastCampaign,
         output: BroadcastCampaignView,
         touches: (_, out) => [
@@ -2569,9 +2590,7 @@ export function createBroadcastsServerPlugin(
           });
         },
         authorize: async (input, ctx) => {
-          await resolveSendActor(ctx, config.rolePermissions, {
-            allowUnapprovedAutomation: true,
-          });
+          await resolveSendActor(ctx, config.rolePermissions);
           if (!hasEmailBulkPort(context.ports)) {
             throw new ActionError(
               "CONFLICT",

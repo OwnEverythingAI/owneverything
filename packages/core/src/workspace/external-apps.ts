@@ -329,6 +329,8 @@ export function registerExternalAppActions(
     mutation: true,
     riskTier: "admin",
     agentInvocable: false,
+    automationCallable: false,
+    governanceExcluded: true,
     input: ConfigureExternalAppInput,
     output: ExternalAppView,
     authorize: liveOwner,

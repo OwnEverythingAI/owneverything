@@ -246,6 +246,8 @@ export function installMailboxes(
     permission: "inbox:manage",
     mutation: true,
     riskTier: "admin",
+    automationCallable: false,
+    governanceExcluded: true,
     input: ConfigureWebhookMailbox,
     output: InboxResult,
     authorize: async (i, c) => {

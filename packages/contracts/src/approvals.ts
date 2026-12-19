@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { MailLane } from "./email.ts";
 import { defineEvent } from "./events.ts";
+import { definePort } from "./ports.ts";
 import { RecordReference } from "./records.ts";
 
 /**
@@ -53,6 +54,7 @@ export const DEFAULT_AGENT_AUTONOMY_POLICY: AgentAutonomyPolicy = {
 export const PendingApprovalOutcome = z.strictObject({
   status: z.literal("pending_approval"),
   approvalId: z.uuid(),
+  autoRunsAt: z.iso.datetime().optional(),
 });
 export type PendingApprovalOutcome = z.infer<typeof PendingApprovalOutcome>;
 
@@ -120,6 +122,146 @@ export type ApprovalSummary = z.infer<typeof ApprovalSummary>;
 export const RequesterKind = z.enum(["user", "personal_ai", "automation", "agent"]);
 export type RequesterKind = z.infer<typeof RequesterKind>;
 
+export const GovernanceCategory = z.enum([
+  "external_send",
+  "money_movement",
+  "compliance",
+  "destructive",
+  "spend",
+]);
+export type GovernanceCategory = z.infer<typeof GovernanceCategory>;
+
+export const ApproverEligibility = z.enum(["any_approver", "owner_only"]);
+export type ApproverEligibility = z.infer<typeof ApproverEligibility>;
+
+export const ApprovalOriginKind = z.enum([
+  "interactive",
+  "agent_run",
+  "automation_rule",
+  "schedule",
+  "mcp",
+  "personal_token",
+]);
+export type ApprovalOriginKind = z.infer<typeof ApprovalOriginKind>;
+
+export const PolicyActorSelector = z.strictObject({
+  actorKinds: z.array(RequesterKind).max(10).optional(),
+  agentIds: z.array(z.string().min(1).max(200)).max(100).optional(),
+  automationRuleIds: z.array(z.string().min(1).max(200)).max(100).optional(),
+  scheduleIds: z.array(z.uuid()).max(100).optional(),
+  personalTokenIds: z.array(z.string().min(1).max(200)).max(100).optional(),
+});
+export type PolicyActorSelector = z.infer<typeof PolicyActorSelector>;
+
+export const InstalledExternalToolPin = z.strictObject({
+  installationId: z.string().min(1).max(200),
+  toolName: z.string().min(1).max(200),
+  schemaHash: z.string().min(1).max(200),
+});
+export type InstalledExternalToolPin = z.infer<typeof InstalledExternalToolPin>;
+
+export const ExtraCheckConditions = z.strictObject({
+  minAmountMinor: z.number().int().nonnegative().optional(),
+  currency: z.string().trim().min(3).max(8).optional(),
+  minRecipients: z.number().int().positive().optional(),
+  externalSendOnly: z.boolean().optional(),
+});
+export type ExtraCheckConditions = z.infer<typeof ExtraCheckConditions>;
+
+export const ExtraCheckRule = z.strictObject({
+  id: z.string().min(1).max(80),
+  name: z.string().trim().min(1).max(120),
+  enabled: z.boolean().default(true),
+  governanceCategories: z.array(GovernanceCategory).max(10).optional(),
+  modules: z.array(z.string().min(1).max(120)).max(100).optional(),
+  actions: z.array(z.string().min(1).max(200)).max(200).optional(),
+  installedExternalTools: z.array(InstalledExternalToolPin).max(100).optional(),
+  actors: PolicyActorSelector.optional(),
+  conditions: ExtraCheckConditions.optional(),
+  effect: z.enum(["require_approval", "block"]),
+  approverEligibility: ApproverEligibility.optional(),
+  requireFourEyes: z.boolean().optional(),
+  expiresAfterHours: z.number().int().min(1).max(720).optional(),
+});
+export type ExtraCheckRule = z.infer<typeof ExtraCheckRule>;
+
+export const TrustGrantActor = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("personal_ai"),
+    tokenId: z.string().min(1).max(200),
+  }),
+  z.strictObject({
+    kind: z.literal("automation_rule"),
+    ruleId: z.string().min(1).max(200),
+  }),
+  z.strictObject({
+    kind: z.literal("agent"),
+    agentId: z.string().min(1).max(200),
+    scheduleId: z.uuid().optional(),
+    scheduleDefinitionHash: z.string().min(16).max(200).optional(),
+    triggerKind: z.enum(["cron", "manual", "resumed"]).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("schedule"),
+    scheduleId: z.uuid(),
+    scheduleDefinitionHash: z.string().min(16).max(200),
+  }),
+]);
+export type TrustGrantActor = z.infer<typeof TrustGrantActor>;
+
+export const TrustGrantBudget = z.strictObject({
+  maxExecutionsPerWindow: z.number().int().positive().optional(),
+  windowHours: z.number().int().min(1).max(720).optional(),
+  maxRecipientsPerExecution: z.number().int().positive().optional(),
+  maxRecipientsPerWindow: z.number().int().positive().optional(),
+  maxAmountMinorPerWindow: z.number().int().positive().optional(),
+  currency: z.string().trim().min(3).max(8).optional(),
+});
+export type TrustGrantBudget = z.infer<typeof TrustGrantBudget>;
+
+export const TrustGrantPinnedScope = z.strictObject({
+  audienceDefinitionHash: z.string().min(16).max(200).optional(),
+  senderIds: z.array(z.string().min(1).max(200)).max(50).optional(),
+  allowedRecipientScope: z
+    .enum(["workspace_members", "pinned_audience"])
+    .optional(),
+});
+export type TrustGrantPinnedScope = z.infer<typeof TrustGrantPinnedScope>;
+
+export const TrustGrantRule = z
+  .strictObject({
+    id: z.string().min(1).max(80),
+    name: z.string().trim().min(1).max(120),
+    enabled: z.boolean().default(true),
+    actor: TrustGrantActor,
+    action: z.string().min(1).max(200),
+    mode: z.enum(["auto", "veto_window"]),
+    vetoWindowMinutes: z.number().int().min(1).max(1440).optional(),
+    duration: z.enum(["30d", "90d"]),
+    expiresAt: z.iso.datetime().nullable(),
+    budget: TrustGrantBudget,
+    pinnedScope: TrustGrantPinnedScope,
+    createdByUserId: z.string().min(1).max(200),
+  })
+  .superRefine((rule, ctx) => {
+    if ((rule.duration === "30d" || rule.duration === "90d") && !rule.expiresAt) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["expiresAt"],
+        message:
+          "Bounded trust grants (30d/90d) require an explicit expiresAt timestamp",
+      });
+    }
+    if (rule.mode === "veto_window" && rule.vetoWindowMinutes === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["vetoWindowMinutes"],
+        message: "veto_window grants require vetoWindowMinutes",
+      });
+    }
+  });
+export type TrustGrantRule = z.infer<typeof TrustGrantRule>;
+
 export const ApprovalPolicyConfiguration = z.strictObject({
   /** Any AI-initiated external send requires human approval (overrides agent autonomy "auto"). */
   humanConfirmationForAiSends: z.boolean().default(true),
@@ -134,6 +276,72 @@ export const DEFAULT_APPROVAL_POLICY: ApprovalPolicyConfiguration = {
   humanConfirmationForAiSends: true,
   fourEyesApproval: false,
 };
+
+export const ApprovalPolicyConfigurationV2 = z.strictObject({
+  schemaVersion: z.literal(2).default(2),
+  /** Any AI-initiated external send requires human approval (overrides agent autonomy "auto"). */
+  humanConfirmationForAiSends: z.boolean().default(true),
+  /** Requester cannot approve their own request. Default OFF for solo-founder compatibility. */
+  fourEyesApproval: z.boolean().default(false),
+  extraChecks: z.array(ExtraCheckRule).max(200).default([]),
+  trustGrants: z.array(TrustGrantRule).max(200).default([]),
+});
+export type ApprovalPolicyConfigurationV2 = z.infer<
+  typeof ApprovalPolicyConfigurationV2
+>;
+
+export const DEFAULT_APPROVAL_POLICY_V2: ApprovalPolicyConfigurationV2 = {
+  schemaVersion: 2,
+  humanConfirmationForAiSends: true,
+  fourEyesApproval: false,
+  extraChecks: [],
+  trustGrants: [],
+};
+
+export const ApprovalPolicyDecisionLayer = z.enum([
+  "excluded",
+  "read_only",
+  "explicit_deny",
+  "disabled_identity",
+  "schema_drift",
+  "emergency_pause",
+  "locked_floor",
+  "extra_check_block",
+  "extra_check_approval",
+  "agent_ceiling",
+  "external_tool_ceiling",
+  "workspace_guardrail",
+  "trust_grant",
+  "default_allow",
+]);
+export type ApprovalPolicyDecisionLayer = z.infer<
+  typeof ApprovalPolicyDecisionLayer
+>;
+
+export const ApprovalPolicyOutcome = z.enum([
+  "allow",
+  "require_approval",
+  "veto_window",
+  "block",
+]);
+export type ApprovalPolicyOutcome = z.infer<typeof ApprovalPolicyOutcome>;
+
+export const ApprovalPolicyDecisionTrace = z.strictObject({
+  outcome: ApprovalPolicyOutcome,
+  matchedExtraCheckIds: z.array(z.string()),
+  matchedGrantId: z.string().nullable(),
+  decidingLayer: ApprovalPolicyDecisionLayer,
+  requiredApproverRole: ApproverEligibility,
+  requireFourEyes: z.boolean(),
+  expiresAfterHours: z.number().int().positive().nullable().optional(),
+  vetoWindowMinutes: z.number().int().positive().nullable().optional(),
+  blockedReason: z.string().optional(),
+  originalResponsibleUserIds: z.array(z.string().min(1)).optional(),
+  factsSnapshot: z.record(z.string(), z.unknown()),
+});
+export type ApprovalPolicyDecisionTrace = z.infer<
+  typeof ApprovalPolicyDecisionTrace
+>;
 
 export const ApprovalRenderedPreview = z.strictObject({
   sender: z.string().max(320),
@@ -188,6 +396,13 @@ export const WorkspaceApproval = z.object({
   checkpoint: RunnerStepCheckpoint.nullable().optional(),
   /** Lifecycle state of a resumable runner-step checkpoint. */
   checkpointState: CheckpointState.nullable().optional(),
+  policyDecision: ApprovalPolicyDecisionTrace.nullable().optional(),
+  requiredApproverRole: ApproverEligibility.nullable().optional(),
+  requireFourEyes: z.boolean().optional(),
+  expiresAt: z.iso.datetime().nullable().optional(),
+  requestedByMemberId: z.string().nullable().optional(),
+  originKind: ApprovalOriginKind.nullable().optional(),
+  originRefId: z.string().nullable().optional(),
 });
 export type WorkspaceApproval = z.infer<typeof WorkspaceApproval>;
 
@@ -308,14 +523,14 @@ export type BatchRejectWorkspaceApprovalsResult = z.infer<
 >;
 
 export const PublishApprovalPolicy = z.strictObject({
-  content: ApprovalPolicyConfiguration,
+  content: ApprovalPolicyConfigurationV2,
   expectedRevision: z.number().int().positive().nullable(),
 });
 export type PublishApprovalPolicy = z.infer<typeof PublishApprovalPolicy>;
 
 export const ApprovalPolicyState = z.strictObject({
   revision: z.number().int().positive().nullable(),
-  content: ApprovalPolicyConfiguration,
+  content: ApprovalPolicyConfigurationV2,
 });
 export type ApprovalPolicyState = z.infer<typeof ApprovalPolicyState>;
 
@@ -354,6 +569,18 @@ export type ClaimApprovalCheckpointResumeResult = z.infer<
   typeof ClaimApprovalCheckpointResumeResult
 >;
 
+export interface AgentRunTriggererService {
+  lookupTriggererUserId(
+    db: unknown,
+    input: { organizationId: string; runId: string },
+  ): Promise<string | null>;
+}
+
+export const AgentRunTriggererPort = definePort<AgentRunTriggererService>(
+  "agents.run-triggerer",
+  "experimental",
+);
+
 export const workspaceApprovalEvents = [
   defineEvent(
     "workspace.approval.requested",
@@ -377,6 +604,9 @@ export const workspaceApprovalEvents = [
       runId: z.string().nullable(),
       action: z.string(),
       status: z.enum(["approved", "rejected"]),
+      resolution: z
+        .enum(["approved", "veto_elapsed", "rejected", "vetoed", "expired"])
+        .optional(),
       resolvedBy: z.string(),
       edited: z.boolean().optional(),
       requesterKind: RequesterKind.optional(),

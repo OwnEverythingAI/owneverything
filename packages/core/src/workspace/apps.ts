@@ -872,6 +872,8 @@ export function registerAppCatalogActions(
     riskTier: "admin",
     agentInvocable: false,
     personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
     input: ConfigureWorkspaceApp,
     output: WorkspaceAppView,
     authorize: liveOwner,

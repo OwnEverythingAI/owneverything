@@ -1,6 +1,10 @@
-import type { RunnerStepCheckpoint } from "@owneverything/contracts";
+import type {
+  ApprovalPolicyDecisionTrace,
+  RunnerStepCheckpoint,
+} from "@owneverything/contracts";
 import { sql } from "drizzle-orm";
 import {
+  boolean,
   index,
   integer,
   jsonb,
@@ -13,9 +17,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 /**
- * Non-blocking agent action approvals (F18). When an agent calls an action
- * whose autonomy decision is `"approve"`, `ActionRuntime` persists the
- * validated, authorized call here instead of executing immediately.
+ * Non-blocking agent action approvals (F18) and governed action approvals (ADR 0095).
  */
 export const workspaceApprovals = pgTable(
   "workspace_approvals",
@@ -63,6 +65,26 @@ export const workspaceApprovals = pgTable(
     batchId: uuid("batch_id"),
     batchLabel: text("batch_label"),
     contentVersion: integer("content_version").notNull().default(1),
+    policyDecision: jsonb(
+      "policy_decision",
+    ).$type<ApprovalPolicyDecisionTrace | null>(),
+    requiredApproverRole: text("required_approver_role", {
+      enum: ["any_approver", "owner_only"],
+    }),
+    requireFourEyes: boolean("require_four_eyes").notNull().default(false),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    requestedByMemberId: text("requested_by_member_id"),
+    originKind: text("origin_kind", {
+      enum: [
+        "interactive",
+        "agent_run",
+        "automation_rule",
+        "schedule",
+        "mcp",
+        "personal_token",
+      ],
+    }),
+    originRefId: text("origin_ref_id"),
   },
   (t) => [
     primaryKey({ columns: [t.organizationId, t.id] }),
@@ -81,5 +103,49 @@ export const workspaceApprovals = pgTable(
     uniqueIndex("workspace_approvals_idempotency_idx")
       .on(t.organizationId, t.idempotencyKey)
       .where(sql`idempotency_key is not null`),
+    index("workspace_approvals_expires_idx")
+      .on(t.organizationId, t.expiresAt)
+      .where(sql`status = 'pending' and expires_at is not null`),
   ],
+);
+
+/**
+ * Mutable operational Emergency Pause state separated from immutable
+ * `configuration_revisions` so policy reverts never clear an active pause (ADR 0095).
+ */
+export const workspaceApprovalRuntimeState = pgTable(
+  "workspace_approval_runtime_state",
+  {
+    organizationId: text("organization_id").primaryKey(),
+    emergencyPausedAt: timestamp("emergency_paused_at", { withTimezone: true }),
+    emergencyPausedBy: text("emergency_paused_by"),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+);
+
+/**
+ * Mutable per-grant operational state (pause, circuit-breaker auto-pause,
+ * revocation generation, check-in/execution timestamps) separated from immutable
+ * policy revisions (ADR 0095).
+ */
+export const workspaceGrantState = pgTable(
+  "workspace_grant_state",
+  {
+    organizationId: text("organization_id").notNull(),
+    grantId: text("grant_id").notNull(),
+    pausedAt: timestamp("paused_at", { withTimezone: true }),
+    pauseReason: text("pause_reason"),
+    autoPausedByBreaker: boolean("auto_paused_by_breaker")
+      .notNull()
+      .default(false),
+    revocationGeneration: integer("revocation_generation").notNull().default(1),
+    lastCheckedInAt: timestamp("last_checked_in_at", { withTimezone: true }),
+    lastExecutedAt: timestamp("last_executed_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.organizationId, t.grantId] })],
 );

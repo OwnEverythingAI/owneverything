@@ -993,6 +993,8 @@ export function createOutboundServerPlugin(
         riskTier: "admin",
         agentInvocable: false,
         personalAiCallable: false,
+        automationCallable: false,
+        governanceExcluded: true,
         input: RegisterOutboundMailbox,
         output: OutboundMailboxView,
         touches: (_, out) => [
@@ -1169,6 +1171,8 @@ export function createOutboundServerPlugin(
         riskTier: "admin",
         agentInvocable: false,
         personalAiCallable: false,
+        automationCallable: false,
+        governanceExcluded: true,
         input: UpdateOutboundMailbox,
         output: OutboundMailboxView,
         touches: (_, out) => [
@@ -3262,6 +3266,7 @@ export function createOutboundServerPlugin(
         externalSend: true,
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
+        editableApprovalFields: ["subject", "body", "fromAddress"],
         input: StepSendApprovalInput,
         output: StepSendApprovalResult,
         touches: (input) => [
@@ -5162,6 +5167,11 @@ export function createOutboundServerPlugin(
         riskTier: "external_effect",
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
+        editableApprovalFields: [
+          "classification",
+          "summary",
+          "suggestedFollowUp",
+        ],
         input: ApplyReplyClassificationInput,
         output: ApplyReplyClassificationResult,
         touches: (input) => [
