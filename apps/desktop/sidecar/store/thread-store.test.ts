@@ -1569,6 +1569,56 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(switchedDraft.useWorktree, false);
       assert.equal(switchedDraft.localApprovalMode, "standard");
 
+      // upsertComposeDraftAttachment on mismatched draft_id resets ALL prior draft columns cleanly
+      const resetFromOldDraft = await store.upsertComposeDraftAttachment({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        draftId: "draft-brand-new",
+        attachment: { id: "att-fresh", name: "fresh.txt", byteLen: 10 },
+      });
+      assert.equal(resetFromOldDraft.draftId, "draft-brand-new");
+      assert.equal(resetFromOldDraft.text, "");
+      assert.equal(resetFromOldDraft.environmentKind, "workspace-only");
+      assert.equal(resetFromOldDraft.folderPath, null);
+      assert.equal(resetFromOldDraft.useWorktree, false);
+      assert.equal(resetFromOldDraft.localApprovalMode, "standard");
+      assert.equal(resetFromOldDraft.attachments.length, 1);
+
+      // Re-seed draft-1 and verify passing draftId to createThreadAndAcceptTurn only clears draft-1 (preserving a newer draft-2 if created mid-flight)
+      await store.setComposeDraft({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        draftId: "draft-2",
+        text: "Newer concurrent draft",
+      });
+      const keepNewerRes = await store.createThreadAndAcceptTurn({
+        id: "th-lazy-keep-newer",
+        turnId: "turn-lazy-keep-newer",
+        userMessageId: "msg-lazy-keep-newer",
+        workspaceConnectionId: "ws-1",
+        executionPolicy: {
+          workspaceAuthority: defaultAuthority,
+          capabilityProfile: "business",
+          localApprovalMode: "standard",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+        memberId: "mem-1",
+        draftId: "draft-1",
+        text: "First draft send",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        clientRequestId: "req-lazy-keep-newer",
+      });
+      assert.equal(keepNewerRes.idempotentHit, false);
+      assert.equal((await store.getComposeDraft("ws-1", "mem-1", 2))?.draftId, "draft-2");
+
       // Re-seed draft so createThreadAndAcceptTurn clears it
       await store.setComposeDraft({
         workspaceConnectionId: "ws-1",

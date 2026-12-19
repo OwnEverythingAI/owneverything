@@ -58,6 +58,7 @@ export interface StartDriverSessionParams {
   readonly remoteSessionId?: string | null;
   readonly fallbackHistorySummary?: string | null;
   readonly capabilityProfile: CapabilityProfile;
+  readonly localApprovalMode?: LocalApprovalMode;
   readonly environmentKind: EnvironmentKind;
   readonly cwd: string;
   readonly model?: string | null;

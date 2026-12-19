@@ -1,11 +1,7 @@
 import type { WorkspaceApproval } from "@owneverything/contracts";
-import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
 import type { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import {
   getThreadGitDiff,
@@ -74,6 +70,7 @@ import {
   listRepositoryWorktrees,
   removeGrantedWorktree,
   resolveManagedWorktreePath,
+  runGitCommand,
   type GitRepoInspection,
   type WorktreeInspection,
 } from "./worktree.ts";
@@ -261,8 +258,13 @@ export function assertSafePathSegment(
 }
 
 export function assertSafeThreadId(threadId: string): string {
+  if (typeof threadId !== "string" || threadId.startsWith("_")) {
+    throw new SidecarRpcError(
+      "INVALID_PATH_SEGMENT",
+      `Invalid threadId: "${String(threadId)}"`,
+    );
+  }
   if (
-    typeof threadId === "string" &&
     SAFE_PAIRED_THREAD_ID_RE.test(threadId) &&
     !threadId.includes("..")
   ) {
@@ -1895,7 +1897,7 @@ export class ThreadHost {
       const snap = await this.#store
         .getThreadSnapshot(candidate.id, { messageLimit: 1 })
         .catch(() => null);
-      if (snap && snap.viewState.draftText.trim().length > 0) {
+      if (!snap || snap.viewState.draftText.trim().length > 0) {
         continue;
       }
       let hasAttachments = false;
@@ -2687,10 +2689,10 @@ export class ThreadHost {
           force: true,
         }).catch(() => {});
         if (createdWorktreeInfo.branchName) {
-          await execFileAsync(
-            "git",
+          await runGitCommand(
+            createdWorktreeInfo.repoRoot,
             ["branch", "-D", createdWorktreeInfo.branchName],
-            { cwd: createdWorktreeInfo.repoRoot },
+            { allowedRoots: this.#grantedFolders },
           ).catch(() => {});
         }
       }
@@ -2830,6 +2832,7 @@ export class ThreadHost {
           originRef: params.originRef ?? null,
           connection: conn,
           memberId: conn.memberId,
+          ...(params.draftId ? { draftId: params.draftId } : {}),
           clearComposeDraft: true,
           text: params.text,
           attachments: promotedAttachments,
@@ -6038,6 +6041,7 @@ export class ThreadHost {
           remoteSessionId: remoteIdToTry,
           ...(historySummary ? { fallbackHistorySummary: historySummary } : {}),
           capabilityProfile: params.capabilityProfile,
+          localApprovalMode: params.executionPolicy.localApprovalMode ?? "standard",
           environmentKind: params.thread.environmentKind,
           cwd: desiredCwd,
           model: params.model,

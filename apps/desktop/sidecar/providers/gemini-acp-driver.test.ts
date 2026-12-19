@@ -1779,4 +1779,133 @@ rl.on("line", (line) => {
       await handle.close();
     }
   });
+
+  it("never caches blanket driver-side execute approval in sessionApprovedKinds while still forwarding allow_always", async () => {
+    const base = makeTempDir("oe-agy-no-exec-cache-");
+    const binDir = path.join(base, "bin");
+    const cwd = path.join(base, "cwd");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+    const capturePath = path.join(base, "exec-outcomes.json");
+
+    writeMockAgyBinary(
+      binDir,
+      `
+const outcomes = [];
+const fsMod = require("node:fs");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.id !== undefined && !msg.method) {
+    outcomes.push({ id: msg.id, result: msg.result });
+    fsMod.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(outcomes));
+    if (msg.id === 101) {
+      // Second execute MUST still prompt!
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 102, method: "session/request_permission",
+        params: {
+          sessionId: "agy-exec-s1",
+          toolCall: { toolCallId: "tc-ex-2", kind: "execute", title: "Run rm", locations: [] },
+          options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 102) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: globalThis.lastPromptId, result: { stopReason: "end_turn" } }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: "agy", version: "1.6.0-mock" } }
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-exec-s1" } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    globalThis.lastPromptId = msg.id;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", id: 101, method: "session/request_permission",
+      params: {
+        sessionId: "agy-exec-s1",
+        toolCall: { toolCallId: "tc-ex-1", kind: "execute", title: "Run ls", locations: [] },
+        options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+      }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const agyDriver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: path.join(base, "none"),
+      sourceGeminiDir: path.join(base, "none"),
+    });
+    const events: DriverSessionEvent[] = [];
+    const handle = await agyDriver.startOrResumeSession(
+      {
+        sessionId: "ps-agy-exec-cache",
+        threadId: "th-agy-exec-cache",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        cwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+    try {
+      await handle.sendTurn({
+        turnId: "t-ex-1",
+        prompt: "Run two commands",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        events.filter((e) => e.type === "interaction_requested").length === 1,
+      );
+      const first = events.find(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested",
+      )!;
+      await handle.resolveInteraction(first.interactionId, {
+        decision: "approve",
+        input: { scope: "session" },
+      });
+
+      await waitUntil(() =>
+        events.filter((e) => e.type === "interaction_requested").length === 2,
+      );
+      const second = events.filter(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested",
+      )[1]!;
+      await handle.resolveInteraction(second.interactionId, {
+        decision: "reject",
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed"),
+      );
+
+      const outcomes = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Array<{
+        id: number;
+        result: { outcome: { optionId?: string } };
+      }>;
+      assert.equal(outcomes.find((o) => o.id === 101)?.result.outcome.optionId, "always");
+      assert.equal(outcomes.find((o) => o.id === 102)?.result.outcome.optionId, "deny");
+    } finally {
+      await handle.close();
+    }
+  });
 });

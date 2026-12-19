@@ -301,6 +301,7 @@ export interface CockpitState {
   readonly defaultsByWorkspace: Readonly<
     Record<string, RememberedComposerDefaults>
   >;
+  readonly draftEscalationConfirmedById: Readonly<Record<string, boolean>>;
   readonly optimisticSendsByThread: Readonly<
     Record<string, readonly OptimisticUserMessage[]>
   >;
@@ -492,6 +493,7 @@ function createInitialState(): CockpitState {
     composeModeByWorkspace: {},
     draftComposerByWorkspace: {},
     defaultsByWorkspace: {},
+    draftEscalationConfirmedById: {},
     optimisticSendsByThread: {},
     snapshotLoadedByThread: {},
     hasMoreMessagesByThread: {},
@@ -942,10 +944,12 @@ export function createCockpitStore(
   const clampDefaultApprovalMode = (
     envKind: EnvironmentKind,
     mode?: LocalApprovalMode | null,
+    autoAcceptEditsOptIn = false,
   ): "standard" | "accept-edits" => {
     if (envKind === "workspace-only") return "standard";
-    if (mode === "accept-edits" || mode === "full-access") {
-      return "accept-edits";
+    if (mode === "accept-edits") return "accept-edits";
+    if (mode === "full-access") {
+      return autoAcceptEditsOptIn ? "accept-edits" : "standard";
     }
     return "standard";
   };
@@ -978,6 +982,7 @@ export function createCockpitStore(
       localApprovalMode: clampDefaultApprovalMode(
         resolvedEnvKind,
         defaults?.localApprovalMode,
+        Boolean(defaults?.autoAcceptEditsOptIn),
       ),
       updatedAt: new Date().toISOString(),
     };
@@ -1028,6 +1033,7 @@ export function createCockpitStore(
         const clampedMode = clampDefaultApprovalMode(
           rawDefaults.environmentKind,
           rawDefaults.localApprovalMode,
+          Boolean(rawDefaults.autoAcceptEditsOptIn),
         );
         const sanitizedDefaults: RememberedComposerDefaults = {
           ...rawDefaults,
@@ -1039,6 +1045,9 @@ export function createCockpitStore(
         };
       }
 
+      const activeOptIn = Boolean(
+        nextDefaultsByWs[workspaceConnectionId]?.autoAcceptEditsOptIn,
+      );
       const noLocalDraftEdits =
         (prev.draftRevisionByKey[draftKey] ?? 0) === revAtStart;
       let nextDraftByWs = prev.draftComposerByWorkspace;
@@ -1051,6 +1060,7 @@ export function createCockpitStore(
               localApprovalMode: clampDefaultApprovalMode(
                 rawDraft.environmentKind,
                 rawDraft.localApprovalMode,
+                activeOptIn,
               ),
             },
           };
@@ -1078,6 +1088,7 @@ export function createCockpitStore(
               localApprovalMode: clampDefaultApprovalMode(
                 rawDefaults.environmentKind,
                 rawDefaults.localApprovalMode,
+                Boolean(rawDefaults.autoAcceptEditsOptIn),
               ),
             },
           };
@@ -1351,6 +1362,14 @@ export function createCockpitStore(
           : opts.workspaceId
             ? omitKeys(prev.defaultsByWorkspace, new Set([opts.workspaceId]))
             : prev.defaultsByWorkspace,
+        draftEscalationConfirmedById: clearAll
+          ? {}
+          : opts.workspaceId && prev.draftComposerByWorkspace[opts.workspaceId]
+            ? omitKeys(
+                prev.draftEscalationConfirmedById,
+                new Set([prev.draftComposerByWorkspace[opts.workspaceId]!.draftId]),
+              )
+            : prev.draftEscalationConfirmedById,
         optimisticSendsByThread: clearAll
           ? {}
           : omitKeys(
@@ -4686,6 +4705,26 @@ export function createCockpitStore(
       return state.draftComposerByWorkspace[wsId] ?? nextDraft;
     },
 
+    confirmDraftEscalation(draftId: string, confirmed = true): void {
+      if (!draftId) return;
+      setState((prev) => {
+        if (confirmed) {
+          if (prev.draftEscalationConfirmedById[draftId]) return prev;
+          return {
+            ...prev,
+            draftEscalationConfirmedById: {
+              ...prev.draftEscalationConfirmedById,
+              [draftId]: true,
+            },
+          };
+        }
+        if (!(draftId in prev.draftEscalationConfirmedById)) return prev;
+        const nextMap = { ...prev.draftEscalationConfirmedById };
+        delete nextMap[draftId];
+        return { ...prev, draftEscalationConfirmedById: nextMap };
+      });
+    },
+
     updateDraftComposer(
       workspaceId: string,
       patch: Partial<
@@ -4773,6 +4812,9 @@ export function createCockpitStore(
             localApprovalMode: clampDefaultApprovalMode(
               latest.environmentKind,
               latest.localApprovalMode,
+              Boolean(
+                state.defaultsByWorkspace[wsId]?.autoAcceptEditsOptIn,
+              ),
             ),
           })
           .catch(() => {});
@@ -4791,9 +4833,8 @@ export function createCockpitStore(
           | "environmentKind"
           | "folderPath"
           | "preferWorktree"
-          | "localApprovalMode"
           | "autoAcceptEditsOptIn"
-        >
+        > & { readonly localApprovalMode?: LocalApprovalMode }
       >,
     ): Promise<RememberedComposerDefaults> {
       const wsId =
@@ -4816,14 +4857,25 @@ export function createCockpitStore(
             : nextEnvKind === "git-worktree"
               ? true
               : (current?.preferWorktree ?? false);
-      const clampedMode = clampDefaultApprovalMode(
-        nextEnvKind,
-        patch.localApprovalMode ?? current?.localApprovalMode,
-      );
+      const requestedMode: LocalApprovalMode | undefined =
+        patch.localApprovalMode ?? current?.localApprovalMode;
+      const prevOptIn = Boolean(current?.autoAcceptEditsOptIn);
       const nextAutoAccept =
-        patch.autoAcceptEditsOptIn !== undefined
-          ? patch.autoAcceptEditsOptIn && nextEnvKind !== "workspace-only"
-          : clampedMode === "accept-edits";
+        nextEnvKind === "workspace-only"
+          ? false
+          : patch.autoAcceptEditsOptIn !== undefined
+            ? patch.autoAcceptEditsOptIn
+            : requestedMode === "standard"
+              ? false
+              : prevOptIn;
+      const clampedMode: "standard" | "accept-edits" =
+        nextEnvKind === "workspace-only"
+          ? "standard"
+          : nextAutoAccept &&
+              (requestedMode === "accept-edits" ||
+                requestedMode === "full-access")
+            ? "accept-edits"
+            : "standard";
       const nextLocalDefaults: RememberedComposerDefaults = {
         workspaceConnectionId: wsId,
         memberId:
@@ -4881,6 +4933,7 @@ export function createCockpitStore(
                 localApprovalMode: clampDefaultApprovalMode(
                   res.defaults.environmentKind,
                   res.defaults.localApprovalMode,
+                  Boolean(res.defaults.autoAcceptEditsOptIn),
                 ),
               },
             },
@@ -4908,6 +4961,7 @@ export function createCockpitStore(
       const clientRequestId = params.clientRequestId ?? makeClientRequestId();
       const submittedDraftRev = state.draftRevisionByKey[draftKey] ?? 0;
       const prevDraft = buildDefaultComposeDraft(wsId, state);
+      const submittedDraftId = params.draftId ?? prevDraft.draftId;
       const attachmentsToSend =
         params.attachments !== undefined
           ? params.attachments
@@ -4918,38 +4972,6 @@ export function createCockpitStore(
         clearTimeout(pendingTimer);
         pendingDraftComposerTimers.delete(wsId);
       }
-
-      const optimistic: OptimisticUserMessage = {
-        clientRequestId,
-        threadId: draftKey,
-        text: trimmed,
-        attachments: attachmentsToSend,
-        createdAt: new Date().toISOString(),
-        status: "sending",
-      };
-
-      setState((prev) => {
-        const curDraft = buildDefaultComposeDraft(wsId, prev);
-        return {
-          ...prev,
-          optimisticSendsByThread: {
-            ...prev.optimisticSendsByThread,
-            [draftKey]: [
-              ...(prev.optimisticSendsByThread[draftKey] ?? []),
-              optimistic,
-            ],
-          },
-          draftComposerByWorkspace: {
-            ...prev.draftComposerByWorkspace,
-            [wsId]: {
-              ...curDraft,
-              text: "",
-              attachments: [],
-              updatedAt: new Date().toISOString(),
-            },
-          },
-        };
-      });
 
       const environmentKind =
         params.environmentKind ?? prevDraft.environmentKind;
@@ -4965,6 +4987,84 @@ export function createCockpitStore(
         capabilityProfile,
         requestedMode,
       );
+      const resolvedEnvironmentConfig =
+        params.environmentConfig ??
+        (prevDraft.folderPath && environmentKind !== "workspace-only"
+          ? {
+              cwd: prevDraft.folderPath,
+              folderPath: prevDraft.folderPath,
+              ...(environmentKind === "git-worktree"
+                ? { repoDir: prevDraft.folderPath }
+                : {}),
+            }
+          : undefined);
+      const resolvedProviderId =
+        params.providerId ?? prevDraft.providerId ?? undefined;
+      const resolvedModel =
+        params.model !== undefined ? params.model : prevDraft.model;
+      const resolvedEffort =
+        params.effort !== undefined ? params.effort : prevDraft.effort;
+
+      const optimistic: OptimisticUserMessage = {
+        clientRequestId,
+        threadId: draftKey,
+        text: trimmed,
+        attachments: attachmentsToSend,
+        createdAt: new Date().toISOString(),
+        status: "sending",
+        retryContext: {
+          mode: "create",
+          workspaceConnectionId: wsId,
+          draftId: submittedDraftId,
+          ...(params.title ? { title: params.title } : {}),
+          ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
+          ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+          ...(resolvedEffort !== undefined ? { effort: resolvedEffort } : {}),
+          capabilityProfile,
+          localApprovalMode,
+          ...(params.executionPolicy
+            ? { executionPolicy: params.executionPolicy }
+            : {}),
+          environmentKind,
+          ...(resolvedEnvironmentConfig
+            ? { environmentConfig: resolvedEnvironmentConfig }
+            : {}),
+          ...(params.confirmEscalation !== undefined
+            ? { confirmEscalation: params.confirmEscalation }
+            : {}),
+          ...(params.originKind ? { originKind: params.originKind } : {}),
+          ...(params.originRef !== undefined
+            ? { originRef: params.originRef }
+            : {}),
+        },
+      };
+
+      setState((prev) => {
+        const curDraft = buildDefaultComposeDraft(wsId, prev);
+        const existingOpt = (prev.optimisticSendsByThread[draftKey] ?? []).filter(
+          (o) => o.clientRequestId !== clientRequestId,
+        );
+        return {
+          ...prev,
+          optimisticSendsByThread: {
+            ...prev.optimisticSendsByThread,
+            [draftKey]: [...existingOpt, optimistic],
+          },
+          ...(curDraft.draftId === submittedDraftId
+            ? {
+                draftComposerByWorkspace: {
+                  ...prev.draftComposerByWorkspace,
+                  [wsId]: {
+                    ...curDraft,
+                    text: "",
+                    attachments: [],
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              }
+            : {}),
+        };
+      });
 
       return runOperation(
         `thread:create:${wsId}`,
@@ -4972,45 +5072,25 @@ export function createCockpitStore(
           try {
             const payload: CreateAndSendInput = {
               workspaceConnectionId: wsId,
-              draftId: params.draftId ?? prevDraft.draftId,
+              draftId: submittedDraftId,
               text: trimmed,
               clientRequestId,
               ...(attachmentsToSend.length > 0
                 ? { attachments: attachmentsToSend }
                 : {}),
               ...(params.title ? { title: params.title } : {}),
-              ...(params.providerId ?? prevDraft.providerId
-                ? { providerId: (params.providerId ?? prevDraft.providerId)! }
-                : {}),
-              ...(params.model !== undefined
-                ? { model: params.model }
-                : prevDraft.model !== null
-                  ? { model: prevDraft.model }
-                  : {}),
-              ...(params.effort !== undefined
-                ? { effort: params.effort }
-                : prevDraft.effort !== null
-                  ? { effort: prevDraft.effort }
-                  : {}),
+              ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
+              ...(resolvedModel !== null ? { model: resolvedModel } : {}),
+              ...(resolvedEffort !== null ? { effort: resolvedEffort } : {}),
               capabilityProfile,
               localApprovalMode,
               ...(params.executionPolicy
                 ? { executionPolicy: params.executionPolicy }
                 : {}),
               environmentKind,
-              ...(params.environmentConfig
-                ? { environmentConfig: params.environmentConfig }
-                : prevDraft.folderPath && environmentKind !== "workspace-only"
-                  ? {
-                      environmentConfig: {
-                        cwd: prevDraft.folderPath,
-                        folderPath: prevDraft.folderPath,
-                        ...(environmentKind === "git-worktree"
-                          ? { repoDir: prevDraft.folderPath }
-                          : {}),
-                      },
-                    }
-                  : {}),
+              ...(resolvedEnvironmentConfig
+                ? { environmentConfig: resolvedEnvironmentConfig }
+                : {}),
               ...(params.confirmEscalation !== undefined
                 ? { confirmEscalation: params.confirmEscalation }
                 : {}),
@@ -5050,7 +5130,13 @@ export function createCockpitStore(
                 delete nextOpt[res.thread.id];
               }
               const nextDraftByWs = { ...withSnap.draftComposerByWorkspace };
-              delete nextDraftByWs[wsId];
+              if (nextDraftByWs[wsId]?.draftId === submittedDraftId) {
+                delete nextDraftByWs[wsId];
+              }
+              const nextConfirmedById = {
+                ...withSnap.draftEscalationConfirmedById,
+              };
+              delete nextConfirmedById[submittedDraftId];
 
               const folderFromThread =
                 typeof res.thread.environmentConfig["repoDir"] === "string"
@@ -5128,6 +5214,7 @@ export function createCockpitStore(
                 },
                 optimisticSendsByThread: nextOpt,
                 draftComposerByWorkspace: nextDraftByWs,
+                draftEscalationConfirmedById: nextConfirmedById,
                 defaultsByWorkspace: {
                   ...withSnap.defaultsByWorkspace,
                   [wsId]: updatedDefaults,
@@ -5322,6 +5409,7 @@ export function createCockpitStore(
       readonly providerId?: string;
       readonly model?: string;
       readonly localApprovalMode?: LocalApprovalMode;
+      readonly clientRequestId?: string;
     }): Promise<SendTurnResult> {
       const trimmed = params.text.trim();
       if (!trimmed) {
@@ -5332,7 +5420,7 @@ export function createCockpitStore(
         state.draftRevisionByKey[params.threadId] ??
         state.draftRevisionByThread[params.threadId] ??
         0;
-      const clientRequestId = makeClientRequestId();
+      const clientRequestId = params.clientRequestId ?? makeClientRequestId();
       const attachmentsToSend =
         params.attachments ?? state.stagedAttachmentsByThread[params.threadId] ?? [];
       // Cancel any pending debounced draft write before sending.
@@ -5354,18 +5442,26 @@ export function createCockpitStore(
           state.lastSeqByThread[params.threadId] ??
           state.threadsById[params.threadId]?.lastSeq ??
           0,
+        retryContext: {
+          mode: "send",
+          ...(params.providerId ? { providerId: params.providerId } : {}),
+          ...(params.model !== undefined ? { model: params.model } : {}),
+          ...(params.localApprovalMode
+            ? { localApprovalMode: params.localApprovalMode }
+            : {}),
+        },
       };
 
       setState((prev) => {
         const vs = prev.viewStateByThread[params.threadId];
+        const existingOpt = (
+          prev.optimisticSendsByThread[params.threadId] ?? []
+        ).filter((o) => o.clientRequestId !== clientRequestId);
         return {
           ...prev,
           optimisticSendsByThread: {
             ...prev.optimisticSendsByThread,
-            [params.threadId]: [
-              ...(prev.optimisticSendsByThread[params.threadId] ?? []),
-              optimistic,
-            ],
+            [params.threadId]: [...existingOpt, optimistic],
           },
           stagedAttachmentsByThread: {
             ...prev.stagedAttachmentsByThread,
@@ -5589,6 +5685,7 @@ export function createCockpitStore(
       readonly attachments?: readonly ThreadAttachment[];
       readonly modelOverride?: string;
       readonly localApprovalMode?: LocalApprovalMode;
+      readonly clientRequestId?: string;
     }): Promise<SendTurnResult> {
       const trimmed = params.text.trim();
       if (!trimmed) {
@@ -5599,7 +5696,7 @@ export function createCockpitStore(
         state.draftRevisionByKey[params.threadId] ??
         state.draftRevisionByThread[params.threadId] ??
         0;
-      const clientRequestId = makeClientRequestId();
+      const clientRequestId = params.clientRequestId ?? makeClientRequestId();
       const attachmentsToSend =
         params.attachments ?? state.stagedAttachmentsByThread[params.threadId] ?? [];
       const pendingTimer = pendingDraftTimers.get(params.threadId);
@@ -5620,18 +5717,27 @@ export function createCockpitStore(
           state.lastSeqByThread[params.threadId] ??
           state.threadsById[params.threadId]?.lastSeq ??
           0,
+        retryContext: {
+          mode: "followup",
+          ...(params.modelOverride !== undefined
+            ? { model: params.modelOverride }
+            : {}),
+          ...(params.localApprovalMode
+            ? { localApprovalMode: params.localApprovalMode }
+            : {}),
+        },
       };
 
       setState((prev) => {
         const vs = prev.viewStateByThread[params.threadId];
+        const existingOpt = (
+          prev.optimisticSendsByThread[params.threadId] ?? []
+        ).filter((o) => o.clientRequestId !== clientRequestId);
         return {
           ...prev,
           optimisticSendsByThread: {
             ...prev.optimisticSendsByThread,
-            [params.threadId]: [
-              ...(prev.optimisticSendsByThread[params.threadId] ?? []),
-              optimistic,
-            ],
+            [params.threadId]: [...existingOpt, optimistic],
           },
           stagedAttachmentsByThread: {
             ...prev.stagedAttachmentsByThread,
@@ -5838,6 +5944,101 @@ export function createCockpitStore(
         },
         { threadId: params.threadId },
       );
+    },
+
+    dismissOptimisticSend(key: string, clientRequestId: string): void {
+      setState((prev) => {
+        const list = prev.optimisticSendsByThread[key];
+        if (!list?.length) return prev;
+        const remaining = list.filter(
+          (o) => o.clientRequestId !== clientRequestId,
+        );
+        if (remaining.length === list.length) return prev;
+        const nextMap = { ...prev.optimisticSendsByThread };
+        if (remaining.length > 0) {
+          nextMap[key] = remaining;
+        } else {
+          delete nextMap[key];
+        }
+        return {
+          ...prev,
+          optimisticSendsByThread: nextMap,
+        };
+      });
+    },
+
+    async retryOptimisticSend(
+      key: string,
+      clientRequestId: string,
+    ): Promise<void> {
+      const opt = (state.optimisticSendsByThread[key] ?? []).find(
+        (o) => o.clientRequestId === clientRequestId,
+      );
+      if (!opt) return;
+      const ctx = opt.retryContext;
+      if (key.startsWith("__draft__:") || ctx?.mode === "create") {
+        const wsId =
+          ctx?.workspaceConnectionId ??
+          (key.startsWith("__draft__:")
+            ? key.slice("__draft__:".length)
+            : (state.activeWorkspaceId ?? "local"));
+        await actions.createAndSend({
+          workspaceConnectionId: wsId,
+          text: opt.text,
+          attachments: opt.attachments,
+          clientRequestId: opt.clientRequestId,
+          ...(ctx?.draftId ? { draftId: ctx.draftId } : {}),
+          ...(ctx?.title ? { title: ctx.title } : {}),
+          ...(ctx?.providerId ? { providerId: ctx.providerId } : {}),
+          ...(ctx?.model !== undefined ? { model: ctx.model } : {}),
+          ...(ctx?.effort !== undefined ? { effort: ctx.effort } : {}),
+          ...(ctx?.capabilityProfile
+            ? { capabilityProfile: ctx.capabilityProfile }
+            : {}),
+          ...(ctx?.localApprovalMode
+            ? { localApprovalMode: ctx.localApprovalMode }
+            : {}),
+          ...(ctx?.executionPolicy
+            ? { executionPolicy: ctx.executionPolicy }
+            : {}),
+          ...(ctx?.environmentKind
+            ? { environmentKind: ctx.environmentKind }
+            : {}),
+          ...(ctx?.environmentConfig
+            ? { environmentConfig: ctx.environmentConfig }
+            : {}),
+          ...(ctx?.confirmEscalation !== undefined
+            ? { confirmEscalation: ctx.confirmEscalation }
+            : {}),
+          ...(ctx?.originKind ? { originKind: ctx.originKind } : {}),
+          ...(ctx?.originRef !== undefined ? { originRef: ctx.originRef } : {}),
+        });
+        return;
+      }
+      if (ctx?.mode === "followup") {
+        await actions.enqueueFollowUp({
+          threadId: key,
+          text: opt.text,
+          attachments: opt.attachments,
+          clientRequestId: opt.clientRequestId,
+          ...(typeof ctx.model === "string" ? { modelOverride: ctx.model } : {}),
+          ...(ctx.localApprovalMode
+            ? { localApprovalMode: ctx.localApprovalMode }
+            : {}),
+        });
+        return;
+      }
+      await actions.sendTurn({
+        threadId: key,
+        text: opt.text,
+        attachments: opt.attachments,
+        clientRequestId: opt.clientRequestId,
+        ...(ctx?.providerId ? { providerId: ctx.providerId } : {}),
+        ...(typeof ctx?.model === "string" ? { model: ctx.model } : {}),
+        ...(ctx?.localApprovalMode
+          ? { localApprovalMode: ctx.localApprovalMode }
+          : {}),
+      });
     },
 
     async editQueuedInput(

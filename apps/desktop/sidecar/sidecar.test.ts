@@ -5652,16 +5652,18 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
 
       // Create workspace-only thread (fake provider), then escalate to git-worktree
       const created = await sendRpc("th-1", "thread.create", {
-        id: "th-p5-ndjson",
         workspaceConnectionId: "ws-p5",
         providerId: "fake",
         capabilityProfile: "business",
         environmentKind: "workspace-only",
       });
       assert.equal(created["ok"], true);
+      const ndjsonThreadId = (
+        created["result"] as { thread: { id: string } }
+      ).thread.id;
 
       const escFail = await sendRpc("esc-fail", "thread.updateEnvironment", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         capabilityProfile: "code-execution",
         environmentKind: "git-worktree",
         environmentConfig: { cwd: repoDir },
@@ -5670,7 +5672,7 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
       assert.equal(escFail["code"], "ESCALATION_CONFIRMATION_REQUIRED");
 
       const escOk = await sendRpc("esc-ok", "thread.updateEnvironment", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         capabilityProfile: "code-execution",
         environmentKind: "git-worktree",
         environmentConfig: { cwd: repoDir },
@@ -5685,7 +5687,7 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
       fs.writeFileSync(path.join(wtCwd, "main.ts"), "export const v = 99;\n");
 
       const statusResp = await sendRpc("gs-1", "thread.gitStatus", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
       });
       assert.equal(statusResp["ok"], true);
       assert.equal(
@@ -5694,7 +5696,7 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
       );
 
       const diffResp = await sendRpc("gd-1", "thread.gitDiff", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
       });
       assert.equal(diffResp["ok"], true);
       assert.equal(
@@ -5703,25 +5705,25 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
       );
 
       const stageResp = await sendRpc("gst-1", "thread.gitStage", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         filePaths: ["main.ts"],
       });
       assert.equal(stageResp["ok"], true);
 
       const unstageResp = await sendRpc("gun-1", "thread.gitUnstage", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         filePaths: ["main.ts"],
       });
       assert.equal(unstageResp["ok"], true);
 
       const revertResp = await sendRpc("grev-1", "thread.gitRevertFile", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         filePath: "main.ts",
       });
       assert.equal(revertResp["ok"], true);
 
       const wtInspect = await sendRpc("wti-1", "thread.worktree.inspect", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
       });
       assert.equal(wtInspect["ok"], true);
       assert.equal(
@@ -5731,7 +5733,7 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
 
       // Non-boolean flags on destructive/escalation RPCs must fail closed with INVALID_ARGUMENT
       const badConfirm = await sendRpc("bad-bool-1", "thread.updateEnvironment", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         capabilityProfile: "code-execution",
         environmentKind: "git-worktree",
         environmentConfig: { cwd: repoDir },
@@ -5741,14 +5743,14 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
       assert.equal(badConfirm["code"], "INVALID_ARGUMENT");
 
       const badStageAll = await sendRpc("bad-bool-2", "thread.gitStage", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         all: "false",
       });
       assert.equal(badStageAll["ok"], false);
       assert.equal(badStageAll["code"], "INVALID_ARGUMENT");
 
       const badRevertFlag = await sendRpc("bad-bool-3", "thread.gitRevertFile", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         filePath: "main.ts",
         includeUntracked: "false",
       });
@@ -5756,14 +5758,14 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
       assert.equal(badRevertFlag["code"], "INVALID_ARGUMENT");
 
       const badForce = await sendRpc("bad-bool-4", "thread.worktree.remove", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         force: "false",
       });
       assert.equal(badForce["ok"], false);
       assert.equal(badForce["code"], "INVALID_ARGUMENT");
 
       const badArchiveWt = await sendRpc("bad-bool-5", "thread.archive", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
         archived: true,
         removeWorktree: "false",
       });
@@ -5771,7 +5773,7 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
       assert.equal(badArchiveWt["code"], "INVALID_ARGUMENT");
 
       const wtRemove = await sendRpc("wtr-1", "thread.worktree.remove", {
-        threadId: "th-p5-ndjson",
+        threadId: ndjsonThreadId,
       });
       assert.equal(wtRemove["ok"], true);
       assert.equal(fs.existsSync(wtCwd), false);

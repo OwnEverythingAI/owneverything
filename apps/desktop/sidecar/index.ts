@@ -1021,8 +1021,11 @@ async function main(): Promise<void> {
             c.params.confirmEscalation,
             "confirmEscalation",
           );
+          const { id: _ignoredId, ...safeParams } = c.params as typeof c.params & {
+            readonly id?: unknown;
+          };
           const created = await host.createThread({
-            ...c.params,
+            ...safeParams,
             ...(confirmEscalation !== undefined ? { confirmEscalation } : {}),
           });
           emit({

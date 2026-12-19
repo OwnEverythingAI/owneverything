@@ -1,12 +1,12 @@
 # 0096. Desktop lazy compose, permission pill, and remembered defaults
 
 - **Status:** Accepted
-- **Date:** 2026-12-19
-- **Extends:** ADR 0090 (Desktop multi-thread host and durable store), ADR 0091 (Desktop semantic MCP gateway and execution policy), ADR 0092 (Desktop capability profiles and code environment boundary), ADR 0093 (Desktop attachment isolation and OS sandbox boundary), ADR 0094 (Desktop single-rail shell, system-browser OAuth, and WebView session handoff)
+- **Date:** 2026-12-18
+- **Extends:** ADR 0090 (Desktop multi-thread host and durable store), ADR 0091 (Desktop semantic MCP gateway and execution policy), ADR 0092 (Desktop capability profiles and code environment boundary), ADR 0093 (Desktop single-window inline workspace WebView and OAuth pairing), ADR 0094 (Desktop single-rail shell, system-browser OAuth, and WebView session handoff), ADR 0095 (Workspace approval policy and delegated trust)
 
 ## Context
 
-Desktop workspaces pair OwnEverything business tools (via the semantic MCP gateway) with optional local folder or Git worktree environments. Combining two UX and safety concerns revealed gaps in the initial thread creation and permission controls:
+Desktop workspaces pair OwnEverything business tools (via the semantic MCP gateway and ADR 0095's workspace approval policy) with optional local folder or Git worktree environments. Combining two UX and safety concerns revealed gaps in the initial thread creation and permission controls:
 
 1. **Eager empty-thread creation and lost pre-send drafts.** Opening a fresh composer created an empty `"New thread"` record in SQLite before any message was sent. Navigating away left orphaned empty threads in the sidebar, while unsent drafts, attachments, or environment selections were vulnerable to reload loss.
 2. **Conflating environment attachment with local turn approval posture.** Users need a clear boundary between *what local resource is attached* (`workspace-only`, `granted-folder`, `git-worktree`) and *how much local autonomy each turn receives* (`Standard`, `Accept edits`, `Full access`), without ever weakening workspace governance over external side effects or misrepresenting what each provider runtime can enforce.
@@ -28,7 +28,7 @@ Thread capability boundaries separate the **attachment ceiling** (`environmentKi
 | `environmentKind` | `LocalApprovalMode` | Resolved `capabilityProfile` | Runtime behavior |
 | --- | --- | --- | --- |
 | `workspace-only` | `standard` (clamped; others disabled) | `business` | OwnEverything MCP and conversation only; empty scratch `cwd`, native local file and shell tools disabled. |
-| `granted-folder` | `standard` | `folder-read` | Local file reads confined to the granted folder; writes/edits and shell commands require confirmation or escalation. |
+| `granted-folder` | `standard` | `folder-read` | Local file reads confined to the granted folder; writes/edits and shell commands are denied outright by the runtime, surfacing an explicit environment-switch prompt to `Accept edits`. |
 | `granted-folder` | `accept-edits` | `folder-write` | Local file reads/writes inside the granted folder allowed without per-edit confirmation; shell commands (`Bash`, `PowerShell`, `shell_tool`, `execute`) are disabled/denied (shell commands prompt interactively only under `git-worktree` + `accept-edits`). |
 | `granted-folder` | `full-access` | `code-execution` | Full local file and command execution inside the granted folder (explicit confirmation per turn/selection; never persisted). |
 | `git-worktree` | `standard` | `code-execution` | Worktree active with standard interactive confirmations for file edits and shell commands. |
@@ -46,15 +46,16 @@ ADR 0091's workspace `confirm` floor remains invariant across **every** `LocalAp
 Drivers declare `supportedApprovalModes` alongside `supportedProfiles` so the UI and host represent actual runtime enforcement honestly:
 
 - **Direct API providers (`byok`):** OwnEverything MCP only; no native local file or shell tools exist in the runtime (`"standard"` only, `business` profile).
-- **Codex CLI:** Enforces OS-level Seatbelt / Landlock sandbox policies per profile (`business` isolates home/config with no local access; `folder-read` uses `sandbox: "readOnly"` which blocks writes and network rather than confining world-readable OS path reads to `cwd`; `folder-write` and `code-execution` both use `sandbox: "workspace-write"` with `writableRoots: [cwd]` and `networkAccess: false`, plus `approvalPolicy: "on-request"` and driver `.git`/outside-`cwd` containment guards rather than a `full-access` sandbox mode).
+- **Codex CLI:** Enforces OS-level Seatbelt / Landlock sandbox policies per profile: `business` isolates `CODEX_HOME` with `readOnly` sandbox and no local access; `Standard` on a granted folder (`folder-read`) uses `sandbox: "read-only"` (`readOnly`) + `approvalPolicy: "on-request"` (denying writes and commands, while reads of world-readable OS paths outside `cwd` are not confined by Seatbelt/Landlock); `Standard` on a worktree (`code-execution`) uses `sandbox: "workspace-write"` (`writableRoots: [cwd]`, `networkAccess: false`) + `approvalPolicy: "untrusted"` so edits and commands prompt interactively; `Accept edits` (`folder-write` / `code-execution`) uses `sandbox: "workspace-write"` + `approvalPolicy: "on-request"` with driver-side `.git`/path-contained edit auto-accept; and `Full access` auto-accepts command approval requests so any command escalation outside `workspace-write` runs under the local OS user account after fresh confirmation.
 - **Claude Code CLI:** Uses `buildClaudeProfileOptions` with `permissionMode: "default"` across all four profiles alongside isolated `HOME`/settings in `business` mode, enforcing `LocalApprovalMode` dynamically per turn inside `canUseTool` (`evaluateClaudeCanUseTool`). In `code-execution`, `Bash`/`PowerShell` runs under the local OS user account without an OS filesystem sandbox, hence fresh interactive confirmation is mandatory before `Full access`.
-- **Gemini ACP (`agy` / `gemini`):** Passes `--sandbox --include-default-customizations=false` alongside isolated `HOME` and client-side ACP containment checks in `business`, `folder-read` (`Standard`), and `folder-write` (`Accept edits`), omitting `--sandbox` only in `code-execution` (`Full access` / `git-worktree`). In `code-execution`, non-`execute` filesystem tools still enforce `cwd` containment and block `.git/`, while `execute` runs under the local OS user trust boundary. The UI surfaces this honesty caveat wherever `gemini` is used with local folders.
+- **Gemini ACP (`agy` / `gemini`):** Passes `--sandbox` (plus `--include-default-customizations=false` for `agy` only, not `gemini`) alongside isolated `HOME` and client-side ACP containment checks in `business`, `folder-read` (`Standard`), and `folder-write` (`Accept edits`), omitting `--sandbox` only in `code-execution` (`Full access` / `git-worktree`). In `code-execution`, non-`execute` filesystem tools still enforce `cwd` containment and block `.git/`, while `execute` runs under the local OS user trust boundary. The UI surfaces this honesty caveat wherever `gemini` is used with local folders.
 
 ### 4. Confirm-on-escalate and unified creation/escalation gate
 
-- Selecting an elevated mode or running a local write/command when `granted-folder` is in `Standard` (`folder-read`) triggers a single explicit confirmation/escalation gate rather than silently upgrading `capabilityProfile` or silently downgrading execution.
+- Under `granted-folder` + `Standard` (`folder-read`), local writes and commands are denied outright rather than prompted inline; the UI surfaces an explicit environment-switch prompt to escalate to `Accept edits` (`thread.updateEnvironment(..., confirmEscalation: true)`).
+- Both thread creation (`thread.create`, `thread.createAndSend`) and environment escalation (`thread.updateEnvironment`) pass through one shared validation gate requiring `confirmEscalation: true` for non-`business` or `full-access` modes; remembered defaults and restored drafts still prompt once per composer session before elevating.
 - Choosing `"full-access"` requires explicit user acknowledgement in the current session/composer and is automatically downgraded if persisted defaults or capability ceilings do not permit it.
-- Changing `localApprovalMode` or `environmentKind` for an existing thread flows through `thread.updateEnvironment`, persisting both `environment_kind` and `execution_policy_json.localApprovalMode` and emitting `environment_updated`.
+- Changing `localApprovalMode` or `environmentKind` for an existing thread flows through `thread.updateEnvironment`, persisting both `environment_kind` and `execution_policy_json.localApprovalMode`, emitting `environment_updated`, and retiring active provider sessions so prior `Allow for session` / `Accept edits` approvals cannot persist across downgrades.
 
 ### 5. Lazy compose and pre-send SQLite drafts
 
@@ -74,6 +75,6 @@ Remembered defaults live in SQLite (`workspace_composer_defaults`) keyed by `(wo
 ## Consequences
 
 - Opening "New thread" no longer pollutes the thread list with empty `"New thread"` entries or triggers needless sidecar/driver initialization before a prompt is sent.
-- Draft text, attachments, and chosen composer settings survive reloads and connection switches cleanly while remaining strictly fenced by `(workspaceConnectionId, memberId)` and `draftGeneration`.
+- Draft text, attachments, and chosen composer settings survive reloads and connection switches cleanly while remaining strictly fenced by `(workspaceConnectionId, memberId)` and `connectionGeneration`.
 - Local approval posture (`Standard`, `Accept edits`, `Full access`) is decoupled from attachment scope and presented honestly per driver, while ADR 0091's workspace `confirm` floor guarantees external/destructive/admin MCP effects always require explicit approval.
 - Remembering `"full-access"` across restarts or threads is prevented at the storage boundary, preserving deliberate opt-in for unrestricted local execution.

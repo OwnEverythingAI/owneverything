@@ -646,6 +646,7 @@ export function App() {
             rememberedDefaults={
               state.defaultsByWorkspace[activeWorkspaceId] ?? null
             }
+            draftEscalationConfirmedById={state.draftEscalationConfirmedById}
             optimisticSends={
               activeThread
                 ? (state.optimisticSendsByThread[activeThread.id] ?? [])
@@ -788,9 +789,24 @@ export function App() {
             onUpdateDraftComposer={(patch) => {
               cockpitStore.updateDraftComposer(activeWorkspaceId, patch);
             }}
+            onConfirmDraftEscalation={(draftId) => {
+              cockpitStore.confirmDraftEscalation(draftId, true);
+            }}
             onUpdateRememberedDefaults={(patch) =>
               cockpitStore.updateRememberedDefaults(activeWorkspaceId, patch)
             }
+            onRetryOptimisticSend={async (clientRequestId) => {
+              const key = activeThread
+                ? activeThread.id
+                : draftOptimisticKey(activeWorkspaceId);
+              await cockpitStore.retryOptimisticSend(key, clientRequestId);
+            }}
+            onDismissOptimisticSend={(clientRequestId) => {
+              const key = activeThread
+                ? activeThread.id
+                : draftOptimisticKey(activeWorkspaceId);
+              cockpitStore.dismissOptimisticSend(key, clientRequestId);
+            }}
             onSendTurn={async (
               text,
               providerId,

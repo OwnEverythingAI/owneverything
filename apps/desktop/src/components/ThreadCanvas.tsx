@@ -45,6 +45,7 @@ export interface ThreadCanvasProps {
   readonly thread: ThreadSummary | null;
   readonly draftComposer?: ComposeDraftState | null;
   readonly rememberedDefaults?: RememberedComposerDefaults | null;
+  readonly draftEscalationConfirmedById?: Readonly<Record<string, boolean>>;
   readonly optimisticSends?: readonly OptimisticUserMessage[];
   readonly messages: readonly ThreadMessage[];
   readonly turns: readonly ThreadTurn[];
@@ -105,6 +106,9 @@ export interface ThreadCanvasProps {
       >
     >,
   ) => void;
+  readonly onConfirmDraftEscalation?: (draftId: string) => void;
+  readonly onRetryOptimisticSend?: (clientRequestId: string) => Promise<void>;
+  readonly onDismissOptimisticSend?: (clientRequestId: string) => void;
   readonly onUpdateRememberedDefaults?: (
     patch: Partial<
       Pick<
@@ -772,6 +776,7 @@ export function ThreadCanvas({
   thread,
   draftComposer = null,
   rememberedDefaults = null,
+  draftEscalationConfirmedById = {},
   optimisticSends = [],
   messages,
   turns,
@@ -799,6 +804,9 @@ export function ThreadCanvas({
   onCreateThread,
   onCreateAndSend,
   onUpdateDraftComposer,
+  onConfirmDraftEscalation,
+  onRetryOptimisticSend,
+  onDismissOptimisticSend,
   onUpdateRememberedDefaults,
   onSendTurn,
   onEnqueueFollowUp,
@@ -867,6 +875,22 @@ export function ThreadCanvas({
   }>({});
   const [draftFullAccessConfirmed, setDraftFullAccessConfirmed] =
     useState(false);
+  const [localConfirmedDraftIds, setLocalConfirmedDraftIds] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [draftSubmitConfirmOpen, setDraftSubmitConfirmOpen] = useState(false);
+  const [draftSubmitConfirmBusy, setDraftSubmitConfirmBusy] = useState(false);
+  const [pendingDraftSubmit, setPendingDraftSubmit] = useState<{
+    readonly rawValue: string;
+    readonly text: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId: string;
+    readonly model: string | null;
+    readonly environmentKind: EnvironmentKind;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly localApprovalMode: LocalApprovalMode;
+    readonly environmentConfig?: Record<string, unknown>;
+  } | null>(null);
   const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
   const [fullAccessBusy, setFullAccessBusy] = useState(false);
   const [fullAccessError, setFullAccessError] = useState<string | null>(null);
@@ -908,6 +932,8 @@ export function ThreadCanvas({
     restoredThreadRef.current = null;
     wasNearBottomRef.current = true;
     setDraftFullAccessConfirmed(false);
+    setDraftSubmitConfirmOpen(false);
+    setPendingDraftSubmit(null);
   }, [thread?.id, workspaceId]);
 
   useEffect(() => {
@@ -1211,69 +1237,147 @@ export function ThreadCanvas({
     }
   }
 
+  const currentDraftId =
+    draftComposer?.draftId ?? `__local_draft__:${workspaceId}`;
+  const isDraftEscalationConfirmed = Boolean(
+    draftEscalationConfirmedById[currentDraftId] ||
+      localConfirmedDraftIds[currentDraftId],
+  );
+  function markDraftEscalationConfirmed(draftId = currentDraftId) {
+    onConfirmDraftEscalation?.(draftId);
+    setLocalConfirmedDraftIds((prev) =>
+      prev[draftId] ? prev : { ...prev, [draftId]: true },
+    );
+  }
+
+  async function executeDraftCreateAndSend(submitPayload: {
+    readonly rawValue: string;
+    readonly text: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId: string;
+    readonly model: string | null;
+    readonly environmentKind: EnvironmentKind;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly localApprovalMode: LocalApprovalMode;
+    readonly environmentConfig?: Record<string, unknown>;
+    readonly confirmEscalation: boolean;
+  }) {
+    if (!onCreateAndSend) return;
+    await onCreateAndSend({
+      text: submitPayload.text,
+      ...(submitPayload.attachments
+        ? { attachments: submitPayload.attachments }
+        : {}),
+      providerId: submitPayload.providerId,
+      ...(submitPayload.model !== null ? { model: submitPayload.model } : {}),
+      environmentKind: submitPayload.environmentKind,
+      capabilityProfile: submitPayload.capabilityProfile,
+      localApprovalMode: submitPayload.localApprovalMode,
+      ...(submitPayload.environmentConfig
+        ? { environmentConfig: submitPayload.environmentConfig }
+        : {}),
+      ...(submitPayload.confirmEscalation ? { confirmEscalation: true } : {}),
+    });
+    setComposerValue((cur: string) =>
+      cur === submitPayload.rawValue ? "" : cur,
+    );
+  }
+
   async function handleSubmit() {
     if (submittingRef.current || isTurnBusy || isRevoked) return;
     const rawValue = composerValue;
     const text = rawValue.trim();
     if (!text) return;
+    const attachmentsToSend =
+      activeStagedAttachments.length > 0 ? activeStagedAttachments : undefined;
+    if (!thread && onCreateAndSend) {
+      const envKind = effectiveDraftEnvKind;
+      const resolved = resolveEffectiveLocalApprovalMode(
+        envKind,
+        effectiveDraftMode,
+      );
+      const envConfig =
+        envKind !== "workspace-only" && effectiveDraftFolder
+          ? {
+              cwd: effectiveDraftFolder,
+              folderPath: effectiveDraftFolder,
+              ...(envKind === "git-worktree"
+                ? {
+                    repoDir: effectiveDraftFolder,
+                    ...(draftWorktreeConfig.branchName
+                      ? { branchName: draftWorktreeConfig.branchName }
+                      : {}),
+                    ...(draftWorktreeConfig.baseRef
+                      ? { baseRef: draftWorktreeConfig.baseRef }
+                      : {}),
+                  }
+                : {}),
+            }
+          : undefined;
+      if (
+        resolved.localApprovalMode === "full-access" &&
+        !draftFullAccessConfirmed
+      ) {
+        setFullAccessError(null);
+        setFullAccessConfirmOpen(true);
+        return;
+      }
+      if (
+        resolved.capabilityProfile !== "business" &&
+        !isDraftEscalationConfirmed
+      ) {
+        setPendingDraftSubmit({
+          rawValue,
+          text,
+          ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
+          providerId: activeProvider.id,
+          model: selectedModel,
+          environmentKind: envKind,
+          capabilityProfile: resolved.capabilityProfile,
+          localApprovalMode: resolved.localApprovalMode,
+          ...(envConfig ? { environmentConfig: envConfig } : {}),
+        });
+        setDraftSubmitConfirmOpen(true);
+        return;
+      }
+      submittingRef.current = true;
+      setSubmitting(true);
+      setAttachError(null);
+      wasNearBottomRef.current = true;
+      try {
+        await executeDraftCreateAndSend({
+          rawValue,
+          text,
+          ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
+          providerId: activeProvider.id,
+          model: selectedModel,
+          environmentKind: envKind,
+          capabilityProfile: resolved.capabilityProfile,
+          localApprovalMode: resolved.localApprovalMode,
+          ...(envConfig ? { environmentConfig: envConfig } : {}),
+          confirmEscalation: resolved.capabilityProfile !== "business",
+        });
+      } catch {
+        setComposerValue((prev: string) => (prev ? prev : rawValue));
+      } finally {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
+      return;
+    }
+
     submittingRef.current = true;
     setSubmitting(true);
     setAttachError(null);
     wasNearBottomRef.current = true;
-    const attachmentsToSend =
-      activeStagedAttachments.length > 0 ? activeStagedAttachments : undefined;
     try {
       if (!thread) {
-        if (onCreateAndSend) {
-          const envKind = effectiveDraftEnvKind;
-          const resolved = resolveEffectiveLocalApprovalMode(
-            envKind,
-            effectiveDraftMode,
-          );
-          const envConfig =
-            envKind !== "workspace-only" && effectiveDraftFolder
-              ? {
-                  cwd: effectiveDraftFolder,
-                  folderPath: effectiveDraftFolder,
-                  ...(envKind === "git-worktree"
-                    ? {
-                        repoDir: effectiveDraftFolder,
-                        ...(draftWorktreeConfig.branchName
-                          ? { branchName: draftWorktreeConfig.branchName }
-                          : {}),
-                        ...(draftWorktreeConfig.baseRef
-                          ? { baseRef: draftWorktreeConfig.baseRef }
-                          : {}),
-                      }
-                    : {}),
-                }
-              : undefined;
-          await onCreateAndSend({
-            text,
-            ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
-            providerId: activeProvider.id,
-            ...(selectedModel !== null ? { model: selectedModel } : {}),
-            environmentKind: envKind,
-            capabilityProfile: resolved.capabilityProfile,
-            localApprovalMode: resolved.localApprovalMode,
-            ...(envConfig ? { environmentConfig: envConfig } : {}),
-            ...(resolved.capabilityProfile !== "business" ||
-            resolved.localApprovalMode === "full-access"
-              ? {
-                  confirmEscalation:
-                    resolved.localApprovalMode !== "full-access" ||
-                    draftFullAccessConfirmed,
-                }
-              : {}),
-          });
-        } else {
-          await onCreateThread({
-            providerId: activeProvider.id,
-            ...(selectedModel ? { model: selectedModel } : {}),
-            initialText: text,
-            ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
-          });
-        }
+        await onCreateThread({
+          providerId: activeProvider.id,
+          ...(selectedModel ? { model: selectedModel } : {}),
+          initialText: text,
+          ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
+        });
       } else if (isRunning || thread.status === "waiting_interaction") {
         await onEnqueueFollowUp(
           text,
@@ -1511,7 +1615,16 @@ export function ThreadCanvas({
     if (selection.localApprovalMode === "full-access") {
       return true;
     }
-    if (!thread) return false;
+    if (!thread) {
+      if (selection.capabilityProfile === "business") {
+        return false;
+      }
+      return (
+        !isDraftEscalationConfirmed ||
+        selection.environmentKind !== effectiveDraftEnvKind ||
+        (Boolean(envFolder) && envFolder !== (effectiveDraftFolder ?? ""))
+      );
+    }
     const curRank = PROFILE_RANK[thread.executionPolicy.capabilityProfile];
     const nextRank = PROFILE_RANK[selection.capabilityProfile];
     if (nextRank > curRank) return true;
@@ -1571,8 +1684,12 @@ export function ThreadCanvas({
       }
       if (nextMode === "full-access") {
         setDraftFullAccessConfirmed(true);
+        markDraftEscalationConfirmed();
       } else {
         setDraftFullAccessConfirmed(false);
+        if (nextMode === "accept-edits") {
+          markDraftEscalationConfirmed();
+        }
         void onUpdateRememberedDefaults?.({
           localApprovalMode: nextMode,
           autoAcceptEditsOptIn: nextMode === "accept-edits",
@@ -1645,6 +1762,9 @@ export function ThreadCanvas({
         });
       } else {
         setDraftWorktreeConfig({});
+      }
+      if (selection.capabilityProfile !== "business") {
+        markDraftEscalationConfirmed();
       }
       if (selection.localApprovalMode === "full-access") {
         setDraftFullAccessConfirmed(true);
@@ -1796,10 +1916,42 @@ export function ThreadCanvas({
                         className="opt-status"
                         role={opt.status === "unconfirmed" ? "alert" : "status"}
                       >
-                        {opt.status === "unconfirmed"
-                          ? (opt.errorMessage ??
-                            "Could not confirm delivery — check thread before retrying")
-                          : "Sending..."}
+                        {opt.status === "unconfirmed" ? (
+                          <span className="actions-inline">
+                            <span>
+                              {opt.errorMessage ??
+                                "Could not confirm delivery — check thread before retrying"}
+                            </span>
+                            {onRetryOptimisticSend && (
+                              <button
+                                type="button"
+                                className="btn small"
+                                disabled={isRevoked || isTurnBusy}
+                                onClick={() =>
+                                  void onRetryOptimisticSend(
+                                    opt.clientRequestId,
+                                  ).catch(() => {})
+                                }
+                              >
+                                Retry
+                              </button>
+                            )}
+                            {onDismissOptimisticSend && (
+                              <button
+                                type="button"
+                                className="btn small"
+                                disabled={isRevoked}
+                                onClick={() =>
+                                  onDismissOptimisticSend(opt.clientRequestId)
+                                }
+                              >
+                                Dismiss
+                              </button>
+                            )}
+                          </span>
+                        ) : (
+                          "Sending..."
+                        )}
                       </div>
                     </div>
                   );
@@ -2798,6 +2950,7 @@ export function ThreadCanvas({
                             ? { providerId: compatibleProvider, model: null }
                             : {}),
                         });
+                        markDraftEscalationConfirmed();
                         if (providerChanged) {
                           setSelectedProviderId(compatibleProvider);
                           setSelectedModel(null);
@@ -2865,6 +3018,7 @@ export function ThreadCanvas({
                                   }
                                 : {}),
                             });
+                            markDraftEscalationConfirmed();
                             if (providerChanged) {
                               setSelectedProviderId(compatibleProvider);
                               setSelectedModel(null);
@@ -3354,6 +3508,125 @@ export function ThreadCanvas({
                   }}
                 >
                   {fullAccessBusy ? "Applying..." : "Confirm Full access"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {draftSubmitConfirmOpen && pendingDraftSubmit && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm local folder access"
+        >
+          <div className="modal-card">
+            <div
+              className="actions-inline"
+              style={{ justifyContent: "space-between", marginBottom: 12 }}
+            >
+              <h2 style={{ margin: 0 }}>Confirm local folder access</h2>
+              <button
+                type="button"
+                className="btn"
+                disabled={draftSubmitConfirmBusy}
+                onClick={() => {
+                  setDraftSubmitConfirmOpen(false);
+                  setPendingDraftSubmit(null);
+                }}
+              >
+                Close
+              </button>
+            </div>
+            <div className="row-list">
+              <div className="card recovery-card" style={{ margin: 0 }}>
+                <div className="lab">
+                  <span>Saved default environment</span>
+                </div>
+                <div className="ct">
+                  Grant{" "}
+                  <code>{pendingDraftSubmit.capabilityProfile}</code> (
+                  {pendingDraftSubmit.environmentKind} ·{" "}
+                  {formatApprovalModeLabel(
+                    pendingDraftSubmit.localApprovalMode,
+                  )}
+                  )
+                </div>
+                <p className="muted" style={{ marginBottom: 0 }}>
+                  This new thread inherited{" "}
+                  <code>{folderName ?? "a granted local folder"}</code> from your
+                  saved defaults or draft. Confirm to create the thread with
+                  local folder access, or switch back to Workspace only.
+                </p>
+              </div>
+              <div className="acts">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={draftSubmitConfirmBusy}
+                  onClick={() => {
+                    setDraftSubmitConfirmOpen(false);
+                    setPendingDraftSubmit(null);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={draftSubmitConfirmBusy}
+                  onClick={() => {
+                    onUpdateDraftComposer?.({
+                      environmentKind: "workspace-only",
+                      folderPath: null,
+                      useWorktree: false,
+                      localApprovalMode: "standard",
+                    });
+                    setDraftWorktreeConfig({});
+                    setDraftFullAccessConfirmed(false);
+                    setDraftSubmitConfirmOpen(false);
+                    setPendingDraftSubmit(null);
+                  }}
+                >
+                  Switch to Workspace only
+                </button>
+                <button
+                  type="button"
+                  className="btn p"
+                  disabled={draftSubmitConfirmBusy}
+                  onClick={() => {
+                    const submitData = pendingDraftSubmit;
+                    markDraftEscalationConfirmed();
+                    setDraftSubmitConfirmBusy(true);
+                    submittingRef.current = true;
+                    setSubmitting(true);
+                    setAttachError(null);
+                    wasNearBottomRef.current = true;
+                    void executeDraftCreateAndSend({
+                      ...submitData,
+                      confirmEscalation: true,
+                    })
+                      .then(() => {
+                        setDraftSubmitConfirmOpen(false);
+                        setPendingDraftSubmit(null);
+                      })
+                      .catch(() => {
+                        setDraftSubmitConfirmOpen(false);
+                        setPendingDraftSubmit(null);
+                        setComposerValue((prev: string) =>
+                          prev ? prev : submitData.rawValue,
+                        );
+                      })
+                      .finally(() => {
+                        setDraftSubmitConfirmBusy(false);
+                        submittingRef.current = false;
+                        setSubmitting(false);
+                      });
+                  }}
+                >
+                  {draftSubmitConfirmBusy ? "Sending..." : "Confirm & send"}
                 </button>
               </div>
             </div>

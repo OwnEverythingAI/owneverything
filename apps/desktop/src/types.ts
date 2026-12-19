@@ -8,6 +8,9 @@ import type {
   CapabilityProfile,
   DriverCapabilities,
   DriverHealth,
+  EnvironmentKind,
+  ExecutionPolicy,
+  LocalApprovalMode,
   ProviderUsageSnapshot,
   ThreadAttachment,
   ThreadSummary,
@@ -411,6 +414,24 @@ export interface OperationState {
   readonly errorCode?: string | null;
 }
 
+export interface OptimisticRetryContext {
+  readonly mode: "create" | "send" | "followup";
+  readonly workspaceConnectionId?: string;
+  readonly draftId?: string;
+  readonly title?: string;
+  readonly providerId?: string;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly capabilityProfile?: CapabilityProfile;
+  readonly localApprovalMode?: LocalApprovalMode;
+  readonly executionPolicy?: ExecutionPolicy;
+  readonly environmentKind?: EnvironmentKind;
+  readonly environmentConfig?: Record<string, unknown>;
+  readonly confirmEscalation?: boolean;
+  readonly originKind?: string;
+  readonly originRef?: string | null;
+}
+
 export interface OptimisticUserMessage {
   readonly clientRequestId: string;
   readonly threadId: string;
@@ -420,6 +441,7 @@ export interface OptimisticUserMessage {
   readonly status: "sending" | "unconfirmed";
   readonly errorMessage?: string | null;
   readonly baseLastSeq?: number;
+  readonly retryContext?: OptimisticRetryContext;
 }
 
 export function isHiddenLegacyEmptyThread(

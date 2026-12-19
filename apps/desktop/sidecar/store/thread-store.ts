@@ -562,6 +562,7 @@ export class ThreadStore {
     readonly pinned?: boolean;
     readonly connection?: WorkspaceConnection | null;
     readonly memberId?: string;
+    readonly draftId?: string;
     readonly clearComposeDraft?: boolean;
     readonly text: string;
     readonly attachments: readonly ThreadAttachment[];

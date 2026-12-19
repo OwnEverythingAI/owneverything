@@ -1462,6 +1462,8 @@ describe("True Single-Rail Desktop Shell", () => {
             localApprovalMode: "accept-edits",
             updatedAt: "2026-12-19T00:00:00.000Z",
           },
+          onRetryOptimisticSend: async () => {},
+          onDismissOptimisticSend: () => {},
           optimisticSends: [
             {
               clientRequestId: "req_sending",
@@ -1492,12 +1494,14 @@ describe("True Single-Rail Desktop Shell", () => {
       draftOptimisticHtml,
       /Could not confirm delivery — check thread before retrying/,
     );
+    assert.match(draftOptimisticHtml, />Retry<\/button>/);
+    assert.match(draftOptimisticHtml, />Dismiss<\/button>/);
     assert.match(
       draftOptimisticHtml,
       /class="mp perm-pill"[^>]*><span>Edits<\/span>/,
     );
 
-    // Verify simplified Environment Modal replaces the 4 legacy capability cards
+    // Verify simplified Environment Modal replaces the 4 legacy capability cards & enforces draft escalation prompt
     const canvasSource = fs.readFileSync(
       path.join(
         path.dirname(new URL(import.meta.url).pathname),
@@ -1510,5 +1514,7 @@ describe("True Single-Rail Desktop Shell", () => {
     assert.match(canvasSource, /Attach folder \/ repo…/);
     assert.match(canvasSource, /Use isolated Git worktree/);
     assert.match(canvasSource, /Confirm Full access/);
+    assert.match(canvasSource, /Confirm local folder access/);
+    assert.match(canvasSource, /Confirm &amp; send|Confirm & send/);
   });
 });

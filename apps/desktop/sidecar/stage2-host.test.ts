@@ -13,6 +13,7 @@ import { ThreadStore } from "./store/thread-store.ts";
 import {
   SidecarRpcError,
   ThreadHost,
+  assertSafeThreadId,
   clampExecutionPolicy,
 } from "./thread-host.ts";
 import type { ProviderDriver } from "./providers/types.ts";
@@ -919,6 +920,24 @@ describe("Stage 2 ThreadHost: escalation gate, draft staging, createAndSend, def
       assert.equal(csResult.thread.title, "Hello over createAndSend RPC");
       assert.equal(csResult.thread.hasTurns, true);
       assert.equal(csResult.idempotentHit, false);
+
+      assert.throws(
+        () => assertSafeThreadId("_drafts"),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_PATH_SEGMENT",
+      );
+
+      // Caller-supplied thread.create `id` is stripped by sidecar/index.ts
+      const createRes = await sendRpc("tc-strip", "thread.create", {
+        id: "_drafts",
+        workspaceConnectionId: "ws-nd",
+        title: "Ignore id",
+      });
+      assert.equal(createRes["ok"], true);
+      const createdThread = (
+        createRes["result"] as { thread: { id: string } }
+      ).thread;
+      assert.ok(createdThread.id.startsWith("th-"));
 
       const afterGetDraft = await sendRpc("dg1", "draft.get", {
         workspaceConnectionId: "ws-nd",

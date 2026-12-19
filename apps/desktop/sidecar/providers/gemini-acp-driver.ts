@@ -1307,11 +1307,7 @@ export class GeminiAcpDriver implements ProviderDriver {
             if (!currentTurn || currentTurn.terminated) {
               return selectDenyOption(req);
             }
-            if (
-              kind === "execute" &&
-              (currentTurn.localApprovalMode === "full-access" ||
-                sessionApprovedKinds.has("execute"))
-            ) {
+            if (kind === "execute" && currentTurn.localApprovalMode === "full-access") {
               return selectAllowOnceOption(req);
             }
           }
@@ -1348,7 +1344,13 @@ export class GeminiAcpDriver implements ProviderDriver {
         if (resolution?.decision === "approve") {
           const scope = resolution.input?.["scope"];
           const allowAlways = scope === "session" || scope === "always";
-          if (allowAlways && kind && !isOwnEverythingMcpPermission(req)) {
+          if (
+            allowAlways &&
+            kind &&
+            kind !== "execute" &&
+            kind !== "other" &&
+            !isOwnEverythingMcpPermission(req)
+          ) {
             sessionApprovedKinds.add(kind);
           }
           return selectAllowOption(req, allowAlways);

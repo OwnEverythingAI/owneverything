@@ -2294,7 +2294,7 @@ input[type="password"] {
   margin-top: 10px;
 }
 
-/* ---------- Stage 2: BB-style permission pill & optimistic user messages ---------- */
+/* ---------- Stage 2: Permission mode pill & optimistic user messages ---------- */
 .perm-pill {
   border: 1px solid var(--border);
   padding: 0 8px;

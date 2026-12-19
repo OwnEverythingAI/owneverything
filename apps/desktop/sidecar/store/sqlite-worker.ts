@@ -4640,6 +4640,7 @@ class SqliteWorkerEngine {
           pinned?: boolean;
           connection?: WorkspaceConnection | null;
           memberId?: string;
+          draftId?: string;
           clearComposeDraft?: boolean;
           text: string;
           attachments: ThreadAttachment[];
@@ -4934,11 +4935,19 @@ class SqliteWorkerEngine {
 
           if (p.clearComposeDraft !== false) {
             const draftMemberId = p.memberId ?? p.connection?.memberId ?? "";
-            this.#db
-              .prepare(
-                "DELETE FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
-              )
-              .run(p.workspaceConnectionId, draftMemberId);
+            if (typeof p.draftId === "string" && p.draftId.trim()) {
+              this.#db
+                .prepare(
+                  "DELETE FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ? AND draft_id = ?",
+                )
+                .run(p.workspaceConnectionId, draftMemberId, p.draftId.trim());
+            } else {
+              this.#db
+                .prepare(
+                  "DELETE FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+                )
+                .run(p.workspaceConnectionId, draftMemberId);
+            }
           }
 
           const finalThreadRow = this.#db
@@ -5180,15 +5189,18 @@ class SqliteWorkerEngine {
             p.attachment,
           ];
 
-          if (existing && Number(existing["connection_generation"]) === connectionGeneration) {
+          if (
+            existing &&
+            Number(existing["connection_generation"]) === connectionGeneration &&
+            String(existing["draft_id"]) === p.draftId
+          ) {
             this.#db
               .prepare(
                 `UPDATE compose_drafts
-                 SET draft_id = ?, attachments_json = ?, updated_at = ?
+                 SET attachments_json = ?, updated_at = ?
                  WHERE workspace_connection_id = ? AND member_id = ?`,
               )
               .run(
-                p.draftId,
                 JSON.stringify(nextAttachments),
                 ts,
                 p.workspaceConnectionId,
@@ -5205,6 +5217,13 @@ class SqliteWorkerEngine {
                    draft_id = excluded.draft_id,
                    text = '',
                    attachments_json = excluded.attachments_json,
+                   provider_id = NULL,
+                   model = NULL,
+                   effort = NULL,
+                   environment_kind = 'workspace-only',
+                   folder_path = NULL,
+                   use_worktree = 0,
+                   local_approval_mode = 'standard',
                    updated_at = excluded.updated_at`,
               )
               .run(
