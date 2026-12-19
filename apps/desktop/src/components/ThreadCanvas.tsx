@@ -17,8 +17,6 @@ import {
   type ComposeDraftState,
   type DriverCapabilities,
   type DriverHealth,
-  type DriverModelOption,
-  type DriverReasoningEffortOption,
   type EnvironmentKind,
   type GitRepoInspection,
   type LocalApprovalMode,
@@ -39,6 +37,7 @@ import {
   type ToolExecution,
 } from "../types.ts";
 import { CockpitIcon, providerIconName } from "./Rail.tsx";
+import { ModelPicker } from "./ModelPicker.tsx";
 import { buildTimelineProjection, type TimelineToolStep } from "./timeline.ts";
 
 export interface ThreadCanvasProps {
@@ -183,6 +182,7 @@ export interface ThreadCanvasProps {
   readonly onRemoveStagedAttachment: (attachmentId: string) => Promise<void>;
   readonly onOpenExternalUrl: (url: string) => void;
   readonly onOpenRecord: (record: ThreadRecord) => void;
+  readonly onOpenSettings?: () => void;
   readonly onViewAutomations?: () => void;
   readonly onLoadFullMessage?: (messageId: string) => Promise<unknown>;
   readonly onLoadOlderMessages?: () => Promise<unknown>;
@@ -842,6 +842,7 @@ export function ThreadCanvas({
   onRemoveStagedAttachment,
   onOpenExternalUrl,
   onOpenRecord,
+  onOpenSettings,
   onViewAutomations,
   onLoadFullMessage,
   onLoadOlderMessages,
@@ -883,7 +884,7 @@ export function ThreadCanvas({
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [popMenu, setPopMenu] = useState<
-    "model" | "effort" | "attach" | "permission" | null
+    "model" | "attach" | "permission" | null
   >(null);
   const [envModalOpen, setEnvModalOpen] = useState(false);
   const [envAttachKind, setEnvAttachKind] = useState<
@@ -1075,7 +1076,7 @@ export function ThreadCanvas({
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setPopMenu(null);
+      if (ev.key === "Escape" && popMenu !== "model") setPopMenu(null);
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -1132,10 +1133,6 @@ export function ThreadCanvas({
       compaction: false,
       supportsMcpHttp: true,
     };
-
-  const activeCatalog = providerCatalogs[activeProvider.id];
-  const activeProviderHealth =
-    activeCatalog?.health ?? providerHealthById[activeProvider.id];
 
   function updateComposerSelection(patch: {
     readonly providerId?: string;
@@ -1584,87 +1581,6 @@ export function ThreadCanvas({
       ) ?? providers.find((p) => p.supportedProfiles.includes(profile));
     return compatible?.id ?? activeProvider.id;
   }
-
-  const activeDiscoveredModels: readonly DriverModelOption[] =
-    activeCatalog?.models && activeCatalog.models.length > 0
-      ? activeCatalog.models
-      : (activeProvider.models ?? []);
-
-  const activeModelOption: DriverModelOption | null =
-    (effectiveSelectedModel
-      ? activeDiscoveredModels.find((m) => m.id === effectiveSelectedModel)
-      : null) ?? null;
-
-  const rawAvailableEfforts: readonly DriverReasoningEffortOption[] =
-    activeModelOption?.supportedReasoningEfforts &&
-    activeModelOption.supportedReasoningEfforts.length > 0
-      ? activeModelOption.supportedReasoningEfforts
-      : activeCatalog?.reasoningLevels &&
-          activeCatalog.reasoningLevels.length > 0
-        ? activeCatalog.reasoningLevels
-        : (activeProvider.supportedReasoningEfforts ?? []);
-
-  const availableEfforts: readonly DriverReasoningEffortOption[] =
-    activeModelOption?.supportsEffort === false ? [] : rawAvailableEfforts;
-
-  const activeEffortOption: DriverReasoningEffortOption | null =
-    (effectiveSelectedEffort
-      ? availableEfforts.find((e) => e.value === effectiveSelectedEffort)
-      : null) ?? null;
-
-  const showEffortPill = availableEfforts.length > 0;
-
-  function getProviderReadinessBadge(
-    prov: DriverCapabilities,
-    health: DriverHealth | undefined,
-    catalog: ProviderModelDiscoveryEntry | undefined,
-    profileSupported: boolean,
-  ): {
-    readonly label: string;
-    readonly tone: "warn" | "danger";
-  } | null {
-    if (!profileSupported) {
-      return { label: "workspace-only threads", tone: "warn" };
-    }
-    if (health?.installed === false || health?.errorCode === "BINARY_MISSING") {
-      return { label: "not installed", tone: "danger" };
-    }
-    if (health?.protocolCompatible === false) {
-      return { label: "incompatible", tone: "danger" };
-    }
-    if (
-      health?.authenticated === false ||
-      health?.authStatus === "unauthenticated" ||
-      health?.authStatus === "expired" ||
-      health?.errorCode === "UNAUTHENTICATED"
-    ) {
-      return {
-        label:
-          prov.id === "byok"
-            ? "sign in required · add key in Settings"
-            : "sign in required",
-        tone: "warn",
-      };
-    }
-    if (
-      catalog?.source === "fallback" ||
-      health?.discoveryStatus === "fallback" ||
-      catalog?.stale
-    ) {
-      return { label: "offline / cached", tone: "warn" };
-    }
-    if (health && (!health.available || health.usable === false)) {
-      return { label: "unavailable", tone: "warn" };
-    }
-    return null;
-  }
-
-  const activeProviderReadinessBadge = getProviderReadinessBadge(
-    activeProvider,
-    activeProviderHealth,
-    activeCatalog,
-    activeProvider.supportedProfiles.includes(effectiveProfile),
-  );
 
   const PROFILE_RANK: Record<CapabilityProfile, number> = {
     business: 0,
@@ -2774,64 +2690,22 @@ export function ThreadCanvas({
               <CockpitIcon name="clip" size={15} />
             </button>
 
-            <button
-              type="button"
-              className="mp"
-              aria-haspopup="menu"
-              aria-expanded={popMenu === "model"}
+            <ModelPicker
+              open={popMenu === "model"}
+              onOpenChange={(nextOpen) =>
+                setPopMenu(nextOpen ? "model" : null)
+              }
               disabled={isRevoked}
-              title={
-                activeProviderHealth?.error
-                  ? `${activeProvider.displayName}: ${activeProviderHealth.error}`
-                  : activeProviderHealth?.version ?? activeProvider.displayName
-              }
-              onClick={() =>
-                setPopMenu((prev) => (prev === "model" ? null : "model"))
-              }
-            >
-              <CockpitIcon
-                name={providerIconName(activeProvider.id)}
-                size={14}
-              />
-              <span>
-                {activeModelOption
-                  ? `${activeProvider.displayName} · ${activeModelOption.label}`
-                  : effectiveSelectedModel
-                    ? `${activeProvider.displayName} · ${effectiveSelectedModel}`
-                    : activeProvider.displayName}
-              </span>
-              {activeProviderReadinessBadge && (
-                <span className="prov-warn">
-                  {activeProviderReadinessBadge.label}
-                </span>
-              )}
-              <CockpitIcon name="chev" size={12} />
-            </button>
-
-            {showEffortPill && (
-              <button
-                type="button"
-                className="mp effort-pill"
-                aria-haspopup="menu"
-                aria-expanded={popMenu === "effort"}
-                aria-label="Reasoning effort"
-                title={
-                  activeEffortOption?.description ??
-                  `Reasoning effort: ${activeEffortOption ? activeEffortOption.label : "Default"}`
-                }
-                disabled={isRevoked}
-                onClick={() =>
-                  setPopMenu((prev) => (prev === "effort" ? null : "effort"))
-                }
-              >
-                <span>
-                  {activeEffortOption
-                    ? `Effort · ${activeEffortOption.label}`
-                    : "Effort · Default"}
-                </span>
-                <CockpitIcon name="chev" size={12} />
-              </button>
-            )}
+              providers={providers}
+              activeProvider={activeProvider}
+              providerHealthById={providerHealthById}
+              providerCatalogs={providerCatalogs}
+              effectiveProfile={effectiveProfile}
+              selectedModel={effectiveSelectedModel}
+              selectedEffort={effectiveSelectedEffort}
+              onSelect={updateComposerSelection}
+              {...(onOpenSettings ? { onOpenSettings } : {})}
+            />
 
             {showPermissionPill && (
               <button
@@ -2907,246 +2781,6 @@ export function ThreadCanvas({
               </div>
             )}
           </div>
-
-          {popMenu === "model" && (
-            <div className="pop model" role="menu" aria-label="Select provider">
-              {(providers.length > 0 ? providers : [activeProvider]).map(
-                (prov, provIdx) => {
-                  const catalog = providerCatalogs[prov.id];
-                  const health = catalog?.health ?? providerHealthById[prov.id];
-                  const profileSupported =
-                    prov.supportedProfiles.includes(effectiveProfile);
-                  const badge = getProviderReadinessBadge(
-                    prov,
-                    health,
-                    catalog,
-                    profileSupported,
-                  );
-                  const discoveredModels: readonly DriverModelOption[] =
-                    catalog?.models && catalog.models.length > 0
-                      ? catalog.models
-                      : (prov.models ?? []);
-                  const hasReadyModel =
-                    prov.id !== "byok" ||
-                    discoveredModels.some((m) => m.ready);
-                  const grouped = new Map<string, DriverModelOption[]>();
-                  for (const m of discoveredModels) {
-                    const list = grouped.get(m.provider) ?? [];
-                    list.push(m);
-                    grouped.set(m.provider, list);
-                  }
-                  const showSubProviderHeaders =
-                    grouped.size > 1 || prov.id === "byok";
-                  const defaultModelLabel =
-                    catalog?.defaultModel ?? prov.defaultModel ?? null;
-
-                  return (
-                    <div key={prov.id}>
-                      {provIdx > 0 && <div className="pdiv" />}
-                      <div className="shead model-shead">
-                        <span>{prov.displayName}</span>
-                        {badge && (
-                          <span className={`prov-badge ${badge.tone}`}>
-                            {badge.label}
-                          </span>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        className="pi"
-                        role="menuitem"
-                        disabled={!profileSupported || !hasReadyModel}
-                        title={
-                          !profileSupported
-                            ? `${prov.displayName} does not support ${effectiveProfile}`
-                            : !hasReadyModel
-                              ? "Add API key in Settings"
-                              : defaultModelLabel
-                                ? `Provider default (${defaultModelLabel})`
-                                : `Use ${prov.displayName} default model`
-                        }
-                        onClick={() => {
-                          updateComposerSelection({
-                            providerId: prov.id,
-                            model: null,
-                            effort: null,
-                          });
-                          setPopMenu(null);
-                        }}
-                      >
-                        <span style={{ color: "var(--muted)" }}>
-                          <CockpitIcon
-                            name={providerIconName(prov.id)}
-                            size={14}
-                          />
-                        </span>
-                        <span className="nm">
-                          Default
-                          {defaultModelLabel ? (
-                            <>
-                              {" "}
-                              <span className="sub">· {defaultModelLabel}</span>
-                            </>
-                          ) : null}
-                        </span>
-                        {prov.id === activeProvider.id &&
-                          effectiveSelectedModel === null && (
-                            <span className="ck">
-                              <CockpitIcon name="check" size={13} />
-                            </span>
-                          )}
-                      </button>
-                      {Array.from(grouped.entries()).map(
-                        ([groupName, models]) => (
-                          <div key={`${prov.id}:${groupName}`}>
-                            {showSubProviderHeaders && (
-                              <div
-                                className="muted"
-                                style={{
-                                  fontSize: 10.5,
-                                  padding: "2px 10px",
-                                  textTransform: "uppercase",
-                                }}
-                              >
-                                {groupName}
-                              </div>
-                            )}
-                            {models.map((m) => {
-                              const disabled =
-                                !profileSupported ||
-                                (prov.id === "byok" && !m.ready);
-                              const isSelected =
-                                activeProvider.id === prov.id &&
-                                effectiveSelectedModel === m.id;
-                              const modelSupportsCurrentEffort =
-                                effectiveSelectedEffort !== null &&
-                                m.supportsEffort !== false &&
-                                (!m.supportedReasoningEfforts ||
-                                  m.supportedReasoningEfforts.length === 0 ||
-                                  m.supportedReasoningEfforts.some(
-                                    (e) => e.value === effectiveSelectedEffort,
-                                  ));
-                              const nextEffort =
-                                prov.id !== activeProvider.id
-                                  ? null
-                                  : modelSupportsCurrentEffort
-                                    ? effectiveSelectedEffort
-                                    : null;
-                              return (
-                                <button
-                                  key={m.id}
-                                  type="button"
-                                  className="pi"
-                                  role="menuitem"
-                                  disabled={disabled}
-                                  title={
-                                    !profileSupported
-                                      ? `${prov.displayName} does not support ${effectiveProfile}`
-                                      : !m.ready
-                                        ? "Add API key in Settings"
-                                        : m.description ?? m.id
-                                  }
-                                  onClick={() => {
-                                    updateComposerSelection({
-                                      providerId: prov.id,
-                                      model: m.id,
-                                      effort: nextEffort,
-                                    });
-                                    setPopMenu(null);
-                                  }}
-                                >
-                                  <span style={{ color: "var(--muted)" }}>
-                                    <CockpitIcon
-                                      name={providerIconName(prov.id)}
-                                      size={14}
-                                    />
-                                  </span>
-                                  <span className="nm">
-                                    {m.label}
-                                    {prov.id === "byok" && !m.ready && (
-                                      <>
-                                        {" "}
-                                        <span className="sub">· no key</span>
-                                      </>
-                                    )}
-                                    {m.source === "fallback" && (
-                                      <>
-                                        {" "}
-                                        <span className="sub">· cached</span>
-                                      </>
-                                    )}
-                                  </span>
-                                  {isSelected && (
-                                    <span className="ck">
-                                      <CockpitIcon name="check" size={13} />
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ),
-                      )}
-                    </div>
-                  );
-                },
-              )}
-            </div>
-          )}
-
-          {popMenu === "effort" && showEffortPill && (
-            <div
-              className="pop effort"
-              role="menu"
-              aria-label="Reasoning effort"
-            >
-              <button
-                type="button"
-                className="pi perm-item"
-                role="menuitemradio"
-                aria-checked={effectiveSelectedEffort === null}
-                onClick={() => {
-                  updateComposerSelection({ effort: null });
-                  setPopMenu(null);
-                }}
-              >
-                <div className="perm-copy">
-                  <span className="nm">Default</span>
-                  <span className="sub">Use model / provider default effort</span>
-                </div>
-                {effectiveSelectedEffort === null && (
-                  <span className="ck">
-                    <CockpitIcon name="check" size={13} />
-                  </span>
-                )}
-              </button>
-              {availableEfforts.map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  className="pi perm-item"
-                  role="menuitemradio"
-                  aria-checked={effectiveSelectedEffort === opt.value}
-                  onClick={() => {
-                    updateComposerSelection({ effort: opt.value });
-                    setPopMenu(null);
-                  }}
-                >
-                  <div className="perm-copy">
-                    <span className="nm">{opt.label}</span>
-                    {opt.description && (
-                      <span className="sub">{opt.description}</span>
-                    )}
-                  </div>
-                  {effectiveSelectedEffort === opt.value && (
-                    <span className="ck">
-                      <CockpitIcon name="check" size={13} />
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
 
           {popMenu === "permission" && showPermissionPill && (
             <div

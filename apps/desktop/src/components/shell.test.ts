@@ -1730,8 +1730,9 @@ describe("True Single-Rail Desktop Shell", () => {
         }),
       ),
     );
-    assert.match(canvasHtml, /Codex · GPT-5\.4/);
-    assert.match(canvasHtml, /Effort · High/);
+    assert.match(canvasHtml, /GPT-5\.4/);
+    assert.match(canvasHtml, /High/);
+    assert.match(canvasHtml, /Provider, model and reasoning/);
 
     // Readiness pill warning when active provider requires sign in
     const unauthCanvasHtml = renderToStaticMarkup(
@@ -1763,8 +1764,8 @@ describe("True Single-Rail Desktop Shell", () => {
         }),
       ),
     );
-    assert.match(unauthCanvasHtml, /sign in required/);
-    assert.match(unauthCanvasHtml, /Effort · Default/);
+    assert.match(unauthCanvasHtml, /Sign in required/);
+    assert.match(unauthCanvasHtml, /Claude Code/);
 
     const settingsHtml = renderToStaticMarkup(
       createElement(SettingsView, {
