@@ -883,7 +883,7 @@ describe("True Single-Rail Desktop Shell", () => {
     );
     assert.match(
       revokedHtml,
-      /<button[^>]*aria-label="Attach file"[^>]*disabled=""/,
+      /<button[^>]*aria-label="Attach folder or option"[^>]*disabled=""/,
     );
 
     // 6. .modal-backdrop renders directly under <section className="main"> outside .comp (no createPortal)
@@ -2360,9 +2360,8 @@ describe("M2B + M3C Multi-Repo & Explicit Subthreads Shell", () => {
         onArchiveThread: () => {},
       }),
     );
-    assert.match(sidebarHtml, /class="repo-badge"/);
-    assert.match(sidebarHtml, /1 repo</);
-    assert.match(sidebarHtml, /Needs you/);
+    assert.match(sidebarHtml, /aria-label="Workspace list options"/);
+    assert.match(sidebarHtml, /Needs you \(1\)/);
     assert.match(sidebarHtml, /Pinned/);
     assert.match(sidebarHtml, /class="kc\b/);
     assert.match(sidebarHtml, /class="kids"/);
@@ -3449,7 +3448,7 @@ describe("M2B + M3C Multi-Repo & Explicit Subthreads Shell", () => {
         onOpenRecord: () => {},
       }),
     );
-    assert.match(regularCanvasHtml, /\+ New subthread/);
+    assert.match(regularCanvasHtml, /aria-label="Thread actions"/);
     assert.match(regularCanvasHtml, /Retarget to current environment/);
     assert.match(regularCanvasHtml, />Cancel</);
 

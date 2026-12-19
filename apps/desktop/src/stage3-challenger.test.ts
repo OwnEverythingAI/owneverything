@@ -932,7 +932,7 @@ describe("M4B: Coordinator Lead UI, Brief, ADR 0096 Gate & Resolve/Reopen Lifecy
         }),
       ),
     );
-    assert.match(nonLeadHtml, /Make Lead/);
+    assert.match(nonLeadHtml, /aria-label="Thread actions"/);
     assert.equal(nonLeadHtml.includes('<span class="badge">Lead</span>'), false);
 
     const leadHtml = renderToStaticMarkup(
@@ -945,8 +945,7 @@ describe("M4B: Coordinator Lead UI, Brief, ADR 0096 Gate & Resolve/Reopen Lifecy
       ),
     );
     assert.match(leadHtml, /<span class="badge">Lead<\/span>/);
-    assert.match(leadHtml, /Unset Lead/);
-    assert.match(leadHtml, /aria-pressed="true"/);
+    assert.match(leadHtml, /aria-label="Thread actions"/);
 
     const childHtml = renderToStaticMarkup(
       createElement(
@@ -962,8 +961,8 @@ describe("M4B: Coordinator Lead UI, Brief, ADR 0096 Gate & Resolve/Reopen Lifecy
         }),
       ),
     );
-    assert.equal(childHtml.includes("Make Lead"), false);
-    assert.equal(childHtml.includes("Unset Lead"), false);
+    assert.equal(childHtml.includes('<span class="badge">Lead</span>'), false);
+    assert.match(childHtml, /aria-label="Thread actions"/);
 
     const leadThread = makeM4BThread({
       id: "th_lead_pin",

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { isAttentionThread } from "../store/cockpitStore.ts";
 import {
   isHiddenLegacyEmptyThread,
@@ -536,11 +536,35 @@ export function Sidebar({
   onSelectInlineView,
 }: SidebarProps) {
   const [filterMode, setFilterMode] = useState<"all" | "needs_you">("all");
+  const [wsMenuOpen, setWsMenuOpen] = useState(false);
+  const wsMenuRef = useRef<HTMLDivElement | null>(null);
   const [uncontrolledGroupMode, setUncontrolledGroupMode] =
     useState<SidebarGroupMode>("recent");
   const [expandedParents, setExpandedParents] = useState<
     Readonly<Record<string, boolean>>
   >({});
+
+  useEffect(() => {
+    setWsMenuOpen(false);
+  }, [activeWorkspaceId, activeInlineView]);
+
+  useEffect(() => {
+    if (!wsMenuOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (wsMenuRef.current && !wsMenuRef.current.contains(ev.target as Node)) {
+        setWsMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setWsMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [wsMenuOpen]);
 
   const groupMode = controlledGroupMode ?? uncontrolledGroupMode;
   const setGroupMode = (mode: SidebarGroupMode) => {
@@ -828,48 +852,24 @@ export function Sidebar({
     );
   };
 
+  const openReposSettings = () => {
+    setWsMenuOpen(false);
+    if (onOpenReposSettings) {
+      onOpenReposSettings();
+    } else {
+      onSelectSubNav?.(1);
+      onSelectInlineView?.("settings");
+    }
+  };
+
   return (
     <aside className="side">
-      <div className="side-ws-header">
-        <span className="nm">{currentWorkspace.name}</span>
-        {activeInlineView === "threads" && (
-          <button
-            type="button"
-            className="repo-badge"
-            title="Workspace repos & folders"
-            aria-label={`Workspace repositories: ${activeRepoCount}`}
-            onClick={() => {
-              if (onOpenReposSettings) {
-                onOpenReposSettings();
-              } else {
-                onSelectSubNav?.(1);
-                onSelectInlineView?.("settings");
-              }
-            }}
-          >
-            <CockpitIcon name="branch" size={11} strokeWidth={1.4} />
-            <span>
-              {activeRepoCount} {activeRepoCount === 1 ? "repo" : "repos"}
-            </span>
-          </button>
-        )}
-        {currentStatusLabel && (
-          <span
-            className={`conn-pill ${currentWorkspace.connectionStatus ?? ""}`}
-            title={`Connection status: ${currentStatusLabel}`}
-          >
-            {currentStatusLabel}
-          </span>
-        )}
-      </div>
-
       {activeInlineView === "threads" ? (
         <>
           <div className="side-actions">
             <button
               type="button"
-              className="srow"
-              style={{ marginTop: 2, flex: 1 }}
+              className="srow side-new-btn"
               onClick={onCreateThread}
             >
               <span className="gl">
@@ -890,50 +890,156 @@ export function Sidebar({
             )}
           </div>
 
-          <div className="attn-tabs" role="tablist" aria-label="Filter threads">
+          <div
+            className={
+              wsMenuOpen ? "side-ws-header menu-open" : "side-ws-header"
+            }
+            ref={wsMenuRef}
+          >
+            <span className="nm">{currentWorkspace.name}</span>
+            {currentStatusLabel && (
+              <span
+                className={`conn-pill ${currentWorkspace.connectionStatus ?? ""}`}
+                title={`Connection status: ${currentStatusLabel}`}
+              >
+                {currentStatusLabel}
+              </span>
+            )}
+            {attentionCount > 0 && filterMode !== "needs_you" && (
+              <button
+                type="button"
+                className="ws-attn-pill"
+                title={`Show ${attentionCount} thread${attentionCount === 1 ? "" : "s"} needing you`}
+                aria-label={`Needs you (${attentionCount})`}
+                onClick={() => setFilterMode("needs_you")}
+              >
+                <span className="ind w" aria-hidden="true" />
+                <span>{attentionCount}</span>
+              </button>
+            )}
             <button
               type="button"
-              role="tab"
-              aria-selected={filterMode === "all"}
-              className={`attn-tab ${filterMode === "all" ? "on" : ""}`}
-              onClick={() => setFilterMode("all")}
+              className={wsMenuOpen ? "ws-menu-btn on" : "ws-menu-btn"}
+              aria-label="Workspace list options"
+              aria-haspopup="menu"
+              aria-expanded={wsMenuOpen}
+              title="Filter, group, and workspace repos"
+              onClick={() => setWsMenuOpen((prev) => !prev)}
             >
-              All
+              <CockpitIcon name="more" size={14} />
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === "needs_you"}
-              className={`attn-tab ${filterMode === "needs_you" ? "on" : ""}`}
-              onClick={() => setFilterMode("needs_you")}
-            >
-              {attentionCount > 0 ? `Needs you (${attentionCount})` : "Needs you"}
-            </button>
+
+            {wsMenuOpen && (
+              <div
+                className="pop side-menu"
+                role="menu"
+                aria-label="Thread list options"
+              >
+                <div className="pop-sec">Filter</div>
+                <button
+                  type="button"
+                  className="pi"
+                  role="menuitemradio"
+                  aria-checked={filterMode === "all"}
+                  onClick={() => {
+                    setFilterMode("all");
+                    setWsMenuOpen(false);
+                  }}
+                >
+                  <span className="nm">All threads</span>
+                  {filterMode === "all" && (
+                    <span className="ck">
+                      <CockpitIcon name="check" size={13} />
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="pi"
+                  role="menuitemradio"
+                  aria-checked={filterMode === "needs_you"}
+                  onClick={() => {
+                    setFilterMode("needs_you");
+                    setWsMenuOpen(false);
+                  }}
+                >
+                  <span className="nm">Needs you</span>
+                  {attentionCount > 0 && (
+                    <span className="sub">{attentionCount}</span>
+                  )}
+                  {filterMode === "needs_you" && (
+                    <span className="ck">
+                      <CockpitIcon name="check" size={13} />
+                    </span>
+                  )}
+                </button>
+                <div className="pdiv" />
+                <div className="pop-sec">Group by</div>
+                {(
+                  [
+                    ["recent", "Recent"],
+                    ["repo", "Repo"],
+                    ["project", "Project"],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className="pi"
+                    role="menuitemradio"
+                    aria-checked={groupMode === mode}
+                    disabled={filterMode === "needs_you"}
+                    onClick={() => {
+                      setGroupMode(mode);
+                      setWsMenuOpen(false);
+                    }}
+                  >
+                    <span className="nm">{label}</span>
+                    {groupMode === mode && (
+                      <span className="ck">
+                        <CockpitIcon name="check" size={13} />
+                      </span>
+                    )}
+                  </button>
+                ))}
+                <div className="pdiv" />
+                <button
+                  type="button"
+                  className="pi"
+                  role="menuitem"
+                  onClick={openReposSettings}
+                >
+                  <span style={{ color: "var(--muted)" }}>
+                    <CockpitIcon name="branch" size={13} strokeWidth={1.4} />
+                  </span>
+                  <span className="nm">Repos &amp; folders…</span>
+                  <span className="sub">
+                    {activeRepoCount} {activeRepoCount === 1 ? "repo" : "repos"}
+                  </span>
+                </button>
+              </div>
+            )}
           </div>
 
-          <div className={`grp ${filterMode === "needs_you" ? "dim" : ""}`}>
-            <span className="grp-l">Group</span>
-            <div className="seg sm" role="group" aria-label="Group threads">
-              {(
-                [
-                  ["recent", "Recent"],
-                  ["repo", "Repo"],
-                  ["project", "Project"],
-                ] as const
-              ).map(([mode, label]) => (
+          {filterMode === "needs_you" && (
+            <div className="side-active-filter">
+              <span className="filter-pill">
+                <span className="ind w" aria-hidden="true" />
+                <span>
+                  Needs you{attentionCount > 0 ? ` · ${attentionCount}` : ""}
+                </span>
                 <button
-                  key={mode}
                   type="button"
-                  className={groupMode === mode ? "on" : ""}
-                  aria-pressed={groupMode === mode}
-                  disabled={filterMode === "needs_you"}
-                  onClick={() => setGroupMode(mode)}
+                  className="filter-clear"
+                  aria-label="Show all threads"
+                  title="Show all threads"
+                  onClick={() => setFilterMode("all")}
                 >
-                  {label}
+                  ×
                 </button>
-              ))}
+              </span>
             </div>
-          </div>
+          )}
 
           <div className="slist" role="list" aria-label="Threads">
             {sections.length === 0 ? (
@@ -970,6 +1076,17 @@ export function Sidebar({
         </>
       ) : (
         <>
+          <div className="side-ws-header">
+            <span className="nm">{currentWorkspace.name}</span>
+            {currentStatusLabel && (
+              <span
+                className={`conn-pill ${currentWorkspace.connectionStatus ?? ""}`}
+                title={`Connection status: ${currentStatusLabel}`}
+              >
+                {currentStatusLabel}
+              </span>
+            )}
+          </div>
           <div className="shead">{VIEW_TITLE[activeInlineView]}</div>
           <div className="slist" style={{ marginTop: 0 }}>
             {SUBNAV_ITEMS[activeInlineView].map((label, idx) => (

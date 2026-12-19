@@ -2142,6 +2142,8 @@ export function ThreadCanvas({
   const [popMenu, setPopMenu] = useState<
     "model" | "attach" | "permission" | null
   >(null);
+  const [topbarMenuOpen, setTopbarMenuOpen] = useState(false);
+  const topbarMenuRef = useRef<HTMLDivElement | null>(null);
   const [envModalOpen, setEnvModalOpen] = useState(false);
   const [envAttachKind, setEnvAttachKind] = useState<
     "workspace-only" | "local-folder"
@@ -2217,12 +2219,34 @@ export function ThreadCanvas({
   useEffect(() => {
     setAttachError(null);
     setPermError(null);
+    setTopbarMenuOpen(false);
     restoredThreadRef.current = null;
     wasNearBottomRef.current = true;
     setDraftFullAccessConfirmed(false);
     setDraftSubmitConfirmOpen(false);
     setPendingDraftSubmit(null);
   }, [thread?.id, workspaceId]);
+
+  useEffect(() => {
+    if (!topbarMenuOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (
+        topbarMenuRef.current &&
+        !topbarMenuRef.current.contains(ev.target as Node)
+      ) {
+        setTopbarMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setTopbarMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [topbarMenuOpen]);
 
   useEffect(() => {
     if (thread) {
@@ -3617,62 +3641,10 @@ export function ThreadCanvas({
           )}
         </h2>
         {thread?.isLead && <span className="badge">Lead</span>}
-        {thread && !thread.parentThreadId && onSetThreadLead && (
-          <button
-            type="button"
-            className={`btn small lead-toggle ${thread.isLead ? "on" : ""}`}
-            aria-pressed={Boolean(thread.isLead)}
-            aria-label={
-              thread.isLead ? "Unset Lead coordinator" : "Make Lead coordinator"
-            }
-            disabled={
-              isRevoked ||
-              Boolean(operationsByKey[`thread:setLead:${thread.id}`]?.busy)
-            }
-            title={
-              thread.isLead
-                ? "Unset Lead coordinator mode"
-                : "Pin as Lead coordinator thread"
-            }
-            onClick={() => void onSetThreadLead(thread.id, !thread.isLead)}
-          >
-            {thread.isLead ? "Unset Lead" : "Make Lead"}
-          </button>
-        )}
         {thread?.parentThreadId && (
-          <>
-            <ResolutionBadge
-              resolutionState={thread.resolutionState ?? "open"}
-            />
-            {onSetThreadResolution && (
-              <button
-                type="button"
-                className="btn small"
-                disabled={
-                  isRevoked ||
-                  Boolean(
-                    operationsByKey[`thread:setResolution:${thread.id}`]?.busy,
-                  )
-                }
-                onClick={() =>
-                  void onSetThreadResolution({
-                    threadId: thread.id,
-                    resolutionState:
-                      thread.resolutionState === "resolved"
-                        ? "reopened"
-                        : "resolved",
-                    ...(thread.childOutcome
-                      ? { outcome: thread.childOutcome }
-                      : {}),
-                  })
-                }
-              >
-                {thread.resolutionState === "resolved"
-                  ? "Reopen"
-                  : "Mark resolved"}
-              </button>
-            )}
-          </>
+          <ResolutionBadge
+            resolutionState={thread.resolutionState ?? "open"}
+          />
         )}
         {thread && explicitTopbarRecord && (
           <button
@@ -3684,17 +3656,126 @@ export function ThreadCanvas({
             {explicitTopbarRecord.label}
           </button>
         )}
-        <span className="sp" />
-        {thread && !thread.parentThreadId && onOpenNewSubthread && (
-          <button
-            type="button"
-            className="btn small"
-            disabled={isRevoked}
-            onClick={onOpenNewSubthread}
-          >
-            + New subthread
-          </button>
+        {thread && (
+          <div className="topbar-more-wrap" ref={topbarMenuRef}>
+            <button
+              type="button"
+              className={`ib topbar-more-btn ${topbarMenuOpen ? "on" : ""}`}
+              aria-label="Thread actions"
+              aria-haspopup="menu"
+              aria-expanded={topbarMenuOpen}
+              title="Thread actions"
+              disabled={isRevoked}
+              onClick={() => setTopbarMenuOpen((prev) => !prev)}
+            >
+              <CockpitIcon name="more" size={15} />
+            </button>
+            {topbarMenuOpen && (
+              <div
+                className="pop topbar-menu"
+                role="menu"
+                aria-label="Thread actions"
+              >
+                {!thread.parentThreadId && onOpenNewSubthread && (
+                  <button
+                    type="button"
+                    className="pi"
+                    role="menuitem"
+                    disabled={isRevoked}
+                    onClick={() => {
+                      setTopbarMenuOpen(false);
+                      onOpenNewSubthread();
+                    }}
+                  >
+                    <span style={{ color: "var(--muted)" }}>
+                      <CockpitIcon name="subthread" size={14} />
+                    </span>
+                    <span className="nm">New subthread…</span>
+                  </button>
+                )}
+                {!thread.parentThreadId && onSetThreadLead && (
+                  <button
+                    type="button"
+                    className="pi"
+                    role="menuitemcheckbox"
+                    aria-checked={Boolean(thread.isLead)}
+                    disabled={
+                      isRevoked ||
+                      Boolean(
+                        operationsByKey[`thread:setLead:${thread.id}`]?.busy,
+                      )
+                    }
+                    onClick={() => {
+                      setTopbarMenuOpen(false);
+                      void onSetThreadLead(thread.id, !thread.isLead);
+                    }}
+                  >
+                    <span className="nm">
+                      {thread.isLead
+                        ? "Unset Lead coordinator"
+                        : "Make Lead coordinator"}
+                    </span>
+                    {thread.isLead && (
+                      <span className="ck">
+                        <CockpitIcon name="check" size={13} />
+                      </span>
+                    )}
+                  </button>
+                )}
+                {thread.parentThreadId && onSetThreadResolution && (
+                  <button
+                    type="button"
+                    className="pi"
+                    role="menuitem"
+                    disabled={
+                      isRevoked ||
+                      Boolean(
+                        operationsByKey[`thread:setResolution:${thread.id}`]
+                          ?.busy,
+                      )
+                    }
+                    onClick={() => {
+                      setTopbarMenuOpen(false);
+                      void onSetThreadResolution({
+                        threadId: thread.id,
+                        resolutionState:
+                          thread.resolutionState === "resolved"
+                            ? "reopened"
+                            : "resolved",
+                        ...(thread.childOutcome
+                          ? { outcome: thread.childOutcome }
+                          : {}),
+                      });
+                    }}
+                  >
+                    <span className="nm">
+                      {thread.resolutionState === "resolved"
+                        ? "Reopen subthread"
+                        : "Mark resolved"}
+                    </span>
+                  </button>
+                )}
+                <div className="pdiv" />
+                <button
+                  type="button"
+                  className="pi"
+                  role="menuitem"
+                  disabled={isRevoked}
+                  onClick={() => {
+                    setTopbarMenuOpen(false);
+                    openEnvironmentModal();
+                  }}
+                >
+                  <span style={{ color: "var(--muted)" }}>
+                    <CockpitIcon name="folder" size={14} />
+                  </span>
+                  <span className="nm">Change environment…</span>
+                </button>
+              </div>
+            )}
+          </div>
         )}
+        <span className="sp" />
         {thread && !contextRailOpen && thread.isLead && (
           <button
             type="button"
@@ -4734,7 +4815,7 @@ export function ThreadCanvas({
               type="button"
               className="ib"
               aria-label="Attach folder or option"
-              title="Attach folder or option"
+              title="Attach file, start subthread, or change environment"
               aria-expanded={popMenu === "attach"}
               disabled={isRevoked}
               onClick={() =>
@@ -4742,17 +4823,6 @@ export function ThreadCanvas({
               }
             >
               <CockpitIcon name="plus" size={16} />
-            </button>
-
-            <button
-              type="button"
-              className="ib"
-              aria-label="Attach file"
-              title="Attach file (max 5 MiB)"
-              disabled={isRevoked || attachmentSaveBusy}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <CockpitIcon name="clip" size={15} />
             </button>
 
             <ModelPicker
@@ -4928,6 +4998,23 @@ export function ThreadCanvas({
                 </span>
                 <span className="nm">Attach file...</span>
               </button>
+              {thread && !thread.parentThreadId && onOpenNewSubthread && (
+                <button
+                  type="button"
+                  className="pi"
+                  role="menuitem"
+                  disabled={isRevoked}
+                  onClick={() => {
+                    setPopMenu(null);
+                    onOpenNewSubthread();
+                  }}
+                >
+                  <span style={{ color: "var(--muted)" }}>
+                    <CockpitIcon name="subthread" size={14} />
+                  </span>
+                  <span className="nm">New subthread…</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="pi"

@@ -50,6 +50,8 @@ export type IconName =
   | "clip"
   | "archive"
   | "search"
+  | "more"
+  | "subthread"
   | "agy"
   | "codex"
   | "claude"
@@ -107,6 +109,8 @@ const ICON_PATHS: Record<IconName, string> = {
   settings:
     '<circle cx="8" cy="8" r="2.1"/><path d="M8 1.7v1.9M8 12.4v1.9M1.7 8h1.9M12.4 8h1.9M3.5 3.5l1.4 1.4M11.1 11.1l1.4 1.4M3.5 12.5l1.4-1.4M11.1 4.9l1.4-1.4"/>',
   plus: '<path d="M8 3.2v9.6M3.2 8h9.6"/>',
+  more: '<circle cx="3.5" cy="8" r="1.15" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.15" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1.15" fill="currentColor" stroke="none"/>',
+  subthread: '<path d="M4.5 3.2v5.4a1.5 1.5 0 0 0 1.5 1.5h6M9.8 7.8 12.2 10.1 9.8 12.4"/>',
   chev: '<path d="m4.5 6.2 3.5 3.5 3.5-3.5"/>',
   cl: '<path d="m9.8 4.5-3.5 3.5 3.5 3.5"/>',
   cr: '<path d="m6.2 4.5 3.5 3.5-3.5 3.5"/>',
