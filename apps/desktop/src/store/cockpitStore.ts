@@ -7,13 +7,19 @@ import {
 } from "../ipc.ts";
 import {
   ATTENTION_EVENT_KINDS,
+  clampLocalApprovalMode,
   hasCodePanelCapability,
+  isHiddenLegacyEmptyThread,
+  resolveEffectiveLocalApprovalMode,
   type ActiveTurnsPayload,
   type ApprovalWithWorkspace,
   type ByokCredentialStatus,
   type ByokProviderId,
   type CapabilityProfile,
   type CliProbeResult,
+  type ComposeDraftState,
+  type CreateAndSendInput,
+  type CreateAndSendResult,
   type CustomModuleNavEntry,
   type DesktopPrefsResponse,
   type DeviceExecutionGrant,
@@ -25,6 +31,7 @@ import {
   type GitStatusResult,
   type InlineView,
   type InlineWebviewBounds,
+  type LocalApprovalMode,
   type LocalModeStatus,
   type NotificationClickedPayload,
   type NotificationPrefs,
@@ -32,6 +39,7 @@ import {
   type OAuthPairingStartResult,
   type OAuthPairingStateEvent,
   type OperationState,
+  type OptimisticUserMessage,
   type PairWorkspaceInput,
   type PairedRunSummary,
   type PendingAppRoute,
@@ -40,6 +48,7 @@ import {
   type ProviderSession,
   type ProviderUsageResult,
   type QueuedInput,
+  type RememberedComposerDefaults,
   type ScheduledJobWithWorkspace,
   type SendTurnResult,
   type SetInlineWorkspaceViewInput,
@@ -119,6 +128,32 @@ export function inferAttachmentMimeType(
     if (mapped) return mapped;
   }
   return normalized;
+}
+
+export function draftOptimisticKey(workspaceId: string): string {
+  return `__draft__:${workspaceId}`;
+}
+
+export function isUncertainDeliveryError(err: unknown): boolean {
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? String((err as { code?: unknown }).code ?? "")
+      : "";
+  const msg =
+    err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  if (
+    /^(POLICY_DENIED|ESCALATION_CONFIRMATION_REQUIRED|UNSUPPORTED_PROFILE|INVALID_ARGUMENT|INVALID_ATTACHMENT|PRINCIPAL_MISMATCH|WORKSPACE_REVOKED|RATE_LIMITED|UNAUTHENTICATED|BINARY_MISSING)$/.test(
+      code,
+    ) ||
+    /\b(POLICY_DENIED|ESCALATION_CONFIRMATION_REQUIRED|UNSUPPORTED_PROFILE|INVALID_ARGUMENT|INVALID_ATTACHMENT|PRINCIPAL_MISMATCH|WORKSPACE_REVOKED|RATE_LIMITED|UNAUTHENTICATED|BINARY_MISSING)\b/i.test(
+      msg,
+    )
+  ) {
+    return false;
+  }
+  return /timeout|timed out|sidecar|restarting|exited|broken pipe|eof|channel closed|connection closed|unavailable|ECONN/i.test(
+    msg,
+  );
 }
 
 export function isAttentionThread(thread: ThreadSummary): boolean {
@@ -256,6 +291,19 @@ export interface CockpitState {
   >;
   readonly viewStateByThread: Readonly<Record<string, ThreadViewState>>;
   readonly draftRevisionByThread: Readonly<Record<string, number>>;
+  readonly draftRevisionByKey: Readonly<Record<string, number>>;
+  readonly composeModeByWorkspace: Readonly<
+    Record<string, "draft" | "thread">
+  >;
+  readonly draftComposerByWorkspace: Readonly<
+    Record<string, ComposeDraftState>
+  >;
+  readonly defaultsByWorkspace: Readonly<
+    Record<string, RememberedComposerDefaults>
+  >;
+  readonly optimisticSendsByThread: Readonly<
+    Record<string, readonly OptimisticUserMessage[]>
+  >;
   readonly snapshotLoadedByThread: Readonly<Record<string, boolean>>;
   readonly hasMoreMessagesByThread: Readonly<Record<string, boolean>>;
   readonly oldestMessageSeqByThread: Readonly<Record<string, number | null>>;
@@ -440,6 +488,11 @@ function createInitialState(): CockpitState {
     providerSessionsByThread: {},
     viewStateByThread: {},
     draftRevisionByThread: {},
+    draftRevisionByKey: {},
+    composeModeByWorkspace: {},
+    draftComposerByWorkspace: {},
+    defaultsByWorkspace: {},
+    optimisticSendsByThread: {},
     snapshotLoadedByThread: {},
     hasMoreMessagesByThread: {},
     oldestMessageSeqByThread: {},
@@ -809,6 +862,11 @@ export function createCockpitStore(
   const channelHandlesByWorkspace = new Map<string, TauriChannelHandle>();
   const revocationSeqByThread = new Map<string, number>();
   const revocationSeqByWorkspace = new Map<string, number>();
+  const pendingDraftComposerTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  const draftLoadSeqByWorkspace = new Map<string, number>();
   let globalRevocationSeq = 0;
   let clientRequestCounter = 0;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -844,6 +902,194 @@ export function createCockpitStore(
     }
     clientRequestCounter += 1;
     return `req-${Date.now()}-${clientRequestCounter}`;
+  };
+
+  const isThreadSelectable = (
+    s: Pick<
+      CockpitState,
+      "threadsById" | "stagedAttachmentsByThread" | "viewStateByThread"
+    >,
+    id: string,
+  ): boolean => {
+    const t = s.threadsById[id];
+    if (!t || t.archivedAt) return false;
+    return !isHiddenLegacyEmptyThread(t, {
+      hasStagedAttachments: (s.stagedAttachmentsByThread[id]?.length ?? 0) > 0,
+      hasDraftText: Boolean(s.viewStateByThread[id]?.draftText?.trim()),
+    });
+  };
+
+  const findFirstVisibleThreadId = (
+    s: Pick<
+      CockpitState,
+      "threadsById" | "stagedAttachmentsByThread" | "viewStateByThread"
+    >,
+    ids: readonly string[],
+  ): string | null => {
+    for (const id of ids) {
+      if (isThreadSelectable(s, id)) return id;
+    }
+    return null;
+  };
+
+  const getFirstHealthyProviderId = (s: CockpitState): string | null => {
+    const healthy = s.providerOrder.find(
+      (id) => s.providerHealthById[id]?.available !== false,
+    );
+    return healthy ?? s.providerOrder[0] ?? null;
+  };
+
+  const clampDefaultApprovalMode = (
+    envKind: EnvironmentKind,
+    mode?: LocalApprovalMode | null,
+  ): "standard" | "accept-edits" => {
+    if (envKind === "workspace-only") return "standard";
+    if (mode === "accept-edits" || mode === "full-access") {
+      return "accept-edits";
+    }
+    return "standard";
+  };
+
+  const buildDefaultComposeDraft = (
+    wsId: string,
+    s: CockpitState,
+  ): ComposeDraftState => {
+    const existing = s.draftComposerByWorkspace[wsId];
+    if (existing) return existing;
+    const defaults = s.defaultsByWorkspace[wsId];
+    const envKind = defaults?.environmentKind ?? "workspace-only";
+    const folderPath =
+      envKind === "workspace-only" ? null : (defaults?.folderPath ?? null);
+    const resolvedEnvKind: EnvironmentKind =
+      envKind !== "workspace-only" && !folderPath ? "workspace-only" : envKind;
+    return {
+      workspaceConnectionId: wsId,
+      draftId: `draft-${makeClientRequestId()}`,
+      text: "",
+      attachments: [],
+      providerId: defaults?.providerId ?? getFirstHealthyProviderId(s),
+      model: defaults?.model ?? null,
+      effort: defaults?.effort ?? null,
+      environmentKind: resolvedEnvKind,
+      folderPath,
+      useWorktree:
+        resolvedEnvKind !== "workspace-only" &&
+        (defaults?.preferWorktree ?? resolvedEnvKind === "git-worktree"),
+      localApprovalMode: clampDefaultApprovalMode(
+        resolvedEnvKind,
+        defaults?.localApprovalMode,
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+  };
+
+  const loadWorkspaceDraftAndDefaults = async (
+    workspaceConnectionId: string,
+  ): Promise<void> => {
+    if (!transport.isTauri() || !workspaceConnectionId) return;
+    const wsRevToken = getWorkspaceRevocationToken(workspaceConnectionId);
+    const loadSeq = (draftLoadSeqByWorkspace.get(workspaceConnectionId) ?? 0) + 1;
+    draftLoadSeqByWorkspace.set(workspaceConnectionId, loadSeq);
+    const draftKey = `__draft__:${workspaceConnectionId}`;
+    const revAtStart = state.draftRevisionByKey[draftKey] ?? 0;
+
+    const [defaultsSettled, draftSettled] = await Promise.allSettled([
+      transport.threadRpc<{ readonly defaults: RememberedComposerDefaults }>(
+        "defaults.get",
+        { workspaceConnectionId },
+      ),
+      transport.threadRpc<{ readonly draft: ComposeDraftState | null }>(
+        "draft.get",
+        { workspaceConnectionId },
+      ),
+    ]);
+
+    if (
+      draftLoadSeqByWorkspace.get(workspaceConnectionId) !== loadSeq ||
+      isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)
+    ) {
+      return;
+    }
+
+    const rawDefaults =
+      defaultsSettled.status === "fulfilled"
+        ? (defaultsSettled.value?.defaults ?? null)
+        : null;
+    const rawDraft =
+      draftSettled.status === "fulfilled"
+        ? (draftSettled.value?.draft ?? null)
+        : null;
+
+    if (!rawDefaults && !rawDraft) return;
+
+    setState((prev) => {
+      let nextDefaultsByWs = prev.defaultsByWorkspace;
+      if (rawDefaults) {
+        const clampedMode = clampDefaultApprovalMode(
+          rawDefaults.environmentKind,
+          rawDefaults.localApprovalMode,
+        );
+        const sanitizedDefaults: RememberedComposerDefaults = {
+          ...rawDefaults,
+          localApprovalMode: clampedMode,
+        };
+        nextDefaultsByWs = {
+          ...prev.defaultsByWorkspace,
+          [workspaceConnectionId]: sanitizedDefaults,
+        };
+      }
+
+      const noLocalDraftEdits =
+        (prev.draftRevisionByKey[draftKey] ?? 0) === revAtStart;
+      let nextDraftByWs = prev.draftComposerByWorkspace;
+      if (noLocalDraftEdits) {
+        if (rawDraft) {
+          nextDraftByWs = {
+            ...prev.draftComposerByWorkspace,
+            [workspaceConnectionId]: {
+              ...rawDraft,
+              localApprovalMode: clampDefaultApprovalMode(
+                rawDraft.environmentKind,
+                rawDraft.localApprovalMode,
+              ),
+            },
+          };
+        } else if (rawDefaults) {
+          const base = buildDefaultComposeDraft(workspaceConnectionId, {
+            ...prev,
+            defaultsByWorkspace: nextDefaultsByWs,
+          });
+          nextDraftByWs = {
+            ...prev.draftComposerByWorkspace,
+            [workspaceConnectionId]: {
+              ...base,
+              providerId: rawDefaults.providerId ?? base.providerId,
+              model: rawDefaults.model ?? null,
+              effort: rawDefaults.effort ?? null,
+              environmentKind: rawDefaults.environmentKind,
+              folderPath:
+                rawDefaults.environmentKind === "workspace-only"
+                  ? null
+                  : rawDefaults.folderPath,
+              useWorktree:
+                rawDefaults.environmentKind !== "workspace-only" &&
+                (rawDefaults.preferWorktree ??
+                  rawDefaults.environmentKind === "git-worktree"),
+              localApprovalMode: clampDefaultApprovalMode(
+                rawDefaults.environmentKind,
+                rawDefaults.localApprovalMode,
+              ),
+            },
+          };
+        }
+      }
+
+      return {
+        ...prev,
+        defaultsByWorkspace: nextDefaultsByWs,
+        draftComposerByWorkspace: nextDraftByWs,
+      };
+    });
   };
 
   const disposeThreadChannel = (threadId: string) => {
@@ -939,6 +1185,11 @@ export function createCockpitStore(
       for (const timer of pendingDraftTimers.values()) clearTimeout(timer);
       pendingDraftTimers.clear();
       pendingDraftValues.clear();
+      for (const timer of pendingDraftComposerTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingDraftComposerTimers.clear();
+      draftLoadSeqByWorkspace.clear();
       for (const timer of pendingScrollTimers.values()) clearTimeout(timer);
       pendingScrollTimers.clear();
       pendingScrollValues.clear();
@@ -952,6 +1203,15 @@ export function createCockpitStore(
         revocationSeqByWorkspace.set(
           opts.workspaceId,
           (revocationSeqByWorkspace.get(opts.workspaceId) ?? 0) + 1,
+        );
+        const dtc = pendingDraftComposerTimers.get(opts.workspaceId);
+        if (dtc !== undefined) {
+          clearTimeout(dtc);
+          pendingDraftComposerTimers.delete(opts.workspaceId);
+        }
+        draftLoadSeqByWorkspace.set(
+          opts.workspaceId,
+          (draftLoadSeqByWorkspace.get(opts.workspaceId) ?? 0) + 1,
         );
         if (state.activeWorkspaceId === opts.workspaceId) {
           workspaceSwitchSeq += 1;
@@ -1062,6 +1322,46 @@ export function createCockpitStore(
         draftRevisionByThread: clearAll
           ? {}
           : omitKeys(prev.draftRevisionByThread, affectedThreadIds),
+        draftRevisionByKey: clearAll
+          ? {}
+          : omitKeys(
+              prev.draftRevisionByKey,
+              new Set([
+                ...affectedThreadIds,
+                ...(opts.workspaceId
+                  ? [`__draft__:${opts.workspaceId}`]
+                  : []),
+              ]),
+            ),
+        composeModeByWorkspace: clearAll
+          ? {}
+          : opts.workspaceId
+            ? omitKeys(prev.composeModeByWorkspace, new Set([opts.workspaceId]))
+            : prev.composeModeByWorkspace,
+        draftComposerByWorkspace: clearAll
+          ? {}
+          : opts.workspaceId
+            ? omitKeys(
+                prev.draftComposerByWorkspace,
+                new Set([opts.workspaceId]),
+              )
+            : prev.draftComposerByWorkspace,
+        defaultsByWorkspace: clearAll
+          ? {}
+          : opts.workspaceId
+            ? omitKeys(prev.defaultsByWorkspace, new Set([opts.workspaceId]))
+            : prev.defaultsByWorkspace,
+        optimisticSendsByThread: clearAll
+          ? {}
+          : omitKeys(
+              prev.optimisticSendsByThread,
+              new Set([
+                ...affectedThreadIds,
+                ...(opts.workspaceId
+                  ? [`__draft__:${opts.workspaceId}`]
+                  : []),
+              ]),
+            ),
         stagedAttachmentsByThread: clearAll
           ? {}
           : omitKeys(prev.stagedAttachmentsByThread, affectedThreadIds),
@@ -1376,6 +1676,49 @@ export function createCockpitStore(
         ...prev.contextRailOpenByThread,
         [tid]: defaultRailOpen,
       },
+      ...(prev.optimisticSendsByThread[tid]?.length
+        ? {
+            optimisticSendsByThread: {
+              ...prev.optimisticSendsByThread,
+              [tid]: prev.optimisticSendsByThread[tid]!.filter((opt) => {
+                const matchedTurn = snapshot.turns.some(
+                  (t) =>
+                    (t as { readonly clientRequestId?: string })
+                      .clientRequestId === opt.clientRequestId,
+                );
+                if (matchedTurn) return false;
+                const matchedQueued = snapshot.queuedInputs.some(
+                  (q) =>
+                    (q as { readonly clientRequestId?: string })
+                      .clientRequestId === opt.clientRequestId,
+                );
+                if (matchedQueued) return false;
+                const optText = opt.text.trim();
+                const matchedMsg = snapshot.messages.some((m) => {
+                  if (m.role !== "user") return false;
+                  if ((m.content.text ?? "").trim() !== optText) return false;
+                  if (
+                    typeof m.eventSeq === "number" &&
+                    typeof opt.baseLastSeq === "number"
+                  ) {
+                    return m.eventSeq > opt.baseLastSeq;
+                  }
+                  if (typeof opt.baseLastSeq === "number") {
+                    return snapshot.thread.lastSeq > opt.baseLastSeq;
+                  }
+                  const msgTs = Date.parse(m.createdAt);
+                  const optTs = Date.parse(opt.createdAt);
+                  return (
+                    !Number.isNaN(msgTs) &&
+                    !Number.isNaN(optTs) &&
+                    msgTs >= optTs - 5000
+                  );
+                });
+                return !matchedMsg;
+              }),
+            },
+          }
+        : {}),
     };
   };
 
@@ -1408,6 +1751,8 @@ export function createCockpitStore(
     let viewState = prev.viewStateByThread[threadId];
     let streamingDelta = prev.streamingDeltaByThread[threadId] ?? null;
     let rateLimit = prev.rateLimitByThread[threadId] ?? null;
+    let optimisticSends = prev.optimisticSendsByThread[threadId];
+    let optimisticChanged = false;
     let operationsByKey = prev.operationsByKey;
     let operationsChanged = false;
     let unreadCount = thread?.unreadCount ?? 0;
@@ -1511,6 +1856,15 @@ export function createCockpitStore(
                 ? { ...q, status: "dispatched" }
                 : q,
             );
+          }
+          if (ev.payload.clientRequestId && optimisticSends?.length) {
+            const nextOpt = optimisticSends.filter(
+              (o) => o.clientRequestId !== ev.payload.clientRequestId,
+            );
+            if (nextOpt.length !== optimisticSends.length) {
+              optimisticSends = nextOpt;
+              optimisticChanged = true;
+            }
           }
           if (thread) {
             thread = {
@@ -1783,6 +2137,19 @@ export function createCockpitStore(
               ev.payload.queuedInput,
             ).sort((a, b) => a.position - b.position);
           }
+          if (
+            ev.kind === "queued_input_added" &&
+            ev.payload.clientRequestId &&
+            optimisticSends?.length
+          ) {
+            const nextOpt = optimisticSends.filter(
+              (o) => o.clientRequestId !== ev.payload.clientRequestId,
+            );
+            if (nextOpt.length !== optimisticSends.length) {
+              optimisticSends = nextOpt;
+              optimisticChanged = true;
+            }
+          }
           break;
         }
         case "queued_input_cancelled": {
@@ -1977,6 +2344,14 @@ export function createCockpitStore(
         ...prev.rateLimitByThread,
         [threadId]: rateLimit,
       },
+      ...(optimisticChanged
+        ? {
+            optimisticSendsByThread: {
+              ...prev.optimisticSendsByThread,
+              [threadId]: optimisticSends ?? [],
+            },
+          }
+        : {}),
       ...(operationsChanged ? { operationsByKey } : {}),
       lastSeqByThread: {
         ...prev.lastSeqByThread,
@@ -2153,10 +2528,20 @@ export function createCockpitStore(
         const nextIds = (prev.threadIdsByWorkspace[wsId] ?? []).filter(
           (id) => id !== ev.threadId,
         );
-        const nextActive =
-          prev.activeThreadIdByWorkspace[wsId] === ev.threadId
-            ? (nextIds[0] ?? null)
-            : (prev.activeThreadIdByWorkspace[wsId] ?? null);
+        const inDraftMode = prev.composeModeByWorkspace[wsId] === "draft";
+        const currentActive = prev.activeThreadIdByWorkspace[wsId];
+        const nextView = {
+          threadsById: nextThreadsById,
+          stagedAttachmentsByThread: prev.stagedAttachmentsByThread,
+          viewStateByThread: prev.viewStateByThread,
+        };
+        const nextActive = inDraftMode
+          ? null
+          : currentActive &&
+              currentActive !== ev.threadId &&
+              isThreadSelectable(nextView, currentActive)
+            ? currentActive
+            : findFirstVisibleThreadId(nextView, nextIds);
         return {
           ...prev,
           threadsById: nextThreadsById,
@@ -2485,10 +2870,20 @@ export function createCockpitStore(
         if (wsId) {
           await actions.refreshThreads(wsId);
           await actions.subscribeWorkspace(wsId).catch(() => null);
+          void loadWorkspaceDraftAndDefaults(wsId).catch(() => null);
           const activeTid =
-            state.activeThreadIdByWorkspace[wsId] ??
-            state.threadIdsByWorkspace[wsId]?.[0] ??
-            null;
+            state.composeModeByWorkspace[wsId] === "draft"
+              ? null
+              : state.activeThreadIdByWorkspace[wsId] &&
+                  isThreadSelectable(
+                    state,
+                    state.activeThreadIdByWorkspace[wsId]!,
+                  )
+                ? state.activeThreadIdByWorkspace[wsId]!
+                : findFirstVisibleThreadId(
+                    state,
+                    state.threadIdsByWorkspace[wsId] ?? [],
+                  );
           if (activeTid) {
             if (state.activeInlineView === "threads") {
               await actions.selectThread(activeTid).catch(() => null);
@@ -3112,17 +3507,9 @@ export function createCockpitStore(
         return;
       }
       if (payload.action === "new_thread") {
-        actions.setInlineView("threads");
         const wsId =
           state.activeWorkspaceId ?? state.workspaceOrder[0] ?? "local";
-        const firstHealthy = state.providerOrder.find(
-          (id) => state.providerHealthById[id]?.available !== false,
-        );
-        const providerId = firstHealthy ?? state.providerOrder[0];
-        await actions.createThread({
-          workspaceConnectionId: wsId,
-          ...(providerId ? { providerId } : {}),
-        });
+        await actions.startNewThreadDraft(wsId);
       }
     },
 
@@ -3159,11 +3546,23 @@ export function createCockpitStore(
           }
 
           const nextActiveByWs = { ...prev.activeThreadIdByWorkspace };
-          if (targetWs) {
+          if (targetWs && prev.composeModeByWorkspace[targetWs] !== "draft") {
             const ids = nextThreadIdsByWorkspace[targetWs] ?? [];
             const currentActive = nextActiveByWs[targetWs];
-            if (!currentActive || !ids.includes(currentActive)) {
-              nextActiveByWs[targetWs] = ids[0] ?? null;
+            const nextView = {
+              threadsById: nextThreadsById,
+              stagedAttachmentsByThread: prev.stagedAttachmentsByThread,
+              viewStateByThread: prev.viewStateByThread,
+            };
+            if (
+              !currentActive ||
+              !ids.includes(currentActive) ||
+              !isThreadSelectable(nextView, currentActive)
+            ) {
+              nextActiveByWs[targetWs] = findFirstVisibleThreadId(
+                nextView,
+                ids,
+              );
             }
           }
 
@@ -3202,6 +3601,7 @@ export function createCockpitStore(
       }));
       if (transport.isTauri()) {
         void actions.refreshWorkspaceEnabledApps(workspaceId);
+        void loadWorkspaceDraftAndDefaults(workspaceId).catch(() => null);
         await Promise.all([
           actions.refreshThreads(workspaceId),
           actions.subscribeWorkspace(workspaceId).catch(() => null),
@@ -3213,12 +3613,18 @@ export function createCockpitStore(
         ) {
           return;
         }
-        const activeTid =
-          state.activeThreadIdByWorkspace[workspaceId] ??
-          state.threadIdsByWorkspace[workspaceId]?.[0] ??
-          null;
-        if (activeTid) {
-          await actions.selectThread(activeTid);
+        if (state.composeModeByWorkspace[workspaceId] !== "draft") {
+          const curActive = state.activeThreadIdByWorkspace[workspaceId];
+          const activeTid =
+            curActive && isThreadSelectable(state, curActive)
+              ? curActive
+              : findFirstVisibleThreadId(
+                  state,
+                  state.threadIdsByWorkspace[workspaceId] ?? [],
+                );
+          if (activeTid) {
+            await actions.selectThread(activeTid);
+          }
         }
       }
     },
@@ -3298,6 +3704,10 @@ export function createCockpitStore(
             ...prev,
             ...applyWorkspaceSwitchSlice(prev, wsId),
             activeInlineView: "threads",
+            composeModeByWorkspace: {
+              ...prev.composeModeByWorkspace,
+              [wsId]: "thread",
+            },
             threadsById: nextThreadsById,
             threadIdsByWorkspace: {
               ...prev.threadIdsByWorkspace,
@@ -3377,6 +3787,10 @@ export function createCockpitStore(
           ...prev,
           ...applyWorkspaceSwitchSlice(prev, targetWs),
           activeInlineView: "threads",
+          composeModeByWorkspace: {
+            ...prev.composeModeByWorkspace,
+            [targetWs]: "thread",
+          },
           activeThreadIdByWorkspace: {
             ...prev.activeThreadIdByWorkspace,
             [targetWs]: threadId,
@@ -3780,12 +4194,22 @@ export function createCockpitStore(
             const sortedIds = sortThreads(
               threadsList.map((t) => nextThreadsById[t.id] ?? t),
             );
+            const inDraftMode =
+              prev.composeModeByWorkspace[workspaceConnectionId] === "draft";
             const currentActive =
               prev.activeThreadIdByWorkspace[workspaceConnectionId];
-            const nextActive =
-              currentActive && sortedIds.includes(currentActive)
+            const nextView = {
+              threadsById: nextThreadsById,
+              stagedAttachmentsByThread: prev.stagedAttachmentsByThread,
+              viewStateByThread: prev.viewStateByThread,
+            };
+            const nextActive = inDraftMode
+              ? null
+              : currentActive &&
+                  sortedIds.includes(currentActive) &&
+                  isThreadSelectable(nextView, currentActive)
                 ? currentActive
-                : (sortedIds[0] ?? null);
+                : findFirstVisibleThreadId(nextView, sortedIds);
             return {
               ...prev,
               threadsById: nextThreadsById,
@@ -4234,6 +4658,547 @@ export function createCockpitStore(
         .catch(() => {});
     },
 
+    async startNewThreadDraft(workspaceId: string): Promise<ComposeDraftState> {
+      const wsId =
+        workspaceId || state.activeWorkspaceId || state.workspaceOrder[0] || "local";
+      const existingDraft = state.draftComposerByWorkspace[wsId];
+      const nextDraft = buildDefaultComposeDraft(wsId, state);
+      setState((prev) => ({
+        ...prev,
+        activeWorkspaceId: wsId,
+        activeInlineView: "threads",
+        composeModeByWorkspace: {
+          ...prev.composeModeByWorkspace,
+          [wsId]: "draft",
+        },
+        activeThreadIdByWorkspace: {
+          ...prev.activeThreadIdByWorkspace,
+          [wsId]: null,
+        },
+        draftComposerByWorkspace: {
+          ...prev.draftComposerByWorkspace,
+          [wsId]: existingDraft ?? nextDraft,
+        },
+      }));
+      if (transport.isTauri()) {
+        await loadWorkspaceDraftAndDefaults(wsId).catch(() => null);
+      }
+      return state.draftComposerByWorkspace[wsId] ?? nextDraft;
+    },
+
+    updateDraftComposer(
+      workspaceId: string,
+      patch: Partial<
+        Pick<
+          ComposeDraftState,
+          | "text"
+          | "attachments"
+          | "providerId"
+          | "model"
+          | "effort"
+          | "environmentKind"
+          | "folderPath"
+          | "useWorktree"
+          | "localApprovalMode"
+        >
+      >,
+    ): void {
+      const wsId =
+        workspaceId || state.activeWorkspaceId || state.workspaceOrder[0] || "local";
+      const draftKey = draftOptimisticKey(wsId);
+      setState((prev) => {
+        const current = buildDefaultComposeDraft(wsId, prev);
+        const nextEnvKind = patch.environmentKind ?? current.environmentKind;
+        const nextFolderPath =
+          nextEnvKind === "workspace-only"
+            ? null
+            : patch.folderPath !== undefined
+              ? patch.folderPath
+              : current.folderPath;
+        const nextUseWorktree =
+          nextEnvKind === "workspace-only"
+            ? false
+            : patch.useWorktree !== undefined
+              ? patch.useWorktree
+              : nextEnvKind === "git-worktree"
+                ? true
+                : current.useWorktree;
+        const requestedMode =
+          patch.localApprovalMode ?? current.localApprovalMode;
+        const nextMode: LocalApprovalMode =
+          nextEnvKind === "workspace-only" ? "standard" : requestedMode;
+        const nextDraft: ComposeDraftState = {
+          ...current,
+          ...patch,
+          environmentKind: nextEnvKind,
+          folderPath: nextFolderPath,
+          useWorktree: nextUseWorktree,
+          localApprovalMode: nextMode,
+          updatedAt: new Date().toISOString(),
+        };
+        return {
+          ...prev,
+          draftRevisionByKey: {
+            ...prev.draftRevisionByKey,
+            [draftKey]: (prev.draftRevisionByKey[draftKey] ?? 0) + 1,
+          },
+          draftComposerByWorkspace: {
+            ...prev.draftComposerByWorkspace,
+            [wsId]: nextDraft,
+          },
+        };
+      });
+
+      if (!transport.isTauri()) return;
+      const prevTimer = pendingDraftComposerTimers.get(wsId);
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer);
+      }
+      const timer = setTimeout(() => {
+        pendingDraftComposerTimers.delete(wsId);
+        const latest = state.draftComposerByWorkspace[wsId];
+        if (!latest) return;
+        void transport
+          .threadRpc("draft.set", {
+            workspaceConnectionId: wsId,
+            draftId: latest.draftId,
+            text: latest.text,
+            attachments: latest.attachments,
+            providerId: latest.providerId,
+            model: latest.model,
+            effort: latest.effort,
+            environmentKind: latest.environmentKind,
+            folderPath: latest.folderPath,
+            useWorktree: latest.useWorktree,
+            localApprovalMode: clampDefaultApprovalMode(
+              latest.environmentKind,
+              latest.localApprovalMode,
+            ),
+          })
+          .catch(() => {});
+      }, draftDebounceMs);
+      pendingDraftComposerTimers.set(wsId, timer);
+    },
+
+    async updateRememberedDefaults(
+      workspaceId: string,
+      patch: Partial<
+        Pick<
+          RememberedComposerDefaults,
+          | "providerId"
+          | "model"
+          | "effort"
+          | "environmentKind"
+          | "folderPath"
+          | "preferWorktree"
+          | "localApprovalMode"
+          | "autoAcceptEditsOptIn"
+        >
+      >,
+    ): Promise<RememberedComposerDefaults> {
+      const wsId =
+        workspaceId || state.activeWorkspaceId || state.workspaceOrder[0] || "local";
+      const wsRevToken = getWorkspaceRevocationToken(wsId);
+      const current = state.defaultsByWorkspace[wsId];
+      const nextEnvKind =
+        patch.environmentKind ?? current?.environmentKind ?? "workspace-only";
+      const nextFolderPath =
+        nextEnvKind === "workspace-only"
+          ? null
+          : patch.folderPath !== undefined
+            ? patch.folderPath
+            : (current?.folderPath ?? null);
+      const nextPreferWorktree =
+        nextEnvKind === "workspace-only"
+          ? false
+          : patch.preferWorktree !== undefined
+            ? patch.preferWorktree
+            : nextEnvKind === "git-worktree"
+              ? true
+              : (current?.preferWorktree ?? false);
+      const clampedMode = clampDefaultApprovalMode(
+        nextEnvKind,
+        patch.localApprovalMode ?? current?.localApprovalMode,
+      );
+      const nextAutoAccept =
+        patch.autoAcceptEditsOptIn !== undefined
+          ? patch.autoAcceptEditsOptIn && nextEnvKind !== "workspace-only"
+          : clampedMode === "accept-edits";
+      const nextLocalDefaults: RememberedComposerDefaults = {
+        workspaceConnectionId: wsId,
+        memberId:
+          current?.memberId ?? state.connectionsById[wsId]?.memberId ?? "",
+        connectionGeneration:
+          current?.connectionGeneration ??
+          state.connectionsById[wsId]?.generation ??
+          0,
+        providerId:
+          patch.providerId !== undefined
+            ? patch.providerId
+            : (current?.providerId ?? null),
+        model:
+          patch.model !== undefined ? patch.model : (current?.model ?? null),
+        effort:
+          patch.effort !== undefined ? patch.effort : (current?.effort ?? null),
+        environmentKind: nextEnvKind,
+        folderPath: nextFolderPath,
+        preferWorktree: nextPreferWorktree,
+        localApprovalMode: clampedMode,
+        autoAcceptEditsOptIn: nextAutoAccept,
+        updatedAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        defaultsByWorkspace: {
+          ...prev.defaultsByWorkspace,
+          [wsId]: nextLocalDefaults,
+        },
+      }));
+      if (!transport.isTauri()) {
+        return nextLocalDefaults;
+      }
+      try {
+        const res = await transport.threadRpc<{
+          readonly defaults: RememberedComposerDefaults;
+        }>("defaults.set", {
+          workspaceConnectionId: wsId,
+          providerId: nextLocalDefaults.providerId,
+          model: nextLocalDefaults.model,
+          effort: nextLocalDefaults.effort,
+          environmentKind: nextLocalDefaults.environmentKind,
+          folderPath: nextLocalDefaults.folderPath,
+          preferWorktree: nextLocalDefaults.preferWorktree,
+          localApprovalMode: nextLocalDefaults.localApprovalMode,
+          autoAcceptEditsOptIn: nextLocalDefaults.autoAcceptEditsOptIn,
+        });
+        if (!isWorkspaceRevokedSince(wsId, wsRevToken) && res?.defaults) {
+          setState((prev) => ({
+            ...prev,
+            defaultsByWorkspace: {
+              ...prev.defaultsByWorkspace,
+              [wsId]: {
+                ...res.defaults,
+                localApprovalMode: clampDefaultApprovalMode(
+                  res.defaults.environmentKind,
+                  res.defaults.localApprovalMode,
+                ),
+              },
+            },
+          }));
+          return res.defaults;
+        }
+      } catch {
+        // Non-fatal: local optimistic defaults remain available.
+      }
+      return nextLocalDefaults;
+    },
+
+    async createAndSend(
+      params: Omit<CreateAndSendInput, "clientRequestId"> & {
+        readonly clientRequestId?: string;
+      },
+    ): Promise<CreateAndSendResult> {
+      const wsId = params.workspaceConnectionId;
+      const trimmed = params.text.trim();
+      if (!trimmed) {
+        throw new Error("Message text cannot be empty");
+      }
+      const wsRevToken = getWorkspaceRevocationToken(wsId);
+      const draftKey = draftOptimisticKey(wsId);
+      const clientRequestId = params.clientRequestId ?? makeClientRequestId();
+      const submittedDraftRev = state.draftRevisionByKey[draftKey] ?? 0;
+      const prevDraft = buildDefaultComposeDraft(wsId, state);
+      const attachmentsToSend =
+        params.attachments !== undefined
+          ? params.attachments
+          : prevDraft.attachments;
+
+      const pendingTimer = pendingDraftComposerTimers.get(wsId);
+      if (pendingTimer !== undefined) {
+        clearTimeout(pendingTimer);
+        pendingDraftComposerTimers.delete(wsId);
+      }
+
+      const optimistic: OptimisticUserMessage = {
+        clientRequestId,
+        threadId: draftKey,
+        text: trimmed,
+        attachments: attachmentsToSend,
+        createdAt: new Date().toISOString(),
+        status: "sending",
+      };
+
+      setState((prev) => {
+        const curDraft = buildDefaultComposeDraft(wsId, prev);
+        return {
+          ...prev,
+          optimisticSendsByThread: {
+            ...prev.optimisticSendsByThread,
+            [draftKey]: [
+              ...(prev.optimisticSendsByThread[draftKey] ?? []),
+              optimistic,
+            ],
+          },
+          draftComposerByWorkspace: {
+            ...prev.draftComposerByWorkspace,
+            [wsId]: {
+              ...curDraft,
+              text: "",
+              attachments: [],
+              updatedAt: new Date().toISOString(),
+            },
+          },
+        };
+      });
+
+      const environmentKind =
+        params.environmentKind ?? prevDraft.environmentKind;
+      const requestedMode =
+        params.localApprovalMode ?? prevDraft.localApprovalMode;
+      const resolvedEnv = resolveEffectiveLocalApprovalMode(
+        environmentKind,
+        requestedMode,
+      );
+      const capabilityProfile =
+        params.capabilityProfile ?? resolvedEnv.capabilityProfile;
+      const localApprovalMode = clampLocalApprovalMode(
+        capabilityProfile,
+        requestedMode,
+      );
+
+      return runOperation(
+        `thread:create:${wsId}`,
+        async () => {
+          try {
+            const payload: CreateAndSendInput = {
+              workspaceConnectionId: wsId,
+              draftId: params.draftId ?? prevDraft.draftId,
+              text: trimmed,
+              clientRequestId,
+              ...(attachmentsToSend.length > 0
+                ? { attachments: attachmentsToSend }
+                : {}),
+              ...(params.title ? { title: params.title } : {}),
+              ...(params.providerId ?? prevDraft.providerId
+                ? { providerId: (params.providerId ?? prevDraft.providerId)! }
+                : {}),
+              ...(params.model !== undefined
+                ? { model: params.model }
+                : prevDraft.model !== null
+                  ? { model: prevDraft.model }
+                  : {}),
+              ...(params.effort !== undefined
+                ? { effort: params.effort }
+                : prevDraft.effort !== null
+                  ? { effort: prevDraft.effort }
+                  : {}),
+              capabilityProfile,
+              localApprovalMode,
+              ...(params.executionPolicy
+                ? { executionPolicy: params.executionPolicy }
+                : {}),
+              environmentKind,
+              ...(params.environmentConfig
+                ? { environmentConfig: params.environmentConfig }
+                : prevDraft.folderPath && environmentKind !== "workspace-only"
+                  ? {
+                      environmentConfig: {
+                        cwd: prevDraft.folderPath,
+                        folderPath: prevDraft.folderPath,
+                        ...(environmentKind === "git-worktree"
+                          ? { repoDir: prevDraft.folderPath }
+                          : {}),
+                      },
+                    }
+                  : {}),
+              ...(params.confirmEscalation !== undefined
+                ? { confirmEscalation: params.confirmEscalation }
+                : {}),
+              ...(params.originKind ? { originKind: params.originKind } : {}),
+              ...(params.originRef !== undefined
+                ? { originRef: params.originRef }
+                : {}),
+            };
+
+            const res = await transport.threadRpc<CreateAndSendResult>(
+              "thread.createAndSend",
+              payload as unknown as Record<string, unknown>,
+            );
+
+            if (
+              isWorkspaceRevokedSince(wsId, wsRevToken) ||
+              Boolean(state.principalMismatchByThread[res.thread.id])
+            ) {
+              setState((prev) => {
+                const nextOpt = { ...prev.optimisticSendsByThread };
+                delete nextOpt[draftKey];
+                return { ...prev, optimisticSendsByThread: nextOpt };
+              });
+              return res;
+            }
+
+            setState((prev) => {
+              const withSnap = applySnapshotToState(prev, res.snapshot);
+              const nextOpt = { ...withSnap.optimisticSendsByThread };
+              delete nextOpt[draftKey];
+              const nextThreadOpt = (nextOpt[res.thread.id] ?? []).filter(
+                (o) => o.clientRequestId !== clientRequestId,
+              );
+              if (nextThreadOpt.length > 0) {
+                nextOpt[res.thread.id] = nextThreadOpt;
+              } else {
+                delete nextOpt[res.thread.id];
+              }
+              const nextDraftByWs = { ...withSnap.draftComposerByWorkspace };
+              delete nextDraftByWs[wsId];
+
+              const folderFromThread =
+                typeof res.thread.environmentConfig["repoDir"] === "string"
+                  ? res.thread.environmentConfig["repoDir"]
+                  : typeof res.thread.environmentConfig["folderPath"] ===
+                      "string"
+                    ? res.thread.environmentConfig["folderPath"]
+                    : typeof res.thread.environmentConfig["cwd"] === "string"
+                      ? res.thread.environmentConfig["cwd"]
+                      : null;
+
+              const resolvedMode =
+                res.thread.executionPolicy.localApprovalMode ??
+                localApprovalMode;
+              const prevOptIn = Boolean(
+                prev.defaultsByWorkspace[wsId]?.autoAcceptEditsOptIn,
+              );
+              const nextAutoAcceptOptIn =
+                res.thread.environmentKind === "workspace-only"
+                  ? false
+                  : resolvedMode === "standard"
+                    ? false
+                    : prevOptIn;
+              const nextDefaultMode: "standard" | "accept-edits" =
+                nextAutoAcceptOptIn &&
+                (resolvedMode === "accept-edits" ||
+                  resolvedMode === "full-access")
+                  ? "accept-edits"
+                  : "standard";
+              const updatedDefaults: RememberedComposerDefaults = {
+                workspaceConnectionId: wsId,
+                memberId:
+                  prev.defaultsByWorkspace[wsId]?.memberId ??
+                  prev.connectionsById[wsId]?.memberId ??
+                  "",
+                connectionGeneration:
+                  prev.defaultsByWorkspace[wsId]?.connectionGeneration ??
+                  prev.connectionsById[wsId]?.generation ??
+                  0,
+                providerId:
+                  payload.providerId ??
+                  res.thread.providerId ??
+                  prev.defaultsByWorkspace[wsId]?.providerId ??
+                  null,
+                model:
+                  payload.model !== undefined
+                    ? payload.model
+                    : (res.thread.model ?? null),
+                effort:
+                  payload.effort !== undefined
+                    ? payload.effort
+                    : (prev.defaultsByWorkspace[wsId]?.effort ?? null),
+                environmentKind: res.thread.environmentKind,
+                folderPath:
+                  res.thread.environmentKind === "workspace-only"
+                    ? null
+                    : folderFromThread,
+                preferWorktree: res.thread.environmentKind === "git-worktree",
+                localApprovalMode: nextDefaultMode,
+                autoAcceptEditsOptIn: nextAutoAcceptOptIn,
+                updatedAt: new Date().toISOString(),
+              };
+
+              return {
+                ...withSnap,
+                activeWorkspaceId: res.thread.workspaceConnectionId,
+                activeInlineView: "threads",
+                composeModeByWorkspace: {
+                  ...withSnap.composeModeByWorkspace,
+                  [wsId]: "thread",
+                },
+                activeThreadIdByWorkspace: {
+                  ...withSnap.activeThreadIdByWorkspace,
+                  [wsId]: res.thread.id,
+                },
+                optimisticSendsByThread: nextOpt,
+                draftComposerByWorkspace: nextDraftByWs,
+                defaultsByWorkspace: {
+                  ...withSnap.defaultsByWorkspace,
+                  [wsId]: updatedDefaults,
+                },
+              };
+            });
+
+            await actions.subscribeThread(res.thread.id);
+            return res;
+          } catch (err) {
+            if (!isWorkspaceRevokedSince(wsId, wsRevToken)) {
+              const uncertain = isUncertainDeliveryError(err);
+              setState((prev) => {
+                const curList = prev.optimisticSendsByThread[draftKey] ?? [];
+                if (uncertain) {
+                  return {
+                    ...prev,
+                    optimisticSendsByThread: {
+                      ...prev.optimisticSendsByThread,
+                      [draftKey]: curList.map((o) =>
+                        o.clientRequestId === clientRequestId
+                          ? {
+                              ...o,
+                              status: "unconfirmed" as const,
+                              errorMessage:
+                                "Could not confirm delivery — check thread before retrying",
+                            }
+                          : o,
+                      ),
+                    },
+                  };
+                }
+                const remaining = curList.filter(
+                  (o) => o.clientRequestId !== clientRequestId,
+                );
+                const noNewEdits =
+                  (prev.draftRevisionByKey[draftKey] ?? 0) ===
+                  submittedDraftRev;
+                const curDraft = buildDefaultComposeDraft(wsId, prev);
+                return {
+                  ...prev,
+                  optimisticSendsByThread: {
+                    ...prev.optimisticSendsByThread,
+                    [draftKey]: remaining,
+                  },
+                  ...(noNewEdits
+                    ? {
+                        draftComposerByWorkspace: {
+                          ...prev.draftComposerByWorkspace,
+                          [wsId]: {
+                            ...curDraft,
+                            ...(curDraft.text === "" ? { text: trimmed } : {}),
+                            ...(curDraft.attachments.length === 0 &&
+                            attachmentsToSend.length > 0
+                              ? { attachments: attachmentsToSend }
+                              : {}),
+                            updatedAt: new Date().toISOString(),
+                          },
+                        },
+                      }
+                    : {}),
+                };
+              });
+            }
+            throw err;
+          }
+        },
+        { workspaceId: wsId },
+      );
+    },
+
     async createThread(params: {
       readonly workspaceConnectionId: string;
       readonly title?: string;
@@ -4281,6 +5246,10 @@ export function createCockpitStore(
               ...withSnap,
               activeWorkspaceId: res.thread.workspaceConnectionId,
               activeInlineView: "threads",
+              composeModeByWorkspace: {
+                ...withSnap.composeModeByWorkspace,
+                [res.thread.workspaceConnectionId]: "thread",
+              },
               activeThreadIdByWorkspace: {
                 ...withSnap.activeThreadIdByWorkspace,
                 [res.thread.workspaceConnectionId]: res.thread.id,
@@ -4316,10 +5285,20 @@ export function createCockpitStore(
               .map((id) => nextThreadsById[id])
               .filter((t): t is ThreadSummary => Boolean(t)),
           );
-          const nextActive: string | null =
-            prev.activeThreadIdByWorkspace[wsId] === threadId
-              ? (nextWsIds[0] ?? null)
-              : (prev.activeThreadIdByWorkspace[wsId] ?? null);
+          const inDraftMode = prev.composeModeByWorkspace[wsId] === "draft";
+          const nextView = {
+            threadsById: nextThreadsById,
+            stagedAttachmentsByThread: prev.stagedAttachmentsByThread,
+            viewStateByThread: prev.viewStateByThread,
+          };
+          const currentActive = prev.activeThreadIdByWorkspace[wsId];
+          const nextActive: string | null = inDraftMode
+            ? null
+            : currentActive &&
+                currentActive !== threadId &&
+                isThreadSelectable(nextView, currentActive)
+              ? currentActive
+              : findFirstVisibleThreadId(nextView, nextWsIds);
           return {
             ...prev,
             threadsById: nextThreadsById,
@@ -4342,14 +5321,20 @@ export function createCockpitStore(
       readonly attachments?: readonly ThreadAttachment[];
       readonly providerId?: string;
       readonly model?: string;
+      readonly localApprovalMode?: LocalApprovalMode;
     }): Promise<SendTurnResult> {
       const trimmed = params.text.trim();
       if (!trimmed) {
         throw new Error("Message text cannot be empty");
       }
       const revToken = getThreadRevocationToken(params.threadId);
-      const submittedDraftRev = state.draftRevisionByThread[params.threadId] ?? 0;
+      const submittedDraftRev =
+        state.draftRevisionByKey[params.threadId] ??
+        state.draftRevisionByThread[params.threadId] ??
+        0;
       const clientRequestId = makeClientRequestId();
+      const attachmentsToSend =
+        params.attachments ?? state.stagedAttachmentsByThread[params.threadId] ?? [];
       // Cancel any pending debounced draft write before sending.
       const pendingTimer = pendingDraftTimers.get(params.threadId);
       if (pendingTimer !== undefined) {
@@ -4358,90 +5343,231 @@ export function createCockpitStore(
       }
       pendingDraftValues.delete(params.threadId);
 
+      const optimistic: OptimisticUserMessage = {
+        clientRequestId,
+        threadId: params.threadId,
+        text: trimmed,
+        attachments: attachmentsToSend,
+        createdAt: new Date().toISOString(),
+        status: "sending",
+        baseLastSeq:
+          state.lastSeqByThread[params.threadId] ??
+          state.threadsById[params.threadId]?.lastSeq ??
+          0,
+      };
+
+      setState((prev) => {
+        const vs = prev.viewStateByThread[params.threadId];
+        return {
+          ...prev,
+          optimisticSendsByThread: {
+            ...prev.optimisticSendsByThread,
+            [params.threadId]: [
+              ...(prev.optimisticSendsByThread[params.threadId] ?? []),
+              optimistic,
+            ],
+          },
+          stagedAttachmentsByThread: {
+            ...prev.stagedAttachmentsByThread,
+            [params.threadId]: [],
+          },
+          ...(vs
+            ? {
+                viewStateByThread: {
+                  ...prev.viewStateByThread,
+                  [params.threadId]: {
+                    ...vs,
+                    draftText: "",
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              }
+            : {}),
+        };
+      });
+
       return runOperation(
         `thread:send:${params.threadId}`,
         async () => {
-          const res = await transport.threadRpc<SendTurnResult>(
-            "thread.sendTurn",
-            {
-              threadId: params.threadId,
-              text: trimmed,
-              clientRequestId,
-              ...(params.attachments?.length
-                ? { attachments: params.attachments }
-                : {}),
-              ...(params.providerId ? { providerId: params.providerId } : {}),
-              ...(params.model ? { model: params.model } : {}),
-            },
-          );
-          if (isThreadRevokedSince(params.threadId, revToken)) {
-            return res;
-          }
-          // Clear unread divider and staged attachments; only clear draft if no newer edit occurred while awaiting.
-          const noNewDraftEdits =
-            (state.draftRevisionByThread[params.threadId] ?? 0) ===
-            submittedDraftRev;
-          if (noNewDraftEdits) {
-            const postTimer = pendingDraftTimers.get(params.threadId);
-            if (postTimer !== undefined) {
-              clearTimeout(postTimer);
-              pendingDraftTimers.delete(params.threadId);
-            }
-            pendingDraftValues.delete(params.threadId);
-          }
-          setState((prev) => {
-            const vs = prev.viewStateByThread[params.threadId];
-            const shouldClearDraft =
-              (prev.draftRevisionByThread[params.threadId] ?? 0) ===
-              submittedDraftRev;
-            const nextVs =
-              vs && shouldClearDraft
-                ? { ...vs, draftText: "", updatedAt: new Date().toISOString() }
-                : vs;
-            return {
-              ...prev,
-              ...(!res.queued
-                ? {
-                    unreadCutoffSeqByThread: {
-                      ...prev.unreadCutoffSeqByThread,
-                      [params.threadId]: null,
-                    },
-                  }
-                : {}),
-              ...(res.queuedInput
-                ? {
-                    queuedInputsByThread: {
-                      ...prev.queuedInputsByThread,
-                      [params.threadId]: upsertById(
-                        prev.queuedInputsByThread[params.threadId] ?? [],
-                        res.queuedInput,
-                      ).sort((a, b) => a.position - b.position),
-                    },
-                  }
-                : {}),
-              stagedAttachmentsByThread: {
-                ...prev.stagedAttachmentsByThread,
-                [params.threadId]: [],
-              },
-              ...(nextVs
-                ? {
-                    viewStateByThread: {
-                      ...prev.viewStateByThread,
-                      [params.threadId]: nextVs,
-                    },
-                  }
-                : {}),
-            };
-          });
-          if (noNewDraftEdits && transport.isTauri()) {
-            await transport
-              .threadRpc("thread.setDraft", {
+          try {
+            const res = await transport.threadRpc<SendTurnResult>(
+              "thread.sendTurn",
+              {
                 threadId: params.threadId,
-                draftText: "",
-              })
-              .catch(() => {});
+                text: trimmed,
+                clientRequestId,
+                ...(attachmentsToSend.length
+                  ? { attachments: attachmentsToSend }
+                  : {}),
+                ...(params.providerId ? { providerId: params.providerId } : {}),
+                ...(params.model ? { model: params.model } : {}),
+                ...(params.localApprovalMode
+                  ? { localApprovalMode: params.localApprovalMode }
+                  : {}),
+              },
+            );
+            if (isThreadRevokedSince(params.threadId, revToken)) {
+              return res;
+            }
+            const currentRev =
+              state.draftRevisionByKey[params.threadId] ??
+              state.draftRevisionByThread[params.threadId] ??
+              0;
+            const noNewDraftEdits = currentRev === submittedDraftRev;
+            if (noNewDraftEdits) {
+              const postTimer = pendingDraftTimers.get(params.threadId);
+              if (postTimer !== undefined) {
+                clearTimeout(postTimer);
+                pendingDraftTimers.delete(params.threadId);
+              }
+              pendingDraftValues.delete(params.threadId);
+            }
+            setState((prev) => {
+              const vs = prev.viewStateByThread[params.threadId];
+              const revNow =
+                prev.draftRevisionByKey[params.threadId] ??
+                prev.draftRevisionByThread[params.threadId] ??
+                0;
+              const shouldClearDraft = revNow === submittedDraftRev;
+              const nextVs =
+                vs && shouldClearDraft
+                  ? { ...vs, draftText: "", updatedAt: new Date().toISOString() }
+                  : vs;
+              const nextQueuedInputs = res.queuedInput
+                ? upsertById(
+                    prev.queuedInputsByThread[params.threadId] ?? [],
+                    res.queuedInput,
+                  ).sort((a, b) => a.position - b.position)
+                : (prev.queuedInputsByThread[params.threadId] ?? []);
+              const userMessagePersisted =
+                Boolean(res.turnId) &&
+                (prev.messagesByThread[params.threadId] ?? []).some(
+                  (m) => m.role === "user" && m.turnId === res.turnId,
+                );
+              const queuedInputPersisted =
+                res.queued &&
+                (Boolean(res.queuedInput) ||
+                  nextQueuedInputs.some(
+                    (q) =>
+                      (Boolean(res.queuedInputId) &&
+                        q.id === res.queuedInputId) ||
+                      (q as { readonly clientRequestId?: string })
+                        .clientRequestId === clientRequestId,
+                  ));
+              const shouldClearOptimistic =
+                userMessagePersisted || queuedInputPersisted;
+              const remainingOpt = shouldClearOptimistic
+                ? (prev.optimisticSendsByThread[params.threadId] ?? []).filter(
+                    (o) => o.clientRequestId !== clientRequestId,
+                  )
+                : (prev.optimisticSendsByThread[params.threadId] ?? []);
+              return {
+                ...prev,
+                optimisticSendsByThread: {
+                  ...prev.optimisticSendsByThread,
+                  [params.threadId]: remainingOpt,
+                },
+                ...(!res.queued
+                  ? {
+                      unreadCutoffSeqByThread: {
+                        ...prev.unreadCutoffSeqByThread,
+                        [params.threadId]: null,
+                      },
+                    }
+                  : {}),
+                ...(res.queuedInput
+                  ? {
+                      queuedInputsByThread: {
+                        ...prev.queuedInputsByThread,
+                        [params.threadId]: nextQueuedInputs,
+                      },
+                    }
+                  : {}),
+                ...(nextVs
+                  ? {
+                      viewStateByThread: {
+                        ...prev.viewStateByThread,
+                        [params.threadId]: nextVs,
+                      },
+                    }
+                  : {}),
+              };
+            });
+            if (noNewDraftEdits && transport.isTauri()) {
+              await transport
+                .threadRpc("thread.setDraft", {
+                  threadId: params.threadId,
+                  draftText: "",
+                })
+                .catch(() => {});
+            }
+            return res;
+          } catch (err) {
+            if (!isThreadRevokedSince(params.threadId, revToken)) {
+              const uncertain = isUncertainDeliveryError(err);
+              setState((prev) => {
+                const curOpt =
+                  prev.optimisticSendsByThread[params.threadId] ?? [];
+                if (uncertain) {
+                  return {
+                    ...prev,
+                    optimisticSendsByThread: {
+                      ...prev.optimisticSendsByThread,
+                      [params.threadId]: curOpt.map((o) =>
+                        o.clientRequestId === clientRequestId
+                          ? {
+                              ...o,
+                              status: "unconfirmed" as const,
+                              errorMessage:
+                                "Could not confirm delivery — check thread before retrying",
+                            }
+                          : o,
+                      ),
+                    },
+                  };
+                }
+                const remainingOpt = curOpt.filter(
+                  (o) => o.clientRequestId !== clientRequestId,
+                );
+                const revNow =
+                  prev.draftRevisionByKey[params.threadId] ??
+                  prev.draftRevisionByThread[params.threadId] ??
+                  0;
+                const noNewEdits = revNow === submittedDraftRev;
+                const vs = prev.viewStateByThread[params.threadId];
+                const curAtts =
+                  prev.stagedAttachmentsByThread[params.threadId] ?? [];
+                return {
+                  ...prev,
+                  optimisticSendsByThread: {
+                    ...prev.optimisticSendsByThread,
+                    [params.threadId]: remainingOpt,
+                  },
+                  ...(noNewEdits && curAtts.length === 0 && attachmentsToSend.length > 0
+                    ? {
+                        stagedAttachmentsByThread: {
+                          ...prev.stagedAttachmentsByThread,
+                          [params.threadId]: attachmentsToSend,
+                        },
+                      }
+                    : {}),
+                  ...(noNewEdits && vs && vs.draftText === ""
+                    ? {
+                        viewStateByThread: {
+                          ...prev.viewStateByThread,
+                          [params.threadId]: {
+                            ...vs,
+                            draftText: trimmed,
+                            updatedAt: new Date().toISOString(),
+                          },
+                        },
+                      }
+                    : {}),
+                };
+              });
+            }
+            throw err;
           }
-          return res;
         },
         { threadId: params.threadId },
       );
@@ -4462,14 +5588,20 @@ export function createCockpitStore(
       readonly text: string;
       readonly attachments?: readonly ThreadAttachment[];
       readonly modelOverride?: string;
+      readonly localApprovalMode?: LocalApprovalMode;
     }): Promise<SendTurnResult> {
       const trimmed = params.text.trim();
       if (!trimmed) {
         throw new Error("Message text cannot be empty");
       }
       const revToken = getThreadRevocationToken(params.threadId);
-      const submittedDraftRev = state.draftRevisionByThread[params.threadId] ?? 0;
+      const submittedDraftRev =
+        state.draftRevisionByKey[params.threadId] ??
+        state.draftRevisionByThread[params.threadId] ??
+        0;
       const clientRequestId = makeClientRequestId();
+      const attachmentsToSend =
+        params.attachments ?? state.stagedAttachmentsByThread[params.threadId] ?? [];
       const pendingTimer = pendingDraftTimers.get(params.threadId);
       if (pendingTimer !== undefined) {
         clearTimeout(pendingTimer);
@@ -4477,90 +5609,232 @@ export function createCockpitStore(
       }
       pendingDraftValues.delete(params.threadId);
 
+      const optimistic: OptimisticUserMessage = {
+        clientRequestId,
+        threadId: params.threadId,
+        text: trimmed,
+        attachments: attachmentsToSend,
+        createdAt: new Date().toISOString(),
+        status: "sending",
+        baseLastSeq:
+          state.lastSeqByThread[params.threadId] ??
+          state.threadsById[params.threadId]?.lastSeq ??
+          0,
+      };
+
+      setState((prev) => {
+        const vs = prev.viewStateByThread[params.threadId];
+        return {
+          ...prev,
+          optimisticSendsByThread: {
+            ...prev.optimisticSendsByThread,
+            [params.threadId]: [
+              ...(prev.optimisticSendsByThread[params.threadId] ?? []),
+              optimistic,
+            ],
+          },
+          stagedAttachmentsByThread: {
+            ...prev.stagedAttachmentsByThread,
+            [params.threadId]: [],
+          },
+          ...(vs
+            ? {
+                viewStateByThread: {
+                  ...prev.viewStateByThread,
+                  [params.threadId]: {
+                    ...vs,
+                    draftText: "",
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              }
+            : {}),
+        };
+      });
+
       return runOperation(
         `queue:${params.threadId}`,
         async () => {
-          const res = await transport.threadRpc<SendTurnResult>(
-            "thread.enqueueFollowUp",
-            {
-              threadId: params.threadId,
-              text: trimmed,
-              clientRequestId,
-              ...(params.attachments?.length
-                ? { attachments: params.attachments }
-                : {}),
-              ...(params.modelOverride
-                ? { modelOverride: params.modelOverride }
-                : {}),
-            },
-          );
-          if (isThreadRevokedSince(params.threadId, revToken)) {
-            return res;
-          }
-          const noNewDraftEdits =
-            (state.draftRevisionByThread[params.threadId] ?? 0) ===
-            submittedDraftRev;
-          if (noNewDraftEdits) {
-            const postTimer = pendingDraftTimers.get(params.threadId);
-            if (postTimer !== undefined) {
-              clearTimeout(postTimer);
-              pendingDraftTimers.delete(params.threadId);
-            }
-            pendingDraftValues.delete(params.threadId);
-          }
-          setState((prev) => {
-            const vs = prev.viewStateByThread[params.threadId];
-            const shouldClearDraft =
-              (prev.draftRevisionByThread[params.threadId] ?? 0) ===
-              submittedDraftRev;
-            const nextVs =
-              vs && shouldClearDraft
-                ? { ...vs, draftText: "", updatedAt: new Date().toISOString() }
-                : vs;
-            return {
-              ...prev,
-              ...(!res.queued
-                ? {
-                    unreadCutoffSeqByThread: {
-                      ...prev.unreadCutoffSeqByThread,
-                      [params.threadId]: null,
-                    },
-                  }
-                : {}),
-              stagedAttachmentsByThread: {
-                ...prev.stagedAttachmentsByThread,
-                [params.threadId]: [],
-              },
-              ...(res.queuedInput
-                ? {
-                    queuedInputsByThread: {
-                      ...prev.queuedInputsByThread,
-                      [params.threadId]: upsertById(
-                        prev.queuedInputsByThread[params.threadId] ?? [],
-                        res.queuedInput,
-                      ).sort((a, b) => a.position - b.position),
-                    },
-                  }
-                : {}),
-              ...(nextVs
-                ? {
-                    viewStateByThread: {
-                      ...prev.viewStateByThread,
-                      [params.threadId]: nextVs,
-                    },
-                  }
-                : {}),
-            };
-          });
-          if (noNewDraftEdits && transport.isTauri()) {
-            await transport
-              .threadRpc("thread.setDraft", {
+          try {
+            const res = await transport.threadRpc<SendTurnResult>(
+              "thread.enqueueFollowUp",
+              {
                 threadId: params.threadId,
-                draftText: "",
-              })
-              .catch(() => {});
+                text: trimmed,
+                clientRequestId,
+                ...(attachmentsToSend.length
+                  ? { attachments: attachmentsToSend }
+                  : {}),
+                ...(params.modelOverride
+                  ? { modelOverride: params.modelOverride }
+                  : {}),
+                ...(params.localApprovalMode
+                  ? { localApprovalMode: params.localApprovalMode }
+                  : {}),
+              },
+            );
+            if (isThreadRevokedSince(params.threadId, revToken)) {
+              return res;
+            }
+            const revNow =
+              state.draftRevisionByKey[params.threadId] ??
+              state.draftRevisionByThread[params.threadId] ??
+              0;
+            const noNewDraftEdits = revNow === submittedDraftRev;
+            if (noNewDraftEdits) {
+              const postTimer = pendingDraftTimers.get(params.threadId);
+              if (postTimer !== undefined) {
+                clearTimeout(postTimer);
+                pendingDraftTimers.delete(params.threadId);
+              }
+              pendingDraftValues.delete(params.threadId);
+            }
+            setState((prev) => {
+              const vs = prev.viewStateByThread[params.threadId];
+              const curRev =
+                prev.draftRevisionByKey[params.threadId] ??
+                prev.draftRevisionByThread[params.threadId] ??
+                0;
+              const shouldClearDraft = curRev === submittedDraftRev;
+              const nextVs =
+                vs && shouldClearDraft
+                  ? { ...vs, draftText: "", updatedAt: new Date().toISOString() }
+                  : vs;
+              const nextQueuedInputs = res.queuedInput
+                ? upsertById(
+                    prev.queuedInputsByThread[params.threadId] ?? [],
+                    res.queuedInput,
+                  ).sort((a, b) => a.position - b.position)
+                : (prev.queuedInputsByThread[params.threadId] ?? []);
+              const userMessagePersisted =
+                Boolean(res.turnId) &&
+                (prev.messagesByThread[params.threadId] ?? []).some(
+                  (m) => m.role === "user" && m.turnId === res.turnId,
+                );
+              const queuedInputPersisted =
+                res.queued &&
+                (Boolean(res.queuedInput) ||
+                  nextQueuedInputs.some(
+                    (q) =>
+                      (Boolean(res.queuedInputId) &&
+                        q.id === res.queuedInputId) ||
+                      (q as { readonly clientRequestId?: string })
+                        .clientRequestId === clientRequestId,
+                  ));
+              const shouldClearOptimistic =
+                userMessagePersisted || queuedInputPersisted;
+              const remainingOpt = shouldClearOptimistic
+                ? (prev.optimisticSendsByThread[params.threadId] ?? []).filter(
+                    (o) => o.clientRequestId !== clientRequestId,
+                  )
+                : (prev.optimisticSendsByThread[params.threadId] ?? []);
+              return {
+                ...prev,
+                optimisticSendsByThread: {
+                  ...prev.optimisticSendsByThread,
+                  [params.threadId]: remainingOpt,
+                },
+                ...(!res.queued
+                  ? {
+                      unreadCutoffSeqByThread: {
+                        ...prev.unreadCutoffSeqByThread,
+                        [params.threadId]: null,
+                      },
+                    }
+                  : {}),
+                ...(res.queuedInput
+                  ? {
+                      queuedInputsByThread: {
+                        ...prev.queuedInputsByThread,
+                        [params.threadId]: nextQueuedInputs,
+                      },
+                    }
+                  : {}),
+                ...(nextVs
+                  ? {
+                      viewStateByThread: {
+                        ...prev.viewStateByThread,
+                        [params.threadId]: nextVs,
+                      },
+                    }
+                  : {}),
+              };
+            });
+            if (noNewDraftEdits && transport.isTauri()) {
+              await transport
+                .threadRpc("thread.setDraft", {
+                  threadId: params.threadId,
+                  draftText: "",
+                })
+                .catch(() => {});
+            }
+            return res;
+          } catch (err) {
+            if (!isThreadRevokedSince(params.threadId, revToken)) {
+              const uncertain = isUncertainDeliveryError(err);
+              setState((prev) => {
+                const curOpt =
+                  prev.optimisticSendsByThread[params.threadId] ?? [];
+                if (uncertain) {
+                  return {
+                    ...prev,
+                    optimisticSendsByThread: {
+                      ...prev.optimisticSendsByThread,
+                      [params.threadId]: curOpt.map((o) =>
+                        o.clientRequestId === clientRequestId
+                          ? {
+                              ...o,
+                              status: "unconfirmed" as const,
+                              errorMessage:
+                                "Could not confirm delivery — check thread before retrying",
+                            }
+                          : o,
+                      ),
+                    },
+                  };
+                }
+                const remainingOpt = curOpt.filter(
+                  (o) => o.clientRequestId !== clientRequestId,
+                );
+                const revNow =
+                  prev.draftRevisionByKey[params.threadId] ??
+                  prev.draftRevisionByThread[params.threadId] ??
+                  0;
+                const noNewEdits = revNow === submittedDraftRev;
+                const vs = prev.viewStateByThread[params.threadId];
+                const curAtts =
+                  prev.stagedAttachmentsByThread[params.threadId] ?? [];
+                return {
+                  ...prev,
+                  optimisticSendsByThread: {
+                    ...prev.optimisticSendsByThread,
+                    [params.threadId]: remainingOpt,
+                  },
+                  ...(noNewEdits && curAtts.length === 0 && attachmentsToSend.length > 0
+                    ? {
+                        stagedAttachmentsByThread: {
+                          ...prev.stagedAttachmentsByThread,
+                          [params.threadId]: attachmentsToSend,
+                        },
+                      }
+                    : {}),
+                  ...(noNewEdits && vs && vs.draftText === ""
+                    ? {
+                        viewStateByThread: {
+                          ...prev.viewStateByThread,
+                          [params.threadId]: {
+                            ...vs,
+                            draftText: trimmed,
+                            updatedAt: new Date().toISOString(),
+                          },
+                        },
+                      }
+                    : {}),
+                };
+              });
+            }
+            throw err;
           }
-          return res;
         },
         { threadId: params.threadId },
       );
@@ -4657,6 +5931,140 @@ export function createCockpitStore(
       );
     },
 
+    async saveDraftAttachment(params: {
+      readonly workspaceConnectionId: string;
+      readonly draftId?: string;
+      readonly name: string;
+      readonly mimeType?: string | null;
+      readonly byteLen: number;
+      readonly dataBase64: string;
+    }): Promise<{ readonly attachment: ThreadAttachment }> {
+      if (params.byteLen > MAX_ATTACHMENT_BYTES) {
+        throw new Error(`Attachment "${params.name}" exceeds the 5 MiB limit.`);
+      }
+      const normalizedMime = inferAttachmentMimeType(
+        params.name,
+        params.mimeType,
+      );
+      if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(normalizedMime)) {
+        throw new Error(
+          `Unsupported attachment type "${normalizedMime || "unknown"}" for "${params.name}".`,
+        );
+      }
+      const wsId = params.workspaceConnectionId;
+      const wsRevToken = getWorkspaceRevocationToken(wsId);
+      const draftKey = draftOptimisticKey(wsId);
+      const currentDraft = buildDefaultComposeDraft(wsId, state);
+      const draftId = params.draftId ?? currentDraft.draftId;
+      if (!state.draftComposerByWorkspace[wsId]) {
+        setState((prev) => ({
+          ...prev,
+          draftComposerByWorkspace: {
+            ...prev.draftComposerByWorkspace,
+            [wsId]: currentDraft,
+          },
+        }));
+      }
+      const existing = currentDraft.attachments;
+      if (existing.length >= MAX_ATTACHMENTS_PER_TURN) {
+        throw new Error(
+          `You can attach up to ${MAX_ATTACHMENTS_PER_TURN} files per message.`,
+        );
+      }
+
+      return runOperation(
+        `attachment:save:${draftKey}`,
+        async () => {
+          const res = await transport.threadRpc<{
+            draftId?: string;
+            attachment: ThreadAttachment;
+          }>("draft.attachment.save", {
+            workspaceConnectionId: wsId,
+            draftId,
+            name: params.name,
+            mimeType: normalizedMime,
+            dataBase64: params.dataBase64,
+          });
+          if (isWorkspaceRevokedSince(wsId, wsRevToken)) {
+            return { attachment: res.attachment };
+          }
+          setState((prev) => {
+            const curDraft = buildDefaultComposeDraft(wsId, prev);
+            return {
+              ...prev,
+              draftRevisionByKey: {
+                ...prev.draftRevisionByKey,
+                [draftKey]: (prev.draftRevisionByKey[draftKey] ?? 0) + 1,
+              },
+              draftComposerByWorkspace: {
+                ...prev.draftComposerByWorkspace,
+                [wsId]: {
+                  ...curDraft,
+                  ...(res.draftId ? { draftId: res.draftId } : {}),
+                  attachments: [...curDraft.attachments, res.attachment],
+                  updatedAt: new Date().toISOString(),
+                },
+              },
+            };
+          });
+          return { attachment: res.attachment };
+        },
+        { workspaceId: wsId },
+      );
+    },
+
+    async deleteDraftAttachment(
+      workspaceConnectionId: string,
+      attachmentId: string,
+      draftId?: string,
+    ): Promise<void> {
+      const wsRevToken = getWorkspaceRevocationToken(workspaceConnectionId);
+      const draftKey = draftOptimisticKey(workspaceConnectionId);
+      const resolvedDraftId =
+        draftId ??
+        state.draftComposerByWorkspace[workspaceConnectionId]?.draftId ??
+        buildDefaultComposeDraft(workspaceConnectionId, state).draftId;
+      await runOperation(
+        `attachment:delete:${attachmentId}`,
+        async () => {
+          if (transport.isTauri()) {
+            await transport.threadRpc("draft.attachment.delete", {
+              workspaceConnectionId,
+              draftId: resolvedDraftId,
+              attachmentId,
+            });
+          }
+          if (isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)) {
+            return;
+          }
+          setState((prev) => {
+            const curDraft = buildDefaultComposeDraft(
+              workspaceConnectionId,
+              prev,
+            );
+            return {
+              ...prev,
+              draftRevisionByKey: {
+                ...prev.draftRevisionByKey,
+                [draftKey]: (prev.draftRevisionByKey[draftKey] ?? 0) + 1,
+              },
+              draftComposerByWorkspace: {
+                ...prev.draftComposerByWorkspace,
+                [workspaceConnectionId]: {
+                  ...curDraft,
+                  attachments: curDraft.attachments.filter(
+                    (a) => a.id !== attachmentId,
+                  ),
+                  updatedAt: new Date().toISOString(),
+                },
+              },
+            };
+          });
+        },
+        { workspaceId: workspaceConnectionId },
+      );
+    },
+
     async stageAttachment(params: {
       readonly threadId: string | null;
       readonly workspaceConnectionId?: string;
@@ -4687,20 +6095,24 @@ export function createCockpitStore(
           : undefined) ??
         state.activeWorkspaceId ??
         undefined;
-      let targetThreadId = params.threadId;
-      if (!targetThreadId) {
+      if (!params.threadId || params.threadId.startsWith("__draft__:")) {
         if (!wsIdForStage) {
           throw new Error("Select a workspace before attaching files.");
         }
-        const created = await actions.createThread({
+        const saved = await actions.saveDraftAttachment({
           workspaceConnectionId: wsIdForStage,
-          title: "New thread",
-          ...(params.providerId ? { providerId: params.providerId } : {}),
-          ...(params.model ? { model: params.model } : {}),
+          name: params.name,
+          mimeType: normalizedMime,
+          byteLen: params.byteLen,
+          dataBase64: params.dataBase64,
         });
-        targetThreadId = created.id;
+        return {
+          threadId: draftOptimisticKey(wsIdForStage),
+          attachment: saved.attachment,
+        };
       }
 
+      const targetThreadId = params.threadId;
       const revToken = getThreadRevocationToken(targetThreadId, wsIdForStage);
       if (state.principalMismatchByThread[targetThreadId]) {
         throw new Error(
@@ -4732,6 +6144,13 @@ export function createCockpitStore(
           }
           setState((prev) => ({
             ...prev,
+            draftRevisionByKey: {
+              ...prev.draftRevisionByKey,
+              [targetThreadId]:
+                (prev.draftRevisionByKey[targetThreadId] ??
+                  prev.draftRevisionByThread[targetThreadId] ??
+                  0) + 1,
+            },
             stagedAttachmentsByThread: {
               ...prev.stagedAttachmentsByThread,
               [targetThreadId]: [
@@ -4750,6 +6169,11 @@ export function createCockpitStore(
       threadId: string,
       attachmentId: string,
     ): Promise<void> {
+      if (threadId.startsWith("__draft__:")) {
+        const wsId = threadId.slice("__draft__:".length);
+        await actions.deleteDraftAttachment(wsId, attachmentId);
+        return;
+      }
       const revToken = getThreadRevocationToken(threadId);
       await runOperation(
         `attachment:delete:${attachmentId}`,
@@ -4765,6 +6189,13 @@ export function createCockpitStore(
           }
           setState((prev) => ({
             ...prev,
+            draftRevisionByKey: {
+              ...prev.draftRevisionByKey,
+              [threadId]:
+                (prev.draftRevisionByKey[threadId] ??
+                  prev.draftRevisionByThread[threadId] ??
+                  0) + 1,
+            },
             stagedAttachmentsByThread: {
               ...prev.stagedAttachmentsByThread,
               [threadId]: (
@@ -4993,11 +6424,16 @@ export function createCockpitStore(
     setDraft(threadId: string, draftText: string): void {
       setState((prev) => {
         const existing = prev.viewStateByThread[threadId];
+        const nextRev = (prev.draftRevisionByThread[threadId] ?? 0) + 1;
         return {
           ...prev,
           draftRevisionByThread: {
             ...prev.draftRevisionByThread,
-            [threadId]: (prev.draftRevisionByThread[threadId] ?? 0) + 1,
+            [threadId]: nextRev,
+          },
+          draftRevisionByKey: {
+            ...prev.draftRevisionByKey,
+            [threadId]: nextRev,
           },
           viewStateByThread: {
             ...prev.viewStateByThread,
@@ -5194,16 +6630,22 @@ export function createCockpitStore(
         const nextActiveWs = state.activeWorkspaceId;
         if (nextActiveWs && nextActiveWs !== workspaceId) {
           void actions.subscribeWorkspace(nextActiveWs).catch(() => {});
-          const nextActiveTid =
-            state.activeThreadIdByWorkspace[nextActiveWs] ??
-            state.threadIdsByWorkspace[nextActiveWs]?.[0] ??
-            null;
-          if (
-            nextActiveTid &&
-            (!state.channelSubByThread[nextActiveTid] ||
-              !state.snapshotLoadedByThread[nextActiveTid])
-          ) {
-            void actions.subscribeThread(nextActiveTid).catch(() => {});
+          if (state.composeModeByWorkspace[nextActiveWs] !== "draft") {
+            const curActive = state.activeThreadIdByWorkspace[nextActiveWs];
+            const nextActiveTid =
+              curActive && isThreadSelectable(state, curActive)
+                ? curActive
+                : findFirstVisibleThreadId(
+                    state,
+                    state.threadIdsByWorkspace[nextActiveWs] ?? [],
+                  );
+            if (
+              nextActiveTid &&
+              (!state.channelSubByThread[nextActiveTid] ||
+                !state.snapshotLoadedByThread[nextActiveTid])
+            ) {
+              void actions.subscribeThread(nextActiveTid).catch(() => {});
+            }
           }
         }
       });
@@ -5698,6 +7140,7 @@ export function createCockpitStore(
       readonly threadId: string;
       readonly capabilityProfile: CapabilityProfile;
       readonly environmentKind: EnvironmentKind;
+      readonly localApprovalMode?: LocalApprovalMode;
       readonly environmentConfig?: Record<string, unknown>;
       readonly confirmEscalation?: boolean;
     }): Promise<ThreadSummary> {
@@ -5711,6 +7154,9 @@ export function createCockpitStore(
             threadId: params.threadId,
             capabilityProfile: params.capabilityProfile,
             environmentKind: params.environmentKind,
+            ...(params.localApprovalMode !== undefined
+              ? { localApprovalMode: params.localApprovalMode }
+              : {}),
             ...(params.environmentConfig
               ? { environmentConfig: params.environmentConfig }
               : {}),
@@ -5935,6 +7381,10 @@ export function createCockpitStore(
       }
       pendingDraftTimers.clear();
       pendingDraftValues.clear();
+      for (const timer of pendingDraftComposerTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingDraftComposerTimers.clear();
       for (const timer of pendingScrollTimers.values()) {
         clearTimeout(timer);
       }

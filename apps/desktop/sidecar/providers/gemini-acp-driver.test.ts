@@ -1535,4 +1535,248 @@ rl.on("line", (line) => {
       await wdHandle.close();
     }
   });
+
+  it("supports Stage 2 localApprovalMode, folder-write/code-execution read auto-allow, and Allow-for-session while denying .git/outside-cwd", async () => {
+    const base = makeTempDir("oe-agy-stage2-");
+    const binDir = path.join(base, "bin");
+    const cwd = path.join(base, "cwd");
+    const outsideFile = path.join(base, "outside.txt");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+    fs.writeFileSync(outsideFile, "outside");
+    const capturePath = path.join(base, "acp-outcomes.json");
+
+    writeMockAgyBinary(
+      binDir,
+      `
+const outcomes = [];
+const fsMod = require("node:fs");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.id !== undefined && !msg.method) {
+    outcomes.push({ id: msg.id, result: msg.result });
+    fsMod.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(outcomes));
+    if (msg.id === 10) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 11, method: "session/request_permission",
+        params: {
+          sessionId: "agy-s2",
+          toolCall: { toolCallId: "tc-read", kind: "read", title: "Read app.ts", locations: [{ path: ${JSON.stringify(path.join(cwd, "src", "app.ts"))} }] },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 11) {
+      // Second edit auto-allowed by sessionApprovedKinds without prompting
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 12, method: "session/request_permission",
+        params: {
+          sessionId: "agy-s2",
+          toolCall: { toolCallId: "tc-edit-2", kind: "edit", title: "Edit b.ts", locations: [{ path: ${JSON.stringify(path.join(cwd, "src", "b.ts"))} }] },
+          options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 12) {
+      // .git edit MUST still be denied without prompting
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 13, method: "session/request_permission",
+        params: {
+          sessionId: "agy-s2",
+          toolCall: { toolCallId: "tc-git", kind: "edit", title: "Edit .git", locations: [{ path: ${JSON.stringify(path.join(cwd, ".git", "config"))} }] },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 13) {
+      // outside-cwd edit MUST still be denied without prompting
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 14, method: "session/request_permission",
+        params: {
+          sessionId: "agy-s2",
+          toolCall: { toolCallId: "tc-out", kind: "edit", title: "Edit outside", locations: [{ path: ${JSON.stringify(outsideFile)} }] },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 14) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: globalThis.lastPromptId, result: { stopReason: "end_turn" } }) + "\\n");
+    } else if (msg.id === 20) {
+      // execute still prompts in accept-edits
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 21, method: "session/request_permission",
+        params: {
+          sessionId: "agy-s2",
+          toolCall: { toolCallId: "tc-exec-ae", kind: "execute", title: "Run build", locations: [] },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 21 || msg.id === 30) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: lastPromptId, result: { stopReason: "end_turn" } }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: "agy", version: "1.6.0-mock" } }
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-s2" } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    globalThis.lastPromptId = msg.id;
+    const text = (msg.params.prompt || []).map((b) => b.text || "").join(" ");
+    if (text.includes("TURN1")) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 10, method: "session/request_permission",
+        params: {
+          sessionId: "agy-s2",
+          toolCall: { toolCallId: "tc-edit-1", kind: "edit", title: "Edit app.ts", locations: [{ path: ${JSON.stringify(path.join(cwd, "src", "app.ts"))} }] },
+          options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (text.includes("TURN2")) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 20, method: "session/request_permission",
+        params: {
+          sessionId: "agy-s2",
+          toolCall: { toolCallId: "tc-edit-ae", kind: "edit", title: "Edit ae.ts", locations: [{ path: ${JSON.stringify(path.join(cwd, "src", "ae.ts"))} }] },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 30, method: "session/request_permission",
+        params: {
+          sessionId: "agy-s2",
+          toolCall: { toolCallId: "tc-exec-fa", kind: "execute", title: "Run tests", locations: [] },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    }
+  }
+});
+`,
+    );
+
+    const agyDriver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: path.join(base, "none"),
+      sourceGeminiDir: path.join(base, "none"),
+    });
+    assert.deepEqual(agyDriver.capabilities.supportedApprovalModes, [
+      "standard",
+      "accept-edits",
+      "full-access",
+    ]);
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await agyDriver.startOrResumeSession(
+      {
+        sessionId: "ps-agy-s2",
+        threadId: "th-agy-s2",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        cwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+    try {
+      const auth = {
+        read: "allow",
+        internal_write: "allow",
+        external_effect: "confirm",
+        destructive: "confirm",
+        admin: "confirm",
+      } as const;
+
+      // Turn 1: standard + Allow for session -> id=10 allows always, 11(read) & 12(edit) auto-allowed, 13(.git) & 14(out) denied
+      await handle.sendTurn({
+        turnId: "at-1",
+        prompt: "TURN1",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "standard",
+          workspaceAuthority: auth,
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "interaction_requested" && e.turnId === "at-1"),
+      );
+      const inter1 = events.find(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested" && e.turnId === "at-1",
+      )!;
+      await handle.resolveInteraction(inter1.interactionId, {
+        decision: "approve",
+        input: { scope: "session" },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "at-1"),
+      );
+      assert.equal(
+        events.filter((e) => e.type === "interaction_requested" && e.turnId === "at-1").length,
+        1,
+      );
+
+      // Turn 2: accept-edits -> 20(edit) auto-allowed, 21(execute) prompts
+      await handle.sendTurn({
+        turnId: "at-2",
+        prompt: "TURN2",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "accept-edits",
+          workspaceAuthority: auth,
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "interaction_requested" && e.turnId === "at-2"),
+      );
+      const inter2 = events.find(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested" && e.turnId === "at-2",
+      )!;
+      await handle.resolveInteraction(inter2.interactionId, { decision: "approve" });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "at-2"),
+      );
+
+      // Turn 3: full-access -> 30(execute) auto-allowed without prompting
+      await handle.sendTurn({
+        turnId: "at-3",
+        prompt: "TURN3",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "full-access",
+          workspaceAuthority: auth,
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "at-3"),
+      );
+      assert.equal(
+        events.some((e) => e.type === "interaction_requested" && e.turnId === "at-3"),
+        false,
+      );
+
+      const outcomes = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Array<{
+        id: number;
+        result: { outcome: { optionId?: string } };
+      }>;
+      const byId = new Map(outcomes.map((o) => [o.id, o.result.outcome.optionId]));
+      assert.equal(byId.get(10), "always");
+      assert.equal(byId.get(11), "allow");
+      assert.equal(byId.get(12), "allow");
+      assert.equal(byId.get(13), "deny");
+      assert.equal(byId.get(14), "deny");
+      assert.equal(byId.get(20), "allow");
+      assert.equal(byId.get(21), "allow");
+      assert.equal(byId.get(30), "allow");
+    } finally {
+      await handle.close();
+    }
+  });
 });

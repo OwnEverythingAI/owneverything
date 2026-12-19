@@ -11,6 +11,9 @@ import type {
   AttentionEventKind,
   ByokProviderId,
   CapabilityProfile,
+  ComposeDraftState,
+  CreateAndSendInput,
+  CreateAndSendResult,
   DriverCapabilities,
   DriverErrorCode,
   DriverHealth,
@@ -24,6 +27,7 @@ import type {
   InteractionRequestedEvent,
   InteractionResolvedEvent,
   InteractionStatus,
+  LocalApprovalMode,
   MessageBlockKind,
   MessageContentBlock,
   MessageRole,
@@ -40,6 +44,7 @@ import type {
   QueuedInputUpdatedEvent,
   RateLimitUpdatedEvent,
   RecordAttachedEvent,
+  RememberedComposerDefaults,
   RiskTier,
   SendTurnResult,
   StreamDeltaPayload,
@@ -86,11 +91,20 @@ import type {
 } from "../shared/thread-contract.ts";
 import type { ProviderDriver as SidecarProviderDriver } from "./providers/types.ts";
 
-export { ATTENTION_EVENT_KINDS, deriveTitleFallback } from "../shared/thread-contract.ts";
+export {
+  ATTENTION_EVENT_KINDS,
+  LOCAL_APPROVAL_MODE_RANK,
+  clampLocalApprovalMode,
+  deriveTitleFallback,
+  resolveEffectiveLocalApprovalMode,
+} from "../shared/thread-contract.ts";
 export type {
   AttentionEventKind,
   ByokProviderId,
   CapabilityProfile,
+  ComposeDraftState,
+  CreateAndSendInput,
+  CreateAndSendResult,
   DriverCapabilities,
   DriverErrorCode,
   DriverHealth,
@@ -104,6 +118,7 @@ export type {
   InteractionRequestedEvent,
   InteractionResolvedEvent,
   InteractionStatus,
+  LocalApprovalMode,
   MessageBlockKind,
   MessageContentBlock,
   MessageRole,
@@ -120,6 +135,7 @@ export type {
   QueuedInputUpdatedEvent,
   RateLimitUpdatedEvent,
   RecordAttachedEvent,
+  RememberedComposerDefaults,
   RiskTier,
   SendTurnResult,
   StreamDeltaPayload,
@@ -434,6 +450,11 @@ export type SidecarCommand =
     }
   | {
       readonly id: string;
+      readonly method: "thread.createAndSend";
+      readonly params: CreateAndSendInput;
+    }
+  | {
+      readonly id: string;
       readonly method: "thread.create";
       readonly params: {
         readonly title?: string;
@@ -441,9 +462,11 @@ export type SidecarCommand =
         readonly providerId?: string;
         readonly model?: string | null;
         readonly capabilityProfile?: CapabilityProfile;
+        readonly localApprovalMode?: LocalApprovalMode;
         readonly executionPolicy?: ExecutionPolicy;
         readonly environmentKind?: EnvironmentKind;
         readonly environmentConfig?: Record<string, unknown>;
+        readonly confirmEscalation?: boolean;
         readonly originKind?: string;
         readonly originRef?: string | null;
       };
@@ -464,6 +487,7 @@ export type SidecarCommand =
         readonly threadId: string;
         readonly capabilityProfile: CapabilityProfile;
         readonly environmentKind: EnvironmentKind;
+        readonly localApprovalMode?: LocalApprovalMode;
         readonly environmentConfig?: Record<string, unknown>;
         readonly confirmEscalation?: boolean;
       };
@@ -544,6 +568,7 @@ export type SidecarCommand =
         readonly providerId?: string;
         readonly model?: string | null;
         readonly effort?: string | null;
+        readonly localApprovalMode?: LocalApprovalMode;
         readonly executionPolicy?: ExecutionPolicy;
         readonly clientRequestId?: string;
       };
@@ -582,6 +607,7 @@ export type SidecarCommand =
         readonly providerId?: string;
         readonly modelOverride?: string | null;
         readonly effort?: string | null;
+        readonly localApprovalMode?: LocalApprovalMode;
         readonly executionPolicy?: ExecutionPolicy;
         readonly clientRequestId?: string;
       };
@@ -675,6 +701,72 @@ export type SidecarCommand =
       readonly params: {
         readonly threadId: string;
         readonly attachmentId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "draft.get";
+      readonly params: {
+        readonly workspaceConnectionId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "draft.set";
+      readonly params: {
+        readonly workspaceConnectionId: string;
+        readonly draftId: string;
+        readonly text?: string;
+        readonly attachments?: readonly ThreadAttachment[];
+        readonly providerId?: string | null;
+        readonly model?: string | null;
+        readonly effort?: string | null;
+        readonly environmentKind?: EnvironmentKind;
+        readonly folderPath?: string | null;
+        readonly useWorktree?: boolean;
+        readonly localApprovalMode?: LocalApprovalMode;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "draft.attachment.save";
+      readonly params: {
+        readonly workspaceConnectionId: string;
+        readonly draftId: string;
+        readonly name: string;
+        readonly mimeType: string;
+        readonly dataBase64: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "draft.attachment.delete";
+      readonly params: {
+        readonly workspaceConnectionId: string;
+        readonly draftId: string;
+        readonly attachmentId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "defaults.get";
+      readonly params: {
+        readonly workspaceConnectionId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "defaults.set";
+      readonly params: {
+        readonly workspaceConnectionId: string;
+        readonly providerId?: string | null;
+        readonly model?: string | null;
+        readonly effort?: string | null;
+        readonly environmentKind?: EnvironmentKind;
+        readonly folderPath?: string | null;
+        readonly preferWorktree?: boolean;
+        readonly localApprovalMode?: LocalApprovalMode;
+        readonly autoAcceptEditsOptIn?: boolean;
       };
     }
   | {

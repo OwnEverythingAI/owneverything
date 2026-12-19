@@ -1653,4 +1653,225 @@ setTimeout(() => process.exit(0), 2500);
       await h2.close();
     }
   });
+
+  it("reads dynamic activeTurn.localApprovalMode and sessionApprovedEditTools while denying .git and outside-cwd in code-execution", async () => {
+    const base = makeTempDir("oe-claude-stage2-");
+    const cwd = path.join(base, "cwd");
+    const outsidePath = path.join(base, "outside.txt");
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "app.ts"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(cwd, ".git", "config"), "[core]\n");
+    fs.writeFileSync(outsidePath, "outside\n");
+
+    const unitApproved = new Set<string>();
+    let unitPrompts = 0;
+
+    // 1. standard prompts on contained Edit; scope="session" persists even without suggestions
+    const resSession = await evaluateClaudeCanUseTool({
+      capabilityProfile: "code-execution",
+      localApprovalMode: "standard",
+      cwd,
+      toolName: "Edit",
+      input: { file_path: path.join(cwd, "src", "app.ts") },
+      options: {
+        signal: new AbortController().signal,
+        toolUseID: "tu-s1",
+        requestId: "req-s1",
+      },
+      sessionApprovedEditTools: unitApproved,
+      requestInteraction: async () => {
+        unitPrompts += 1;
+        return { decision: "approve", input: { scope: "session" } };
+      },
+    });
+    assert.equal(resSession.behavior, "allow");
+    assert.equal(unitPrompts, 1);
+    assert.equal(unitApproved.has("Edit"), true);
+
+    // 2. Subsequent contained Edit auto-allows without prompting
+    const resAutoSession = await evaluateClaudeCanUseTool({
+      capabilityProfile: "code-execution",
+      localApprovalMode: "standard",
+      cwd,
+      toolName: "Edit",
+      input: { file_path: path.join(cwd, "src", "app.ts") },
+      options: {
+        signal: new AbortController().signal,
+        toolUseID: "tu-s2",
+        requestId: "req-s2",
+      },
+      sessionApprovedEditTools: unitApproved,
+      requestInteraction: async () => {
+        unitPrompts += 1;
+        return { decision: "approve" };
+      },
+    });
+    assert.equal(resAutoSession.behavior, "allow");
+    assert.equal(unitPrompts, 1);
+
+    // 3. .git and outside-cwd Edit MUST be denied without prompting even under full-access + session approval
+    for (const badPath of [path.join(cwd, ".git", "config"), outsidePath]) {
+      const badRes = await evaluateClaudeCanUseTool({
+        capabilityProfile: "code-execution",
+        localApprovalMode: "full-access",
+        cwd,
+        toolName: "Edit",
+        input: { file_path: badPath },
+        options: {
+          signal: new AbortController().signal,
+          toolUseID: "tu-bad",
+          requestId: "req-bad",
+        },
+        sessionApprovedEditTools: unitApproved,
+        requestInteraction: async () => {
+          unitPrompts += 1;
+          return { decision: "approve" };
+        },
+      });
+      assert.equal(badRes.behavior, "deny");
+    }
+    assert.equal(unitPrompts, 1);
+
+    // 4. Live session reads activeTurn.localApprovalMode dynamically across turns
+    const binDir = path.join(base, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    writeMockClaudeBinary(binDir, "", { versionOutput: "2.1.326" });
+
+    const promptLog: string[] = [];
+    const resultsLog: Array<{ turn: string; label: string; behavior: string }> = [];
+
+    const dynQueryFn = ((arg: { prompt: string | AsyncIterable<SDKUserMessage>; options?: ClaudeSdkOptions }) => {
+      const opts = arg.options!;
+      const canUseTool = opts.canUseTool!;
+      const q = (async function* (): AsyncGenerator<SDKMessage> {
+        yield {
+          type: "system",
+          subtype: "init",
+          session_id: "claude-s2-rem",
+          claude_code_version: "2.1.326",
+        } as unknown as SDKMessage;
+
+        if (typeof arg.prompt !== "string") {
+          for await (const userMsg of arg.prompt) {
+            const text = String((userMsg.message as { content: unknown }).content);
+            promptLog.push(text);
+            if (text.includes("TURN_ACCEPT_EDITS")) {
+              const rEdit = await canUseTool(
+                "Edit",
+                { file_path: path.join(cwd, "src", "app.ts") },
+                {
+                  signal: new AbortController().signal,
+                  toolUseID: "tu-dyn-1",
+                  requestId: "req-dyn-1",
+                },
+              );
+              resultsLog.push({ turn: "accept-edits", label: "edit", behavior: rEdit?.behavior ?? "null" });
+              const rBash = await canUseTool(
+                "Bash",
+                { command: "echo hi" },
+                {
+                  signal: new AbortController().signal,
+                  toolUseID: "tu-dyn-2",
+                  requestId: "req-dyn-2",
+                },
+              );
+              resultsLog.push({ turn: "accept-edits", label: "bash", behavior: rBash?.behavior ?? "null" });
+            } else if (text.includes("TURN_FULL_ACCESS")) {
+              const rBash = await canUseTool(
+                "Bash",
+                { command: "echo hi" },
+                {
+                  signal: new AbortController().signal,
+                  toolUseID: "tu-dyn-3",
+                  requestId: "req-dyn-3",
+                },
+              );
+              resultsLog.push({ turn: "full-access", label: "bash", behavior: rBash?.behavior ?? "null" });
+            }
+            yield {
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              result: "ok",
+              usage: { input_tokens: 5, output_tokens: 2 },
+            } as unknown as SDKMessage;
+          }
+        }
+      })();
+      return Object.assign(q, {
+        interrupt: async () => {},
+        streamInput: async () => {},
+        stopTask: async () => {},
+        close: () => {},
+      }) as unknown as Query;
+    });
+
+    const driver = new ClaudeCodeDriver({ queryFn: dynQueryFn });
+    assert.deepEqual(driver.capabilities.supportedApprovalModes, [
+      "standard",
+      "accept-edits",
+      "full-access",
+    ]);
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-claude-s2",
+        threadId: "th-claude-s2",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        cwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+    try {
+      await handle.sendTurn({
+        turnId: "ct-1",
+        prompt: "TURN_ACCEPT_EDITS",
+        executionPolicy: {
+          ...BUSINESS_POLICY,
+          capabilityProfile: "code-execution",
+          localApprovalMode: "accept-edits",
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "interaction_requested" && e.turnId === "ct-1"),
+      );
+      const bashInter = events.find(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested" && e.turnId === "ct-1",
+      )!;
+      await handle.resolveInteraction(bashInter.interactionId, { decision: "approve" });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "ct-1"),
+      );
+
+      await handle.sendTurn({
+        turnId: "ct-2",
+        prompt: "TURN_FULL_ACCESS",
+        executionPolicy: {
+          ...BUSINESS_POLICY,
+          capabilityProfile: "code-execution",
+          localApprovalMode: "full-access",
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "ct-2"),
+      );
+      assert.equal(
+        events.some((e) => e.type === "interaction_requested" && e.turnId === "ct-2"),
+        false,
+      );
+      assert.deepEqual(resultsLog, [
+        { turn: "accept-edits", label: "edit", behavior: "allow" },
+        { turn: "accept-edits", label: "bash", behavior: "allow" },
+        { turn: "full-access", label: "bash", behavior: "allow" },
+      ]);
+    } finally {
+      await handle.close();
+    }
+  });
 });

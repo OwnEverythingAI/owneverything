@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http, { type Server } from "node:http";
 import type { Socket } from "node:net";
@@ -1478,6 +1479,7 @@ rl.on("line", async (line) => {
         capabilityProfile: "folder-read",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: disappearDir },
+        confirmEscalation: true,
       });
       const fenceTurn = await host.sendTurn({
         threadId: tFence.id,
@@ -2335,6 +2337,248 @@ rl.on("line", async (line) => {
       await host.close();
       await pool.close();
       await store.close();
+    }
+  });
+});
+
+describe("Stage 2 Challenger Regressions", () => {
+  it("concurrent createAndSend with the same clientRequestId cleans up losing worktree, git branch, and promoted scratch directory", async () => {
+    const appDataDir = makeTempDir("oe-s2-chal-concurrent-");
+    const repoDir = path.join(appDataDir, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "dev@example.com"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "Dev"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "hello\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          member: { id: "mem-s2-c", role: "owner" },
+          installationId: "inst-s2-c",
+        }),
+      );
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as { port: number }).port;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    await registry.connectPaired({
+      id: "ws-s2-c",
+      name: "Stage 2 Concurrent WS",
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "oe_user_s2_c",
+      installationId: "inst-s2-c",
+      memberId: "mem-s2-c",
+    });
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      connectionRegistry: registry,
+      drivers: [new FakeDriver({ id: "fake", chunkDelayMs: 5 })],
+      defaultProviderId: "fake",
+      grantedFolders: [repoDir],
+      clampCallerPolicy: true,
+    });
+
+    try {
+      const staged = await host.stageDraftAttachment({
+        workspaceConnectionId: "ws-s2-c",
+        draftId: "draft-concurrent",
+        name: "concurrent.txt",
+        mimeType: "text/plain",
+        dataBase64: Buffer.from("concurrent payload", "utf8").toString("base64"),
+      });
+
+      const [r1, r2] = await Promise.all([
+        host.createAndSend({
+          clientRequestId: "req-s2-concurrent",
+          workspaceConnectionId: "ws-s2-c",
+          draftId: "draft-concurrent",
+          text: "Concurrent worktree request",
+          attachments: [staged.attachment],
+          environmentKind: "git-worktree",
+          localApprovalMode: "accept-edits",
+          environmentConfig: { cwd: repoDir },
+          confirmEscalation: true,
+        }),
+        host.createAndSend({
+          clientRequestId: "req-s2-concurrent",
+          workspaceConnectionId: "ws-s2-c",
+          draftId: "draft-concurrent",
+          text: "Concurrent worktree request",
+          attachments: [staged.attachment],
+          environmentKind: "git-worktree",
+          localApprovalMode: "accept-edits",
+          environmentConfig: { cwd: repoDir },
+          confirmEscalation: true,
+        }),
+      ]);
+
+      assert.equal(r1.thread.id, r2.thread.id);
+      assert.equal(
+        Number(r1.idempotentHit) + Number(r2.idempotentHit),
+        1,
+        "Exactly one concurrent request should commit and the other should be idempotentHit",
+      );
+
+      await waitUntilAstra(
+        async () =>
+          (await host.getThreadSnapshot(r1.thread.id)).turns[0]?.status ===
+          "completed",
+      );
+
+      const worktreesDir = path.join(appDataDir, "worktrees");
+      const wtEntries = fs.existsSync(worktreesDir)
+        ? fs.readdirSync(worktreesDir)
+        : [];
+      assert.deepEqual(
+        wtEntries,
+        [r1.thread.id],
+        `Concurrent idempotentHit leaked orphaned worktree(s): ${JSON.stringify(wtEntries)}`,
+      );
+
+      const scratchEntries = fs
+        .readdirSync(path.join(appDataDir, "scratch"))
+        .filter((name) => name !== "_drafts");
+      assert.deepEqual(
+        scratchEntries,
+        [r1.thread.id],
+        `Concurrent idempotentHit leaked orphaned scratch directory: ${JSON.stringify(scratchEntries)}`,
+      );
+
+      const branchesRaw = execFileSync("git", ["branch", "--list", "oe/*"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      }).trim();
+      const branches = branchesRaw
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^[*+\s]+/, "").trim())
+        .filter(Boolean);
+      assert.deepEqual(
+        branches,
+        [`oe/${r1.thread.id}`],
+        `Concurrent idempotentHit leaked orphaned git branch: ${JSON.stringify(branches)}`,
+      );
+    } finally {
+      await host.close();
+      await store.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("createAndSend clientRequestId retry after principal swap never returns another principal's thread", async () => {
+    const appDataDir = makeTempDir("oe-s2-chal-principal-");
+    let activeMember = "mem-alice";
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          member: { id: activeMember, role: "owner" },
+          installationId: "inst-shared",
+        }),
+      );
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as { port: number }).port;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    await registry.connectPaired({
+      id: "ws-s2-p",
+      name: "Shared WS",
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "oe_user_alice",
+      installationId: "inst-shared",
+      memberId: "mem-alice",
+    });
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      connectionRegistry: registry,
+      drivers: [new FakeDriver({ id: "fake", chunkDelayMs: 5 })],
+      defaultProviderId: "fake",
+      clampCallerPolicy: true,
+    });
+
+    try {
+      const aliceRes = await host.createAndSend({
+        clientRequestId: "req-shared-id",
+        workspaceConnectionId: "ws-s2-p",
+        text: "Alice confidential thread",
+        environmentKind: "workspace-only",
+      });
+      await waitUntilAstra(
+        async () =>
+          (await host.getThreadSnapshot(aliceRes.thread.id)).turns[0]?.status ===
+          "completed",
+      );
+
+      // Principal swaps to Bob on the same workspaceConnectionId
+      activeMember = "mem-bob";
+      await registry.connectPaired({
+        id: "ws-s2-p",
+        name: "Shared WS",
+        baseUrl: `http://127.0.0.1:${port}`,
+        token: "oe_user_bob",
+        installationId: "inst-shared",
+        memberId: "mem-bob",
+      });
+
+      let bobOutcome:
+        | { kind: "created"; threadId: string; idempotentHit: boolean }
+        | { kind: "rejected"; code?: string | undefined };
+      try {
+        const bobRes = await host.createAndSend({
+          clientRequestId: "req-shared-id",
+          workspaceConnectionId: "ws-s2-p",
+          text: "Bob new thread with same clientRequestId",
+          environmentKind: "workspace-only",
+        });
+        bobOutcome = {
+          kind: "created",
+          threadId: bobRes.thread.id,
+          idempotentHit: bobRes.idempotentHit,
+        };
+      } catch (err) {
+        bobOutcome = {
+          kind: "rejected",
+          code: (err as { code?: string }).code,
+        };
+      }
+
+      if (bobOutcome.kind === "created") {
+        assert.notEqual(
+          bobOutcome.threadId,
+          aliceRes.thread.id,
+          "Bob must NEVER receive Alice's thread on clientRequestId retry after principal swap",
+        );
+        assert.equal(bobOutcome.idempotentHit, false);
+      } else {
+        assert.equal(bobOutcome.code, "PRINCIPAL_MISMATCH");
+      }
+    } finally {
+      await host.close();
+      await store.close();
+      await new Promise<void>((r) => server.close(() => r()));
     }
   });
 });

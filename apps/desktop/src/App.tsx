@@ -17,11 +17,16 @@ import { PairWorkspaceModal } from "./components/PairWorkspaceModal.tsx";
 import { CockpitIcon, Rail } from "./components/Rail.tsx";
 import { SearchPalette } from "./components/SearchPalette.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
-import { Sidebar, buildWorkspaceOptions } from "./components/Sidebar.tsx";
+import {
+  Sidebar,
+  buildWorkspaceOptions,
+  isHiddenLegacyEmptyThread,
+} from "./components/Sidebar.tsx";
 import { ThreadCanvas } from "./components/ThreadCanvas.tsx";
 import { desktopIpc, isTauriRuntime } from "./ipc.ts";
 import {
   cockpitStore,
+  draftOptimisticKey,
   getTotalAttentionCount,
   requiresDirectHumanConfirmation,
 } from "./store/cockpitStore.ts";
@@ -342,10 +347,44 @@ export function App() {
       .filter((t): t is ThreadSummary => Boolean(t && !t.archivedAt));
   }, [state.threadIdsByWorkspace, state.threadsById, activeWorkspaceId]);
 
+  const visibleActiveThreads = useMemo(
+    () =>
+      activeThreads.filter(
+        (t) =>
+          !isHiddenLegacyEmptyThread(t, {
+            hasStagedAttachments:
+              (state.stagedAttachmentsByThread[t.id]?.length ?? 0) > 0,
+            hasDraftText: Boolean(
+              state.viewStateByThread[t.id]?.draftText?.trim(),
+            ),
+          }),
+      ),
+    [activeThreads, state.stagedAttachmentsByThread, state.viewStateByThread],
+  );
+
+  const composeMode =
+    state.composeModeByWorkspace[activeWorkspaceId] ?? "thread";
+  const candidateActiveId =
+    state.activeThreadIdByWorkspace[activeWorkspaceId] ?? null;
+  const candidateActiveThread = candidateActiveId
+    ? (state.threadsById[candidateActiveId] ?? null)
+    : null;
+  const candidateHidden =
+    candidateActiveThread !== null &&
+    isHiddenLegacyEmptyThread(candidateActiveThread, {
+      hasStagedAttachments:
+        (state.stagedAttachmentsByThread[candidateActiveThread.id]?.length ??
+          0) > 0,
+      hasDraftText: Boolean(
+        state.viewStateByThread[candidateActiveThread.id]?.draftText?.trim(),
+      ),
+    });
   const activeThreadId =
-    state.activeThreadIdByWorkspace[activeWorkspaceId] ??
-    activeThreads[0]?.id ??
-    null;
+    composeMode === "draft"
+      ? null
+      : candidateActiveId && !candidateHidden
+        ? candidateActiveId
+        : (visibleActiveThreads[0]?.id ?? null);
   const activeThread = activeThreadId
     ? (state.threadsById[activeThreadId] ?? null)
     : null;
@@ -522,8 +561,6 @@ export function App() {
   }
 
   const pairBusy = state.operationsByKey["pair"]?.busy ?? false;
-  const createBusy =
-    state.operationsByKey[`thread:create:${activeWorkspaceId}`]?.busy ?? false;
   const refreshingConnections =
     state.operationsByKey["refresh:connections"]?.busy ?? false;
 
@@ -571,19 +608,13 @@ export function App() {
               localStatus={state.localStatus}
               threads={activeThreads}
               activeThreadId={activeThreadId}
-              creatingThread={createBusy}
+              stagedAttachmentsByThread={state.stagedAttachmentsByThread}
+              viewStateByThread={state.viewStateByThread}
               activeTurnsCount={state.activeTurnsCount}
               keepAwakeActive={state.keepAwakeActive}
               onOpenSearch={() => setShowSearch(true)}
               onCreateThread={() => {
-                const firstAvailable = providers.find(
-                  (p) => state.providerHealthById[p.id]?.available !== false,
-                );
-                const firstProviderId = firstAvailable?.id ?? providers[0]?.id;
-                void cockpitStore.createThread({
-                  workspaceConnectionId: activeWorkspaceId,
-                  ...(firstProviderId ? { providerId: firstProviderId } : {}),
-                });
+                void cockpitStore.startNewThreadDraft(activeWorkspaceId);
               }}
               onSelectThread={(threadId) =>
                 void cockpitStore.selectThread(threadId)
@@ -607,7 +638,21 @@ export function App() {
           <ThreadCanvas
             workspaceName={activeWorkspaceOption.name}
             workspaceId={activeWorkspaceId}
+            composeMode={composeMode}
             thread={activeThread}
+            draftComposer={
+              state.draftComposerByWorkspace[activeWorkspaceId] ?? null
+            }
+            rememberedDefaults={
+              state.defaultsByWorkspace[activeWorkspaceId] ?? null
+            }
+            optimisticSends={
+              activeThread
+                ? (state.optimisticSendsByThread[activeThread.id] ?? [])
+                : (state.optimisticSendsByThread[
+                    draftOptimisticKey(activeWorkspaceId)
+                  ] ?? [])
+            }
             messages={
               activeThread
                 ? (state.messagesByThread[activeThread.id] ?? [])
@@ -734,7 +779,25 @@ export function App() {
                 });
               }
             }}
-            onSendTurn={async (text, providerId, attachments, model) => {
+            onCreateAndSend={async (input) => {
+              await cockpitStore.createAndSend({
+                workspaceConnectionId: activeWorkspaceId,
+                ...input,
+              });
+            }}
+            onUpdateDraftComposer={(patch) => {
+              cockpitStore.updateDraftComposer(activeWorkspaceId, patch);
+            }}
+            onUpdateRememberedDefaults={(patch) =>
+              cockpitStore.updateRememberedDefaults(activeWorkspaceId, patch)
+            }
+            onSendTurn={async (
+              text,
+              providerId,
+              attachments,
+              model,
+              localApprovalMode,
+            ) => {
               if (!activeThread) return;
               await cockpitStore.sendTurn({
                 threadId: activeThread.id,
@@ -742,15 +805,22 @@ export function App() {
                 ...(providerId ? { providerId } : {}),
                 ...(model ? { model } : {}),
                 ...(attachments ? { attachments } : {}),
+                ...(localApprovalMode ? { localApprovalMode } : {}),
               });
             }}
-            onEnqueueFollowUp={async (text, attachments, modelOverride) => {
+            onEnqueueFollowUp={async (
+              text,
+              attachments,
+              modelOverride,
+              localApprovalMode,
+            ) => {
               if (!activeThread) return;
               await cockpitStore.enqueueFollowUp({
                 threadId: activeThread.id,
                 text,
                 ...(modelOverride ? { modelOverride } : {}),
                 ...(attachments ? { attachments } : {}),
+                ...(localApprovalMode ? { localApprovalMode } : {}),
               });
             }}
             onEditQueuedInput={async (inputId, text) => {
@@ -805,7 +875,13 @@ export function App() {
               return { threadId: res.threadId };
             }}
             onRemoveStagedAttachment={async (attachmentId) => {
-              if (!activeThread) return;
+              if (!activeThread) {
+                await cockpitStore.deleteDraftAttachment(
+                  activeWorkspaceId,
+                  attachmentId,
+                );
+                return;
+              }
               await cockpitStore.removeStagedAttachment(
                 activeThread.id,
                 attachmentId,

@@ -4,6 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
+import {
+  clampLocalApprovalMode,
+  resolveEffectiveLocalApprovalMode,
+} from "../../shared/thread-contract.ts";
 import { buildFts5PrefixQuery } from "./sqlite-worker.ts";
 import { ThreadStore, resolveSqliteWorkerPath } from "./thread-store.ts";
 
@@ -40,7 +44,7 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 7);
+      assert.equal(info.migrations.length, 9);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
@@ -48,6 +52,8 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[4]!.version, 5);
       assert.equal(info.migrations[5]!.version, 6);
       assert.equal(info.migrations[6]!.version, 7);
+      assert.equal(info.migrations[7]!.version, 8);
+      assert.equal(info.migrations[8]!.version, 9);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -67,6 +73,7 @@ describe("ThreadStore + SQLite worker", () => {
 
       const expectedTables = [
         "child_processes",
+        "compose_drafts",
         "device_execution_grants",
         "interactions",
         "messages",
@@ -81,6 +88,7 @@ describe("ThreadStore + SQLite worker", () => {
         "threads",
         "tool_executions",
         "turns",
+        "workspace_composer_defaults",
         "workspace_connections",
       ];
       for (const table of expectedTables) {
@@ -1442,6 +1450,349 @@ describe("ThreadStore + SQLite worker", () => {
       assert.ok(
         unreconciledAfter.some((te) => te.id === "te-preexisting-uo"),
       );
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("supports Stage 2 v8 lazy compose, createThreadAndAcceptTurn, drafts, defaults, and empty legacy cleanup", async () => {
+    const appDataDir = path.join(makeTempDir("oe-stage2-"), "data");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+
+    try {
+      // 1. Contract helpers
+      assert.equal(clampLocalApprovalMode("business", "full-access"), "standard");
+      assert.equal(clampLocalApprovalMode("folder-read", "accept-edits"), "standard");
+      assert.equal(clampLocalApprovalMode("folder-write", "full-access"), "accept-edits");
+      assert.equal(clampLocalApprovalMode("folder-write", "standard"), "standard");
+      assert.equal(clampLocalApprovalMode("code-execution", "full-access"), "full-access");
+
+      assert.deepEqual(resolveEffectiveLocalApprovalMode("workspace-only", "full-access"), {
+        capabilityProfile: "business",
+        localApprovalMode: "standard",
+      });
+      assert.deepEqual(resolveEffectiveLocalApprovalMode("granted-folder", "standard"), {
+        capabilityProfile: "folder-read",
+        localApprovalMode: "standard",
+      });
+      assert.deepEqual(resolveEffectiveLocalApprovalMode("granted-folder", "accept-edits"), {
+        capabilityProfile: "folder-write",
+        localApprovalMode: "accept-edits",
+      });
+      assert.deepEqual(resolveEffectiveLocalApprovalMode("granted-folder", "full-access"), {
+        capabilityProfile: "code-execution",
+        localApprovalMode: "full-access",
+      });
+      assert.deepEqual(resolveEffectiveLocalApprovalMode("git-worktree", "accept-edits"), {
+        capabilityProfile: "code-execution",
+        localApprovalMode: "accept-edits",
+      });
+
+      const defaultAuthority = {
+        read: "allow",
+        internal_write: "allow",
+        external_effect: "confirm",
+        destructive: "confirm",
+        admin: "confirm",
+      } as const;
+
+      // 2. Compose drafts with connectionGeneration & attachment management
+      const initialDraft = await store.setComposeDraft({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        draftId: "draft-1",
+        text: "Drafting prompt",
+        providerId: "claude",
+        model: "sonnet",
+        effort: "high",
+        environmentKind: "workspace-only",
+        useWorktree: false,
+        localApprovalMode: "full-access",
+      });
+      assert.equal(initialDraft.draftId, "draft-1");
+      assert.equal(initialDraft.text, "Drafting prompt");
+      assert.equal(initialDraft.localApprovalMode, "standard");
+
+      assert.equal(await store.getComposeDraft("ws-1", "mem-1", 2) !== null, true);
+
+      const withAtt = await store.upsertComposeDraftAttachment({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        draftId: "draft-1",
+        attachment: { id: "att-1", name: "spec.md", byteLen: 42 },
+      });
+      assert.equal(withAtt.attachments.length, 1);
+
+      const activeKeys = await store.listActiveComposeDraftKeys("ws-1");
+      assert.equal(activeKeys.length, 1);
+      assert.equal(activeKeys[0]!.draftId, "draft-1");
+      assert.equal(activeKeys[0]!.connectionGeneration, 2);
+      assert.equal(activeKeys[0]!.attachments[0]!.id, "att-1");
+
+      const afterRem = await store.removeComposeDraftAttachment({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        draftId: "draft-1",
+        attachmentId: "att-1",
+      });
+      assert.equal(afterRem?.attachments.length, 0);
+
+      // Generation mismatch deletes stale draft
+      assert.equal(await store.getComposeDraft("ws-1", "mem-1", 99), null);
+
+      // Switching draftId does NOT inherit previous draftId's text/attachments/environment
+      await store.setComposeDraft({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        draftId: "draft-1",
+        text: "Previous draft text",
+        environmentKind: "granted-folder",
+        folderPath: "/tmp/prev",
+        useWorktree: true,
+        localApprovalMode: "accept-edits",
+      });
+      const switchedDraft = await store.setComposeDraft({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        draftId: "draft-new",
+      });
+      assert.equal(switchedDraft.draftId, "draft-new");
+      assert.equal(switchedDraft.text, "");
+      assert.equal(switchedDraft.attachments.length, 0);
+      assert.equal(switchedDraft.environmentKind, "workspace-only");
+      assert.equal(switchedDraft.folderPath, null);
+      assert.equal(switchedDraft.useWorktree, false);
+      assert.equal(switchedDraft.localApprovalMode, "standard");
+
+      // Re-seed draft so createThreadAndAcceptTurn clears it
+      await store.setComposeDraft({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        draftId: "draft-1",
+        text: "Will be cleared",
+      });
+
+      // 3. Atomic createThreadAndAcceptTurn + draft clear + idempotency
+      const created = await store.createThreadAndAcceptTurn({
+        id: "th-lazy-1",
+        turnId: "turn-lazy-1",
+        userMessageId: "msg-lazy-1",
+        workspaceConnectionId: "ws-1",
+        executionPolicy: {
+          workspaceAuthority: defaultAuthority,
+          capabilityProfile: "folder-write",
+          localApprovalMode: "accept-edits",
+        },
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: "/tmp/proj" },
+        originKind: "user",
+        originRef: null,
+        memberId: "mem-1",
+        text: "  # Refactor onboarding flow\nPlease clean up the steps.",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "claude",
+        model: "sonnet",
+        clientRequestId: "req-lazy-1",
+      });
+      assert.equal(created.idempotentHit, false);
+      assert.equal(created.thread.title, "Refactor onboarding flow");
+      assert.equal(created.thread.hasTurns, true);
+      assert.equal(created.thread.executionPolicy.localApprovalMode, "accept-edits");
+      assert.equal(created.threadCreatedEvent.kind, "thread_created");
+      assert.equal(created.event.kind, "turn_accepted");
+      assert.equal(created.userMessage.eventSeq, created.event.seq);
+
+      const clearedDraft = await store.getComposeDraft("ws-1", "mem-1");
+      assert.equal(clearedDraft, null);
+
+      const foundByReq = await store.findThreadByClientRequestId("ws-1", "req-lazy-1", "mem-1");
+      assert.equal(foundByReq?.id, "th-lazy-1");
+      assert.equal(
+        await store.findThreadByClientRequestId("ws-1", "req-lazy-1", "mem-other"),
+        null,
+      );
+
+      const retry = await store.createThreadAndAcceptTurn({
+        id: "th-lazy-dup",
+        turnId: "turn-lazy-dup",
+        userMessageId: "msg-lazy-dup",
+        workspaceConnectionId: "ws-1",
+        executionPolicy: {
+          workspaceAuthority: defaultAuthority,
+          capabilityProfile: "folder-write",
+          localApprovalMode: "accept-edits",
+        },
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: "/tmp/proj" },
+        originKind: "user",
+        originRef: null,
+        memberId: "mem-1",
+        text: "ignored",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        clientRequestId: "req-lazy-1",
+      });
+      assert.equal(retry.idempotentHit, true);
+      assert.equal(retry.thread.id, "th-lazy-1");
+      assert.equal(retry.turn.id, "turn-lazy-1");
+
+      // 4. updateThreadEnvironment persists localApprovalMode in policy and event
+      const envUpd = await store.updateThreadEnvironment({
+        threadId: "th-lazy-1",
+        executionPolicy: {
+          workspaceAuthority: defaultAuthority,
+          capabilityProfile: "code-execution",
+          localApprovalMode: "full-access",
+        },
+        environmentKind: "granted-folder",
+        localApprovalMode: "full-access",
+        environmentConfig: { cwd: "/tmp/proj" },
+      });
+      assert.equal(envUpd.thread.executionPolicy.localApprovalMode, "full-access");
+      assert.equal(envUpd.event.kind, "environment_updated");
+      if (envUpd.event.kind === "environment_updated") {
+        assert.equal(envUpd.event.payload.localApprovalMode, "full-access");
+      }
+
+      // 5. Remembered defaults never persist full-access + clear by connection + generation check
+      const def1 = await store.setComposerDefaults({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        providerId: "codex",
+        model: "gpt-5.4",
+        effort: "medium",
+        environmentKind: "git-worktree",
+        folderPath: "/tmp/repo",
+        preferWorktree: true,
+        localApprovalMode: "full-access",
+        autoAcceptEditsOptIn: true,
+      });
+      assert.equal(def1.localApprovalMode, "standard");
+      assert.equal(def1.preferWorktree, true);
+
+      const defOptIn = await store.setComposerDefaults({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        localApprovalMode: "accept-edits",
+        autoAcceptEditsOptIn: true,
+      });
+      assert.equal(defOptIn.localApprovalMode, "accept-edits");
+
+      const def2 = await store.setComposerDefaults({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        environmentKind: "workspace-only",
+        localApprovalMode: "full-access",
+      });
+      assert.equal(def2.localApprovalMode, "standard");
+      assert.equal((await store.getComposerDefaults("ws-1", "mem-1", 2))?.providerId, "codex");
+      // Generation mismatch deletes stale defaults
+      assert.equal(await store.getComposerDefaults("ws-1", "mem-1", 99), null);
+
+      await store.setComposeDraft({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        draftId: "draft-clear",
+        text: "to clear",
+      });
+      await store.setComposerDefaults({
+        workspaceConnectionId: "ws-1",
+        memberId: "mem-1",
+        connectionGeneration: 2,
+        providerId: "codex",
+      });
+      const clearedDraftsCount = await store.clearComposeDraftForConnection("ws-1");
+      assert.equal(clearedDraftsCount.deleted, 1);
+      const clearedDefsCount = await store.clearComposerDefaultsForConnection("ws-1");
+      assert.equal(clearedDefsCount.deleted, 1);
+      assert.equal(await store.getComposerDefaults("ws-1", "mem-1"), null);
+
+      // 6. Safe empty legacy thread cleanup + hasTurns=false
+      const emptyLegacy = await store.createThread({
+        id: "th-empty-legacy",
+        title: "New thread",
+        workspaceConnectionId: "ws-1",
+        executionPolicy: {
+          workspaceAuthority: defaultAuthority,
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+      });
+      assert.equal(emptyLegacy.thread.hasTurns, false);
+
+      // Thread with custom title or folder or record must NOT be listed/deleted
+      await store.createThread({
+        id: "th-nonempty-folder",
+        title: "New thread",
+        workspaceConnectionId: "ws-1",
+        executionPolicy: {
+          workspaceAuthority: defaultAuthority,
+          capabilityProfile: "folder-read",
+        },
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: "/tmp/proj" },
+        originKind: "user",
+        originRef: null,
+      });
+      await store.createThread({
+        id: "th-with-record",
+        title: "New thread",
+        workspaceConnectionId: "ws-1",
+        executionPolicy: {
+          workspaceAuthority: defaultAuthority,
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+      });
+      await store.upsertThreadRecord({
+        threadId: "th-with-record",
+        workspaceId: "ws-1",
+        module: "crm",
+        entity: "deal",
+        recordId: "d-1",
+        label: "Deal 1",
+      });
+
+      const candidates = await store.listEmptyLegacyThreads("ws-1");
+      assert.deepEqual(
+        candidates.map((t) => t.id),
+        ["th-empty-legacy"],
+      );
+      assert.deepEqual(
+        await store.deleteEmptyLegacyThread("th-with-record"),
+        { deleted: false },
+      );
+      assert.deepEqual(
+        await store.deleteEmptyLegacyThread("th-nonempty-folder"),
+        { deleted: false },
+      );
+      assert.deepEqual(
+        await store.deleteEmptyLegacyThread("th-empty-legacy"),
+        { deleted: true },
+      );
+      assert.equal(await store.getThread("th-empty-legacy"), null);
+      assert.ok(await store.getThread("th-with-record"));
     } finally {
       await store.close();
     }

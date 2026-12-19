@@ -44,6 +44,7 @@ import type {
   DriverInteractionResolution,
   DriverSessionEvent,
   DriverTurnInput,
+  LocalApprovalMode,
   ProviderDriver,
   ProviderSessionHandle,
   ProviderUsageSnapshot,
@@ -613,6 +614,7 @@ export class GeminiAcpDriver implements ProviderDriver {
         (kind === "agy"
           ? ["business", "folder-read", "folder-write", "code-execution"]
           : ["folder-read", "folder-write", "code-execution"]),
+      supportedApprovalModes: ["standard", "accept-edits", "full-access"],
       streaming: true,
       durableResume: true,
       cooperativeInterrupt: true,
@@ -888,6 +890,7 @@ export class GeminiAcpDriver implements ProviderDriver {
 
       let activeTurn: {
         localTurnId: string;
+        localApprovalMode: LocalApprovalMode;
         terminated: boolean;
         hadDelta: boolean;
         receivedFirstResponse: boolean;
@@ -906,6 +909,7 @@ export class GeminiAcpDriver implements ProviderDriver {
         resolveWaiter?: (() => void) | undefined;
       } | null = null;
 
+      const sessionApprovedKinds = new Set<string>();
       const externalWaitingTurns = new Set<string>();
       const pendingInteractions = new Map<
         string,
@@ -1249,10 +1253,67 @@ export class GeminiAcpDriver implements ProviderDriver {
           ) {
             return selectDenyOption(req);
           }
+          if (kind === "read" || kind === "search") {
+            return selectAllowOnceOption(req);
+          }
+          const currentTurn = activeTurn;
+          if (!currentTurn || currentTurn.terminated) {
+            return selectDenyOption(req);
+          }
+          if (
+            currentTurn.localApprovalMode === "accept-edits" ||
+            (typeof kind === "string" && sessionApprovedKinds.has(kind))
+          ) {
+            return selectAllowOnceOption(req);
+          }
         } else {
           // code-execution
           if (isOwnEverythingMcpPermission(req)) {
             return selectAllowOnceOption(req);
+          }
+          if (
+            (kind === "read" || kind === "search") &&
+            areToolLocationsContained(req, params.cwd)
+          ) {
+            return selectAllowOnceOption(req);
+          }
+          const isNonExecuteFsTool =
+            kind !== "execute" &&
+            kind !== "fetch" &&
+            (kind === "edit" ||
+              kind === "delete" ||
+              kind === "move" ||
+              (req.toolCall?.locations?.length ?? 0) > 0);
+          if (isNonExecuteFsTool) {
+            const fsContainedNonGit =
+              areToolLocationsContained(req, params.cwd) &&
+              !hasDotGitToolLocation(req, params.cwd);
+            if (!fsContainedNonGit) {
+              return selectDenyOption(req);
+            }
+            const currentTurn = activeTurn;
+            if (!currentTurn || currentTurn.terminated) {
+              return selectDenyOption(req);
+            }
+            if (
+              currentTurn.localApprovalMode === "accept-edits" ||
+              currentTurn.localApprovalMode === "full-access" ||
+              (typeof kind === "string" && sessionApprovedKinds.has(kind))
+            ) {
+              return selectAllowOnceOption(req);
+            }
+          } else {
+            const currentTurn = activeTurn;
+            if (!currentTurn || currentTurn.terminated) {
+              return selectDenyOption(req);
+            }
+            if (
+              kind === "execute" &&
+              (currentTurn.localApprovalMode === "full-access" ||
+                sessionApprovedKinds.has("execute"))
+            ) {
+              return selectAllowOnceOption(req);
+            }
           }
         }
 
@@ -1285,7 +1346,11 @@ export class GeminiAcpDriver implements ProviderDriver {
         }
 
         if (resolution?.decision === "approve") {
-          const allowAlways = resolution.input?.["scope"] === "always";
+          const scope = resolution.input?.["scope"];
+          const allowAlways = scope === "session" || scope === "always";
+          if (allowAlways && kind && !isOwnEverythingMcpPermission(req)) {
+            sessionApprovedKinds.add(kind);
+          }
           return selectAllowOption(req, allowAlways);
         }
         return selectDenyOption(req);
@@ -1588,6 +1653,8 @@ export class GeminiAcpDriver implements ProviderDriver {
 
           const turnState = {
             localTurnId: input.turnId,
+            localApprovalMode:
+              input.executionPolicy.localApprovalMode ?? "standard",
             terminated: false,
             hadDelta: false,
             receivedFirstResponse: false,

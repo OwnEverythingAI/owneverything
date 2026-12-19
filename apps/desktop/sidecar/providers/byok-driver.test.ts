@@ -90,6 +90,7 @@ describe("ByokApiDriver", () => {
     });
 
     assert.deepEqual(driver.capabilities.supportedProfiles, ["business"]);
+    assert.deepEqual(driver.capabilities.supportedApprovalModes, ["standard"]);
     assert.equal(driver.hasCredentials(), false);
 
     const unauthProbe = await driver.probe("");

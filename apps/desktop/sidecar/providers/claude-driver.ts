@@ -45,6 +45,7 @@ import type {
   DriverInteractionResolution,
   DriverSessionEvent,
   DriverTurnInput,
+  LocalApprovalMode,
   ProviderDriver,
   ProviderSessionHandle,
   ProviderUsageSnapshot,
@@ -450,11 +451,13 @@ function isWriteFolderToolContained(
 
 export async function evaluateClaudeCanUseTool(params: {
   readonly capabilityProfile: CapabilityProfile;
+  readonly localApprovalMode?: LocalApprovalMode;
   readonly cwd: string;
   readonly toolName: string;
   readonly input: Record<string, unknown>;
   readonly options: Parameters<CanUseTool>[2];
   readonly hasMcpServer?: boolean;
+  readonly sessionApprovedEditTools?: Set<string>;
   readonly requestInteraction?: (
     req: {
       readonly toolName: string;
@@ -466,6 +469,7 @@ export async function evaluateClaudeCanUseTool(params: {
 }): Promise<PermissionResult> {
   const { capabilityProfile, cwd, toolName, input, options } = params;
   const hasMcpServer = params.hasMcpServer ?? true;
+  const mode = params.localApprovalMode ?? "standard";
 
   if (isOwnEverythingMcpToolCall(toolName, options, hasMcpServer)) {
     return { behavior: "allow", toolUseID: options.toolUseID };
@@ -503,6 +507,36 @@ export async function evaluateClaudeCanUseTool(params: {
       message: `Tool '${toolName}' or out-of-folder path is denied in folder-write profile`,
       toolUseID: options.toolUseID,
     };
+  }
+
+  if (
+    capabilityProfile === "code-execution" &&
+    CLAUDE_FOLDER_WRITE_TOOLS.has(toolName) &&
+    !isWriteFolderToolContained(toolName, input, options, cwd)
+  ) {
+    return {
+      behavior: "deny",
+      message: `Tool '${toolName}' targeting .git/ or out-of-folder path is denied`,
+      toolUseID: options.toolUseID,
+    };
+  }
+
+  if (
+    CLAUDE_FOLDER_WRITE_TOOLS.has(toolName) &&
+    isWriteFolderToolContained(toolName, input, options, cwd) &&
+    (mode === "accept-edits" ||
+      (capabilityProfile === "code-execution" && mode === "full-access") ||
+      params.sessionApprovedEditTools?.has(toolName))
+  ) {
+    return { behavior: "allow", toolUseID: options.toolUseID };
+  }
+
+  if (
+    capabilityProfile === "code-execution" &&
+    mode === "full-access" &&
+    (toolName === "Bash" || toolName === "PowerShell")
+  ) {
+    return { behavior: "allow", toolUseID: options.toolUseID };
   }
 
   if (!params.requestInteraction) {
@@ -554,20 +588,24 @@ export async function evaluateClaudeCanUseTool(params: {
   });
 
   if (res.decision === "approve") {
-    if (
-      res.input?.["scope"] === "session" &&
-      options.suggestions &&
-      !options.suppressAlwaysAllowRule
-    ) {
-      const sessionScopedPermissions = options.suggestions.map((suggestion) => ({
-        ...suggestion,
-        destination: "session" as const,
-      }));
-      return {
-        behavior: "allow",
-        updatedPermissions: sessionScopedPermissions,
-        toolUseID: options.toolUseID,
-      };
+    if (res.input?.["scope"] === "session") {
+      if (
+        CLAUDE_FOLDER_WRITE_TOOLS.has(toolName) &&
+        isWriteFolderToolContained(toolName, input, options, cwd)
+      ) {
+        params.sessionApprovedEditTools?.add(toolName);
+      }
+      if (options.suggestions && !options.suppressAlwaysAllowRule) {
+        const sessionScopedPermissions = options.suggestions.map((suggestion) => ({
+          ...suggestion,
+          destination: "session" as const,
+        }));
+        return {
+          behavior: "allow",
+          updatedPermissions: sessionScopedPermissions,
+          toolUseID: options.toolUseID,
+        };
+      }
     }
     return { behavior: "allow", toolUseID: options.toolUseID };
   }
@@ -789,6 +827,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
         "folder-write",
         "code-execution",
       ],
+      supportedApprovalModes: ["standard", "accept-edits", "full-access"],
       streaming: true,
       durableResume: true,
       cooperativeInterrupt: true,
@@ -938,6 +977,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
 
     let activeTurn: {
       readonly turnId: string;
+      readonly localApprovalMode: LocalApprovalMode;
       attemptingResume: boolean;
       hadOutput: boolean;
       receivedFirstResponse: boolean;
@@ -949,6 +989,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
       resolveWaiter?: (() => void) | undefined;
     } | null = null;
 
+    const sessionApprovedEditTools = new Set<string>();
     const externalWaitingTurns = new Set<string>();
     const pendingInteractions = new Map<
       string,
@@ -1233,11 +1274,13 @@ export class ClaudeCodeDriver implements ProviderDriver {
     const canUseTool: CanUseTool = async (toolName, input, options) => {
       return evaluateClaudeCanUseTool({
         capabilityProfile: params.capabilityProfile,
+        localApprovalMode: activeTurn?.localApprovalMode ?? "standard",
         cwd: params.cwd,
         toolName,
         input,
         options,
         hasMcpServer: sessionHasMcpServer,
+        sessionApprovedEditTools,
         requestInteraction,
       });
     };
@@ -1746,6 +1789,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
 
         activeTurn = {
           turnId: input.turnId,
+          localApprovalMode:
+            input.executionPolicy.localApprovalMode ?? "standard",
           attemptingResume,
           hadOutput: false,
           receivedFirstResponse: false,

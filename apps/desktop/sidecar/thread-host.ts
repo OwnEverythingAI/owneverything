@@ -1,7 +1,11 @@
 import type { WorkspaceApproval } from "@owneverything/contracts";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import type { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import {
   getThreadGitDiff,
@@ -20,6 +24,7 @@ import type {
   DriverSessionEvent,
   EnvironmentKind,
   ExecutionPolicy,
+  LocalApprovalMode,
   ProviderDriver,
   ProviderSessionHandle,
   RiskTier,
@@ -28,11 +33,20 @@ import type {
   WorkspaceAuthority,
 } from "./providers/types.ts";
 import type { ThreadStore } from "./store/thread-store.ts";
+import {
+  LOCAL_APPROVAL_MODE_RANK,
+  clampLocalApprovalMode,
+  resolveEffectiveLocalApprovalMode,
+} from "./types.ts";
 import type {
+  ComposeDraftState,
+  CreateAndSendInput,
+  CreateAndSendResult,
   InteractionDecision,
   MessageContentBlock,
   ProviderSession,
   QueuedInput,
+  RememberedComposerDefaults,
   SendTurnResult,
   StreamDeltaPayload,
   ThreadEvent,
@@ -275,10 +289,23 @@ function normalizeDecision(
   return fallback;
 }
 
+function deriveDefaultSupportedApprovalModes(
+  profiles: readonly CapabilityProfile[],
+): readonly LocalApprovalMode[] {
+  if (profiles.includes("code-execution")) {
+    return ["standard", "accept-edits", "full-access"];
+  }
+  if (profiles.includes("folder-write")) {
+    return ["standard", "accept-edits"];
+  }
+  return ["standard"];
+}
+
 /**
  * Clamps untrusted caller (WebView) ExecutionPolicy inputs:
  * only `internal_write` may be configured by caller; `external_effect`,
  * `destructive`, and `admin` cannot be set to `"allow"`.
+ * Also clamps `localApprovalMode` against `capabilityProfile`.
  */
 export function clampExecutionPolicy(
   policy: ExecutionPolicy | undefined,
@@ -287,8 +314,20 @@ export function clampExecutionPolicy(
   const capabilityProfile =
     capabilityProfileOverride ?? policy?.capabilityProfile ?? "business";
   const auth = policy?.workspaceAuthority;
+  const localApprovalMode: LocalApprovalMode =
+    capabilityProfile === "business" || capabilityProfile === "folder-read"
+      ? "standard"
+      : capabilityProfile === "folder-write"
+        ? policy?.localApprovalMode === "accept-edits"
+          ? "accept-edits"
+          : "standard"
+        : policy?.localApprovalMode === "full-access" ||
+            policy?.localApprovalMode === "accept-edits"
+          ? policy.localApprovalMode
+          : "standard";
   return {
     capabilityProfile,
+    localApprovalMode,
     workspaceAuthority: {
       read: "allow",
       internal_write: normalizeDecision(
@@ -578,6 +617,7 @@ export class ThreadHost {
   readonly #gatewayConfigProvider?: ThreadHostOptions["gatewayConfigProvider"];
 
   readonly #threadQueues = new Map<string, Promise<unknown>>();
+  readonly #createAndSendChains = new Map<string, Promise<unknown>>();
   readonly #sessionsByThread = new Map<string, ActiveThreadSession>();
   readonly #streamBuffers = new Map<string, StreamBuffer>();
   readonly #activeTurns = new Map<string, ActiveTurnEntry>();
@@ -918,6 +958,132 @@ export class ThreadHost {
     return realAttachments;
   }
 
+  #assertVerifiedChildDirectory(
+    parentRealDir: string,
+    segment: string,
+    createIfMissing: boolean,
+    errorCode: string,
+    label: string,
+  ): string | null {
+    const childPath = path.join(parentRealDir, segment);
+    if (!fs.existsSync(childPath)) {
+      if (!createIfMissing) return null;
+      fs.mkdirSync(childPath, { mode: 0o700 });
+    }
+    const stat = fs.lstatSync(childPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new SidecarRpcError(
+        errorCode,
+        `${label} must be a non-symlink directory`,
+      );
+    }
+    const realChild = fs.realpathSync(childPath);
+    if (path.relative(parentRealDir, realChild) !== segment) {
+      throw new SidecarRpcError(
+        errorCode,
+        `${label} escapes parent directory`,
+      );
+    }
+    if (createIfMissing && process.platform !== "win32") {
+      try {
+        fs.chmodSync(realChild, 0o700);
+      } catch {
+        // ignore if unsupported
+      }
+    }
+    return realChild;
+  }
+
+  #assertVerifiedDraftAttachmentsDir(
+    workspaceConnectionId: string,
+    conn: Pick<WorkspaceConnection, "memberId" | "generation">,
+    draftId: string,
+    createIfMissing: boolean,
+  ): string | null {
+    const safeWsId = assertSafePathSegment(workspaceConnectionId, "workspaceId");
+    const safeDraftId = assertSafePathSegment(draftId, "draftId");
+    const principalKey = shortHash(
+      `${workspaceConnectionId}:${conn.memberId}:${conn.generation}`,
+    );
+    const realScratchBase = this.#assertVerifiedScratchBase(createIfMissing);
+    if (!realScratchBase) return null;
+
+    const draftsRoot = this.#assertVerifiedChildDirectory(
+      realScratchBase,
+      "_drafts",
+      createIfMissing,
+      "INVALID_ATTACHMENT",
+      "Draft staging root",
+    );
+    if (!draftsRoot) return null;
+
+    const wsDir = this.#assertVerifiedChildDirectory(
+      draftsRoot,
+      safeWsId,
+      createIfMissing,
+      "INVALID_ATTACHMENT",
+      "Workspace draft directory",
+    );
+    if (!wsDir) return null;
+
+    const principalDir = this.#assertVerifiedChildDirectory(
+      wsDir,
+      principalKey,
+      createIfMissing,
+      "INVALID_ATTACHMENT",
+      "Principal draft directory",
+    );
+    if (!principalDir) return null;
+
+    return this.#assertVerifiedChildDirectory(
+      principalDir,
+      safeDraftId,
+      createIfMissing,
+      "INVALID_ATTACHMENT",
+      "Draft directory",
+    );
+  }
+
+  #safeRemoveSubtree(targetPath: string): void {
+    if (!fs.existsSync(targetPath)) return;
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      fs.unlinkSync(targetPath);
+      return;
+    }
+    const entries = fs.readdirSync(targetPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const childPath = path.join(targetPath, entry.name);
+      this.#safeRemoveSubtree(childPath);
+    }
+    fs.rmdirSync(targetPath);
+  }
+
+  async #requireActiveDraftConnection(
+    workspaceConnectionId: string,
+  ): Promise<WorkspaceConnection> {
+    const conn = await this.#getConnectionForWorkspace(workspaceConnectionId);
+    if (!conn) {
+      throw new SidecarRpcError(
+        "UNAUTHENTICATED",
+        `Workspace connection '${workspaceConnectionId}' is not registered`,
+      );
+    }
+    if (conn.status === "revoked") {
+      throw new SidecarRpcError(
+        "WORKSPACE_REVOKED",
+        `Workspace connection '${workspaceConnectionId}' has been revoked`,
+      );
+    }
+    if (!conn.memberId || typeof conn.generation !== "number") {
+      throw new SidecarRpcError(
+        "PRINCIPAL_MISMATCH",
+        `Workspace connection '${workspaceConnectionId}' is missing principal metadata`,
+      );
+    }
+    return conn;
+  }
+
   #validateSubmittedAttachments(
     threadId: string,
     attachments: readonly ThreadAttachment[] | undefined,
@@ -1252,6 +1418,35 @@ export class ThreadHost {
       await this.#sessionPool
         .evictByConnection(workspaceConnectionId)
         .catch(() => {});
+    }
+
+    await this.#store
+      .clearComposeDraftForConnection(workspaceConnectionId)
+      .catch(() => {});
+    await this.#store
+      .clearComposerDefaultsForConnection(workspaceConnectionId)
+      .catch(() => {});
+    try {
+      const safeWsId = assertSafePathSegment(
+        workspaceConnectionId,
+        "workspaceId",
+      );
+      const realScratchBase = this.#assertVerifiedScratchBase(false);
+      if (realScratchBase) {
+        const draftsRoot = this.#assertVerifiedChildDirectory(
+          realScratchBase,
+          "_drafts",
+          false,
+          "INVALID_ATTACHMENT",
+          "Draft staging root",
+        );
+        if (draftsRoot) {
+          const wsDraftDir = path.join(draftsRoot, safeWsId);
+          this.#safeRemoveSubtree(wsDraftDir);
+        }
+      }
+    } catch {
+      // Best-effort draft disk purge on revocation
     }
   }
 
@@ -1615,7 +1810,115 @@ export class ThreadHost {
       await this.#maybeCleanupArchivedThreadAttachments(tid);
     }
 
+    await this.#reapOrphanedDraftDirectories();
+    await this.pruneEmptyLegacyThreads();
+
     return { reconciledTurnIds, expiredInteractionIds };
+  }
+
+  async #reapOrphanedDraftDirectories(): Promise<void> {
+    try {
+      const realScratchBase = this.#assertVerifiedScratchBase(false);
+      if (!realScratchBase) return;
+      const draftsRootPath = path.join(realScratchBase, "_drafts");
+      if (!fs.existsSync(draftsRootPath)) return;
+      const draftsRootStat = fs.lstatSync(draftsRootPath);
+      if (draftsRootStat.isSymbolicLink()) {
+        fs.unlinkSync(draftsRootPath);
+        return;
+      }
+      if (!draftsRootStat.isDirectory()) return;
+
+      const activeKeys = await this.#store.listActiveComposeDraftKeys();
+      const activeKeySet = new Set<string>();
+      for (const item of activeKeys) {
+        try {
+          const safeWsId = assertSafePathSegment(
+            item.workspaceConnectionId,
+            "workspaceId",
+          );
+          const safeDraftId = assertSafePathSegment(item.draftId, "draftId");
+          const principalKey = shortHash(
+            `${item.workspaceConnectionId}:${item.memberId}:${item.connectionGeneration}`,
+          );
+          activeKeySet.add(`${safeWsId}/${principalKey}/${safeDraftId}`);
+        } catch {
+          // Ignore malformed draft keys
+        }
+      }
+
+      for (const wsEntry of fs.readdirSync(draftsRootPath, {
+        withFileTypes: true,
+      })) {
+        const wsPath = path.join(draftsRootPath, wsEntry.name);
+        const wsStat = fs.lstatSync(wsPath);
+        if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) {
+          this.#safeRemoveSubtree(wsPath);
+          continue;
+        }
+        for (const principalEntry of fs.readdirSync(wsPath, {
+          withFileTypes: true,
+        })) {
+          const principalPath = path.join(wsPath, principalEntry.name);
+          const principalStat = fs.lstatSync(principalPath);
+          if (principalStat.isSymbolicLink() || !principalStat.isDirectory()) {
+            this.#safeRemoveSubtree(principalPath);
+            continue;
+          }
+          for (const draftEntry of fs.readdirSync(principalPath, {
+            withFileTypes: true,
+          })) {
+            const draftPath = path.join(principalPath, draftEntry.name);
+            const key = `${wsEntry.name}/${principalEntry.name}/${draftEntry.name}`;
+            if (!activeKeySet.has(key)) {
+              this.#safeRemoveSubtree(draftPath);
+            }
+          }
+          if (fs.readdirSync(principalPath).length === 0) {
+            fs.rmdirSync(principalPath);
+          }
+        }
+        if (fs.readdirSync(wsPath).length === 0) {
+          fs.rmdirSync(wsPath);
+        }
+      }
+    } catch {
+      // Best-effort boot orphan draft cleanup
+    }
+  }
+
+  async pruneEmptyLegacyThreads(): Promise<readonly string[]> {
+    const candidates = await this.#store.listEmptyLegacyThreads();
+    const deletedIds: string[] = [];
+    for (const candidate of candidates) {
+      if (candidate.environmentKind !== "workspace-only") continue;
+      const snap = await this.#store
+        .getThreadSnapshot(candidate.id, { messageLimit: 1 })
+        .catch(() => null);
+      if (snap && snap.viewState.draftText.trim().length > 0) {
+        continue;
+      }
+      let hasAttachments = false;
+      try {
+        const attDir = this.#assertVerifiedThreadAttachmentsDir(
+          candidate.id,
+          false,
+        );
+        if (attDir && fs.readdirSync(attDir).length > 0) {
+          hasAttachments = true;
+        }
+      } catch {
+        hasAttachments = true;
+      }
+      if (hasAttachments) continue;
+      const res = await this.#store
+        .deleteEmptyLegacyThread(candidate.id)
+        .catch(() => ({ deleted: false }));
+      if (res.deleted) {
+        deletedIds.push(candidate.id);
+      }
+    }
+    return deletedIds;
   }
 
   async listThreads(params?: {
@@ -1872,64 +2175,203 @@ export class ThreadHost {
     return { ok: true as const };
   }
 
-  async createThread(params: {
-    readonly id?: string;
-    readonly title?: string;
-    readonly workspaceConnectionId: string;
-    readonly providerId?: string;
-    readonly model?: string | null;
-    readonly capabilityProfile?: CapabilityProfile;
-    readonly executionPolicy?: ExecutionPolicy;
-    readonly environmentKind?: EnvironmentKind;
-    readonly environmentConfig?: Record<string, unknown>;
-    readonly originKind?: string;
-    readonly originRef?: string | null;
-  }): Promise<{ thread: ThreadSummary; snapshot: ThreadSnapshot }> {
-    const id = assertSafePathSegment(
-      params.id ?? `th-${randomUUID()}`,
-      "threadId",
-    );
-    const capabilityProfile: CapabilityProfile =
-      params.executionPolicy?.capabilityProfile ??
-      params.capabilityProfile ??
-      "business";
+  async #validateAndResolveThreadEnvironment(params: {
+    readonly mode: "create" | "update";
+    readonly providerId: string;
+    readonly environmentKind?: EnvironmentKind | undefined;
+    readonly capabilityProfile?: CapabilityProfile | undefined;
+    readonly localApprovalMode?: LocalApprovalMode | undefined;
+    readonly executionPolicy?: ExecutionPolicy | undefined;
+    readonly confirmEscalation?: boolean | undefined;
+    readonly existing?: {
+      readonly capabilityProfile: CapabilityProfile;
+      readonly localApprovalMode?: LocalApprovalMode | undefined;
+      readonly folderChanged: boolean;
+      readonly environmentKindChanged: boolean;
+    };
+  }): Promise<{
+    readonly environmentKind: EnvironmentKind;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly localApprovalMode: LocalApprovalMode;
+    readonly executionPolicy: ExecutionPolicy;
+  }> {
+    if (
+      params.confirmEscalation !== undefined &&
+      typeof params.confirmEscalation !== "boolean"
+    ) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "confirmEscalation must be a boolean",
+      );
+    }
+
     const environmentKind: EnvironmentKind =
       params.environmentKind ?? "workspace-only";
+    const explicitApprovalMode =
+      params.localApprovalMode ?? params.executionPolicy?.localApprovalMode;
+    const explicitProfile =
+      params.executionPolicy?.capabilityProfile ?? params.capabilityProfile;
 
-    if (!isValidProfileEnvironmentPair(capabilityProfile, environmentKind)) {
-      throw new Error(
-        `Invalid capabilityProfile '${capabilityProfile}' for environmentKind '${environmentKind}'`,
+    let capabilityProfile: CapabilityProfile;
+    let localApprovalMode: LocalApprovalMode;
+    if (explicitProfile !== undefined) {
+      capabilityProfile = explicitProfile;
+      if (!isValidProfileEnvironmentPair(capabilityProfile, environmentKind)) {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          `Invalid capabilityProfile '${capabilityProfile}' for environmentKind '${environmentKind}'`,
+        );
+      }
+      localApprovalMode = explicitApprovalMode ?? "standard";
+      if (
+        (capabilityProfile === "business" ||
+          capabilityProfile === "folder-read") &&
+        localApprovalMode !== "standard"
+      ) {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          `Invalid localApprovalMode '${localApprovalMode}' for capabilityProfile '${capabilityProfile}'`,
+        );
+      }
+      if (
+        capabilityProfile === "folder-write" &&
+        localApprovalMode === "full-access"
+      ) {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          `Invalid localApprovalMode '${localApprovalMode}' for capabilityProfile '${capabilityProfile}'`,
+        );
+      }
+    } else {
+      if (
+        environmentKind === "workspace-only" &&
+        explicitApprovalMode !== undefined &&
+        explicitApprovalMode !== "standard"
+      ) {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          `Invalid localApprovalMode '${explicitApprovalMode}' for environmentKind 'workspace-only'`,
+        );
+      }
+      const resolved = resolveEffectiveLocalApprovalMode(
+        environmentKind,
+        explicitApprovalMode,
       );
+      capabilityProfile = resolved.capabilityProfile;
+      localApprovalMode = resolved.localApprovalMode;
     }
 
-    const providerId = params.providerId ?? this.#defaultProviderId;
-    const driver = this.#getDriverOrThrow(providerId);
-    if (!driver.capabilities.supportedProfiles.includes(capabilityProfile)) {
-      throw new SidecarRpcError(
-        "UNSUPPORTED_PROFILE",
-        `Provider '${providerId}' does not support capability profile '${capabilityProfile}'`,
-      );
+    const nonInteractivePresets = new Set(["script", "ollama", "openclaw"]);
+    if (
+      !nonInteractivePresets.has(params.providerId) ||
+      this.#drivers.has(params.providerId)
+    ) {
+      const driver = this.#getDriverOrThrow(params.providerId);
+      if (!driver.capabilities.supportedProfiles.includes(capabilityProfile)) {
+        throw new SidecarRpcError(
+          "UNSUPPORTED_PROFILE",
+          `Provider '${params.providerId}' does not support capability profile '${capabilityProfile}'`,
+        );
+      }
+      const supportedModes =
+        driver.capabilities.supportedApprovalModes ??
+        deriveDefaultSupportedApprovalModes(driver.capabilities.supportedProfiles);
+      if (!supportedModes.includes(localApprovalMode)) {
+        throw new SidecarRpcError(
+          "UNSUPPORTED_PROFILE",
+          `Provider '${params.providerId}' does not support localApprovalMode '${localApprovalMode}'`,
+        );
+      }
     }
 
-    const executionPolicy: ExecutionPolicy = this.#clampCallerPolicy
-      ? clampExecutionPolicy(params.executionPolicy, capabilityProfile)
-      : (params.executionPolicy ?? {
+    const basePolicy: ExecutionPolicy = params.executionPolicy
+      ? {
+          ...params.executionPolicy,
+          capabilityProfile,
+          localApprovalMode,
+        }
+      : {
           workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
           capabilityProfile,
-        });
+          localApprovalMode,
+        };
+    const executionPolicy: ExecutionPolicy = this.#clampCallerPolicy
+      ? clampExecutionPolicy(basePolicy, capabilityProfile)
+      : basePolicy;
 
+    if (params.mode === "create") {
+      if (
+        (capabilityProfile !== "business" ||
+          localApprovalMode === "full-access") &&
+        params.confirmEscalation !== true
+      ) {
+        throw new SidecarRpcError(
+          "ESCALATION_CONFIRMATION_REQUIRED",
+          "Explicit user confirmation is required to create a thread with local folder, execution, or full-access capabilities",
+        );
+      }
+    } else if (params.existing) {
+      const currentRank =
+        CAPABILITY_PROFILE_RANK[params.existing.capabilityProfile];
+      const nextRank = CAPABILITY_PROFILE_RANK[capabilityProfile];
+      const currentApprovalRank =
+        LOCAL_APPROVAL_MODE_RANK[
+          params.existing.localApprovalMode ?? "standard"
+        ];
+      const nextApprovalRank = LOCAL_APPROVAL_MODE_RANK[localApprovalMode];
+      if (
+        (nextRank > currentRank ||
+          nextApprovalRank > currentApprovalRank ||
+          params.existing.folderChanged ||
+          (params.existing.environmentKindChanged &&
+            environmentKind !== "workspace-only")) &&
+        params.confirmEscalation !== true
+      ) {
+        throw new SidecarRpcError(
+          "ESCALATION_CONFIRMATION_REQUIRED",
+          "Explicit user confirmation is required to widen capability profile, elevate localApprovalMode, change environment, or switch folder",
+        );
+      }
+    }
+
+    return {
+      environmentKind,
+      capabilityProfile,
+      localApprovalMode,
+      executionPolicy,
+    };
+  }
+
+  async #prepareThreadEnvironmentConfig(params: {
+    readonly threadId: string;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly environmentKind: EnvironmentKind;
+    readonly providerId: string;
+    readonly model?: string | null | undefined;
+    readonly environmentConfig?: Record<string, unknown> | undefined;
+  }): Promise<{
+    readonly envConfig: Record<string, unknown>;
+    readonly createdWorktreeInfo: {
+      repoRoot: string;
+      worktreePath: string;
+      branchName: string | null;
+    } | null;
+  }> {
     const envConfig: Record<string, unknown> = {
       ...(params.environmentConfig ?? {}),
-      providerId,
+      providerId: params.providerId,
       ...(params.model !== undefined ? { model: params.model } : {}),
     };
 
-    let createdWorktreeInfo: { repoRoot: string; worktreePath: string } | null =
-      null;
+    let createdWorktreeInfo: {
+      repoRoot: string;
+      worktreePath: string;
+      branchName: string | null;
+    } | null = null;
 
-    if (environmentKind === "granted-folder") {
+    if (params.environmentKind === "granted-folder") {
       const resolvedCwd = this.#resolveSessionCwd(
-        id,
+        params.threadId,
         "granted-folder",
         envConfig,
       );
@@ -1938,7 +2380,7 @@ export class ThreadHost {
         this.#grantedFolders,
         {
           allowOutsideRepoAsNonGit: true,
-          includeStatus: capabilityProfile === "code-execution",
+          includeStatus: params.capabilityProfile === "code-execution",
         },
       );
       envConfig["cwd"] = resolvedCwd;
@@ -1948,7 +2390,7 @@ export class ThreadHost {
       } else {
         delete envConfig["repoRoot"];
       }
-    } else if (environmentKind === "git-worktree") {
+    } else if (params.environmentKind === "git-worktree") {
       const rawRepo =
         typeof envConfig["repoDir"] === "string" && envConfig["repoDir"].trim()
           ? envConfig["repoDir"].trim()
@@ -1972,13 +2414,14 @@ export class ThreadHost {
           repoDir: repoInfo.repoRoot,
           worktreePath: envConfig["worktreePath"].trim(),
           appDataDir: this.#appDataDir,
-          threadId: id,
+          threadId: params.threadId,
           grantedFolders: this.#grantedFolders,
         });
         if (!wtCheck.owned || !wtCheck.exists) {
           throw new PolicyError(
             "WORKTREE_NOT_OWNED",
-            wtCheck.warnings[0] ?? "Provided worktreePath is not a valid worktree of repoDir",
+            wtCheck.warnings[0] ??
+              "Provided worktreePath is not a valid worktree of repoDir",
           );
         }
         envConfig["repoDir"] = repoInfo.repoRoot;
@@ -1991,7 +2434,7 @@ export class ThreadHost {
           typeof envConfig["branchName"] === "string" &&
           envConfig["branchName"].trim()
             ? envConfig["branchName"].trim()
-            : `oe/${id}`;
+            : `oe/${params.threadId}`;
         const baseRef =
           typeof envConfig["baseRef"] === "string" && envConfig["baseRef"].trim()
             ? envConfig["baseRef"].trim()
@@ -2008,12 +2451,13 @@ export class ThreadHost {
           branchName,
           ...(baseRef ? { baseRef } : {}),
           appDataDir: this.#appDataDir,
-          threadId: id,
+          threadId: params.threadId,
           grantedFolders: this.#grantedFolders,
         });
         createdWorktreeInfo = {
           repoRoot: created.repoRoot,
           worktreePath: created.worktreePath,
+          branchName: created.branchName,
         };
         envConfig["repoDir"] = created.repoRoot;
         envConfig["cwd"] = created.worktreePath;
@@ -2024,6 +2468,49 @@ export class ThreadHost {
         delete envConfig["worktreeRemovedAt"];
       }
     }
+
+    return { envConfig, createdWorktreeInfo };
+  }
+
+  async createThread(params: {
+    readonly id?: string;
+    readonly title?: string;
+    readonly workspaceConnectionId: string;
+    readonly providerId?: string;
+    readonly model?: string | null;
+    readonly capabilityProfile?: CapabilityProfile;
+    readonly localApprovalMode?: LocalApprovalMode;
+    readonly executionPolicy?: ExecutionPolicy;
+    readonly environmentKind?: EnvironmentKind;
+    readonly environmentConfig?: Record<string, unknown>;
+    readonly confirmEscalation?: boolean;
+    readonly originKind?: string;
+    readonly originRef?: string | null;
+  }): Promise<{ thread: ThreadSummary; snapshot: ThreadSnapshot }> {
+    const id = assertSafePathSegment(
+      params.id ?? `th-${randomUUID()}`,
+      "threadId",
+    );
+    const providerId = params.providerId ?? this.#defaultProviderId;
+    const resolvedEnv = await this.#validateAndResolveThreadEnvironment({
+      mode: "create",
+      providerId,
+      environmentKind: params.environmentKind,
+      capabilityProfile: params.capabilityProfile,
+      localApprovalMode: params.localApprovalMode,
+      executionPolicy: params.executionPolicy,
+      confirmEscalation: params.confirmEscalation,
+    });
+
+    const { envConfig, createdWorktreeInfo } =
+      await this.#prepareThreadEnvironmentConfig({
+        threadId: id,
+        capabilityProfile: resolvedEnv.capabilityProfile,
+        environmentKind: resolvedEnv.environmentKind,
+        providerId,
+        model: params.model,
+        environmentConfig: params.environmentConfig,
+      });
 
     const connection = await this.#getConnectionForWorkspace(
       params.workspaceConnectionId,
@@ -2036,8 +2523,8 @@ export class ThreadHost {
           id,
           title: params.title?.trim() || "New thread",
           workspaceConnectionId: params.workspaceConnectionId,
-          executionPolicy,
-          environmentKind,
+          executionPolicy: resolvedEnv.executionPolicy,
+          environmentKind: resolvedEnv.environmentKind,
           environmentConfig: envConfig,
           originKind: params.originKind ?? "user",
           originRef: params.originRef ?? null,
@@ -2061,6 +2548,820 @@ export class ThreadHost {
         throw err;
       }
     });
+  }
+
+  async createAndSend(params: CreateAndSendInput): Promise<CreateAndSendResult> {
+    if (this.#closed) {
+      throw new Error("ThreadHost is closed");
+    }
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    if (this.#connectionRegistry && conn.status !== "connected") {
+      throw new SidecarRpcError(
+        "UNAUTHENTICATED",
+        `Workspace connection '${params.workspaceConnectionId}' is ${conn.status}`,
+      );
+    }
+    if (typeof params.text !== "string" || !params.text.trim()) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "Message text cannot be empty",
+      );
+    }
+    const clientRequestId = assertSafePathSegment(
+      params.clientRequestId,
+      "clientRequestId",
+    );
+
+    const dedupeKey = `${params.workspaceConnectionId}:${conn.memberId}:${clientRequestId}`;
+    const prev = this.#createAndSendChains.get(dedupeKey) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() =>
+        this.#createAndSendSerialized(params, conn, clientRequestId),
+      );
+    this.#createAndSendChains.set(dedupeKey, next);
+    try {
+      return await next;
+    } finally {
+      if (this.#createAndSendChains.get(dedupeKey) === next) {
+        this.#createAndSendChains.delete(dedupeKey);
+      }
+    }
+  }
+
+  async #createAndSendSerialized(
+    params: CreateAndSendInput,
+    conn: WorkspaceConnection,
+    clientRequestId: string,
+  ): Promise<CreateAndSendResult> {
+    const existing = await this.#store.findThreadByClientRequestId(
+      params.workspaceConnectionId,
+      clientRequestId,
+      conn.memberId,
+    );
+    if (existing) {
+      await this.#assertThreadPrincipalAccess(
+        existing.id,
+        params.workspaceConnectionId,
+      );
+      const snapshot = await this.#store.getThreadSnapshot(existing.id);
+      const firstTurn = snapshot.turns[0] ?? null;
+      const acceptedPage = await this.#store.listThreadEventsAfter(
+        existing.id,
+        0,
+        10,
+      );
+      const acceptedEv = acceptedPage.events.find(
+        (e) => e.kind === "turn_accepted",
+      );
+      return {
+        thread: snapshot.thread,
+        snapshot,
+        sendResult: {
+          threadId: existing.id,
+          turnId: firstTurn?.id ?? null,
+          acceptedSeq: acceptedEv?.seq ?? snapshot.lastSeq,
+          queued: false,
+          clientRequestId,
+        },
+        idempotentHit: true,
+      };
+    }
+
+    const providerId = params.providerId ?? this.#defaultProviderId;
+    const resolvedEnv = await this.#validateAndResolveThreadEnvironment({
+      mode: "create",
+      providerId,
+      environmentKind: params.environmentKind,
+      capabilityProfile: params.capabilityProfile,
+      localApprovalMode: params.localApprovalMode,
+      executionPolicy: params.executionPolicy,
+      confirmEscalation: params.confirmEscalation,
+    });
+    const driver = this.#getDriverOrThrow(providerId);
+
+    const threadId = `th-${randomUUID()}`;
+    const turnId = `turn-${randomUUID()}`;
+    const userMessageId = `msg-${randomUUID()}`;
+
+    const requestedAttachments = params.attachments ?? [];
+    if (requestedAttachments.length > MAX_ATTACHMENTS_PER_THREAD_TURN) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        `Too many attachments (max ${MAX_ATTACHMENTS_PER_THREAD_TURN} per turn)`,
+      );
+    }
+
+    let promotedAttachments: ThreadAttachment[] = [];
+    let createdScratchDir = false;
+    let createdWorktreeInfo: {
+      repoRoot: string;
+      worktreePath: string;
+      branchName: string | null;
+    } | null = null;
+
+    const cleanupCreatedResources = async (): Promise<void> => {
+      if (createdScratchDir) {
+        try {
+          const realScratchBase = this.#assertVerifiedScratchBase(false);
+          if (realScratchBase) {
+            const safeThreadScratch = path.join(
+              realScratchBase,
+              toSafeThreadScratchDirName(threadId),
+            );
+            this.#safeRemoveSubtree(safeThreadScratch);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (createdWorktreeInfo) {
+        await removeGrantedWorktree({
+          repoDir: createdWorktreeInfo.repoRoot,
+          worktreePath: createdWorktreeInfo.worktreePath,
+          appDataDir: this.#appDataDir,
+          threadId,
+          grantedFolders: this.#grantedFolders,
+          force: true,
+        }).catch(() => {});
+        if (createdWorktreeInfo.branchName) {
+          await execFileAsync(
+            "git",
+            ["branch", "-D", createdWorktreeInfo.branchName],
+            { cwd: createdWorktreeInfo.repoRoot },
+          ).catch(() => {});
+        }
+      }
+      this.#threadConnections.delete(threadId);
+    };
+
+    if (requestedAttachments.length > 0) {
+      if (typeof params.draftId !== "string" || !params.draftId.trim()) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "draftId is required when submitting draft attachments",
+        );
+      }
+      const verifiedDraftDir = this.#assertVerifiedDraftAttachmentsDir(
+        params.workspaceConnectionId,
+        conn,
+        params.draftId,
+        false,
+      );
+      if (!verifiedDraftDir) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "Draft attachments directory does not exist",
+        );
+      }
+      const targetDir = this.#assertVerifiedThreadAttachmentsDir(threadId, true);
+      if (!targetDir) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "Failed to initialize thread attachments directory",
+        );
+      }
+      createdScratchDir = true;
+      try {
+        for (const att of requestedAttachments) {
+          if (
+            !att ||
+            typeof att.id !== "string" ||
+            !att.id.trim() ||
+            typeof att.name !== "string" ||
+            !att.name.trim() ||
+            typeof att.path !== "string" ||
+            !att.path.trim()
+          ) {
+            throw new SidecarRpcError(
+              "INVALID_ATTACHMENT",
+              "Attachment must include id, name, and path",
+            );
+          }
+          const safeAttId = assertSafePathSegment(att.id.trim(), "attachmentId");
+          const mimeType =
+            typeof att.mimeType === "string"
+              ? att.mimeType.trim().toLowerCase()
+              : "";
+          if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(mimeType)) {
+            throw new SidecarRpcError(
+              "INVALID_ATTACHMENT",
+              `Disallowed attachment mimeType: "${String(att.mimeType)}"`,
+            );
+          }
+          const safeName = sanitizeAttachmentFilename(att.name, mimeType);
+          const srcRealPath = assertContainedAttachmentPath(
+            verifiedDraftDir,
+            att.path,
+          );
+          const srcBytes = fs.readFileSync(srcRealPath);
+          if (srcBytes.byteLength === 0) {
+            throw new SidecarRpcError(
+              "INVALID_ATTACHMENT",
+              "Attachment payload cannot be empty",
+            );
+          }
+          if (srcBytes.byteLength > MAX_ATTACHMENT_BYTES) {
+            throw new SidecarRpcError(
+              "ATTACHMENT_TOO_LARGE",
+              `Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`,
+            );
+          }
+          const destPath = path.join(targetDir, `${safeAttId}-${safeName}`);
+          fs.writeFileSync(destPath, srcBytes, { mode: 0o600, flag: "wx" });
+          if (process.platform !== "win32") {
+            try {
+              fs.chmodSync(destPath, 0o600);
+            } catch {
+              // ignore if unsupported
+            }
+          }
+          const destRealPath = assertContainedAttachmentPath(targetDir, destPath);
+          promotedAttachments.push({
+            id: safeAttId,
+            name: safeName,
+            mimeType,
+            byteLen: srcBytes.byteLength,
+            path: destRealPath,
+          });
+        }
+      } catch (err) {
+        await cleanupCreatedResources();
+        throw err;
+      }
+    }
+
+    let envConfig: Record<string, unknown>;
+    try {
+      const prepared = await this.#prepareThreadEnvironmentConfig({
+        threadId,
+        capabilityProfile: resolvedEnv.capabilityProfile,
+        environmentKind: resolvedEnv.environmentKind,
+        providerId,
+        model: params.model,
+        environmentConfig: params.environmentConfig,
+      });
+      envConfig = prepared.envConfig;
+      createdWorktreeInfo = prepared.createdWorktreeInfo;
+    } catch (err) {
+      await cleanupCreatedResources();
+      throw err;
+    }
+
+    this.#threadConnections.set(threadId, params.workspaceConnectionId);
+
+    return this.#enqueueThread(threadId, async () => {
+      let created: Awaited<
+        ReturnType<ThreadStore["createThreadAndAcceptTurn"]>
+      >;
+      try {
+        created = await this.#store.createThreadAndAcceptTurn({
+          id: threadId,
+          turnId,
+          userMessageId,
+          ...(params.title !== undefined ? { title: params.title } : {}),
+          workspaceConnectionId: params.workspaceConnectionId,
+          executionPolicy: resolvedEnv.executionPolicy,
+          environmentKind: resolvedEnv.environmentKind,
+          environmentConfig: envConfig,
+          originKind: params.originKind ?? "user",
+          originRef: params.originRef ?? null,
+          connection: conn,
+          memberId: conn.memberId,
+          clearComposeDraft: true,
+          text: params.text,
+          attachments: promotedAttachments,
+          providerSessionId: null,
+          principalKind: "human",
+          triggerKind: "user_message",
+          providerId,
+          ...(params.model !== undefined ? { model: params.model } : {}),
+          clientRequestId,
+        });
+      } catch (err) {
+        await cleanupCreatedResources();
+        throw err;
+      }
+
+      if (created.idempotentHit) {
+        await cleanupCreatedResources();
+        await this.#assertThreadPrincipalAccess(
+          created.thread.id,
+          params.workspaceConnectionId,
+        );
+        const snapshot = await this.#store.getThreadSnapshot(created.thread.id);
+        return {
+          thread: snapshot.thread,
+          snapshot,
+          sendResult: {
+            threadId: created.thread.id,
+            turnId: created.turn.id,
+            acceptedSeq: created.event.seq,
+            queued: false,
+            clientRequestId,
+          },
+          idempotentHit: true,
+        };
+      }
+
+      if (params.draftId) {
+        try {
+          const draftDir = this.#assertVerifiedDraftAttachmentsDir(
+            params.workspaceConnectionId,
+            conn,
+            params.draftId,
+            false,
+          );
+          if (draftDir) {
+            this.#safeRemoveSubtree(draftDir);
+          }
+        } catch {
+          // Best-effort draft disk cleanup after atomic promotion
+        }
+      }
+
+      try {
+        const existingDefaults = await this.#store.getComposerDefaults(
+          params.workspaceConnectionId,
+          conn.memberId,
+          conn.generation,
+        );
+        const prevOptIn = Boolean(existingDefaults?.autoAcceptEditsOptIn);
+        const nextAutoAcceptOptIn =
+          resolvedEnv.environmentKind === "workspace-only"
+            ? false
+            : resolvedEnv.localApprovalMode === "standard"
+              ? false
+              : prevOptIn;
+        const nextDefaultMode: "standard" | "accept-edits" =
+          nextAutoAcceptOptIn &&
+          (resolvedEnv.localApprovalMode === "accept-edits" ||
+            resolvedEnv.localApprovalMode === "full-access")
+            ? "accept-edits"
+            : "standard";
+        const defaultFolderPath =
+          resolvedEnv.environmentKind === "git-worktree"
+            ? typeof envConfig["repoDir"] === "string"
+              ? envConfig["repoDir"]
+              : null
+            : resolvedEnv.environmentKind === "granted-folder"
+              ? typeof envConfig["cwd"] === "string"
+                ? envConfig["cwd"]
+                : null
+              : null;
+        await this.#store.setComposerDefaults({
+          workspaceConnectionId: params.workspaceConnectionId,
+          memberId: conn.memberId,
+          connectionGeneration: conn.generation,
+          providerId,
+          ...(params.model !== undefined ? { model: params.model } : {}),
+          ...(params.effort !== undefined ? { effort: params.effort } : {}),
+          environmentKind: resolvedEnv.environmentKind,
+          folderPath: defaultFolderPath,
+          preferWorktree: resolvedEnv.environmentKind === "git-worktree",
+          localApprovalMode: nextDefaultMode,
+          autoAcceptEditsOptIn: nextAutoAcceptOptIn,
+        });
+      } catch {
+        // Best-effort defaults update
+      }
+
+      const abortController = new AbortController();
+      this.#markTurnActive(
+        created.turn.id,
+        created.thread.id,
+        null,
+        abortController,
+      );
+      this.#emitThreadEvent(created.threadCreatedEvent);
+      for (const ev of created.updatedThreadEvents) {
+        this.#emitThreadEvent(ev);
+      }
+      this.#emitThreadEvent(created.event);
+
+      const snapshot = await this.#store.getThreadSnapshot(created.thread.id);
+      this.#notifyWorkspaceThreadSummary(snapshot.thread);
+
+      const resolvedModel =
+        params.model !== undefined ? params.model : snapshot.thread.model;
+      void this.#launchTurnAsync({
+        thread: snapshot.thread,
+        providerSessions: snapshot.providerSessions,
+        resumeMessages: snapshot.messages,
+        driver,
+        providerId,
+        model: resolvedModel,
+        effort: params.effort ?? null,
+        prompt: params.text,
+        attachments: promotedAttachments,
+        capabilityProfile: resolvedEnv.capabilityProfile,
+        executionPolicy: resolvedEnv.executionPolicy,
+        turnId: created.turn.id,
+        principalKind: "human",
+        triggerKind: "user_message",
+        memberId: conn.memberId,
+        connectionGeneration: conn.generation,
+        abortController,
+      });
+
+      return {
+        thread: snapshot.thread,
+        snapshot,
+        sendResult: {
+          threadId: created.thread.id,
+          turnId: created.turn.id,
+          acceptedSeq: created.event.seq,
+          queued: false,
+          clientRequestId,
+        },
+        idempotentHit: false,
+      };
+    });
+  }
+
+  async getComposeDraft(workspaceConnectionId: string): Promise<{
+    readonly draft: ComposeDraftState | null;
+  }> {
+    const conn = await this.#requireActiveDraftConnection(workspaceConnectionId);
+    const draft = await this.#store.getComposeDraft(
+      workspaceConnectionId,
+      conn.memberId,
+      conn.generation,
+    );
+    return { draft };
+  }
+
+  async setComposeDraft(params: {
+    readonly workspaceConnectionId: string;
+    readonly draftId: string;
+    readonly text?: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId?: string | null;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly environmentKind?: EnvironmentKind;
+    readonly folderPath?: string | null;
+    readonly useWorktree?: boolean;
+    readonly localApprovalMode?: LocalApprovalMode;
+  }): Promise<{ readonly draft: ComposeDraftState }> {
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const safeDraftId = assertSafePathSegment(params.draftId, "draftId");
+    const draft = await this.#store.setComposeDraft({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: conn.memberId,
+      connectionGeneration: conn.generation,
+      draftId: safeDraftId,
+      ...(params.text !== undefined ? { text: params.text } : {}),
+      ...(params.attachments !== undefined
+        ? { attachments: params.attachments }
+        : {}),
+      ...(params.providerId !== undefined
+        ? { providerId: params.providerId }
+        : {}),
+      ...(params.model !== undefined ? { model: params.model } : {}),
+      ...(params.effort !== undefined ? { effort: params.effort } : {}),
+      ...(params.environmentKind !== undefined
+        ? { environmentKind: params.environmentKind }
+        : {}),
+      ...(params.folderPath !== undefined
+        ? { folderPath: params.folderPath }
+        : {}),
+      ...(params.useWorktree !== undefined
+        ? { useWorktree: params.useWorktree }
+        : {}),
+      ...(params.localApprovalMode !== undefined
+        ? { localApprovalMode: params.localApprovalMode }
+        : {}),
+    });
+    return { draft };
+  }
+
+  async stageDraftAttachment(params: {
+    readonly workspaceConnectionId: string;
+    readonly draftId: string;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly dataBase64: string;
+  }): Promise<{ readonly draftId: string; readonly attachment: ThreadAttachment }> {
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const safeDraftId = assertSafePathSegment(params.draftId, "draftId");
+    const mimeType =
+      typeof params.mimeType === "string"
+        ? params.mimeType.trim().toLowerCase()
+        : "";
+    if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(mimeType)) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        `Unsupported attachment mimeType: "${String(params.mimeType)}"`,
+      );
+    }
+    if (typeof params.dataBase64 !== "string") {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Attachment dataBase64 must be a string",
+      );
+    }
+    if (params.dataBase64.length > MAX_ATTACHMENT_BASE64_CHARS) {
+      throw new SidecarRpcError(
+        "ATTACHMENT_TOO_LARGE",
+        `Encoded attachment exceeds max ${MAX_ATTACHMENT_BASE64_CHARS} base64 chars`,
+      );
+    }
+    const cleanedBase64 = params.dataBase64.replace(/\s+/g, "");
+    if (
+      cleanedBase64.length === 0 ||
+      cleanedBase64.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedBase64)
+    ) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Attachment dataBase64 is not valid base64",
+      );
+    }
+    const decoded = Buffer.from(cleanedBase64, "base64");
+    if (decoded.byteLength === 0) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Attachment payload cannot be empty",
+      );
+    }
+    if (decoded.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new SidecarRpcError(
+        "ATTACHMENT_TOO_LARGE",
+        `Attachment exceeds maximum size of ${MAX_ATTACHMENT_BYTES} bytes`,
+      );
+    }
+
+    const draftDir = this.#assertVerifiedDraftAttachmentsDir(
+      params.workspaceConnectionId,
+      conn,
+      safeDraftId,
+      true,
+    );
+    if (!draftDir) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Failed to initialize draft attachments directory",
+      );
+    }
+    const existingFiles = fs
+      .readdirSync(draftDir, { withFileTypes: true })
+      .filter((e) => !e.isDirectory());
+    if (existingFiles.length >= MAX_ATTACHMENTS_PER_THREAD_TURN) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        `Too many staged draft attachments (max ${MAX_ATTACHMENTS_PER_THREAD_TURN})`,
+      );
+    }
+
+    const attId = `att-${randomUUID()}`;
+    const safeName = sanitizeAttachmentFilename(params.name, mimeType);
+    const targetPath = path.join(draftDir, `${attId}-${safeName}`);
+    fs.writeFileSync(targetPath, decoded, { mode: 0o600, flag: "wx" });
+    const targetStat = fs.lstatSync(targetPath);
+    if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+      fs.unlinkSync(targetPath);
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Attachment file must be a regular non-symlink file",
+      );
+    }
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(targetPath, 0o600);
+      } catch {
+        // ignore if unsupported
+      }
+    }
+    const realPath = assertContainedAttachmentPath(draftDir, targetPath);
+    const attachment: ThreadAttachment = {
+      id: attId,
+      name: safeName,
+      mimeType,
+      byteLen: decoded.byteLength,
+      path: realPath,
+    };
+
+    try {
+      await this.#store.upsertComposeDraftAttachment({
+        workspaceConnectionId: params.workspaceConnectionId,
+        memberId: conn.memberId,
+        connectionGeneration: conn.generation,
+        draftId: safeDraftId,
+        attachment,
+      });
+    } catch (err) {
+      try {
+        fs.unlinkSync(realPath);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    return { draftId: safeDraftId, attachment };
+  }
+
+  async deleteDraftAttachment(params: {
+    readonly workspaceConnectionId: string;
+    readonly draftId: string;
+    readonly attachmentId: string;
+  }): Promise<{ readonly ok: true }> {
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const safeDraftId = assertSafePathSegment(params.draftId, "draftId");
+    const safeAttId = assertSafePathSegment(
+      params.attachmentId,
+      "attachmentId",
+    );
+    const realRoot = this.#assertVerifiedDraftAttachmentsDir(
+      params.workspaceConnectionId,
+      conn,
+      safeDraftId,
+      false,
+    );
+    if (realRoot) {
+      const entries = fs.readdirSync(realRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (
+          entry.name !== safeAttId &&
+          !entry.name.startsWith(`${safeAttId}-`)
+        ) {
+          continue;
+        }
+        const candidate = path.join(realRoot, entry.name);
+        const realFile = assertContainedAttachmentPath(realRoot, candidate);
+        fs.unlinkSync(realFile);
+      }
+    }
+    await this.#store.removeComposeDraftAttachment({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: conn.memberId,
+      draftId: safeDraftId,
+      attachmentId: safeAttId,
+    });
+    return { ok: true as const };
+  }
+
+  async getComposerDefaults(workspaceConnectionId: string): Promise<{
+    readonly defaults: RememberedComposerDefaults;
+  }> {
+    const conn = await this.#requireActiveDraftConnection(workspaceConnectionId);
+    const stored = await this.#store.getComposerDefaults(
+      workspaceConnectionId,
+      conn.memberId,
+      conn.generation,
+    );
+    if (!stored) {
+      return {
+        defaults: {
+          workspaceConnectionId,
+          memberId: conn.memberId,
+          connectionGeneration: conn.generation,
+          providerId: null,
+          model: null,
+          effort: null,
+          environmentKind: "workspace-only",
+          folderPath: null,
+          preferWorktree: false,
+          localApprovalMode: "standard",
+          autoAcceptEditsOptIn: false,
+          folderStaleReason: null,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+    }
+
+    if (stored.folderPath) {
+      try {
+        const verified = assertGrantedWorkingDir(
+          stored.folderPath,
+          this.#grantedFolders,
+        );
+        if (!fs.statSync(verified).isDirectory()) {
+          throw new Error("Remembered folder path is no longer a directory");
+        }
+        return {
+          defaults: {
+            ...stored,
+            folderPath: verified,
+            localApprovalMode:
+              stored.autoAcceptEditsOptIn &&
+              stored.localApprovalMode === "accept-edits"
+                ? "accept-edits"
+                : "standard",
+            folderStaleReason: null,
+          },
+        };
+      } catch (err) {
+        return {
+          defaults: {
+            ...stored,
+            environmentKind: "workspace-only",
+            folderPath: null,
+            preferWorktree: false,
+            localApprovalMode: "standard",
+            autoAcceptEditsOptIn: false,
+            folderStaleReason:
+              err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
+    }
+
+    return {
+      defaults: {
+        ...stored,
+        localApprovalMode:
+          stored.environmentKind === "workspace-only"
+            ? "standard"
+            : stored.autoAcceptEditsOptIn &&
+                stored.localApprovalMode === "accept-edits"
+              ? "accept-edits"
+              : "standard",
+        folderStaleReason: null,
+      },
+    };
+  }
+
+  async setComposerDefaults(params: {
+    readonly workspaceConnectionId: string;
+    readonly providerId?: string | null;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly environmentKind?: EnvironmentKind;
+    readonly folderPath?: string | null;
+    readonly preferWorktree?: boolean;
+    readonly localApprovalMode?: LocalApprovalMode;
+    readonly autoAcceptEditsOptIn?: boolean;
+  }): Promise<{ readonly defaults: RememberedComposerDefaults }> {
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    let verifiedFolderPath = params.folderPath;
+    if (typeof params.folderPath === "string" && params.folderPath.trim()) {
+      verifiedFolderPath = assertGrantedWorkingDir(
+        params.folderPath,
+        this.#grantedFolders,
+      );
+    } else if (typeof params.folderPath === "string") {
+      verifiedFolderPath = null;
+    }
+
+    const shouldUpdateApprovalMode =
+      params.environmentKind === "workspace-only" ||
+      params.localApprovalMode !== undefined ||
+      params.autoAcceptEditsOptIn !== undefined;
+    let safeMode: "standard" | "accept-edits" | undefined;
+    if (shouldUpdateApprovalMode) {
+      if (params.environmentKind === "workspace-only") {
+        safeMode = "standard";
+      } else if (params.localApprovalMode === "full-access") {
+        safeMode = "standard";
+      } else if (params.localApprovalMode === "standard") {
+        safeMode = "standard";
+      } else if (params.localApprovalMode === "accept-edits") {
+        safeMode =
+          params.autoAcceptEditsOptIn === false ? "standard" : "accept-edits";
+      } else {
+        safeMode =
+          params.autoAcceptEditsOptIn === false ? "standard" : undefined;
+      }
+    }
+
+    const defaults = await this.#store.setComposerDefaults({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: conn.memberId,
+      connectionGeneration: conn.generation,
+      ...(params.providerId !== undefined
+        ? { providerId: params.providerId }
+        : {}),
+      ...(params.model !== undefined ? { model: params.model } : {}),
+      ...(params.effort !== undefined ? { effort: params.effort } : {}),
+      ...(params.environmentKind !== undefined
+        ? { environmentKind: params.environmentKind }
+        : {}),
+      ...(verifiedFolderPath !== undefined
+        ? { folderPath: verifiedFolderPath }
+        : {}),
+      ...(params.preferWorktree !== undefined
+        ? { preferWorktree: params.preferWorktree }
+        : {}),
+      ...(safeMode !== undefined ? { localApprovalMode: safeMode } : {}),
+      ...(params.environmentKind === "workspace-only"
+        ? { autoAcceptEditsOptIn: false }
+        : params.autoAcceptEditsOptIn !== undefined
+          ? { autoAcceptEditsOptIn: params.autoAcceptEditsOptIn }
+          : {}),
+    });
+    return { defaults };
   }
 
   async archiveThread(
@@ -2175,6 +3476,7 @@ export class ThreadHost {
     readonly threadId: string;
     readonly capabilityProfile: CapabilityProfile;
     readonly environmentKind: EnvironmentKind;
+    readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
     readonly confirmEscalation?: boolean;
   }): Promise<{ thread: ThreadSummary; snapshot: ThreadSnapshot }> {
@@ -2211,38 +3513,7 @@ export class ThreadHost {
         );
       }
 
-      if (
-        !isValidProfileEnvironmentPair(
-          params.capabilityProfile,
-          params.environmentKind,
-        )
-      ) {
-        throw new SidecarRpcError(
-          "INVALID_ENVIRONMENT",
-          `Invalid capabilityProfile '${params.capabilityProfile}' for environmentKind '${params.environmentKind}'`,
-        );
-      }
-
       const providerId = thread.providerId ?? this.#defaultProviderId;
-      const nonInteractivePresets = new Set(["script", "ollama", "openclaw"]);
-      if (
-        !nonInteractivePresets.has(providerId) ||
-        this.#drivers.has(providerId)
-      ) {
-        const driver = this.#getDriverOrThrow(providerId);
-        if (
-          !driver.capabilities.supportedProfiles.includes(params.capabilityProfile)
-        ) {
-          throw new SidecarRpcError(
-            "UNSUPPORTED_PROFILE",
-            `Provider '${providerId}' does not support capability profile '${params.capabilityProfile}'`,
-          );
-        }
-      }
-
-      const currentRank =
-        CAPABILITY_PROFILE_RANK[thread.executionPolicy.capabilityProfile];
-      const nextRank = CAPABILITY_PROFILE_RANK[params.capabilityProfile];
       const incomingCfg = params.environmentConfig ?? {};
 
       const currentFolderRaw =
@@ -2286,19 +3557,32 @@ export class ThreadHost {
           resolveSafeComparable(currentFolderRaw);
       const environmentKindChanged =
         params.environmentKind !== thread.environmentKind;
-      const isWidening = nextRank > currentRank;
 
-      if (
-        (isWidening ||
-          folderChanged ||
-          (environmentKindChanged && params.environmentKind !== "workspace-only")) &&
-        params.confirmEscalation !== true
-      ) {
-        throw new SidecarRpcError(
-          "ESCALATION_CONFIRMATION_REQUIRED",
-          "Explicit user confirmation is required to widen capability profile, change environment, or switch folder",
-        );
-      }
+      const resolvedEnv = await this.#validateAndResolveThreadEnvironment({
+        mode: "update",
+        providerId,
+        environmentKind: params.environmentKind,
+        capabilityProfile: params.capabilityProfile,
+        localApprovalMode:
+          params.localApprovalMode ??
+          (thread.executionPolicy.localApprovalMode
+            ? clampLocalApprovalMode(
+                params.capabilityProfile,
+                thread.executionPolicy.localApprovalMode,
+              )
+            : undefined),
+        executionPolicy: {
+          ...thread.executionPolicy,
+          capabilityProfile: params.capabilityProfile,
+        },
+        confirmEscalation: params.confirmEscalation,
+        existing: {
+          capabilityProfile: thread.executionPolicy.capabilityProfile,
+          localApprovalMode: thread.executionPolicy.localApprovalMode,
+          folderChanged,
+          environmentKindChanged,
+        },
+      });
 
       const preservedProviderAndModel: Record<string, unknown> = {
         ...(thread.environmentConfig["providerId"] !== undefined
@@ -2498,12 +3782,7 @@ export class ThreadHost {
         }
       }
 
-      const nextPolicy: ExecutionPolicy = this.#clampCallerPolicy
-        ? clampExecutionPolicy(thread.executionPolicy, params.capabilityProfile)
-        : {
-            ...thread.executionPolicy,
-            capabilityProfile: params.capabilityProfile,
-          };
+      const nextPolicy: ExecutionPolicy = resolvedEnv.executionPolicy;
 
       let updated: { thread: ThreadSummary; event: ThreadEvent };
       try {
@@ -2511,6 +3790,9 @@ export class ThreadHost {
           threadId: params.threadId,
           executionPolicy: nextPolicy,
           environmentKind: params.environmentKind,
+          ...(nextPolicy.localApprovalMode !== undefined
+            ? { localApprovalMode: nextPolicy.localApprovalMode }
+            : {}),
           environmentConfig: nextEnvConfig,
         });
       } catch (err) {
@@ -2535,9 +3817,12 @@ export class ThreadHost {
       }
 
       // Retire ALL prior provider sessions and clear every remoteSessionId so A -> B -> A
-      // cannot resurrect an old remoteSessionId regardless of prior status.
+      // or a localApprovalMode downgrade cannot resurrect an old remoteSessionId or session approvals.
+      const prevMode = thread.executionPolicy.localApprovalMode ?? "standard";
+      const nextMode = nextPolicy.localApprovalMode ?? "standard";
       const envChanged =
         thread.executionPolicy.capabilityProfile !== nextPolicy.capabilityProfile ||
+        prevMode !== nextMode ||
         environmentKindChanged ||
         folderChanged;
       if (envChanged) {
@@ -3930,6 +5215,7 @@ export class ThreadHost {
     readonly model?: string | null;
     readonly effort?: string | null;
     readonly capabilityProfile?: CapabilityProfile;
+    readonly localApprovalMode?: LocalApprovalMode;
     readonly executionPolicy?: ExecutionPolicy;
     readonly principalKind?: string;
     readonly triggerKind?: string;
@@ -3952,6 +5238,7 @@ export class ThreadHost {
     readonly modelOverride?: string | null;
     readonly effort?: string | null;
     readonly capabilityProfile?: CapabilityProfile;
+    readonly localApprovalMode?: LocalApprovalMode;
     readonly executionPolicy?: ExecutionPolicy;
     readonly principalKind?: string;
     readonly triggerKind?: string;
@@ -3970,6 +5257,8 @@ export class ThreadHost {
       thread.workspaceConnectionId,
     );
 
+    const threadApprovalMode: LocalApprovalMode =
+      thread.executionPolicy.localApprovalMode ?? "standard";
     let rawPolicy: ExecutionPolicy;
     if (params.mode === "drain_queued" && params.executionPolicy) {
       const queuedProfile = params.executionPolicy.capabilityProfile;
@@ -3982,8 +5271,20 @@ export class ThreadHost {
           `Queued follow-up requires capabilityProfile '${queuedProfile}' which exceeds thread's current profile '${thread.executionPolicy.capabilityProfile}'`,
         );
       }
+      const queuedApprovalMode: LocalApprovalMode =
+        params.executionPolicy.localApprovalMode ?? "standard";
+      if (
+        LOCAL_APPROVAL_MODE_RANK[threadApprovalMode] <
+        LOCAL_APPROVAL_MODE_RANK[queuedApprovalMode]
+      ) {
+        throw new SidecarRpcError(
+          "POLICY_DENIED",
+          `Queued follow-up requires localApprovalMode '${queuedApprovalMode}' which exceeds thread's current mode '${threadApprovalMode}'`,
+        );
+      }
       rawPolicy = {
         capabilityProfile: queuedProfile,
+        localApprovalMode: queuedApprovalMode,
         workspaceAuthority: intersectWorkspaceAuthority(
           thread.executionPolicy.workspaceAuthority,
           params.executionPolicy.workspaceAuthority,
@@ -4001,12 +5302,28 @@ export class ThreadHost {
           "Use thread.updateEnvironment with confirmEscalation to change capabilityProfile",
         );
       }
+      const requestedApprovalMode =
+        params.localApprovalMode ?? params.executionPolicy?.localApprovalMode;
+      if (
+        requestedApprovalMode !== undefined &&
+        LOCAL_APPROVAL_MODE_RANK[requestedApprovalMode] >
+          LOCAL_APPROVAL_MODE_RANK[threadApprovalMode]
+      ) {
+        throw new SidecarRpcError(
+          "POLICY_DENIED",
+          `Requested localApprovalMode '${requestedApprovalMode}' exceeds thread's current mode '${threadApprovalMode}'`,
+        );
+      }
       rawPolicy = params.executionPolicy
         ? {
             ...params.executionPolicy,
             capabilityProfile: thread.executionPolicy.capabilityProfile,
+            localApprovalMode: requestedApprovalMode ?? threadApprovalMode,
           }
-        : thread.executionPolicy;
+        : {
+            ...thread.executionPolicy,
+            localApprovalMode: requestedApprovalMode ?? threadApprovalMode,
+          };
     }
 
     const validatedAttachments = this.#validateSubmittedAttachments(
@@ -4047,6 +5364,16 @@ export class ThreadHost {
       throw new SidecarRpcError(
         "UNSUPPORTED_PROFILE",
         `Provider '${providerId}' does not support capability profile '${effectivePolicy.capabilityProfile}'`,
+      );
+    }
+    const supportedModes =
+      driver.capabilities.supportedApprovalModes ??
+      deriveDefaultSupportedApprovalModes(driver.capabilities.supportedProfiles);
+    const effectiveMode = effectivePolicy.localApprovalMode ?? "standard";
+    if (!supportedModes.includes(effectiveMode)) {
+      throw new SidecarRpcError(
+        "UNSUPPORTED_PROFILE",
+        `Provider '${providerId}' does not support localApprovalMode '${effectiveMode}'`,
       );
     }
 
@@ -5746,6 +7073,7 @@ export class ThreadHost {
     readonly modelOverride?: string | null;
     readonly effort?: string | null;
     readonly capabilityProfile?: CapabilityProfile;
+    readonly localApprovalMode?: LocalApprovalMode;
     readonly executionPolicy?: ExecutionPolicy;
     readonly clientRequestId?: string;
   }): Promise<SendTurnResult> {
@@ -5768,6 +7096,9 @@ export class ThreadHost {
         ...(params.effort !== undefined ? { effort: params.effort } : {}),
         ...(params.capabilityProfile !== undefined
           ? { capabilityProfile: params.capabilityProfile }
+          : {}),
+        ...(params.localApprovalMode !== undefined
+          ? { localApprovalMode: params.localApprovalMode }
           : {}),
         ...(params.executionPolicy !== undefined
           ? { executionPolicy: params.executionPolicy }

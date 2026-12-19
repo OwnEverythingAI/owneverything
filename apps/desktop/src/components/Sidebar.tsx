@@ -3,13 +3,18 @@ import { isAttentionThread } from "../store/cockpitStore.ts";
 import {
   hasCodePanelCapability,
   hasFolderGrant,
+  isHiddenLegacyEmptyThread,
   type InlineView,
   type LocalModeStatus,
+  type ThreadAttachment,
   type ThreadSummary,
+  type ThreadViewState,
   type WorkspaceConnection,
   type WorkspaceSummary,
 } from "../types.ts";
 import { CockpitIcon, providerIconName } from "./Rail.tsx";
+
+export { isHiddenLegacyEmptyThread };
 
 export interface SidebarWorkspaceOption {
   readonly id: string;
@@ -25,7 +30,11 @@ export interface SidebarProps {
   readonly localStatus: LocalModeStatus | null;
   readonly threads: readonly ThreadSummary[];
   readonly activeThreadId: string | null;
-  readonly creatingThread: boolean;
+  readonly creatingThread?: boolean;
+  readonly stagedAttachmentsByThread?: Readonly<
+    Record<string, readonly ThreadAttachment[]>
+  >;
+  readonly viewStateByThread?: Readonly<Record<string, ThreadViewState>>;
   readonly refreshingConnections?: boolean;
   readonly activeTurnsCount?: number;
   readonly keepAwakeActive?: boolean;
@@ -117,7 +126,8 @@ export function Sidebar({
   activeWorkspaceId,
   threads,
   activeThreadId,
-  creatingThread,
+  stagedAttachmentsByThread = {},
+  viewStateByThread = {},
   activeTurnsCount = 0,
   keepAwakeActive = false,
   onOpenSearch,
@@ -130,14 +140,29 @@ export function Sidebar({
 }: SidebarProps) {
   const [filterMode, setFilterMode] = useState<"all" | "needs_you">("all");
 
+  const nonEmptyThreads = useMemo(
+    () =>
+      threads.filter(
+        (t) =>
+          !isHiddenLegacyEmptyThread(t, {
+            hasStagedAttachments:
+              (stagedAttachmentsByThread[t.id]?.length ?? 0) > 0,
+            hasDraftText: Boolean(viewStateByThread[t.id]?.draftText?.trim()),
+          }),
+      ),
+    [threads, stagedAttachmentsByThread, viewStateByThread],
+  );
+
   const attentionCount = useMemo(
-    () => threads.filter(isAttentionThread).length,
-    [threads],
+    () => nonEmptyThreads.filter(isAttentionThread).length,
+    [nonEmptyThreads],
   );
   const visibleThreads = useMemo(
     () =>
-      filterMode === "needs_you" ? threads.filter(isAttentionThread) : threads,
-    [filterMode, threads],
+      filterMode === "needs_you"
+        ? nonEmptyThreads.filter(isAttentionThread)
+        : nonEmptyThreads,
+    [filterMode, nonEmptyThreads],
   );
 
   if (activeInlineView === "app") {
@@ -176,15 +201,12 @@ export function Sidebar({
               type="button"
               className="srow"
               style={{ marginTop: 2, flex: 1 }}
-              disabled={creatingThread}
               onClick={onCreateThread}
             >
               <span className="gl">
                 <CockpitIcon name="plus" size={15} />
               </span>
-              <span className="tt">
-                {creatingThread ? "Creating thread..." : "New thread"}
-              </span>
+              <span className="tt">New thread</span>
             </button>
             {onOpenSearch && (
               <button
