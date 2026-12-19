@@ -745,6 +745,16 @@ export function App() {
             }
             providers={providers}
             providerHealthById={state.providerHealthById}
+            providerCatalogs={state.providerCatalogs}
+            composerSelection={
+              activeThread
+                ? (state.composerSelectionByThreadId[activeThread.id] ?? null)
+                : null
+            }
+            onSetComposerSelection={(patch) => {
+              if (!activeThread) return;
+              cockpitStore.setThreadComposerSelection(activeThread.id, patch);
+            }}
             grantedFolders={state.grantedFolders}
             operationsByKey={state.operationsByKey}
             onToggleContextRail={() => {
@@ -813,13 +823,15 @@ export function App() {
               attachments,
               model,
               localApprovalMode,
+              effort,
             ) => {
               if (!activeThread) return;
               await cockpitStore.sendTurn({
                 threadId: activeThread.id,
                 text,
-                ...(providerId ? { providerId } : {}),
-                ...(model ? { model } : {}),
+                ...(providerId !== undefined ? { providerId } : {}),
+                ...(model !== undefined ? { model } : {}),
+                ...(effort !== undefined ? { effort } : {}),
                 ...(attachments ? { attachments } : {}),
                 ...(localApprovalMode ? { localApprovalMode } : {}),
               });
@@ -829,12 +841,16 @@ export function App() {
               attachments,
               modelOverride,
               localApprovalMode,
+              providerId,
+              effort,
             ) => {
               if (!activeThread) return;
               await cockpitStore.enqueueFollowUp({
                 threadId: activeThread.id,
                 text,
-                ...(modelOverride ? { modelOverride } : {}),
+                ...(providerId !== undefined ? { providerId } : {}),
+                ...(modelOverride !== undefined ? { modelOverride } : {}),
+                ...(effort !== undefined ? { effort } : {}),
                 ...(attachments ? { attachments } : {}),
                 ...(localApprovalMode ? { localApprovalMode } : {}),
               });
@@ -1116,6 +1132,7 @@ export function App() {
             connections={Object.values(state.connectionsById)}
             providers={providers}
             providerHealthById={state.providerHealthById}
+            providerCatalogs={state.providerCatalogs}
             providerUsageById={state.providerUsageById}
             grantedFolders={state.grantedFolders}
             cliProbes={state.cliProbes}
@@ -1152,8 +1169,12 @@ export function App() {
               await Promise.allSettled([
                 cockpitStore.probeClis(),
                 cockpitStore.probeProviders(),
+                cockpitStore.refreshProviderCatalog(undefined, true),
               ]);
             }}
+            onRefreshProviderModels={() =>
+              cockpitStore.refreshProviderCatalog(undefined, true)
+            }
             onRefreshUsage={(providerId) =>
               cockpitStore.refreshProviderUsage(providerId)
             }

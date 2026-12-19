@@ -44,7 +44,7 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 9);
+      assert.equal(info.migrations.length, 10);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
@@ -54,6 +54,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[6]!.version, 7);
       assert.equal(info.migrations[7]!.version, 8);
       assert.equal(info.migrations[8]!.version, 9);
+      assert.equal(info.migrations[9]!.version, 10);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -1843,6 +1844,365 @@ describe("ThreadStore + SQLite worker", () => {
       );
       assert.equal(await store.getThread("th-empty-legacy"), null);
       assert.ok(await store.getThread("th-with-record"));
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("Migration v10 adds provider_id/model/effort to turns idempotently even if a column pre-exists", async () => {
+    const appDataDir = path.join(makeTempDir("oe-store-v10-"), "data");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store1 = await ThreadStore.open({ dbPath });
+    await store1.close();
+
+    // Simulate a partial v10 state where provider_id already exists on turns
+    // while model/effort are missing and version 10 is not recorded in schema_migrations.
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("ALTER TABLE turns DROP COLUMN model;");
+    raw.exec("ALTER TABLE turns DROP COLUMN effort;");
+    raw.exec("DELETE FROM schema_migrations WHERE version = 10;");
+    raw.close();
+
+    const store2 = await ThreadStore.open({ dbPath });
+    try {
+      const info = await store2.getSchemaInfo();
+      assert.equal(info.migrations.length, 10);
+      assert.equal(info.migrations[9]!.version, 10);
+    } finally {
+      await store2.close();
+    }
+
+    const verifyRaw = new DatabaseSync(dbPath);
+    const cols = verifyRaw
+      .prepare("PRAGMA table_info('turns')")
+      .all() as Array<{ name: string }>;
+    verifyRaw.close();
+    const names = new Set(cols.map((c) => c.name));
+    assert.ok(names.has("provider_id"));
+    assert.ok(names.has("model"));
+    assert.ok(names.has("effort"));
+  });
+
+  it("persists per-turn provider/model/effort provenance, clears stale model/effort on provider switch, and isolates queued_inputs from threads.environment_config_json", async () => {
+    const appDataDir = path.join(makeTempDir("oe-store-prov-"), "data");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+    const authority = {
+      read: "allow",
+      internal_write: "allow",
+      external_effect: "confirm",
+      destructive: "confirm",
+      admin: "confirm",
+    } as const;
+    try {
+      await store.upsertConnection({
+        id: "ws-1",
+        kind: "paired",
+        name: "Test",
+        baseUrl: "https://app.test",
+        installationId: "inst-1",
+        memberId: "mem-1",
+        memberRole: "owner",
+        generation: 1,
+        status: "connected",
+        updatedAt: new Date().toISOString(),
+      });
+
+      // Turn 1 via createThreadAndAcceptTurn persists provenance on turns row
+      const created = await store.createThreadAndAcceptTurn({
+        id: "th-prov-1",
+        turnId: "turn-1",
+        userMessageId: "msg-1",
+        workspaceConnectionId: "ws-1",
+        executionPolicy: {
+          workspaceAuthority: authority,
+          capabilityProfile: "business",
+          localApprovalMode: "standard",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+        memberId: "mem-1",
+        text: "First turn on codex",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "codex",
+        model: "gpt-5.4",
+        effort: "high",
+        clientRequestId: "req-1",
+      });
+      assert.equal(created.turn.providerId, "codex");
+      assert.equal(created.turn.model, "gpt-5.4");
+      assert.equal(created.turn.effort, "high");
+      assert.equal(created.thread.providerId, "codex");
+      assert.equal(created.thread.model, "gpt-5.4");
+      assert.equal(created.thread.effort, "high");
+
+      // While Turn 1 is active, enqueue a follow-up for a different provider/model/effort
+      // and verify threads.environment_config_json & ThreadSummary are NOT mutated.
+      const queuedRes = await store.acceptOrEnqueueTurn({
+        threadId: "th-prov-1",
+        turnId: "turn-unused",
+        userMessageId: "msg-unused",
+        queuedInputIdForEnqueue: "qi-1",
+        text: "Queued turn on claude",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "claude",
+        modelOverride: "claude-sonnet-4-6",
+        effort: "medium",
+        clientRequestId: "req-2",
+      });
+      assert.equal(queuedRes.queued, true);
+      assert.equal(queuedRes.queuedInput.providerId, "claude");
+      assert.equal(queuedRes.queuedInput.modelOverride, "claude-sonnet-4-6");
+      assert.equal(queuedRes.queuedInput.effort, "medium");
+      assert.equal(queuedRes.thread.providerId, "codex");
+      assert.equal(queuedRes.thread.model, "gpt-5.4");
+      assert.equal(queuedRes.thread.effort, "high");
+      assert.equal(queuedRes.thread.environmentConfig["providerId"], "codex");
+      assert.equal(queuedRes.thread.environmentConfig["model"], "gpt-5.4");
+      assert.equal(queuedRes.thread.environmentConfig["effort"], "high");
+
+      // Complete turn 1 and start turn 2 switching to claude WITHOUT explicit model/effort:
+      // stale codex model ("gpt-5.4") and effort ("high") must clear to null.
+      await store.updateTurnStatus({
+        threadId: "th-prov-1",
+        turnId: "turn-1",
+        status: "completed",
+        eventKind: "turn_completed",
+        eventPayload: {},
+      });
+      const turn2Res = await store.acceptOrEnqueueTurn({
+        threadId: "th-prov-1",
+        turnId: "turn-2",
+        userMessageId: "msg-2",
+        text: "Switch to claude with provider defaults",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "claude",
+        clientRequestId: "req-3",
+      });
+      assert.equal(turn2Res.queued, false);
+      assert.equal(turn2Res.turn.providerId, "claude");
+      assert.equal(turn2Res.turn.model, null);
+      assert.equal(turn2Res.turn.effort, null);
+      assert.equal(turn2Res.thread.providerId, "claude");
+      assert.equal(turn2Res.thread.model, null);
+      assert.equal(turn2Res.thread.effort, null);
+
+      await store.updateTurnStatus({
+        threadId: "th-prov-1",
+        turnId: "turn-2",
+        status: "completed",
+        eventKind: "turn_completed",
+        eventPayload: {},
+      });
+
+      // Same-provider turn 3 with explicit model & effort persists and updates summary;
+      // historical turn 1 & turn 2 keep their per-turn provenance.
+      const turn3Res = await store.acceptOrEnqueueTurn({
+        threadId: "th-prov-1",
+        turnId: "turn-3",
+        userMessageId: "msg-3",
+        text: "Claude opus turn",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "claude",
+        model: "claude-opus-4-6",
+        effort: "max",
+        clientRequestId: "req-4",
+      });
+      assert.equal(turn3Res.queued, false);
+      assert.equal(turn3Res.turn.providerId, "claude");
+      assert.equal(turn3Res.turn.model, "claude-opus-4-6");
+      assert.equal(turn3Res.turn.effort, "max");
+
+      const snap = await store.getThreadSnapshot("th-prov-1");
+      assert.ok(snap);
+      const t1 = snap.turns.find((t) => t.id === "turn-1");
+      const t2 = snap.turns.find((t) => t.id === "turn-2");
+      const t3 = snap.turns.find((t) => t.id === "turn-3");
+      assert.equal(t1?.providerId, "codex");
+      assert.equal(t1?.model, "gpt-5.4");
+      assert.equal(t1?.effort, "high");
+      assert.equal(t2?.providerId, "claude");
+      assert.equal(t2?.model, null);
+      assert.equal(t2?.effort, null);
+      assert.equal(t3?.providerId, "claude");
+      assert.equal(t3?.model, "claude-opus-4-6");
+      assert.equal(t3?.effort, "max");
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("#buildThreadSummary gives envConfig.providerId precedence over stale provider_sessions while preserving matching/fallback sessions", async () => {
+    const appDataDir = path.join(makeTempDir("oe-store-summary-"), "data");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+    const authority = {
+      read: "allow",
+      internal_write: "allow",
+      external_effect: "confirm",
+      destructive: "confirm",
+      admin: "confirm",
+    } as const;
+    try {
+      const now = new Date().toISOString();
+      // 1. Thread with envConfig.providerId = null falls back to latestSessionRow
+      await store.createThread({
+        id: "th-sum-1",
+        title: "Summary precedence",
+        workspaceConnectionId: "ws-1",
+        executionPolicy: {
+          workspaceAuthority: authority,
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+      });
+      await store.upsertProviderSession({
+        id: "ps-codex",
+        threadId: "th-sum-1",
+        providerId: "codex",
+        providerVersion: "0.180.0",
+        remoteSessionId: "rs-1",
+        model: "gpt-5.4",
+        effort: "high",
+        configGeneration: 1,
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: "/tmp",
+        status: "idle",
+        createdAt: now,
+        updatedAt: now,
+      });
+      const fromFallback = await store.getThread("th-sum-1");
+      assert.equal(fromFallback?.providerId, "codex");
+      assert.equal(fromFallback?.model, "gpt-5.4");
+      assert.equal(fromFallback?.effort, "high");
+
+      // 2. Switching envConfig to claude (with explicit null model/effort) via acceptOrEnqueueTurn
+      // overrides stale codex provider_sessions row immediately.
+      await store.acceptOrEnqueueTurn({
+        threadId: "th-sum-1",
+        turnId: "turn-s1",
+        userMessageId: "msg-s1",
+        text: "Switch to claude",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "claude",
+        model: null,
+        effort: null,
+        clientRequestId: "req-s1",
+      });
+      const afterSwitch = await store.getThread("th-sum-1");
+      assert.equal(afterSwitch?.providerId, "claude");
+      assert.equal(afterSwitch?.model, null);
+      assert.equal(afterSwitch?.effort, null);
+
+      // 3. Updating envConfig to codex with explicit model/effort overrides stale session
+      await store.updateTurnStatus({
+        threadId: "th-sum-1",
+        turnId: "turn-s1",
+        status: "completed",
+        eventKind: "turn_completed",
+        eventPayload: {},
+      });
+      await store.updateThreadEnvironment({
+        threadId: "th-sum-1",
+        executionPolicy: {
+          workspaceAuthority: authority,
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {
+          providerId: "codex",
+          model: "gpt-5.3-codex",
+          effort: "low",
+        },
+      });
+      const afterEnvUpdate = await store.getThread("th-sum-1");
+      assert.equal(afterEnvUpdate?.providerId, "codex");
+      assert.equal(afterEnvUpdate?.model, "gpt-5.3-codex");
+      assert.equal(afterEnvUpdate?.effort, "low");
+
+      // 4. Same-provider explicit null reset when model/effort keys were absent from environment_config_json
+      // persists explicit null keys and overrides stale provider_sessions row for that same provider.
+      await store.createThread({
+        id: "th-sum-null-reset",
+        title: "Same-provider null reset",
+        workspaceConnectionId: "ws-1",
+        executionPolicy: {
+          workspaceAuthority: authority,
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: { providerId: "codex" },
+        originKind: "user",
+        originRef: null,
+      });
+      await store.upsertProviderSession({
+        id: "ps-codex-same",
+        threadId: "th-sum-null-reset",
+        providerId: "codex",
+        providerVersion: "0.180.0",
+        remoteSessionId: "rs-same",
+        model: "gpt-5.4",
+        effort: "high",
+        configGeneration: 1,
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: "/tmp",
+        status: "idle",
+        createdAt: now,
+        updatedAt: now,
+      });
+      const beforeResetSummary = await store.getThread("th-sum-null-reset");
+      assert.equal(beforeResetSummary?.providerId, "codex");
+      assert.equal(beforeResetSummary?.model, null);
+      assert.equal(beforeResetSummary?.effort, null);
+
+      const resetRes = await store.acceptOrEnqueueTurn({
+        threadId: "th-sum-null-reset",
+        turnId: "turn-nr-1",
+        userMessageId: "msg-nr-1",
+        text: "Explicit same-provider default reset",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "codex",
+        model: null,
+        effort: null,
+        clientRequestId: "req-nr-1",
+      });
+      assert.equal(resetRes.queued, false);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(
+          resetRes.thread.environmentConfig,
+          "model",
+        ),
+        true,
+      );
+      assert.equal(resetRes.thread.environmentConfig["model"], null);
+      assert.equal(resetRes.thread.environmentConfig["effort"], null);
+      assert.equal(resetRes.thread.model, null);
+      assert.equal(resetRes.thread.effort, null);
     } finally {
       await store.close();
     }

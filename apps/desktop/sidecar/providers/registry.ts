@@ -5,6 +5,11 @@ import {
   type ClaudeDriverOptions,
 } from "./claude-driver.ts";
 import { CodexDriver, type CodexDriverOptions } from "./codex-driver.ts";
+import {
+  ProviderDiscoveryCache,
+  type ProviderDiscoveryCacheOptions,
+  mergeDiscoveryIntoCapabilities,
+} from "./discovery-cache.ts";
 import { FakeDriver, type FakeDriverOptions } from "./fake-driver.ts";
 import {
   GeminiAcpDriver,
@@ -16,6 +21,7 @@ import type {
   DriverCapabilities,
   DriverHealth,
   ProviderDriver,
+  ProviderModelDiscoveryEntry,
 } from "./types.ts";
 
 export interface ProviderRegistryOptions {
@@ -29,14 +35,19 @@ export interface ProviderRegistryOptions {
   readonly byokOptions?: ByokDriverOptions;
   readonly processLedger?: ProcessLedger;
   readonly sessionPool?: SessionPool;
+  readonly discoveryCacheOptions?: ProviderDiscoveryCacheOptions;
   readonly extraDrivers?: readonly ProviderDriver[];
 }
 
 export class ProviderRegistry {
   readonly #drivers = new Map<string, ProviderDriver>();
   readonly #byokDriver: ByokApiDriver;
+  readonly #discoveryCache: ProviderDiscoveryCache;
 
   constructor(options: ProviderRegistryOptions = {}) {
+    this.#discoveryCache = new ProviderDiscoveryCache(
+      options.discoveryCacheOptions,
+    );
     const sharedDeps = {
       ...(options.processLedger ? { processLedger: options.processLedger } : {}),
       ...(options.sessionPool ? { sessionPool: options.sessionPool } : {}),
@@ -116,6 +127,7 @@ export class ProviderRegistry {
     creds: Partial<Record<ByokProviderId, string | null | undefined>>,
   ): void {
     this.#byokDriver.setCredentials(creds);
+    this.#discoveryCache.invalidate("byok");
   }
 
   listDrivers(): ProviderDriver[] {
@@ -127,7 +139,67 @@ export class ProviderRegistry {
   }
 
   listCapabilities(): DriverCapabilities[] {
-    return Array.from(this.#drivers.values()).map((d) => d.capabilities);
+    return Array.from(this.#drivers.values()).map((d) =>
+      mergeDiscoveryIntoCapabilities(
+        d.capabilities,
+        this.#discoveryCache.getCachedSync(d.capabilities.id),
+      ),
+    );
+  }
+
+  getCachedCatalogsSync(): Record<string, ProviderModelDiscoveryEntry> {
+    return this.#discoveryCache.getAllCachedSync();
+  }
+
+  invalidateDiscoveryCache(providerId?: string): void {
+    this.#discoveryCache.invalidate(providerId);
+  }
+
+  async discoverModels(
+    resolvedPath: string,
+    overrides: Readonly<Record<string, string>> = {},
+    options?: {
+      readonly providerId?: string;
+      readonly forceRefresh?: boolean;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly catalogs: Record<string, ProviderModelDiscoveryEntry>;
+    readonly providers: DriverCapabilities[];
+  }> {
+    if (options?.providerId) {
+      const driver = this.#drivers.get(options.providerId);
+      if (!driver) {
+        throw new Error(`Unknown provider driver: ${options.providerId}`);
+      }
+      const entry = await this.#discoveryCache.discoverDriver(
+        driver,
+        resolvedPath,
+        overrides[options.providerId],
+        options,
+      );
+      const allCached = this.#discoveryCache.getAllCachedSync();
+      const catalogs = {
+        ...allCached,
+        [options.providerId]: entry,
+      };
+      return {
+        catalogs,
+        providers: this.listCapabilities(),
+      };
+    }
+
+    const catalogs = await this.#discoveryCache.discoverAll(
+      Array.from(this.#drivers.values()),
+      resolvedPath,
+      overrides,
+      options,
+    );
+    return {
+      catalogs,
+      providers: this.listCapabilities(),
+    };
   }
 
   async probeAll(

@@ -5788,4 +5788,153 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
       if (child.exitCode === null) child.kill("SIGKILL");
     }
   });
+
+  it("supports provider.listModels, cached provider.list, ProbedProviderEntry[] compatibility on provider.probe, and cache invalidation on set_provider_overrides / set_byok_credentials", async () => {
+    const dir = makeTempDir("oe-sidecar-stage3-");
+    const appDataDir = path.join(dir, "app-data");
+    const sidecarEntry = path.join(import.meta.dirname, "index.ts");
+
+    const child = spawn(process.execPath, [sidecarEntry], {
+      cwd: dir,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        NODE_TEST_CONTEXT: "1",
+        OWNEVERYTHING_ENABLE_FAKE_DRIVER: "1",
+      },
+    });
+
+    const messages: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    const waitUntilMsg = async (pred: () => boolean, timeoutMs = 8_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() > deadline) {
+          throw new Error("Timed out waiting for sidecar NDJSON message");
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    const sendRpc = async (
+      id: string,
+      method: string,
+      params: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+      await waitUntilMsg(() =>
+        messages.some((m) => m["type"] === "response" && m["id"] === id),
+      );
+      return messages.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+
+    try {
+      await waitUntilMsg(() => messages.some((m) => m["type"] === "ready"));
+      const init = await sendRpc("init-1", "initialize", {
+        protocolVersion: 1,
+        appDataDir,
+        resolvedPath: "",
+        workspaces: [
+          {
+            id: "ws-s3",
+            name: "Stage 3",
+            baseUrl: "http://127.0.0.1:9",
+            token: "tok",
+          },
+        ],
+      });
+      assert.equal(init["ok"], true);
+
+      // 1. provider.listModels returns catalogs + providers
+      const lm = await sendRpc("lm-1", "provider.listModels", {
+        providerId: "byok",
+      });
+      assert.equal(lm["ok"], true);
+      const lmRes = lm["result"] as {
+        catalogs: Record<
+          string,
+          { providerId: string; source: string; health: { authenticated?: boolean } }
+        >;
+        providers: Array<{ id: string; discoverySource?: string }>;
+      };
+      assert.equal(lmRes.catalogs["byok"]?.providerId, "byok");
+      assert.equal(lmRes.catalogs["byok"]?.source, "static");
+      assert.equal(lmRes.catalogs["byok"]?.health.authenticated, false);
+      assert.ok(lmRes.providers.some((p) => p.id === "fake"));
+
+      // 2. provider.list merges cached catalogs non-blockingly
+      const pl = await sendRpc("pl-1", "provider.list", {});
+      assert.equal(pl["ok"], true);
+      const plRes = pl["result"] as {
+        providers: Array<{ id: string }>;
+        catalogs?: Record<string, { providerId: string }>;
+      };
+      assert.equal(plRes.catalogs?.["byok"]?.providerId, "byok");
+
+      // 3. set_byok_credentials invalidates BYOK cache; subsequent provider.probe sees authenticated=true + ProbedProviderEntry[]
+      const setByok = await sendRpc("byok-1", "set_byok_credentials", {
+        credentials: { openai: "sk-proj-stage3" },
+      });
+      assert.equal(setByok["ok"], true);
+
+      const pr = await sendRpc("pr-byok", "provider.probe", {
+        providerId: "byok",
+      });
+      assert.equal(pr["ok"], true);
+      const prRes = pr["result"] as {
+        probes: Record<string, { available: boolean; authenticated?: boolean }>;
+        providers: Array<{
+          capabilities: { id: string };
+          health: { available: boolean; authenticated?: boolean };
+        }>;
+        catalogs?: Record<string, { health: { authenticated?: boolean } }>;
+      };
+      assert.equal(prRes.probes["byok"]?.available, true);
+      assert.equal(prRes.probes["byok"]?.authenticated, true);
+      assert.equal(prRes.providers[0]?.capabilities.id, "byok");
+      assert.equal(prRes.providers[0]?.health.available, true);
+      assert.equal(prRes.catalogs?.["byok"]?.health.authenticated, true);
+
+      // 4. set_provider_overrides invalidates discovery cache
+      const setOv = await sendRpc("ov-1", "set_provider_overrides", {
+        providerOverrides: { codex: "/nonexistent/override/codex" },
+      });
+      assert.equal(setOv["ok"], true);
+      const lmCodex = await sendRpc("lm-codex", "provider.listModels", {
+        providerId: "codex",
+      });
+      assert.equal(lmCodex["ok"], true);
+      const lmCodexRes = lmCodex["result"] as {
+        catalogs: Record<
+          string,
+          { source: string; health: { overridePath?: string | null; installed?: boolean } }
+        >;
+      };
+      assert.equal(lmCodexRes.catalogs["codex"]?.source, "fallback");
+      assert.equal(
+        lmCodexRes.catalogs["codex"]?.health.overridePath,
+        "/nonexistent/override/codex",
+      );
+      assert.equal(lmCodexRes.catalogs["codex"]?.health.installed, false);
+
+      const closePromise = new Promise<number | null>((resolve) => {
+        if (child.exitCode !== null) resolve(child.exitCode);
+        else child.once("close", resolve);
+      });
+      await sendRpc("shut-1", "shutdown", {});
+      assert.equal(await closePromise, 0);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+  });
 });

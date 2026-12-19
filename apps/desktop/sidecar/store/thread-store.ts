@@ -571,6 +571,7 @@ export class ThreadStore {
     readonly triggerKind: string;
     readonly providerId?: string;
     readonly model?: string | null;
+    readonly effort?: string | null;
     readonly clientRequestId: string;
   }): Promise<{
     readonly idempotentHit: boolean;

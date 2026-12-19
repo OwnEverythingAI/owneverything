@@ -14,10 +14,13 @@ import type {
   ComposeDraftState,
   CreateAndSendInput,
   CreateAndSendResult,
+  DriverAuthStatus,
   DriverCapabilities,
+  DriverDiscoveryStatus,
   DriverErrorCode,
   DriverHealth,
   DriverModelOption,
+  DriverReasoningEffortOption,
   EnvironmentKind,
   EnvironmentUpdatedEvent,
   ExecutionPolicy,
@@ -31,6 +34,8 @@ import type {
   MessageBlockKind,
   MessageContentBlock,
   MessageRole,
+  ProbedProviderEntry,
+  ProviderModelDiscoveryEntry,
   ProviderSession,
   ProviderSessionStatus,
   ProviderUsageSnapshot,
@@ -105,10 +110,13 @@ export type {
   ComposeDraftState,
   CreateAndSendInput,
   CreateAndSendResult,
+  DriverAuthStatus,
   DriverCapabilities,
+  DriverDiscoveryStatus,
   DriverErrorCode,
   DriverHealth,
   DriverModelOption,
+  DriverReasoningEffortOption,
   EnvironmentKind,
   EnvironmentUpdatedEvent,
   ExecutionPolicy,
@@ -122,6 +130,8 @@ export type {
   MessageBlockKind,
   MessageContentBlock,
   MessageRole,
+  ProbedProviderEntry,
+  ProviderModelDiscoveryEntry,
   ProviderSession,
   ProviderSessionStatus,
   ProviderUsageSnapshot,
@@ -376,6 +386,22 @@ export type SidecarCommand =
       readonly id: string;
       readonly method: "provider.list";
       readonly params: Record<string, never>;
+    }
+  | {
+      readonly id: string;
+      readonly method: "provider.probe";
+      readonly params: {
+        readonly providerId?: string;
+        readonly forceRefresh?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "provider.listModels";
+      readonly params: {
+        readonly providerId?: string;
+        readonly forceRefresh?: boolean;
+      };
     }
   | {
       readonly id: string;

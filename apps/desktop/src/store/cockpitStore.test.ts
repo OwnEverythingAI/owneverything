@@ -10,12 +10,14 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SemanticMcpGateway } from "../../sidecar/gateway/semantic-gateway.ts";
 import { FakeDriver } from "../../sidecar/providers/fake-driver.ts";
+import { ProviderRegistry } from "../../sidecar/providers/registry.ts";
 import { SessionPool } from "../../sidecar/providers/session-pool.ts";
 import type {
   DriverCapabilities as SidecarDriverCapabilities,
   DriverHealth as SidecarDriverHealth,
   DriverSessionEvent,
   DriverTurnInput,
+  ProviderDiscoveryResult,
   ProviderDriver,
   ProviderSessionHandle,
   StartDriverSessionParams,
@@ -4980,6 +4982,7 @@ async function createSidecarHarness(options: {
     method: string,
     params: Record<string, unknown>,
   ) => Promise<void> | void;
+  readonly providerRegistry?: ProviderRegistry;
 } = {}) {
   const appDataDir = options.appDataDir ?? makeTempDirForStage1("oe-m4-harness-");
   const store = await ThreadStore.open({
@@ -5092,11 +5095,17 @@ async function createSidecarHarness(options: {
     ]);
   }
 
+  const providerRegistry = options.providerRegistry;
+  let providerOverrides: Record<string, string> = {};
   const host = new ThreadHost({
     store,
     appDataDir,
     streamFlushMs: 30,
-    drivers: options.drivers ?? [new FakeDriver({ chunkDelayMs: 10 })],
+    drivers:
+      options.drivers ??
+      (providerRegistry
+        ? providerRegistry.listDrivers()
+        : [new FakeDriver({ chunkDelayMs: 10 })]),
     ...(options.grantedFolders ? { grantedFolders: options.grantedFolders } : {}),
     connectionRegistry,
     ...(gateway ? { gateway } : {}),
@@ -5181,8 +5190,40 @@ async function createSidecarHarness(options: {
           case "connection.refresh":
             return { connections: connectionRegistry.listConnections() };
           case "provider.list":
-            return { providers: host.listDrivers() };
+            return {
+              providers: providerRegistry
+                ? providerRegistry.listCapabilities()
+                : host.listDrivers(),
+            };
+          case "provider.listModels":
+            if (providerRegistry) {
+              return providerRegistry.discoverModels(
+                process.env["PATH"] ?? "",
+                providerOverrides,
+                {
+                  ...(typeof params["providerId"] === "string"
+                    ? { providerId: params["providerId"] }
+                    : {}),
+                  ...(params["forceRefresh"] !== undefined
+                    ? { forceRefresh: Boolean(params["forceRefresh"]) }
+                    : {}),
+                },
+              );
+            }
+            return { catalogs: {}, providers: host.listDrivers() };
           case "provider.probe":
+            if (providerRegistry) {
+              const probes = await providerRegistry.probeAll(
+                process.env["PATH"] ?? "",
+                providerOverrides,
+              );
+              return {
+                probes,
+                providers: providerRegistry.listCapabilities(),
+                overrides: { ...providerOverrides },
+                catalogs: providerRegistry.getCachedCatalogsSync(),
+              };
+            }
             return { probes: {}, providers: [] };
           case "deviceGrant.list":
             return { grants: [] };
@@ -5445,6 +5486,22 @@ async function createSidecarHarness(options: {
         unpairWorkspace: async (targetWs) => {
           await connectionRegistry.unpairWorkspace(targetWs);
         },
+        setProviderOverrides: async (nextOverrides) => {
+          providerOverrides = { ...nextOverrides };
+          providerRegistry?.invalidateDiscoveryCache();
+          return { ...providerOverrides };
+        },
+        setByokCredential: async (providerId, apiKey) => {
+          providerRegistry?.setByokCredentials({ [providerId]: apiKey });
+          return {
+            providerId,
+            configured: true,
+            keyHint: apiKey.slice(-4) || "test",
+          };
+        },
+        deleteByokCredential: async (providerId) => {
+          providerRegistry?.setByokCredentials({ [providerId]: null });
+        },
       },
     );
 
@@ -5509,6 +5566,9 @@ function projectThreadState(s: CockpitState, threadId: string) {
       id: t.id,
       turnSeq: t.turnSeq,
       status: t.status,
+      providerId: t.providerId ?? null,
+      model: t.model ?? null,
+      effort: t.effort ?? null,
       errorCode: t.errorCode,
       errorMessage: t.errorMessage,
       rateLimitResetAt: t.rateLimitResetAt,
@@ -8316,6 +8376,441 @@ describe("Stage 2 Integration & Live / Replay / Snapshot Equivalence", () => {
     } finally {
       store2._disposeTimers();
       await harness2.close();
+    }
+  });
+});
+
+describe("Stage 3 Integration & Live / Replay / Snapshot Equivalence", () => {
+  it("populates providerCatalogs via provider.listModels on initialize and forces refresh on saveProviderOverrides, saveByokCredential, and removeByokCredential", async () => {
+    let fakeDiscoverCalls = 0;
+    const fakeCatalogDriver: ProviderDriver = {
+      capabilities: {
+        id: "fake",
+        displayName: "Fake Catalog Driver",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      async probe() {
+        return {
+          providerId: "fake",
+          available: true,
+          version: "2.0.0",
+          binaryPath: "fake",
+          installed: true,
+          authenticated: true,
+          checkedAt: new Date().toISOString(),
+        };
+      },
+      async discoverModels(): Promise<ProviderDiscoveryResult> {
+        fakeDiscoverCalls += 1;
+        return {
+          health: {
+            available: true,
+            version: "2.0.0",
+            binaryPath: "fake",
+            installed: true,
+            authenticated: true,
+            usable: true,
+          },
+          models: [
+            {
+              id: `fake-model-v${fakeDiscoverCalls}`,
+              provider: "fake",
+              label: `Fake Model v${fakeDiscoverCalls}`,
+              ready: true,
+              supportsEffort: true,
+            },
+          ],
+          defaultModel: `fake-model-v${fakeDiscoverCalls}`,
+          reasoningLevels: [
+            { value: "low", label: "Low" },
+            { value: "medium", label: "Medium" },
+            { value: "high", label: "High" },
+          ],
+          defaultReasoningEffort: "medium",
+          source: "live",
+        };
+      },
+      async startOrResumeSession(params, emit) {
+        return {
+          sessionId: params.sessionId,
+          remoteSessionId: null,
+          providerVersion: "2.0.0",
+          async sendTurn(input) {
+            emit({ type: "turn_started", turnId: input.turnId });
+            emit({ type: "assistant_delta", turnId: input.turnId, delta: "ok" });
+            emit({ type: "turn_completed", turnId: input.turnId, finalText: "ok" });
+            return { accepted: true as const };
+          },
+          async interrupt() {},
+          async resolveInteraction() {},
+          async close() {},
+        };
+      },
+    };
+
+    const registry = new ProviderRegistry({
+      extraDrivers: [fakeCatalogDriver],
+    });
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_s3_catalog",
+      providerRegistry: registry,
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      // Bootstrap provider.list triggers non-blocking refreshProviderCatalog()
+      await waitUntilStage1(() =>
+        Boolean(storeA.getSnapshot().providerCatalogs["fake"]),
+      );
+      const initialCatalog = storeA.getSnapshot().providerCatalogs["fake"];
+      assert.equal(initialCatalog?.models[0]?.id, "fake-model-v1");
+      assert.equal(initialCatalog?.reasoningLevels.length, 3);
+      assert.ok(
+        harness.rpcLog.some((r) => r.method === "provider.listModels"),
+      );
+
+      // Explicit refreshProviderCatalog(providerId, forceRefresh: true) refreshes catalog
+      await storeA.refreshProviderCatalog("fake", true);
+      assert.equal(
+        storeA.getSnapshot().providerCatalogs["fake"]?.models[0]?.id,
+        "fake-model-v2",
+      );
+
+      const logLen1 = harness.rpcLog.length;
+      await storeA.saveProviderOverrides({ codex: "/custom/codex" });
+      assert.ok(
+        harness.rpcLog
+          .slice(logLen1)
+          .some(
+            (r) =>
+              r.method === "provider.listModels" &&
+              r.params["forceRefresh"] === true,
+          ),
+      );
+
+      const logLen2 = harness.rpcLog.length;
+      await storeA.saveByokCredential("openai", "sk-test-byok-1234");
+      assert.ok(
+        harness.rpcLog
+          .slice(logLen2)
+          .some(
+            (r) =>
+              r.method === "provider.listModels" &&
+              r.params["forceRefresh"] === true,
+          ),
+      );
+
+      const logLen3 = harness.rpcLog.length;
+      await storeA.removeByokCredential("openai");
+      assert.ok(
+        harness.rpcLog
+          .slice(logLen3)
+          .some(
+            (r) =>
+              r.method === "provider.listModels" &&
+              r.params["forceRefresh"] === true,
+          ),
+      );
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("clears model & effort on provider switch and preserves explicit null ('Default') resets through sendTurn and enqueueFollowUp to SQLite turns", async () => {
+    const makeFakeWithId = (id: string) =>
+      new FakeDriver({ id, chunkDelayMs: 10 });
+    const registry = new ProviderRegistry({
+      extraDrivers: [makeFakeWithId("fake-a"), makeFakeWithId("fake-b")],
+    });
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_s3_null",
+      providerRegistry: registry,
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      const created = await storeA.createAndSend({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake-a",
+        model: "alpha-1",
+        effort: "high",
+        text: "Initial turn on fake-a",
+      });
+      const tid = created.thread.id;
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[tid]?.[0]?.status === "completed",
+      );
+
+      // 1. Set explicit model & effort on fake-a, then switch to fake-b -> model & effort MUST clear to null
+      storeA.setThreadComposerSelection(tid, {
+        providerId: "fake-a",
+        model: "alpha-2",
+        effort: "high",
+      });
+      assert.equal(
+        storeA.getSnapshot().composerSelectionByThreadId[tid]?.model,
+        "alpha-2",
+      );
+      storeA.setThreadComposerSelection(tid, { providerId: "fake-b" });
+      const switchedSel = storeA.getSnapshot().composerSelectionByThreadId[tid];
+      assert.equal(switchedSel?.providerId, "fake-b");
+      assert.equal(switchedSel?.model, null);
+      assert.equal(switchedSel?.effort, null);
+
+      // 2. Set explicit model & effort on fake-b and run Turn 2, then reset both back to explicit null ("Default")
+      storeA.setThreadComposerSelection(tid, {
+        model: "beta-1",
+        effort: "medium",
+      });
+      await storeA.sendTurn({
+        threadId: tid,
+        text: "[delay:40]Turn 2 explicit beta",
+        providerId: "fake-b",
+        model: "beta-1",
+        effort: "medium",
+      });
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[tid]?.[1]?.status === "completed",
+      );
+
+      storeA.setThreadComposerSelection(tid, { model: null, effort: null });
+      const resetSel = storeA.getSnapshot().composerSelectionByThreadId[tid];
+      assert.equal(resetSel?.model, null);
+      assert.equal(resetSel?.effort, null);
+
+      // Send Turn 3 with explicit model: null, effort: null AND enqueue Turn 4 with explicit modelOverride: null, effort: null
+      await storeA.sendTurn({
+        threadId: tid,
+        text: "[delay:60]Turn 3 reset to default",
+        providerId: "fake-b",
+        model: null,
+        effort: null,
+      });
+      await storeA.enqueueFollowUp({
+        threadId: tid,
+        text: "Turn 4 queued reset to default",
+        providerId: "fake-b",
+        modelOverride: null,
+        effort: null,
+      });
+
+      await waitUntilStage1(
+        () =>
+          (storeA.getSnapshot().turnsByThread[tid]?.length ?? 0) === 4 &&
+          storeA.getSnapshot().turnsByThread[tid]?.[3]?.status === "completed",
+      );
+
+      const sendRpcs = harness.rpcLog.filter(
+        (r) => r.method === "thread.sendTurn",
+      );
+      const resetSendRpc = sendRpcs[sendRpcs.length - 1];
+      assert.equal(resetSendRpc?.params["model"], null);
+      assert.equal(resetSendRpc?.params["effort"], null);
+
+      const enqueueRpc = harness.rpcLog.find(
+        (r) => r.method === "thread.enqueueFollowUp",
+      );
+      assert.equal(enqueueRpc?.params["modelOverride"], null);
+      assert.equal(enqueueRpc?.params["effort"], null);
+
+      const snap = await harness.host.getThreadSnapshot(tid);
+      assert.equal(snap.turns[1]?.providerId, "fake-b");
+      assert.equal(snap.turns[1]?.model, "beta-1");
+      assert.equal(snap.turns[1]?.effort, "medium");
+
+      assert.equal(snap.turns[2]?.providerId, "fake-b");
+      assert.equal(snap.turns[2]?.model, null);
+      assert.equal(snap.turns[2]?.effort, null);
+
+      assert.equal(snap.turns[3]?.providerId, "fake-b");
+      assert.equal(snap.turns[3]?.model, null);
+      assert.equal(snap.turns[3]?.effort, null);
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("isolates dirty composerSelectionByThreadId from queued_follow_up drains and matches Live/Replay/Snapshot on ThreadTurn.{providerId, model, effort}", async () => {
+    const registry = new ProviderRegistry({
+      extraDrivers: [
+        new FakeDriver({ id: "fake-a", chunkDelayMs: 60 }),
+        new FakeDriver({ id: "fake-b", chunkDelayMs: 10 }),
+      ],
+    });
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_s3_iso",
+      providerRegistry: registry,
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      const first = await storeA.createAndSend({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake-a",
+        model: "model-alpha",
+        effort: "low",
+        text: "[chunks:First|Turn|Slow][delay:60]",
+      });
+      const tid = first.thread.id;
+      const initialEmptySnap: ThreadSnapshot = {
+        thread: first.thread,
+        viewState: {
+          threadId: tid,
+          draftText: "",
+          lastReadSeq: 0,
+          scrollOffset: 0,
+          contextRailOpen: false,
+          updatedAt: first.thread.createdAt,
+        },
+        messages: [],
+        turns: [],
+        interactions: [],
+        queuedInputs: [],
+        records: [],
+        toolExecutions: [],
+        toolCalls: [],
+        providerSessions: [],
+        lastSeq: 0,
+        hasMoreMessages: false,
+        oldestMessageSeq: null,
+      };
+
+      // Queue follow-up on fake-b with distinct modelOverride & effort while Turn 1 runs
+      await storeA.enqueueFollowUp({
+        threadId: tid,
+        text: "Queued turn on fake-b",
+        providerId: "fake-b",
+        modelOverride: "model-beta",
+        effort: "high",
+      });
+
+      // User edits composerSelectionByThreadId (dirty: true) for their next turn while Turn 1 is still running
+      storeA.setThreadComposerSelection(tid, {
+        providerId: "fake-a",
+        model: "model-next-dirty",
+        effort: "medium",
+      });
+
+      await waitUntilStage1(() => {
+        const turns = storeA.getSnapshot().turnsByThread[tid] ?? [];
+        return (
+          turns.length === 2 &&
+          turns[0]?.status === "completed" &&
+          turns[1]?.status === "completed"
+        );
+      });
+
+      // Dirty composerSelectionByThreadId[tid] must remain untouched by the queued_follow_up drain
+      const sel = storeA.getSnapshot().composerSelectionByThreadId[tid];
+      assert.deepEqual(sel, {
+        providerId: "fake-a",
+        model: "model-next-dirty",
+        effort: "medium",
+        dirty: true,
+      });
+
+      // Live (State A) == Replay (State B) == Fresh SQLite Snapshot (State C) including ThreadTurn.{providerId, model, effort}
+      const eq = await replayAndVerifyEquivalence({
+        harness,
+        storeA,
+        threadId: tid,
+        initialSnapshot: initialEmptySnap,
+        isVisibleActiveThread: true,
+      });
+      assert.equal(eq.viewC.turns[0]?.providerId, "fake-a");
+      assert.equal(eq.viewC.turns[0]?.model, "model-alpha");
+      assert.equal(eq.viewC.turns[0]?.effort, "low");
+      assert.equal(eq.viewC.turns[1]?.providerId, "fake-b");
+      assert.equal(eq.viewC.turns[1]?.model, "model-beta");
+      assert.equal(eq.viewC.turns[1]?.effort, "high");
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("clears composerSelectionByThreadId on principal_revoked and unpairWorkspace", async () => {
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_s3_rev",
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      const t1 = await storeA.createAndSend({
+        workspaceConnectionId: harness.wsId,
+        text: "Turn before principal_revoked",
+      });
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[t1.thread.id]?.[0]?.status ===
+          "completed",
+      );
+      storeA.setThreadComposerSelection(t1.thread.id, {
+        providerId: "fake",
+        model: "m-1",
+        effort: "high",
+      });
+      assert.ok(storeA.getSnapshot().composerSelectionByThreadId[t1.thread.id]);
+
+      // 1. principal_revoked clears composerSelectionByThreadId for revoked thread
+      harness.pushWorkspaceEvent({
+        type: "subscription_reset",
+        workspaceConnectionId: harness.wsId,
+        subscriptionId: "ws_sub",
+        reason: "principal_revoked",
+      });
+      assert.equal(
+        storeA.getSnapshot().composerSelectionByThreadId[t1.thread.id],
+        undefined,
+      );
+
+      // 2. unpairWorkspace also clears composerSelectionByThreadId for all threads of that workspace
+      const t2 = await storeA.createAndSend({
+        workspaceConnectionId: harness.wsId,
+        text: "Turn before unpairWorkspace",
+      });
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[t2.thread.id]?.[0]?.status ===
+          "completed",
+      );
+      storeA.setThreadComposerSelection(t2.thread.id, {
+        providerId: "fake",
+        model: "m-2",
+        effort: "low",
+      });
+      assert.ok(storeA.getSnapshot().composerSelectionByThreadId[t2.thread.id]);
+
+      await storeA.unpairWorkspace(harness.wsId);
+      assert.equal(
+        storeA.getSnapshot().composerSelectionByThreadId[t2.thread.id],
+        undefined,
+      );
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
     }
   });
 });

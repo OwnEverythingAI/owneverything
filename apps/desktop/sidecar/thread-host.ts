@@ -2841,6 +2841,7 @@ export class ThreadHost {
           triggerKind: "user_message",
           providerId,
           ...(params.model !== undefined ? { model: params.model } : {}),
+          ...(params.effort !== undefined ? { effort: params.effort } : {}),
           clientRequestId,
         });
       } catch (err) {
@@ -2949,6 +2950,10 @@ export class ThreadHost {
 
       const resolvedModel =
         params.model !== undefined ? params.model : snapshot.thread.model;
+      const resolvedEffort =
+        params.effort !== undefined
+          ? params.effort
+          : (snapshot.thread.effort ?? null);
       void this.#launchTurnAsync({
         thread: snapshot.thread,
         providerSessions: snapshot.providerSessions,
@@ -2956,7 +2961,7 @@ export class ThreadHost {
         driver,
         providerId,
         model: resolvedModel,
-        effort: params.effort ?? null,
+        effort: resolvedEffort,
         prompt: params.text,
         attachments: promotedAttachments,
         capabilityProfile: resolvedEnv.capabilityProfile,
@@ -3593,6 +3598,9 @@ export class ThreadHost {
           : {}),
         ...(thread.environmentConfig["model"] !== undefined
           ? { model: thread.environmentConfig["model"] }
+          : {}),
+        ...(thread.environmentConfig["effort"] !== undefined
+          ? { effort: thread.environmentConfig["effort"] }
           : {}),
       };
 
@@ -5350,6 +5358,7 @@ export class ThreadHost {
       );
     }
 
+    const previousThreadProviderId = thread.providerId ?? null;
     const nonInteractivePresets = new Set(["script", "ollama", "openclaw"]);
     const candidateProviderId = params.providerId ?? thread.providerId;
     const providerId =
@@ -5358,6 +5367,9 @@ export class ThreadHost {
         this.#drivers.has(candidateProviderId))
         ? candidateProviderId
         : this.#defaultProviderId;
+    const providerChanged =
+      previousThreadProviderId !== null &&
+      providerId !== previousThreadProviderId;
     const driver = this.#getDriverOrThrow(providerId);
     if (
       !driver.capabilities.supportedProfiles.includes(
@@ -5494,7 +5506,17 @@ export class ThreadHost {
       this.#notifyWorkspaceThreadSummary(acceptedOrQueued.thread);
 
       const resolvedModel =
-        effectiveModel !== undefined ? effectiveModel : acceptedOrQueued.thread.model;
+        effectiveModel !== undefined
+          ? effectiveModel
+          : providerChanged
+            ? null
+            : acceptedOrQueued.thread.model;
+      const resolvedEffort =
+        params.effort !== undefined
+          ? params.effort
+          : providerChanged
+            ? null
+            : (acceptedOrQueued.thread.effort ?? null);
       void this.#launchTurnAsync({
         thread: acceptedOrQueued.thread,
         providerSessions: lifecycle.providerSessions,
@@ -5502,7 +5524,7 @@ export class ThreadHost {
         driver,
         providerId,
         model: resolvedModel,
-        effort: params.effort ?? null,
+        effort: resolvedEffort,
         prompt: params.text,
         attachments: validatedAttachments,
         capabilityProfile: effectivePolicy.capabilityProfile,
@@ -5860,6 +5882,9 @@ export class ThreadHost {
     );
     const forceFresh = params.forceFreshFallbackSummary !== undefined;
 
+    const targetModel = params.model ?? null;
+    const targetEffort = params.effort ?? null;
+
     // Step 1: Under #enqueueThread, inspect reusable session or prepare to start a fresh one.
     const prep = await this.#enqueueThread(params.thread.id, async () => {
       if (
@@ -5875,7 +5900,7 @@ export class ThreadHost {
         !this.#sessionPool ||
         !existing ||
         Boolean(this.#sessionPool.getSession(existing.session.id));
-      if (
+      const structuralMatch =
         !forceFresh &&
         existing &&
         inPool &&
@@ -5888,43 +5913,64 @@ export class ThreadHost {
         existing.memberId === params.memberId &&
         existing.connectionGeneration === params.connectionGeneration &&
         existing.session.status !== "closed" &&
-        existing.session.status !== "broken"
-      ) {
-        let reusedOk = Boolean(
-          !this.#gateway || !this.#connectionRegistry || existing.gatewaySessionId,
-        );
-        if (reusedOk && this.#gateway && existing.gatewaySessionId) {
-          try {
-            this.#gateway.updateSessionTurn(existing.gatewaySessionId, {
-              turnId: params.turnId,
-              executionPolicy: params.executionPolicy,
-              principalKind: params.principalKind,
-              triggerKind: params.triggerKind,
-            });
-          } catch {
-            reusedOk = false;
+        existing.session.status !== "broken";
+
+      if (structuralMatch) {
+        const selectionMatches =
+          (existing.session.model ?? null) === targetModel &&
+          (existing.session.effort ?? null) === targetEffort;
+        if (selectionMatches) {
+          let reusedOk = Boolean(
+            !this.#gateway || !this.#connectionRegistry || existing.gatewaySessionId,
+          );
+          if (reusedOk && this.#gateway && existing.gatewaySessionId) {
+            try {
+              this.#gateway.updateSessionTurn(existing.gatewaySessionId, {
+                turnId: params.turnId,
+                executionPolicy: params.executionPolicy,
+                principalKind: params.principalKind,
+                triggerKind: params.triggerKind,
+              });
+            } catch {
+              reusedOk = false;
+            }
           }
-        }
-        if (reusedOk) {
-          const reused: EnsuredDriverSession = {
-            ...existing,
-            gatewayUrl:
-              this.#gateway?.baseUrl && existing.gatewaySessionId
-                ? `${this.#gateway.baseUrl}/mcp/${existing.gatewaySessionId}`
-                : null,
-            gatewayToken: null,
-            fallbackHistorySummary: existing.fallbackHistorySummary,
-            resumedFromRemoteSessionId: null,
-          };
-          return { kind: "reused" as const, session: reused };
+          if (reusedOk) {
+            const reused: EnsuredDriverSession = {
+              ...existing,
+              gatewayUrl:
+                this.#gateway?.baseUrl && existing.gatewaySessionId
+                  ? `${this.#gateway.baseUrl}/mcp/${existing.gatewaySessionId}`
+                  : null,
+              gatewayToken: null,
+              fallbackHistorySummary: existing.fallbackHistorySummary,
+              resumedFromRemoteSessionId: null,
+            };
+            return { kind: "reused" as const, session: reused };
+          }
+        } else if (typeof existing.handle.applySelection === "function") {
+          const canUpdateGateway = Boolean(
+            !this.#gateway || !this.#connectionRegistry || existing.gatewaySessionId,
+          );
+          if (canUpdateGateway) {
+            return {
+              kind: "apply_selection" as const,
+              sessionId: existing.session.id,
+              handle: existing.handle,
+            };
+          }
         }
       }
 
       let resumeRemoteSessionId: string | null = null;
       let failedPriorSession: ProviderSession | null = null;
       if (existing) {
+        const resettingSelection =
+          (targetModel === null && (existing.session.model ?? null) !== null) ||
+          (targetEffort === null && (existing.session.effort ?? null) !== null);
         if (
           !forceFresh &&
+          !resettingSelection &&
           params.driver.capabilities.durableResume &&
           existing.session.providerId === params.providerId &&
           existing.capabilityProfile === params.capabilityProfile &&
@@ -5950,7 +5996,11 @@ export class ThreadHost {
               ps.remoteSessionId !== null &&
               ps.status !== "broken",
           );
-        if (prior) {
+        const resettingFromPrior =
+          prior !== undefined &&
+          ((targetModel === null && (prior.model ?? null) !== null) ||
+            (targetEffort === null && (prior.effort ?? null) !== null));
+        if (prior && !resettingFromPrior) {
           resumeRemoteSessionId = prior.remoteSessionId;
           failedPriorSession = prior;
         }
@@ -5968,6 +6018,196 @@ export class ThreadHost {
     }
     if (prep.kind === "reused") {
       return prep.session;
+    }
+
+    const validateSessionCommitFence =
+      async (): Promise<SidecarRpcError | null> => {
+        try {
+          const latestSnap = await this.#store.getTurnLifecycleState(
+            params.thread.id,
+            { turnId: params.turnId, includeQueued: false },
+          );
+          const latestTurn = latestSnap.turn;
+          if (
+            !latestTurn ||
+            (latestTurn.status !== "accepted" && latestTurn.status !== "running")
+          ) {
+            return new SidecarRpcError(
+              "CONFLICT",
+              `Turn '${params.turnId}' is no longer active during session commit`,
+            );
+          }
+          await this.#assertThreadPrincipalAccess(
+            params.thread.id,
+            latestSnap.thread.workspaceConnectionId,
+          );
+          const currentCwd = this.#resolveSessionCwd(
+            params.thread.id,
+            latestSnap.thread.environmentKind,
+            latestSnap.thread.environmentConfig,
+          );
+          if (
+            latestSnap.thread.workspaceConnectionId !==
+              params.thread.workspaceConnectionId ||
+            latestSnap.thread.executionPolicy.capabilityProfile !==
+              params.capabilityProfile ||
+            latestSnap.thread.environmentKind !==
+              params.thread.environmentKind ||
+            currentCwd !== desiredCwd
+          ) {
+            return new SidecarRpcError(
+              "CONFLICT",
+              "Thread environment or workspace changed during driver startup",
+            );
+          }
+          if (this.#connectionRegistry) {
+            const liveConn = this.#connectionRegistry.getConnection(
+              latestSnap.thread.workspaceConnectionId,
+            );
+            if (
+              !liveConn ||
+              liveConn.status !== "connected" ||
+              liveConn.memberId !== params.memberId ||
+              liveConn.generation !== params.connectionGeneration
+            ) {
+              return new SidecarRpcError(
+                "UNAUTHENTICATED",
+                "Workspace connection invalidated during driver startup",
+              );
+            }
+          }
+          return null;
+        } catch (err) {
+          if (err instanceof SidecarRpcError || err instanceof PolicyError) {
+            return new SidecarRpcError(err.code, err.message);
+          }
+          return new SidecarRpcError(
+            "PROTOCOL_ERROR",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      };
+
+    const evictOrCloseLiveSession = async (
+      live: ActiveThreadSession,
+    ): Promise<void> => {
+      this.#sessionsByThread.delete(params.thread.id);
+      if (this.#sessionPool?.getSession(live.session.id)) {
+        await this.#sessionPool
+          .evictSession(live.session.id, "manual")
+          .catch(() => {});
+      } else {
+        await this.#closeActiveSession(live, "manual");
+      }
+      await this.#store
+        .upsertProviderSession({
+          ...live.session,
+          status: "closed",
+          remoteSessionId: null,
+          updatedAt: new Date().toISOString(),
+        })
+        .catch(() => {});
+    };
+
+    let skipResumeAfterApplyFailure = false;
+    if (prep.kind === "apply_selection") {
+      let applied = false;
+      try {
+        applied = await prep.handle.applySelection!({
+          model: targetModel,
+          effort: targetEffort,
+        });
+      } catch (applyErr) {
+        await this.#enqueueThread(params.thread.id, async () => {
+          const live = this.#sessionsByThread.get(params.thread.id);
+          if (live && live.session.id === prep.sessionId) {
+            await evictOrCloseLiveSession(live);
+          }
+        }).catch(() => {});
+        throw applyErr;
+      }
+
+      const postApply = await this.#enqueueThread(params.thread.id, async () => {
+        const abortedOrClosed =
+          params.abortController.signal.aborted ||
+          this.#closed ||
+          !this.#activeTurns.has(params.turnId);
+        const live = this.#sessionsByThread.get(params.thread.id);
+
+        if (abortedOrClosed) {
+          if (live && live.session.id === prep.sessionId) {
+            await evictOrCloseLiveSession(live);
+          }
+          return { kind: "aborted" as const };
+        }
+
+        if (
+          applied &&
+          live &&
+          live.session.id === prep.sessionId &&
+          live.session.status !== "closed" &&
+          live.session.status !== "broken"
+        ) {
+          const fenceError = await validateSessionCommitFence();
+          if (fenceError) {
+            await evictOrCloseLiveSession(live);
+            return { kind: "fence_failed" as const, error: fenceError };
+          }
+          let gatewayOk = Boolean(
+            !this.#gateway || !this.#connectionRegistry || live.gatewaySessionId,
+          );
+          if (gatewayOk && this.#gateway && live.gatewaySessionId) {
+            try {
+              this.#gateway.updateSessionTurn(live.gatewaySessionId, {
+                turnId: params.turnId,
+                executionPolicy: params.executionPolicy,
+                principalKind: params.principalKind,
+                triggerKind: params.triggerKind,
+              });
+            } catch {
+              gatewayOk = false;
+            }
+          }
+          if (gatewayOk) {
+            const updatedSession: ProviderSession = {
+              ...live.session,
+              model: targetModel,
+              effort: targetEffort,
+              updatedAt: new Date().toISOString(),
+            };
+            const updatedLive: EnsuredDriverSession = {
+              ...live,
+              session: updatedSession,
+              gatewayUrl:
+                this.#gateway?.baseUrl && live.gatewaySessionId
+                  ? `${this.#gateway.baseUrl}/mcp/${live.gatewaySessionId}`
+                  : null,
+              gatewayToken: null,
+              fallbackHistorySummary: live.fallbackHistorySummary,
+              resumedFromRemoteSessionId: null,
+            };
+            this.#sessionsByThread.set(params.thread.id, updatedLive);
+            await this.#store.upsertProviderSession(updatedSession);
+            return { kind: "reused" as const, session: updatedLive };
+          }
+        }
+        // applySelection returned false (or session vanished): cleanly close & start fresh WITHOUT resumeRemoteSessionId
+        if (live && live.session.id === prep.sessionId) {
+          await evictOrCloseLiveSession(live);
+        }
+        return { kind: "restart" as const };
+      });
+
+      if (postApply.kind === "aborted") {
+        return null;
+      }
+      if (postApply.kind === "fence_failed") {
+        throw postApply.error;
+      }
+      if (postApply.kind === "reused") {
+        return postApply.session;
+      }
+      skipResumeAfterApplyFailure = true;
     }
 
     // Step 2: Start or resume driver session OUTSIDE #enqueueThread so hung driver init never blocks queue.
@@ -6086,8 +6326,15 @@ export class ThreadHost {
       }
     };
 
-    const resumeRemoteSessionId = prep.resumeRemoteSessionId;
-    const failedPriorSession = prep.failedPriorSession;
+    const resumeRemoteSessionId = skipResumeAfterApplyFailure
+      ? null
+      : prep.kind === "start"
+        ? prep.resumeRemoteSessionId
+        : null;
+    const failedPriorSession =
+      skipResumeAfterApplyFailure || prep.kind !== "start"
+        ? null
+        : prep.failedPriorSession;
 
     let started: Awaited<ReturnType<typeof startNewSession>>;
     let fallbackHistorySummary: string | null =
@@ -6162,71 +6409,7 @@ export class ThreadHost {
       let fenceError: SidecarRpcError | null = null;
 
       if (!abortedOrClosed) {
-        try {
-          const latestSnap = await this.#store.getTurnLifecycleState(
-            params.thread.id,
-            { turnId: params.turnId, includeQueued: false },
-          );
-          const latestTurn = latestSnap.turn;
-          if (
-            !latestTurn ||
-            (latestTurn.status !== "accepted" && latestTurn.status !== "running")
-          ) {
-            fenceError = new SidecarRpcError(
-              "CONFLICT",
-              `Turn '${params.turnId}' is no longer active during session commit`,
-            );
-          } else {
-            await this.#assertThreadPrincipalAccess(
-              params.thread.id,
-              latestSnap.thread.workspaceConnectionId,
-            );
-            const currentCwd = this.#resolveSessionCwd(
-              params.thread.id,
-              latestSnap.thread.environmentKind,
-              latestSnap.thread.environmentConfig,
-            );
-            if (
-              latestSnap.thread.workspaceConnectionId !==
-                params.thread.workspaceConnectionId ||
-              latestSnap.thread.executionPolicy.capabilityProfile !==
-                params.capabilityProfile ||
-              latestSnap.thread.environmentKind !==
-                params.thread.environmentKind ||
-              currentCwd !== desiredCwd
-            ) {
-              fenceError = new SidecarRpcError(
-                "CONFLICT",
-                "Thread environment or workspace changed during driver startup",
-              );
-            }
-            if (!fenceError && this.#connectionRegistry) {
-              const liveConn = this.#connectionRegistry.getConnection(
-                latestSnap.thread.workspaceConnectionId,
-              );
-              if (
-                !liveConn ||
-                liveConn.status !== "connected" ||
-                liveConn.memberId !== params.memberId ||
-                liveConn.generation !== params.connectionGeneration
-              ) {
-                fenceError = new SidecarRpcError(
-                  "UNAUTHENTICATED",
-                  "Workspace connection invalidated during driver startup",
-                );
-              }
-            }
-          }
-        } catch (err) {
-          if (err instanceof SidecarRpcError || err instanceof PolicyError) {
-            fenceError = new SidecarRpcError(err.code, err.message);
-          } else {
-            fenceError = new SidecarRpcError(
-              "PROTOCOL_ERROR",
-              err instanceof Error ? err.message : String(err),
-            );
-          }
-        }
+        fenceError = await validateSessionCommitFence();
       }
 
       if (abortedOrClosed || fenceError) {
@@ -6928,9 +7111,18 @@ export class ThreadHost {
         threadId,
         text: head.text,
         attachments: head.attachments,
-        ...(head.providerId ? { providerId: head.providerId } : {}),
-        ...(head.modelOverride ? { model: head.modelOverride } : {}),
-        ...(head.effort !== undefined ? { effort: head.effort } : {}),
+        ...(head.providerId
+          ? {
+              providerId: head.providerId,
+              model: head.modelOverride,
+              effort: head.effort ?? null,
+            }
+          : {
+              ...(head.modelOverride !== null
+                ? { model: head.modelOverride }
+                : {}),
+              ...(head.effort != null ? { effort: head.effort } : {}),
+            }),
         ...(head.executionPolicy
           ? { executionPolicy: head.executionPolicy }
           : {}),

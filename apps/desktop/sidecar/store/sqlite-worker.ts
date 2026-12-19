@@ -556,6 +556,13 @@ const MIGRATIONS: ReadonlyArray<{
         WHERE client_request_id IS NOT NULL;
     `,
   },
+  {
+    version: 10,
+    sql: `
+      -- Column existence checked idempotently in #applyMigrations via PRAGMA table_info('turns'):
+      -- provider_id TEXT, model TEXT, effort TEXT
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -728,6 +735,9 @@ function mapTurn(row: Record<string, unknown>): ThreadTurn {
     status: String(row["status"]) as TurnStatus,
     principalKind: String(row["principal_kind"]),
     triggerKind: String(row["trigger_kind"]),
+    providerId: row["provider_id"] != null ? String(row["provider_id"]) : null,
+    model: row["model"] != null ? String(row["model"]) : null,
+    effort: row["effort"] != null ? String(row["effort"]) : null,
     errorCode: row["error_code"] != null ? String(row["error_code"]) : null,
     errorMessage:
       row["error_message"] != null ? String(row["error_message"]) : null,
@@ -1211,7 +1221,23 @@ class SqliteWorkerEngine {
     for (const migration of MIGRATIONS) {
       if (applied.has(migration.version)) continue;
       this.#withTx(() => {
-        this.#db.exec(migration.sql);
+        if (migration.version === 10) {
+          const turnCols = this.#db
+            .prepare("PRAGMA table_info('turns')")
+            .all() as Array<{ name: string }>;
+          const existingCols = new Set(turnCols.map((c) => String(c.name)));
+          if (!existingCols.has("provider_id")) {
+            this.#db.exec("ALTER TABLE turns ADD COLUMN provider_id TEXT");
+          }
+          if (!existingCols.has("model")) {
+            this.#db.exec("ALTER TABLE turns ADD COLUMN model TEXT");
+          }
+          if (!existingCols.has("effort")) {
+            this.#db.exec("ALTER TABLE turns ADD COLUMN effort TEXT");
+          }
+        } else {
+          this.#db.exec(migration.sql);
+        }
         this.#db
           .prepare(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
@@ -1286,13 +1312,13 @@ class SqliteWorkerEngine {
     const threadId = String(row["id"]);
     const latestTurnRow = this.#db
       .prepare(
-        "SELECT id, status, provider_session_id FROM turns WHERE thread_id = ? ORDER BY turn_seq DESC LIMIT 1",
+        "SELECT id, status, provider_session_id, started_at FROM turns WHERE thread_id = ? ORDER BY turn_seq DESC LIMIT 1",
       )
       .get(threadId) as Record<string, unknown> | undefined;
 
     const latestSessionRow = this.#db
       .prepare(
-        "SELECT provider_id, model FROM provider_sessions WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1",
+        "SELECT provider_id, model, effort, updated_at FROM provider_sessions WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1",
       )
       .get(threadId) as Record<string, unknown> | undefined;
 
@@ -1359,6 +1385,24 @@ class SqliteWorkerEngine {
         : null;
     const defaultModel =
       typeof envConfig["model"] === "string" ? envConfig["model"] : null;
+    const defaultEffort =
+      typeof envConfig["effort"] === "string" ? envConfig["effort"] : null;
+
+    const summaryProviderId =
+      defaultProviderId ??
+      (latestSessionRow ? String(latestSessionRow["provider_id"]) : null);
+    const summaryModel =
+      defaultProviderId !== null
+        ? defaultModel
+        : latestSessionRow && latestSessionRow["model"] != null
+          ? String(latestSessionRow["model"])
+          : defaultModel;
+    const summaryEffort =
+      defaultProviderId !== null
+        ? defaultEffort
+        : latestSessionRow && latestSessionRow["effort"] != null
+          ? String(latestSessionRow["effort"])
+          : defaultEffort;
 
     return {
       id: threadId,
@@ -1386,13 +1430,9 @@ class SqliteWorkerEngine {
       updatedAt: String(row["updated_at"]),
       status,
       activeTurnId,
-      providerId: latestSessionRow
-        ? String(latestSessionRow["provider_id"])
-        : defaultProviderId,
-      model:
-        latestSessionRow && latestSessionRow["model"] != null
-          ? String(latestSessionRow["model"])
-          : defaultModel,
+      providerId: summaryProviderId,
+      model: summaryModel,
+      effort: summaryEffort,
       lastSeq,
       lastReadSeq,
       unreadCount: Number(unreadRow.cnt),
@@ -2702,6 +2742,42 @@ class SqliteWorkerEngine {
             updatedThreadEvents.push(dispatchedEv);
           }
 
+          const envConfig = safeJsonParse<Record<string, unknown>>(
+            String(threadRow["environment_config_json"]),
+            {},
+          );
+          const previousThreadProviderId =
+            typeof envConfig["providerId"] === "string"
+              ? envConfig["providerId"]
+              : null;
+          const previousThreadModel =
+            typeof envConfig["model"] === "string" ? envConfig["model"] : null;
+          const previousThreadEffort =
+            typeof envConfig["effort"] === "string" ? envConfig["effort"] : null;
+
+          const effectiveProviderId =
+            p.providerId !== undefined ? p.providerId : previousThreadProviderId;
+          const providerChanged =
+            previousThreadProviderId !== null &&
+            effectiveProviderId !== previousThreadProviderId;
+
+          const hasExplicitModel =
+            p.modelOverride !== undefined || p.model !== undefined;
+          const explicitModel =
+            p.modelOverride !== undefined ? p.modelOverride : p.model;
+          const effectiveModel = hasExplicitModel
+            ? (explicitModel ?? null)
+            : providerChanged
+              ? null
+              : previousThreadModel;
+
+          const hasExplicitEffort = p.effort !== undefined;
+          const effectiveEffort = hasExplicitEffort
+            ? (p.effort ?? null)
+            : providerChanged
+              ? null
+              : previousThreadEffort;
+
           const turnSeqRow = this.#db
             .prepare(
               "SELECT COALESCE(MAX(turn_seq), 0) + 1 AS next_turn_seq FROM turns WHERE thread_id = ?",
@@ -2712,8 +2788,8 @@ class SqliteWorkerEngine {
           this.#db
             .prepare(
               `INSERT INTO turns
-               (id, thread_id, provider_session_id, turn_seq, status, principal_kind, trigger_kind, client_request_id, started_at)
-               VALUES (?, ?, ?, ?, 'accepted', ?, ?, ?, ?)`,
+               (id, thread_id, provider_session_id, turn_seq, status, principal_kind, trigger_kind, provider_id, model, effort, client_request_id, started_at)
+               VALUES (?, ?, ?, ?, 'accepted', ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               p.turnId,
@@ -2722,6 +2798,9 @@ class SqliteWorkerEngine {
               turnSeq,
               p.principalKind,
               p.triggerKind,
+              effectiveProviderId ?? null,
+              effectiveModel,
+              effectiveEffort,
               effectiveClientRequestId,
               ts,
             );
@@ -2741,20 +2820,55 @@ class SqliteWorkerEngine {
             }
           }
 
-          const envConfig = safeJsonParse<Record<string, unknown>>(
-            String(threadRow["environment_config_json"]),
-            {},
-          );
           const nextEnvConfig: Record<string, unknown> = { ...envConfig };
           if (
-            p.providerId !== undefined &&
-            p.providerId !== envConfig["providerId"]
+            effectiveProviderId !== null ||
+            Object.prototype.hasOwnProperty.call(envConfig, "providerId")
           ) {
-            nextEnvConfig["providerId"] = p.providerId;
+            if (effectiveProviderId !== envConfig["providerId"]) {
+              nextEnvConfig["providerId"] = effectiveProviderId;
+              metadataUpdated = true;
+            }
+          }
+          if (hasExplicitModel) {
+            if (
+              effectiveModel !== envConfig["model"] ||
+              !Object.prototype.hasOwnProperty.call(envConfig, "model")
+            ) {
+              nextEnvConfig["model"] = effectiveModel;
+              metadataUpdated = true;
+            }
+          } else if (providerChanged) {
+            if (
+              envConfig["model"] !== null ||
+              !Object.prototype.hasOwnProperty.call(envConfig, "model")
+            ) {
+              nextEnvConfig["model"] = null;
+              metadataUpdated = true;
+            }
+          } else if (effectiveModel !== (envConfig["model"] ?? null)) {
+            nextEnvConfig["model"] = effectiveModel;
             metadataUpdated = true;
           }
-          if (p.model !== undefined && p.model !== envConfig["model"]) {
-            nextEnvConfig["model"] = p.model;
+
+          if (hasExplicitEffort) {
+            if (
+              effectiveEffort !== envConfig["effort"] ||
+              !Object.prototype.hasOwnProperty.call(envConfig, "effort")
+            ) {
+              nextEnvConfig["effort"] = effectiveEffort;
+              metadataUpdated = true;
+            }
+          } else if (providerChanged) {
+            if (
+              envConfig["effort"] !== null ||
+              !Object.prototype.hasOwnProperty.call(envConfig, "effort")
+            ) {
+              nextEnvConfig["effort"] = null;
+              metadataUpdated = true;
+            }
+          } else if (effectiveEffort !== (envConfig["effort"] ?? null)) {
+            nextEnvConfig["effort"] = effectiveEffort;
             metadataUpdated = true;
           }
 
@@ -4649,6 +4763,7 @@ class SqliteWorkerEngine {
           triggerKind: string;
           providerId?: string;
           model?: string | null;
+          effort?: string | null;
           clientRequestId: string;
         };
         const clientRequestId =
@@ -4784,7 +4899,26 @@ class SqliteWorkerEngine {
             ...(p.environmentConfig ?? {}),
             ...(p.providerId !== undefined ? { providerId: p.providerId } : {}),
             ...(p.model !== undefined ? { model: p.model } : {}),
+            ...(p.effort !== undefined ? { effort: p.effort } : {}),
           };
+          const turnProviderId =
+            p.providerId !== undefined
+              ? p.providerId
+              : typeof nextEnvConfig["providerId"] === "string"
+                ? nextEnvConfig["providerId"]
+                : null;
+          const turnModel =
+            p.model !== undefined
+              ? p.model
+              : typeof nextEnvConfig["model"] === "string"
+                ? nextEnvConfig["model"]
+                : null;
+          const turnEffort =
+            p.effort !== undefined
+              ? p.effort
+              : typeof nextEnvConfig["effort"] === "string"
+                ? nextEnvConfig["effort"]
+                : null;
 
           this.#db
             .prepare(
@@ -4859,8 +4993,8 @@ class SqliteWorkerEngine {
           this.#db
             .prepare(
               `INSERT INTO turns
-               (id, thread_id, provider_session_id, turn_seq, status, principal_kind, trigger_kind, client_request_id, started_at)
-               VALUES (?, ?, ?, 1, 'accepted', ?, ?, ?, ?)`,
+               (id, thread_id, provider_session_id, turn_seq, status, principal_kind, trigger_kind, provider_id, model, effort, client_request_id, started_at)
+               VALUES (?, ?, ?, 1, 'accepted', ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               p.turnId,
@@ -4868,6 +5002,9 @@ class SqliteWorkerEngine {
               p.providerSessionId,
               p.principalKind,
               p.triggerKind,
+              turnProviderId,
+              turnModel,
+              turnEffort,
               clientRequestId,
               ts,
             );

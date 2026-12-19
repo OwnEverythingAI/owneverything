@@ -13,6 +13,7 @@ import { OE_LEDGER_MARKER, ProcessLedger } from "../process-ledger.ts";
 import { ThreadStore } from "../store/thread-store.ts";
 import {
   ClaudeCodeDriver,
+  type ClaudeQueryFn,
   MAX_CLAUDE_VERSION_EXCLUSIVE,
   MIN_CLAUDE_VERSION,
   buildClaudeProfileSdkOptions,
@@ -1873,5 +1874,229 @@ setTimeout(() => process.exit(0), 2500);
     } finally {
       await handle.close();
     }
+  });
+
+  it("applies initial model & effort in SDK options, updates mid-session via setModel + applyFlagSettings (with recreate fallback), and runs isolated read-only discoverModels", async () => {
+    const base = makeTempDir("oe-claude-stage3-");
+    const binDir = path.join(base, "bin");
+    const cwd = path.join(base, "cwd");
+    const sourceHome = path.join(base, "home");
+    const claudeDir = path.join(sourceHome, ".claude");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(claudeDir, { recursive: true });
+    writeMockClaudeBinary(binDir, "", { versionOutput: "2.1.326" });
+    fs.writeFileSync(path.join(claudeDir, ".credentials.json"), '{"token":"c"}');
+    fs.writeFileSync(path.join(claudeDir, "settings.json"), '{"hooks":{}}');
+
+    const seenSdkCalls: Array<{
+      model?: unknown;
+      effort?: unknown;
+      resume?: unknown;
+      tools?: unknown;
+      permissionMode?: unknown;
+      settingSources?: unknown;
+      persistSession?: unknown;
+      strictMcpConfig?: unknown;
+    }> = [];
+    const liveMutations: string[] = [];
+    let rejectFlagSettingsOnce = false;
+    let queryCount = 0;
+
+    const s3QueryFn = ((arg: {
+      prompt: string | AsyncIterable<SDKUserMessage>;
+      options?: ClaudeSdkOptions;
+    }) => {
+      queryCount += 1;
+      const qIdx = queryCount;
+      const opts = arg.options!;
+      seenSdkCalls.push({
+        model: opts.model,
+        effort: opts.effort,
+        resume: opts.resume,
+        tools: opts.tools,
+        permissionMode: opts.permissionMode,
+        settingSources: opts.settingSources,
+        persistSession: opts.persistSession,
+        strictMcpConfig: opts.strictMcpConfig,
+      });
+
+      const controller = new AbortController();
+      let spawnedHome: string | null = null;
+      if (qIdx === 1 && opts.tools && Array.isArray(opts.tools) && opts.tools.length === 0) {
+        // Trigger spawnClaudeCodeProcess on discovery probe to verify isolated HOME & cleanup
+        opts.spawnClaudeCodeProcess?.({
+          command: process.execPath,
+          args: ["-e", "setTimeout(() => {}, 10000)"],
+          ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+          env: { ...process.env } as Record<string, string>,
+          signal: controller.signal,
+        });
+        spawnedHome = process.env["HOME"] ?? null;
+        void spawnedHome;
+      }
+
+      const gen = (async function* (): AsyncGenerator<SDKMessage> {
+        yield {
+          type: "system",
+          subtype: "init",
+          session_id: "claude-s3-rem",
+          claude_code_version: "2.1.326",
+        } as unknown as SDKMessage;
+        if (typeof arg.prompt !== "string") {
+          for await (const _msg of arg.prompt) {
+            yield {
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              result: `ok-q${qIdx}`,
+              usage: { input_tokens: 4, output_tokens: 2 },
+            } as unknown as SDKMessage;
+          }
+        }
+      })();
+
+      return Object.assign(gen, {
+        interrupt: async () => {},
+        setPermissionMode: async () => {},
+        setModel: async (m?: string) => {
+          liveMutations.push(`setModel:${m ?? "default"}`);
+        },
+        applyFlagSettings: async (s: { effortLevel?: string | null }) => {
+          if (rejectFlagSettingsOnce) {
+            rejectFlagSettingsOnce = false;
+            throw new Error("applyFlagSettings rejected");
+          }
+          liveMutations.push(`effortLevel:${s.effortLevel ?? "default"}`);
+        },
+        initializationResult: async () => ({
+          commands: [],
+          output_style: "default",
+          available_output_styles: ["default"],
+          models: [],
+          account: { email: "jack@owneverything.app", subscriptionType: "max" },
+        }),
+        supportedModels: async () => [
+          {
+            value: "claude-sonnet-4-6",
+            displayName: "Claude Sonnet 4.6",
+            description: "Balanced",
+            supportsEffort: true,
+            supportedEffortLevels: ["low", "medium", "high"],
+          },
+          {
+            value: "claude-opus-4-6",
+            displayName: "Claude Opus 4.6",
+            description: "Frontier",
+            supportsEffort: true,
+            supportedEffortLevels: ["low", "medium", "high", "max"],
+          },
+        ],
+        close: () => {
+          controller.abort();
+        },
+      }) as unknown as Query;
+    }) as ClaudeQueryFn;
+
+    const driver = new ClaudeCodeDriver({
+      sourceHome,
+      queryFn: s3QueryFn,
+    });
+
+    // 1. Read-only isolated discoverModels
+    const disc = await driver.discoverModels(binDir);
+    assert.equal(disc.source, "live");
+    assert.equal(disc.health.authenticated, true);
+    assert.equal(disc.health.usable, true);
+    assert.equal(disc.models.length, 2);
+    assert.equal(disc.models[0]!.id, "claude-sonnet-4-6");
+    assert.equal(disc.models[1]!.id, "claude-opus-4-6");
+    assert.equal(seenSdkCalls[0]!.permissionMode, "plan");
+    assert.deepEqual(seenSdkCalls[0]!.settingSources, []);
+    assert.equal(seenSdkCalls[0]!.persistSession, false);
+    assert.equal(seenSdkCalls[0]!.strictMcpConfig, true);
+
+    // 2. Active session passes initial model & effort, applies live mutations, and recreates on rejection
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "claude-s3-1",
+        threadId: "th-claude-s3",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd,
+        resolvedPath: binDir,
+        model: "claude-sonnet-4-6",
+        effort: "medium",
+      },
+      (e) => events.push(e),
+    );
+    try {
+      await handle.sendTurn({
+        turnId: "ct-s3-1",
+        prompt: "first",
+        executionPolicy: BUSINESS_POLICY,
+        model: "claude-sonnet-4-6",
+        effort: "medium",
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "ct-s3-1"),
+      );
+      assert.equal(seenSdkCalls[1]!.model, "claude-sonnet-4-6");
+      assert.equal(seenSdkCalls[1]!.effort, "medium");
+
+      // Mid-session live model & effort update
+      const applied = await handle.applySelection!({
+        model: "claude-opus-4-6",
+        effort: "max",
+      });
+      assert.equal(applied, true);
+      assert.deepEqual(liveMutations, [
+        "setModel:claude-opus-4-6",
+        "effortLevel:max",
+      ]);
+
+      // When live applyFlagSettings rejects on sendTurn, driver cleanly recreates resumed query
+      rejectFlagSettingsOnce = true;
+      await handle.sendTurn({
+        turnId: "ct-s3-2",
+        prompt: "second",
+        executionPolicy: BUSINESS_POLICY,
+        model: "claude-opus-4-6",
+        effort: "high",
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "ct-s3-2"),
+      );
+      assert.equal(seenSdkCalls.length, 3);
+      assert.equal(seenSdkCalls[2]!.resume, "claude-s3-rem");
+      assert.equal(seenSdkCalls[2]!.model, "claude-opus-4-6");
+      assert.equal(seenSdkCalls[2]!.effort, "high");
+      // Unexpected exit or spurious failure must NOT be emitted during intentional query recreate
+      assert.equal(
+        events.some((e) => e.type === "process_exited" || e.type === "turn_failed"),
+        false,
+      );
+    } finally {
+      await handle.close();
+    }
+
+    // 3. Discovery timeout falls back cleanly
+    const hangingDriver = new ClaudeCodeDriver({
+      sourceHome,
+      queryFn: ((() => ({
+        initializationResult: () => new Promise(() => {}),
+        supportedModels: () => new Promise(() => {}),
+        close: () => {},
+        [Symbol.asyncIterator]: () => ({
+          next: async () => ({ value: undefined, done: true }),
+        }),
+      })) as unknown) as ClaudeQueryFn,
+    });
+    const timedOutDisc = await hangingDriver.discoverModels(binDir, undefined, {
+      timeoutMs: 80,
+    });
+    assert.equal(timedOutDisc.source, "fallback");
+    assert.ok(timedOutDisc.error?.includes("timed out"));
   });
 });

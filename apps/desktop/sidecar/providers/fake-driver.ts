@@ -9,14 +9,48 @@ import type {
   DriverCapabilities,
   DriverHealth,
   DriverInteractionResolution,
+  DriverModelOption,
+  DriverReasoningEffortOption,
   DriverSessionEvent,
   DriverTurnInput,
   LocalApprovalMode,
+  ProviderDiscoveryResult,
   ProviderDriver,
   ProviderSessionHandle,
   RiskTier,
   StartDriverSessionParams,
 } from "./types.ts";
+
+export const FAKE_REASONING_EFFORTS: readonly DriverReasoningEffortOption[] = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium", isDefault: true },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "Extra High" },
+];
+
+export const DEFAULT_FAKE_MODELS: readonly DriverModelOption[] = [
+  {
+    id: "fake-default",
+    provider: "fake",
+    label: "Fake Default",
+    ready: true,
+    isDefault: true,
+    supportsEffort: true,
+    supportedReasoningEfforts: FAKE_REASONING_EFFORTS,
+    defaultReasoningEffort: "medium",
+    source: "static",
+  },
+  {
+    id: "fake-pro",
+    provider: "fake",
+    label: "Fake Pro",
+    ready: true,
+    supportsEffort: true,
+    supportedReasoningEfforts: FAKE_REASONING_EFFORTS,
+    defaultReasoningEffort: "high",
+    source: "static",
+  },
+];
 
 export interface FakeToolInvocationContext {
   readonly threadId: string;
@@ -45,6 +79,22 @@ export interface FakeDriverOptions {
   readonly supportedApprovalModes?: readonly LocalApprovalMode[];
   readonly chunkDelayMs?: number;
   readonly version?: string;
+  readonly models?: readonly DriverModelOption[];
+  readonly supportedReasoningEfforts?: readonly DriverReasoningEffortOption[];
+  readonly applySelectionMode?: "in_place" | "restart_required";
+  readonly simulateAuthFailure?: boolean;
+  readonly authFailureMessage?: string;
+  readonly discoverModelsHook?: (
+    resolvedPath: string,
+    overridePath?: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+  ) => Promise<ProviderDiscoveryResult>;
+  readonly onApplySelection?: (selection: {
+    readonly sessionId: string;
+    readonly model: string | null;
+    readonly effort: string | null;
+    readonly applied: boolean;
+  }) => void;
   readonly toolInvoker?: (
     ctx: FakeToolInvocationContext,
   ) => Promise<FakeToolInvocationResult>;
@@ -85,12 +135,21 @@ export class FakeDriver implements ProviderDriver {
   readonly capabilities: DriverCapabilities;
   readonly #chunkDelayMs: number;
   readonly #version: string;
+  readonly #applySelectionMode: "in_place" | "restart_required";
+  readonly #simulateAuthFailure: boolean;
+  readonly #authFailureMessage: string;
+  readonly #discoverModelsHook?: FakeDriverOptions["discoverModelsHook"];
+  readonly #onApplySelection?: FakeDriverOptions["onApplySelection"];
   readonly #toolInvoker?: FakeDriverOptions["toolInvoker"];
   readonly #onCrash?: FakeDriverOptions["onCrash"];
 
   constructor(options: FakeDriverOptions = {}) {
+    const models = options.models ?? DEFAULT_FAKE_MODELS;
+    const supportedEfforts =
+      options.supportedReasoningEfforts ?? FAKE_REASONING_EFFORTS;
+    const id = options.id ?? "fake";
     this.capabilities = {
-      id: options.id ?? "fake",
+      id,
       displayName: options.displayName ?? "Fake Test Driver",
       supportedProfiles: options.supportedProfiles ?? [
         "business",
@@ -109,9 +168,27 @@ export class FakeDriver implements ProviderDriver {
       steerWhileRunning: false,
       compaction: false,
       supportsMcpHttp: true,
+      supportsEffort: supportedEfforts.length > 0,
+      defaultModel: models.find((m) => m.isDefault)?.id ?? models[0]?.id ?? null,
+      defaultReasoningEffort:
+        supportedEfforts.find((e) => e.isDefault)?.value ?? null,
+      supportedReasoningEfforts: supportedEfforts,
+      discoverySource: "static",
+      models: models.map((m) => ({
+        ...m,
+        provider: m.provider || id,
+        ready: options.simulateAuthFailure ? false : m.ready,
+      })),
     };
     this.#chunkDelayMs = options.chunkDelayMs ?? 15;
     this.#version = options.version ?? "1.0.0-fake";
+    this.#applySelectionMode = options.applySelectionMode ?? "in_place";
+    this.#simulateAuthFailure = options.simulateAuthFailure === true;
+    this.#authFailureMessage =
+      options.authFailureMessage ??
+      "Simulated authentication required for fake driver.";
+    this.#discoverModelsHook = options.discoverModelsHook;
+    this.#onApplySelection = options.onApplySelection;
     this.#toolInvoker = options.toolInvoker;
     this.#onCrash = options.onCrash;
   }
@@ -120,11 +197,69 @@ export class FakeDriver implements ProviderDriver {
     _resolvedPath: string,
     overridePath?: string,
   ): Promise<DriverHealth> {
+    if (this.#simulateAuthFailure) {
+      return {
+        available: false,
+        version: this.#version,
+        binaryPath: overridePath ?? "fake-driver-builtin",
+        errorCode: "UNAUTHENTICATED",
+        error: this.#authFailureMessage,
+        installed: true,
+        protocolCompatible: true,
+        authenticated: false,
+        usable: false,
+        authStatus: "unauthenticated",
+        authMessage: this.#authFailureMessage,
+        discoveryStatus: "fallback",
+      };
+    }
     return {
       available: true,
       version: this.#version,
       binaryPath: overridePath ?? "fake-driver-builtin",
       errorCode: null,
+      error: null,
+      installed: true,
+      protocolCompatible: true,
+      authenticated: true,
+      usable: true,
+      authStatus: "authenticated",
+      authMessage: null,
+      discoveryStatus: "live",
+    };
+  }
+
+  async discoverModels(
+    resolvedPath: string,
+    overridePath?: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+  ): Promise<ProviderDiscoveryResult> {
+    if (this.#discoverModelsHook) {
+      return this.#discoverModelsHook(resolvedPath, overridePath, options);
+    }
+    const health = await this.probe(resolvedPath, overridePath);
+    if (this.#simulateAuthFailure) {
+      return {
+        health,
+        models: (this.capabilities.models ?? []).map((m) => ({
+          ...m,
+          ready: false,
+          source: "fallback" as const,
+        })),
+        defaultModel: this.capabilities.defaultModel ?? null,
+        reasoningLevels: this.capabilities.supportedReasoningEfforts ?? [],
+        defaultReasoningEffort: this.capabilities.defaultReasoningEffort ?? null,
+        source: "fallback",
+        error: this.#authFailureMessage,
+      };
+    }
+    return {
+      health,
+      models: this.capabilities.models ?? [],
+      defaultModel: this.capabilities.defaultModel ?? null,
+      reasoningLevels: this.capabilities.supportedReasoningEfforts ?? [],
+      defaultReasoningEffort: this.capabilities.defaultReasoningEffort ?? null,
+      source: "static",
       error: null,
     };
   }
@@ -504,6 +639,20 @@ export class FakeDriver implements ProviderDriver {
         }
         pendingInteractions.delete(interactionId);
         waiter.resolve(resolution);
+      },
+      applySelection: async (selection: {
+        model: string | null;
+        effort: string | null;
+      }) => {
+        const applied =
+          !closed && this.#applySelectionMode !== "restart_required";
+        this.#onApplySelection?.({
+          sessionId: params.sessionId,
+          model: selection.model,
+          effort: selection.effort,
+          applied,
+        });
+        return applied;
       },
       close: async () => {
         closed = true;

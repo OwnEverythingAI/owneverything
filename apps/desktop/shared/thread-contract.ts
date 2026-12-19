@@ -110,11 +110,24 @@ export interface ThreadAttachment {
 
 export type ByokProviderId = "anthropic" | "openai" | "google";
 
+export interface DriverReasoningEffortOption {
+  readonly value: string;
+  readonly label: string;
+  readonly description?: string | null;
+  readonly isDefault?: boolean;
+}
+
 export interface DriverModelOption {
   readonly id: string;
   readonly provider: string;
   readonly label: string;
   readonly ready: boolean;
+  readonly description?: string | null;
+  readonly isDefault?: boolean;
+  readonly supportsEffort?: boolean;
+  readonly supportedReasoningEfforts?: readonly DriverReasoningEffortOption[];
+  readonly defaultReasoningEffort?: string | null;
+  readonly source?: "live" | "cached" | "fallback" | "static";
 }
 
 export interface DriverCapabilities {
@@ -128,6 +141,11 @@ export interface DriverCapabilities {
   readonly steerWhileRunning: boolean;
   readonly compaction: boolean;
   readonly supportsMcpHttp: boolean;
+  readonly supportsEffort?: boolean;
+  readonly defaultModel?: string | null;
+  readonly defaultReasoningEffort?: string | null;
+  readonly supportedReasoningEfforts?: readonly DriverReasoningEffortOption[];
+  readonly discoverySource?: "live" | "cached" | "fallback" | "static";
   readonly models?: readonly DriverModelOption[];
 }
 
@@ -158,6 +176,18 @@ export interface ProviderUsageSnapshot {
   readonly updatedAt: string;
 }
 
+export type DriverAuthStatus =
+  | "authenticated"
+  | "unauthenticated"
+  | "expired"
+  | "unknown";
+
+export type DriverDiscoveryStatus =
+  | "live"
+  | "cached"
+  | "fallback"
+  | "unavailable";
+
 export interface DriverHealth {
   readonly available: boolean;
   readonly version: string | null;
@@ -166,6 +196,33 @@ export interface DriverHealth {
   readonly errorCode?: DriverErrorCode | null;
   readonly error?: string | null;
   readonly warning?: string | null;
+  readonly installed?: boolean;
+  readonly protocolCompatible?: boolean;
+  readonly authenticated?: boolean | null;
+  readonly usable?: boolean;
+  readonly authStatus?: DriverAuthStatus;
+  readonly authMessage?: string | null;
+  readonly discoveryStatus?: DriverDiscoveryStatus;
+  readonly discoveredAt?: string | null;
+  readonly discoveryError?: string | null;
+}
+
+export interface ProviderModelDiscoveryEntry {
+  readonly providerId: string;
+  readonly models: readonly DriverModelOption[];
+  readonly defaultModel: string | null;
+  readonly reasoningLevels: readonly DriverReasoningEffortOption[];
+  readonly defaultReasoningEffort: string | null;
+  readonly source: "live" | "cached" | "fallback" | "static";
+  readonly discoveredAt: string | null;
+  readonly stale: boolean;
+  readonly error: string | null;
+  readonly health: DriverHealth;
+}
+
+export interface ProbedProviderEntry {
+  readonly capabilities: DriverCapabilities;
+  readonly health: DriverHealth;
 }
 
 export type ProviderSessionStatus =
@@ -209,6 +266,9 @@ export interface ThreadTurn {
   readonly status: TurnStatus;
   readonly principalKind: string;
   readonly triggerKind: string;
+  readonly providerId?: string | null;
+  readonly model?: string | null;
+  readonly effort?: string | null;
   readonly errorCode: DriverErrorCode | string | null;
   readonly errorMessage: string | null;
   readonly rateLimitResetAt: string | null;
@@ -429,6 +489,7 @@ export interface ThreadSummary {
   readonly activeTurnId: string | null;
   readonly providerId: string | null;
   readonly model: string | null;
+  readonly effort?: string | null;
   readonly lastSeq: number;
   readonly lastReadSeq: number;
   readonly unreadCount: number;
@@ -1113,5 +1174,34 @@ export interface ThreadRpcContractMap {
       readonly subscriptionId?: string;
     };
     readonly result: { readonly ok: true };
+  };
+  "provider.list": {
+    readonly params: Record<string, never>;
+    readonly result: {
+      readonly providers: readonly DriverCapabilities[];
+      readonly catalogs?: Readonly<Record<string, ProviderModelDiscoveryEntry>>;
+    };
+  };
+  "provider.probe": {
+    readonly params: {
+      readonly providerId?: string;
+      readonly forceRefresh?: boolean;
+    };
+    readonly result: {
+      readonly probes: Readonly<Record<string, DriverHealth>>;
+      readonly providers: readonly ProbedProviderEntry[];
+      readonly overrides?: Readonly<Record<string, string>>;
+      readonly catalogs?: Readonly<Record<string, ProviderModelDiscoveryEntry>>;
+    };
+  };
+  "provider.listModels": {
+    readonly params: {
+      readonly providerId?: string;
+      readonly forceRefresh?: boolean;
+    };
+    readonly result: {
+      readonly catalogs: Readonly<Record<string, ProviderModelDiscoveryEntry>>;
+      readonly providers: readonly DriverCapabilities[];
+    };
   };
 }

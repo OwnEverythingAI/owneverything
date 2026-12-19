@@ -1482,4 +1482,41 @@ describe("ByokApiDriver", () => {
     assert.ok(!JSON.stringify(events).includes(oldSecret));
     await handle.close();
   });
+
+  it("exposes enriched static catalog, probe readiness booleans, discoverModels, and applySelection", async () => {
+    const driver = new ByokApiDriver();
+    const unauthProbe = await driver.probe("");
+    assert.equal(unauthProbe.installed, true);
+    assert.equal(unauthProbe.protocolCompatible, true);
+    assert.equal(unauthProbe.authenticated, false);
+    assert.equal(unauthProbe.usable, false);
+    assert.equal(unauthProbe.authStatus, "unauthenticated");
+
+    const unauthDisc = await driver.discoverModels("");
+    assert.equal(unauthDisc.source, "static");
+    assert.equal(unauthDisc.health.authenticated, false);
+    assert.ok(unauthDisc.models.every((m) => m.source === "static" && m.ready === false));
+
+    driver.setCredentials({ openai: "sk-proj-ready" });
+    const authProbe = await driver.probe("");
+    assert.equal(authProbe.authenticated, true);
+    assert.equal(authProbe.usable, true);
+    assert.equal(authProbe.authStatus, "authenticated");
+
+    const authDisc = await driver.discoverModels("");
+    assert.equal(authDisc.source, "static");
+    assert.equal(authDisc.defaultModel, "openai:gpt-4.1");
+    assert.equal(
+      authDisc.models.find((m) => m.id === "openai:gpt-4.1")?.ready,
+      true,
+    );
+    assert.equal(
+      authDisc.models.find((m) => m.id === "openai:gpt-4.1")?.isDefault,
+      true,
+    );
+    assert.equal(
+      authDisc.models.find((m) => m.id === "anthropic:claude-sonnet-4-5")?.ready,
+      false,
+    );
+  });
 });

@@ -26,6 +26,7 @@ import {
   type DriverCapabilities,
   type DriverHealth,
   type EnvironmentKind,
+  type ExecutionPolicy,
   type GitDiffResult,
   type GitRepoInspection,
   type GitStatusResult,
@@ -43,6 +44,7 @@ import {
   type PairWorkspaceInput,
   type PairedRunSummary,
   type PendingAppRoute,
+  type ProviderModelDiscoveryEntry,
   type ProviderOverridesMap,
   type ProviderProbeResult,
   type ProviderSession,
@@ -56,6 +58,7 @@ import {
   type StartOAuthPairingInput,
   type StreamDeltaPayload,
   type ThreadAttachment,
+  type ThreadComposerSelection,
   type ThreadEvent,
   type ThreadGetEventsResult,
   type ThreadGetMessageBlobResult,
@@ -258,6 +261,9 @@ export interface CockpitState {
   readonly providersById: Readonly<Record<string, DriverCapabilities>>;
   readonly providerOrder: readonly string[];
   readonly providerHealthById: Readonly<Record<string, DriverHealth>>;
+  readonly providerCatalogs: Readonly<
+    Record<string, ProviderModelDiscoveryEntry>
+  >;
   readonly providerUsageById: Readonly<Record<string, ProviderUsageResult>>;
   readonly rateLimitByThread: Readonly<
     Record<string, ThreadRateLimitState | null>
@@ -302,6 +308,9 @@ export interface CockpitState {
     Record<string, RememberedComposerDefaults>
   >;
   readonly draftEscalationConfirmedById: Readonly<Record<string, boolean>>;
+  readonly composerSelectionByThreadId: Readonly<
+    Record<string, ThreadComposerSelection>
+  >;
   readonly optimisticSendsByThread: Readonly<
     Record<string, readonly OptimisticUserMessage[]>
   >;
@@ -472,6 +481,7 @@ function createInitialState(): CockpitState {
     providersById: {},
     providerOrder: [],
     providerHealthById: {},
+    providerCatalogs: {},
     providerUsageById: {},
     rateLimitByThread: {},
     principalMismatchByThread: {},
@@ -494,6 +504,7 @@ function createInitialState(): CockpitState {
     draftComposerByWorkspace: {},
     defaultsByWorkspace: {},
     draftEscalationConfirmedById: {},
+    composerSelectionByThreadId: {},
     optimisticSendsByThread: {},
     snapshotLoadedByThread: {},
     hasMoreMessagesByThread: {},
@@ -870,6 +881,27 @@ export function createCockpitStore(
   >();
   const draftLoadSeqByWorkspace = new Map<string, number>();
   let globalRevocationSeq = 0;
+  let nextCatalogSeq = 0;
+  let appliedAllCatalogSeq = 0;
+  const appliedCatalogSeqByProvider = new Map<string, number>();
+
+  const canApplyProviderCatalog = (pid: string, reqSeq: number): boolean =>
+    reqSeq >= appliedAllCatalogSeq &&
+    reqSeq >= (appliedCatalogSeqByProvider.get(pid) ?? 0);
+
+  const markCatalogApplied = (
+    providerId: string | undefined,
+    reqSeq: number,
+  ) => {
+    if (providerId) {
+      appliedCatalogSeqByProvider.set(
+        providerId,
+        Math.max(appliedCatalogSeqByProvider.get(providerId) ?? 0, reqSeq),
+      );
+    } else {
+      appliedAllCatalogSeq = Math.max(appliedAllCatalogSeq, reqSeq);
+    }
+  };
   let clientRequestCounter = 0;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1370,6 +1402,9 @@ export function createCockpitStore(
                 new Set([prev.draftComposerByWorkspace[opts.workspaceId]!.draftId]),
               )
             : prev.draftEscalationConfirmedById,
+        composerSelectionByThreadId: clearAll
+          ? {}
+          : omitKeys(prev.composerSelectionByThreadId, affectedThreadIds),
         optimisticSendsByThread: clearAll
           ? {}
           : omitKeys(
@@ -1588,6 +1623,17 @@ export function createCockpitStore(
     scheduleDeltaFlush();
   };
 
+  const resolveThreadProviderId = (
+    thread: ThreadSummary | null | undefined,
+  ): string | null => {
+    if (!thread) return null;
+    const envProv = thread.environmentConfig["providerId"];
+    if (typeof envProv === "string" && envProv.trim()) {
+      return envProv.trim();
+    }
+    return thread.providerId ?? null;
+  };
+
   const applySnapshotToState = (
     prev: CockpitState,
     snapshot: ThreadSnapshot,
@@ -1695,6 +1741,23 @@ export function createCockpitStore(
         ...prev.contextRailOpenByThread,
         [tid]: defaultRailOpen,
       },
+      ...(!prev.composerSelectionByThreadId[tid] ||
+      !prev.composerSelectionByThreadId[tid]!.dirty
+        ? {
+            composerSelectionByThreadId: {
+              ...prev.composerSelectionByThreadId,
+              [tid]: {
+                providerId:
+                  resolveThreadProviderId(thread) ??
+                  prev.composerSelectionByThreadId[tid]?.providerId ??
+                  "",
+                model: thread.model ?? null,
+                effort: thread.effort ?? null,
+                dirty: false,
+              },
+            },
+          }
+        : {}),
       ...(prev.optimisticSendsByThread[tid]?.length
         ? {
             optimisticSendsByThread: {
@@ -1770,6 +1833,8 @@ export function createCockpitStore(
     let viewState = prev.viewStateByThread[threadId];
     let streamingDelta = prev.streamingDeltaByThread[threadId] ?? null;
     let rateLimit = prev.rateLimitByThread[threadId] ?? null;
+    let composerSelection = prev.composerSelectionByThreadId[threadId];
+    let composerSelectionChanged = false;
     let optimisticSends = prev.optimisticSendsByThread[threadId];
     let optimisticChanged = false;
     let operationsByKey = prev.operationsByKey;
@@ -1802,6 +1867,18 @@ export function createCockpitStore(
             summaryIncorporatedUpToSeq,
             thread.lastSeq,
           );
+          if (!composerSelection || !composerSelection.dirty) {
+            composerSelection = {
+              providerId:
+                resolveThreadProviderId(thread) ??
+                composerSelection?.providerId ??
+                "",
+              model: thread.model ?? null,
+              effort: thread.effort ?? null,
+              dirty: false,
+            };
+            composerSelectionChanged = true;
+          }
           break;
         }
         case "thread_updated": {
@@ -1811,6 +1888,18 @@ export function createCockpitStore(
             summaryIncorporatedUpToSeq,
             thread.lastSeq,
           );
+          if (!composerSelection || !composerSelection.dirty) {
+            composerSelection = {
+              providerId:
+                resolveThreadProviderId(thread) ??
+                composerSelection?.providerId ??
+                "",
+              model: thread.model ?? null,
+              effort: thread.effort ?? null,
+              dirty: false,
+            };
+            composerSelectionChanged = true;
+          }
           break;
         }
         case "thread_archived": {
@@ -1831,6 +1920,18 @@ export function createCockpitStore(
               summaryIncorporatedUpToSeq,
               thread.lastSeq,
             );
+            if (!composerSelection || !composerSelection.dirty) {
+              composerSelection = {
+                providerId:
+                  resolveThreadProviderId(thread) ??
+                  composerSelection?.providerId ??
+                  "",
+                model: thread.model ?? null,
+                effort: thread.effort ?? null,
+                dirty: false,
+              };
+              composerSelectionChanged = true;
+            }
           } else if (thread) {
             thread = {
               ...thread,
@@ -1865,6 +1966,28 @@ export function createCockpitStore(
           }
           if (ev.payload.turn) {
             turns = upsertById(turns, ev.payload.turn);
+            if (
+              ev.payload.turn.triggerKind !== "queued_follow_up" &&
+              (!composerSelection || !composerSelection.dirty)
+            ) {
+              composerSelection = {
+                providerId:
+                  ev.payload.turn.providerId ??
+                  resolveThreadProviderId(thread) ??
+                  composerSelection?.providerId ??
+                  "",
+                model:
+                  ev.payload.turn.model !== undefined
+                    ? (ev.payload.turn.model ?? null)
+                    : (thread?.model ?? null),
+                effort:
+                  ev.payload.turn.effort !== undefined
+                    ? (ev.payload.turn.effort ?? null)
+                    : (thread?.effort ?? null),
+                dirty: false,
+              };
+              composerSelectionChanged = true;
+            }
           }
           if (ev.payload.userMessage) {
             messages = upsertMessage(messages, ev.payload.userMessage);
@@ -2363,6 +2486,14 @@ export function createCockpitStore(
         ...prev.rateLimitByThread,
         [threadId]: rateLimit,
       },
+      ...(composerSelectionChanged && composerSelection
+        ? {
+            composerSelectionByThreadId: {
+              ...prev.composerSelectionByThreadId,
+              [threadId]: composerSelection,
+            },
+          }
+        : {}),
       ...(optimisticChanged
         ? {
             optimisticSendsByThread: {
@@ -2876,7 +3007,9 @@ export function createCockpitStore(
       await runOperation("init", async () => {
         await Promise.all([
           actions.refreshConnections(),
-          actions.refreshProviders(),
+          actions.refreshProviders().then(() => {
+            void actions.refreshProviderCatalog().catch(() => {});
+          }),
           actions.probeProviders().catch(() => {}),
           actions.refreshProviderUsage("agy").catch(() => null),
           actions.refreshWorkspaceMetadata(),
@@ -3144,32 +3277,71 @@ export function createCockpitStore(
 
     async refreshProviders(): Promise<void> {
       if (!transport.isTauri()) return;
+      const reqSeq = ++nextCatalogSeq;
       await runOperation("refresh:providers", async () => {
         const res = await transport.threadRpc<{
           providers: DriverCapabilities[];
+          catalogs?: Readonly<Record<string, ProviderModelDiscoveryEntry>>;
         }>("provider.list", {});
+        if (reqSeq < appliedAllCatalogSeq) return;
         const providersList = res.providers ?? [];
         setState((prev) => {
-          const providersById: Record<string, DriverCapabilities> = {};
+          const providersById: Record<string, DriverCapabilities> = {
+            ...prev.providersById,
+          };
+          const providerOrder: string[] = [];
           for (const p of providersList) {
-            providersById[p.id] = p;
+            providerOrder.push(p.id);
+            if (canApplyProviderCatalog(p.id, reqSeq)) {
+              providersById[p.id] = p;
+            }
+          }
+          for (const existingId of prev.providerOrder) {
+            if (!providerOrder.includes(existingId)) {
+              providerOrder.push(existingId);
+            }
+          }
+          const nextCatalogs = { ...prev.providerCatalogs };
+          const nextHealth = { ...prev.providerHealthById };
+          let catalogsUpdated = false;
+          if (res.catalogs) {
+            for (const [id, entry] of Object.entries(res.catalogs)) {
+              if (canApplyProviderCatalog(id, reqSeq)) {
+                nextCatalogs[id] = entry;
+                if (entry.health) {
+                  nextHealth[id] = entry.health;
+                }
+                catalogsUpdated = true;
+              }
+            }
           }
           return {
             ...prev,
             providersById,
-            providerOrder: providersList.map((p) => p.id),
+            providerOrder,
+            providerHealthById: nextHealth,
+            ...(catalogsUpdated ? { providerCatalogs: nextCatalogs } : {}),
           };
         });
+        markCatalogApplied(undefined, reqSeq);
       });
     },
 
     async probeProviders(providerId?: string): Promise<void> {
       if (!transport.isTauri()) return;
+      const reqSeq = ++nextCatalogSeq;
       await runOperation("providers:probe", async () => {
         const res = await transport.threadRpc<ProviderProbeResult>(
           "provider.probe",
           providerId ? { providerId } : {},
         );
+        if (!providerId && reqSeq < appliedAllCatalogSeq) return;
+        if (
+          providerId &&
+          !canApplyProviderCatalog(providerId, reqSeq)
+        ) {
+          return;
+        }
         setState((prev) => {
           const nextHealth: Record<string, DriverHealth> = {
             ...prev.providerHealthById,
@@ -3180,10 +3352,14 @@ export function createCockpitStore(
             ...prev.providerOverrides,
             ...(res.overrides ?? {}),
           };
+          const nextCatalogs = { ...prev.providerCatalogs };
+          let catalogsUpdated = false;
 
           if (res.probes) {
             for (const [id, health] of Object.entries(res.probes)) {
-              nextHealth[id] = health;
+              if (canApplyProviderCatalog(id, reqSeq)) {
+                nextHealth[id] = health;
+              }
               if (typeof health.overridePath === "string" && health.overridePath) {
                 nextOverrides[id] = health.overridePath;
               }
@@ -3191,8 +3367,10 @@ export function createCockpitStore(
           }
           if (Array.isArray(res.providers)) {
             for (const entry of res.providers) {
-              nextProvidersById[entry.capabilities.id] = entry.capabilities;
-              nextHealth[entry.capabilities.id] = entry.health;
+              if (canApplyProviderCatalog(entry.capabilities.id, reqSeq)) {
+                nextProvidersById[entry.capabilities.id] = entry.capabilities;
+                nextHealth[entry.capabilities.id] = entry.health;
+              }
               if (
                 typeof entry.health.overridePath === "string" &&
                 entry.health.overridePath
@@ -3204,6 +3382,17 @@ export function createCockpitStore(
               }
             }
           }
+          if (res.catalogs) {
+            for (const [id, entry] of Object.entries(res.catalogs)) {
+              if (canApplyProviderCatalog(id, reqSeq)) {
+                nextCatalogs[id] = entry;
+                if (entry.health) {
+                  nextHealth[id] = entry.health;
+                }
+                catalogsUpdated = true;
+              }
+            }
+          }
 
           return {
             ...prev,
@@ -3211,8 +3400,66 @@ export function createCockpitStore(
             providerOrder: nextOrder,
             providerHealthById: nextHealth,
             providerOverrides: nextOverrides,
+            ...(catalogsUpdated ? { providerCatalogs: nextCatalogs } : {}),
           };
         });
+        markCatalogApplied(providerId, reqSeq);
+      });
+    },
+
+    async refreshProviderCatalog(
+      providerId?: string,
+      forceRefresh?: boolean,
+    ): Promise<void> {
+      if (!transport.isTauri()) return;
+      const reqSeq = ++nextCatalogSeq;
+      await runOperation("providers:catalog", async () => {
+        const res = await transport.threadRpc<{
+          readonly catalogs: Readonly<
+            Record<string, ProviderModelDiscoveryEntry>
+          >;
+          readonly providers?: readonly DriverCapabilities[];
+        }>("provider.listModels", {
+          ...(providerId !== undefined ? { providerId } : {}),
+          ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+        });
+        if (!providerId && reqSeq < appliedAllCatalogSeq) return;
+        if (
+          providerId &&
+          !canApplyProviderCatalog(providerId, reqSeq)
+        ) {
+          return;
+        }
+        setState((prev) => {
+          const nextCatalogs = { ...prev.providerCatalogs };
+          const nextProvidersById = { ...prev.providersById };
+          const nextOrder = [...prev.providerOrder];
+          const nextHealth = { ...prev.providerHealthById };
+          for (const p of res.providers ?? []) {
+            if (canApplyProviderCatalog(p.id, reqSeq)) {
+              nextProvidersById[p.id] = p;
+            }
+            if (!nextOrder.includes(p.id)) {
+              nextOrder.push(p.id);
+            }
+          }
+          for (const [id, entry] of Object.entries(res.catalogs ?? {})) {
+            if (canApplyProviderCatalog(id, reqSeq)) {
+              nextCatalogs[id] = entry;
+              if (entry.health) {
+                nextHealth[id] = entry.health;
+              }
+            }
+          }
+          return {
+            ...prev,
+            providerCatalogs: nextCatalogs,
+            providersById: nextProvidersById,
+            providerOrder: nextOrder,
+            providerHealthById: nextHealth,
+          };
+        });
+        markCatalogApplied(providerId, reqSeq);
       });
     },
 
@@ -4725,6 +4972,62 @@ export function createCockpitStore(
       });
     },
 
+    setThreadComposerSelection(
+      threadId: string,
+      patch: {
+        readonly providerId?: string;
+        readonly model?: string | null;
+        readonly effort?: string | null;
+      },
+    ): void {
+      setState((prev) => {
+        const thread = prev.threadsById[threadId];
+        const existing = prev.composerSelectionByThreadId[threadId];
+        const fallbackProviderId =
+          resolveThreadProviderId(thread) ??
+          prev.providerOrder.find(
+            (id) => prev.providerHealthById[id]?.available !== false,
+          ) ??
+          prev.providerOrder[0] ??
+          "codex";
+        const cur: ThreadComposerSelection = existing ?? {
+          providerId: fallbackProviderId,
+          model: thread?.model ?? null,
+          effort: thread?.effort ?? null,
+          dirty: false,
+        };
+        const nextProviderId =
+          patch.providerId !== undefined ? patch.providerId : cur.providerId;
+        const providerChanged = nextProviderId !== cur.providerId;
+        const nextModel = providerChanged
+          ? patch.model !== undefined
+            ? patch.model
+            : null
+          : patch.model !== undefined
+            ? patch.model
+            : cur.model;
+        const nextEffort = providerChanged
+          ? patch.effort !== undefined
+            ? patch.effort
+            : null
+          : patch.effort !== undefined
+            ? patch.effort
+            : cur.effort;
+        return {
+          ...prev,
+          composerSelectionByThreadId: {
+            ...prev.composerSelectionByThreadId,
+            [threadId]: {
+              providerId: nextProviderId,
+              model: nextModel,
+              effort: nextEffort,
+              dirty: true,
+            },
+          },
+        };
+      });
+    },
+
     updateDraftComposer(
       workspaceId: string,
       patch: Partial<
@@ -4766,9 +5069,18 @@ export function createCockpitStore(
           patch.localApprovalMode ?? current.localApprovalMode;
         const nextMode: LocalApprovalMode =
           nextEnvKind === "workspace-only" ? "standard" : requestedMode;
+        const providerChanged =
+          patch.providerId !== undefined &&
+          patch.providerId !== current.providerId;
         const nextDraft: ComposeDraftState = {
           ...current,
           ...patch,
+          ...(providerChanged
+            ? {
+                model: patch.model !== undefined ? patch.model : null,
+                effort: patch.effort !== undefined ? patch.effort : null,
+              }
+            : {}),
           environmentKind: nextEnvKind,
           folderPath: nextFolderPath,
           useWorktree: nextUseWorktree,
@@ -4876,6 +5188,11 @@ export function createCockpitStore(
                 requestedMode === "full-access")
             ? "accept-edits"
             : "standard";
+      const prevProviderId = current?.providerId ?? null;
+      const nextProviderId =
+        patch.providerId !== undefined ? patch.providerId : prevProviderId;
+      const providerChanged =
+        patch.providerId !== undefined && patch.providerId !== prevProviderId;
       const nextLocalDefaults: RememberedComposerDefaults = {
         workspaceConnectionId: wsId,
         memberId:
@@ -4884,14 +5201,19 @@ export function createCockpitStore(
           current?.connectionGeneration ??
           state.connectionsById[wsId]?.generation ??
           0,
-        providerId:
-          patch.providerId !== undefined
-            ? patch.providerId
-            : (current?.providerId ?? null),
+        providerId: nextProviderId,
         model:
-          patch.model !== undefined ? patch.model : (current?.model ?? null),
+          patch.model !== undefined
+            ? patch.model
+            : providerChanged
+              ? null
+              : (current?.model ?? null),
         effort:
-          patch.effort !== undefined ? patch.effort : (current?.effort ?? null),
+          patch.effort !== undefined
+            ? patch.effort
+            : providerChanged
+              ? null
+              : (current?.effort ?? null),
         environmentKind: nextEnvKind,
         folderPath: nextFolderPath,
         preferWorktree: nextPreferWorktree,
@@ -5080,8 +5402,8 @@ export function createCockpitStore(
                 : {}),
               ...(params.title ? { title: params.title } : {}),
               ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
-              ...(resolvedModel !== null ? { model: resolvedModel } : {}),
-              ...(resolvedEffort !== null ? { effort: resolvedEffort } : {}),
+              ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+              ...(resolvedEffort !== undefined ? { effort: resolvedEffort } : {}),
               capabilityProfile,
               localApprovalMode,
               ...(params.executionPolicy
@@ -5188,7 +5510,7 @@ export function createCockpitStore(
                 effort:
                   payload.effort !== undefined
                     ? payload.effort
-                    : (prev.defaultsByWorkspace[wsId]?.effort ?? null),
+                    : (res.thread.effort ?? null),
                 environmentKind: res.thread.environmentKind,
                 folderPath:
                   res.thread.environmentKind === "workspace-only"
@@ -5407,8 +5729,10 @@ export function createCockpitStore(
       readonly text: string;
       readonly attachments?: readonly ThreadAttachment[];
       readonly providerId?: string;
-      readonly model?: string;
+      readonly model?: string | null;
+      readonly effort?: string | null;
       readonly localApprovalMode?: LocalApprovalMode;
+      readonly executionPolicy?: ExecutionPolicy;
       readonly clientRequestId?: string;
     }): Promise<SendTurnResult> {
       const trimmed = params.text.trim();
@@ -5420,6 +5744,8 @@ export function createCockpitStore(
         state.draftRevisionByKey[params.threadId] ??
         state.draftRevisionByThread[params.threadId] ??
         0;
+      const submittedComposerSelection =
+        state.composerSelectionByThreadId[params.threadId];
       const clientRequestId = params.clientRequestId ?? makeClientRequestId();
       const attachmentsToSend =
         params.attachments ?? state.stagedAttachmentsByThread[params.threadId] ?? [];
@@ -5446,8 +5772,12 @@ export function createCockpitStore(
           mode: "send",
           ...(params.providerId ? { providerId: params.providerId } : {}),
           ...(params.model !== undefined ? { model: params.model } : {}),
+          ...(params.effort !== undefined ? { effort: params.effort } : {}),
           ...(params.localApprovalMode
             ? { localApprovalMode: params.localApprovalMode }
+            : {}),
+          ...(params.executionPolicy
+            ? { executionPolicy: params.executionPolicy }
             : {}),
         },
       };
@@ -5495,10 +5825,16 @@ export function createCockpitStore(
                 ...(attachmentsToSend.length
                   ? { attachments: attachmentsToSend }
                   : {}),
-                ...(params.providerId ? { providerId: params.providerId } : {}),
-                ...(params.model ? { model: params.model } : {}),
-                ...(params.localApprovalMode
+                ...(params.providerId !== undefined
+                  ? { providerId: params.providerId }
+                  : {}),
+                ...(params.model !== undefined ? { model: params.model } : {}),
+                ...(params.effort !== undefined ? { effort: params.effort } : {}),
+                ...(params.localApprovalMode !== undefined
                   ? { localApprovalMode: params.localApprovalMode }
+                  : {}),
+                ...(params.executionPolicy !== undefined
+                  ? { executionPolicy: params.executionPolicy }
                   : {}),
               },
             );
@@ -5557,12 +5893,56 @@ export function createCockpitStore(
                     (o) => o.clientRequestId !== clientRequestId,
                   )
                 : (prev.optimisticSendsByThread[params.threadId] ?? []);
+              const curComposerSel =
+                prev.composerSelectionByThreadId[params.threadId];
+              const canSyncComposerSel =
+                !res.queued &&
+                (curComposerSel === submittedComposerSelection ||
+                  !curComposerSel?.dirty);
+              const existingThread = prev.threadsById[params.threadId];
+              const prevProv =
+                submittedComposerSelection?.providerId ??
+                resolveThreadProviderId(existingThread) ??
+                "";
+              const nextProv = params.providerId ?? prevProv;
+              const switchedProvider =
+                params.providerId !== undefined &&
+                prevProv !== "" &&
+                params.providerId !== prevProv;
+              const nextComposerSel: ThreadComposerSelection = {
+                providerId: nextProv,
+                model:
+                  params.model !== undefined
+                    ? params.model
+                    : switchedProvider
+                      ? null
+                      : (submittedComposerSelection?.model ??
+                        existingThread?.model ??
+                        null),
+                effort:
+                  params.effort !== undefined
+                    ? params.effort
+                    : switchedProvider
+                      ? null
+                      : (submittedComposerSelection?.effort ??
+                        existingThread?.effort ??
+                        null),
+                dirty: false,
+              };
               return {
                 ...prev,
                 optimisticSendsByThread: {
                   ...prev.optimisticSendsByThread,
                   [params.threadId]: remainingOpt,
                 },
+                ...(canSyncComposerSel
+                  ? {
+                      composerSelectionByThreadId: {
+                        ...prev.composerSelectionByThreadId,
+                        [params.threadId]: nextComposerSel,
+                      },
+                    }
+                  : {}),
                 ...(!res.queued
                   ? {
                       unreadCutoffSeqByThread: {
@@ -5683,8 +6063,11 @@ export function createCockpitStore(
       readonly threadId: string;
       readonly text: string;
       readonly attachments?: readonly ThreadAttachment[];
-      readonly modelOverride?: string;
+      readonly providerId?: string;
+      readonly modelOverride?: string | null;
+      readonly effort?: string | null;
       readonly localApprovalMode?: LocalApprovalMode;
+      readonly executionPolicy?: ExecutionPolicy;
       readonly clientRequestId?: string;
     }): Promise<SendTurnResult> {
       const trimmed = params.text.trim();
@@ -5719,11 +6102,16 @@ export function createCockpitStore(
           0,
         retryContext: {
           mode: "followup",
+          ...(params.providerId ? { providerId: params.providerId } : {}),
           ...(params.modelOverride !== undefined
             ? { model: params.modelOverride }
             : {}),
+          ...(params.effort !== undefined ? { effort: params.effort } : {}),
           ...(params.localApprovalMode
             ? { localApprovalMode: params.localApprovalMode }
+            : {}),
+          ...(params.executionPolicy
+            ? { executionPolicy: params.executionPolicy }
             : {}),
         },
       };
@@ -5771,11 +6159,18 @@ export function createCockpitStore(
                 ...(attachmentsToSend.length
                   ? { attachments: attachmentsToSend }
                   : {}),
-                ...(params.modelOverride
+                ...(params.providerId !== undefined
+                  ? { providerId: params.providerId }
+                  : {}),
+                ...(params.modelOverride !== undefined
                   ? { modelOverride: params.modelOverride }
                   : {}),
-                ...(params.localApprovalMode
+                ...(params.effort !== undefined ? { effort: params.effort } : {}),
+                ...(params.localApprovalMode !== undefined
                   ? { localApprovalMode: params.localApprovalMode }
+                  : {}),
+                ...(params.executionPolicy !== undefined
+                  ? { executionPolicy: params.executionPolicy }
                   : {}),
               },
             );
@@ -6021,9 +6416,14 @@ export function createCockpitStore(
           text: opt.text,
           attachments: opt.attachments,
           clientRequestId: opt.clientRequestId,
-          ...(typeof ctx.model === "string" ? { modelOverride: ctx.model } : {}),
+          ...(ctx.providerId ? { providerId: ctx.providerId } : {}),
+          ...(ctx.model !== undefined ? { modelOverride: ctx.model } : {}),
+          ...(ctx.effort !== undefined ? { effort: ctx.effort } : {}),
           ...(ctx.localApprovalMode
             ? { localApprovalMode: ctx.localApprovalMode }
+            : {}),
+          ...(ctx.executionPolicy
+            ? { executionPolicy: ctx.executionPolicy }
             : {}),
         });
         return;
@@ -6034,9 +6434,13 @@ export function createCockpitStore(
         attachments: opt.attachments,
         clientRequestId: opt.clientRequestId,
         ...(ctx?.providerId ? { providerId: ctx.providerId } : {}),
-        ...(typeof ctx?.model === "string" ? { model: ctx.model } : {}),
+        ...(ctx?.model !== undefined ? { model: ctx.model } : {}),
+        ...(ctx?.effort !== undefined ? { effort: ctx.effort } : {}),
         ...(ctx?.localApprovalMode
           ? { localApprovalMode: ctx.localApprovalMode }
+          : {}),
+        ...(ctx?.executionPolicy
+          ? { executionPolicy: ctx.executionPolicy }
           : {}),
       });
     },
@@ -7313,6 +7717,7 @@ export function createCockpitStore(
           actions.refreshByokCredentials(),
           actions.probeProviders(),
           actions.refreshProviders(),
+          actions.refreshProviderCatalog(undefined, true),
         ]);
         return saved;
       });
@@ -7325,6 +7730,7 @@ export function createCockpitStore(
           actions.refreshByokCredentials(),
           actions.probeProviders(),
           actions.refreshProviders(),
+          actions.refreshProviderCatalog(undefined, true),
         ]);
       });
     },
@@ -7549,6 +7955,7 @@ export function createCockpitStore(
           actions.probeClis(),
           actions.refreshProviders(),
           actions.probeProviders(),
+          actions.refreshProviderCatalog(undefined, true),
           actions.refreshProviderUsage("agy"),
         ]);
         return saved;

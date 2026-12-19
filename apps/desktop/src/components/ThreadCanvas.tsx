@@ -18,14 +18,17 @@ import {
   type DriverCapabilities,
   type DriverHealth,
   type DriverModelOption,
+  type DriverReasoningEffortOption,
   type EnvironmentKind,
   type GitRepoInspection,
   type LocalApprovalMode,
   type OperationState,
   type OptimisticUserMessage,
+  type ProviderModelDiscoveryEntry,
   type QueuedInput,
   type RememberedComposerDefaults,
   type ThreadAttachment,
+  type ThreadComposerSelection,
   type ThreadInteraction,
   type ThreadMessage,
   type ThreadRateLimitState,
@@ -67,6 +70,15 @@ export interface ThreadCanvasProps {
   readonly contextRailOpen: boolean;
   readonly providers: readonly DriverCapabilities[];
   readonly providerHealthById: Readonly<Record<string, DriverHealth>>;
+  readonly providerCatalogs?: Readonly<
+    Record<string, ProviderModelDiscoveryEntry>
+  >;
+  readonly composerSelection?: ThreadComposerSelection | null;
+  readonly onSetComposerSelection?: (patch: {
+    readonly providerId?: string;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+  }) => void;
   readonly grantedFolders: readonly string[];
   readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly onToggleContextRail: () => void;
@@ -128,14 +140,17 @@ export interface ThreadCanvasProps {
     text: string,
     providerId?: string,
     attachments?: readonly ThreadAttachment[],
-    model?: string,
+    model?: string | null,
     localApprovalMode?: LocalApprovalMode,
+    effort?: string | null,
   ) => Promise<void>;
   readonly onEnqueueFollowUp: (
     text: string,
     attachments?: readonly ThreadAttachment[],
-    modelOverride?: string,
+    modelOverride?: string | null,
     localApprovalMode?: LocalApprovalMode,
+    providerId?: string,
+    effort?: string | null,
   ) => Promise<void>;
   readonly onAddGrantedFolder: () => Promise<string | null>;
   readonly onInspectGitRepo: (folderPath: string) => Promise<GitRepoInspection>;
@@ -798,6 +813,9 @@ export function ThreadCanvas({
   contextRailOpen,
   providers,
   providerHealthById,
+  providerCatalogs = {},
+  composerSelection = null,
+  onSetComposerSelection,
   grantedFolders,
   operationsByKey,
   onToggleContextRail,
@@ -842,22 +860,30 @@ export function ThreadCanvas({
     : (draftComposer?.attachments ?? stagedAttachments);
   const [composerValue, setComposerValue] = useState(activeDraftText);
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
-    effectiveThreadProviderId ??
-      draftComposer?.providerId ??
-      rememberedDefaults?.providerId ??
-      providers[0]?.id ??
+    composerSelection?.providerId ||
+      effectiveThreadProviderId ||
+      draftComposer?.providerId ||
+      rememberedDefaults?.providerId ||
+      providers[0]?.id ||
       "codex",
   );
   const [selectedModel, setSelectedModel] = useState<string | null>(
     thread
-      ? (thread.model ?? null)
+      ? (composerSelection ? composerSelection.model : (thread.model ?? null))
       : (draftComposer?.model ?? rememberedDefaults?.model ?? null),
+  );
+  const [selectedEffort, setSelectedEffort] = useState<string | null>(
+    thread
+      ? (composerSelection
+          ? composerSelection.effort
+          : (thread.effort ?? null))
+      : (draftComposer?.effort ?? rememberedDefaults?.effort ?? null),
   );
   const [loadingBlobId, setLoadingBlobId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [popMenu, setPopMenu] = useState<
-    "model" | "attach" | "permission" | null
+    "model" | "effort" | "attach" | "permission" | null
   >(null);
   const [envModalOpen, setEnvModalOpen] = useState(false);
   const [envAttachKind, setEnvAttachKind] = useState<
@@ -886,6 +912,7 @@ export function ThreadCanvas({
     readonly attachments?: readonly ThreadAttachment[];
     readonly providerId: string;
     readonly model: string | null;
+    readonly effort: string | null;
     readonly environmentKind: EnvironmentKind;
     readonly capabilityProfile: CapabilityProfile;
     readonly localApprovalMode: LocalApprovalMode;
@@ -938,20 +965,31 @@ export function ThreadCanvas({
 
   useEffect(() => {
     if (thread) {
+      if (composerSelection) {
+        if (composerSelection.providerId) {
+          setSelectedProviderId(composerSelection.providerId);
+        }
+        setSelectedModel(composerSelection.model);
+        setSelectedEffort(composerSelection.effort);
+        return;
+      }
       if (effectiveThreadProviderId) {
         setSelectedProviderId(effectiveThreadProviderId);
       }
       setSelectedModel(thread.model ?? null);
+      setSelectedEffort(thread.effort ?? null);
       return;
     }
     if (draftComposer?.providerId) {
       setSelectedProviderId(draftComposer.providerId);
       setSelectedModel(draftComposer.model ?? null);
+      setSelectedEffort(draftComposer.effort ?? null);
       return;
     }
     if (rememberedDefaults?.providerId) {
       setSelectedProviderId(rememberedDefaults.providerId);
       setSelectedModel(rememberedDefaults.model ?? null);
+      setSelectedEffort(rememberedDefaults.effort ?? null);
       return;
     }
     const firstAvailable = providers.find(
@@ -962,21 +1000,17 @@ export function ThreadCanvas({
       setSelectedProviderId(preferredId);
     }
     setSelectedModel(null);
-  }, [
-    thread?.id,
-    workspaceId,
-    effectiveThreadProviderId,
-    thread?.model,
-    draftComposer?.providerId,
-    draftComposer?.model,
-    rememberedDefaults?.providerId,
-    rememberedDefaults?.model,
-    providers,
-    providerHealthById,
-  ]);
+    setSelectedEffort(null);
+  }, [thread?.id, workspaceId]);
 
   useEffect(() => {
-    if (effectiveThreadProviderId || draftComposer?.providerId) return;
+    if (
+      composerSelection?.providerId ||
+      effectiveThreadProviderId ||
+      draftComposer?.providerId
+    ) {
+      return;
+    }
     const firstAvailable = providers.find(
       (p) => providerHealthById[p.id]?.available !== false,
     );
@@ -986,6 +1020,7 @@ export function ThreadCanvas({
     }
   }, [
     thread?.id,
+    composerSelection?.providerId,
     effectiveThreadProviderId,
     draftComposer?.providerId,
     providers,
@@ -1050,11 +1085,45 @@ export function ThreadCanvas({
     };
   }, [popMenu]);
 
+  const preferredDefaultProviderId =
+    providers.find((p) => providerHealthById[p.id]?.available !== false)?.id ??
+    providers[0]?.id ??
+    "codex";
+  const effectiveSelectedProviderId = thread
+    ? composerSelection
+      ? composerSelection.providerId ||
+        effectiveThreadProviderId ||
+        preferredDefaultProviderId
+      : selectedProviderId ||
+        effectiveThreadProviderId ||
+        preferredDefaultProviderId
+    : draftComposer?.providerId ??
+      rememberedDefaults?.providerId ??
+      (selectedProviderId || preferredDefaultProviderId);
+  const effectiveSelectedModel: string | null = thread
+    ? composerSelection
+      ? composerSelection.model
+      : selectedModel
+    : draftComposer
+      ? draftComposer.model
+      : rememberedDefaults
+        ? rememberedDefaults.model
+        : selectedModel;
+  const effectiveSelectedEffort: string | null = thread
+    ? composerSelection
+      ? composerSelection.effort
+      : selectedEffort
+    : draftComposer
+      ? draftComposer.effort
+      : rememberedDefaults
+        ? rememberedDefaults.effort
+        : selectedEffort;
+
   const activeProvider =
-    providers.find((p) => p.id === selectedProviderId) ??
+    providers.find((p) => p.id === effectiveSelectedProviderId) ??
     providers[0] ?? {
-      id: selectedProviderId || "codex",
-      displayName: selectedProviderId || "Codex",
+      id: effectiveSelectedProviderId || "codex",
+      displayName: effectiveSelectedProviderId || "Codex",
       supportedProfiles: ["business"] as const,
       streaming: true,
       durableResume: true,
@@ -1064,7 +1133,59 @@ export function ThreadCanvas({
       supportsMcpHttp: true,
     };
 
-  const activeProviderHealth = providerHealthById[activeProvider.id];
+  const activeCatalog = providerCatalogs[activeProvider.id];
+  const activeProviderHealth =
+    activeCatalog?.health ?? providerHealthById[activeProvider.id];
+
+  function updateComposerSelection(patch: {
+    readonly providerId?: string;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+  }) {
+    const prevProv = activeProvider.id;
+    const nextProv = patch.providerId ?? prevProv;
+    const providerChanged = nextProv !== prevProv;
+    const nextModel =
+      patch.model !== undefined
+        ? patch.model
+        : providerChanged
+          ? null
+          : effectiveSelectedModel;
+    const nextEffort =
+      patch.effort !== undefined
+        ? patch.effort
+        : providerChanged
+          ? null
+          : effectiveSelectedEffort;
+
+    setSelectedProviderId(nextProv);
+    setSelectedModel(nextModel);
+    setSelectedEffort(nextEffort);
+
+    if (thread) {
+      onSetComposerSelection?.({
+        ...(patch.providerId !== undefined ? { providerId: nextProv } : {}),
+        ...(patch.model !== undefined || providerChanged
+          ? { model: nextModel }
+          : {}),
+        ...(patch.effort !== undefined || providerChanged
+          ? { effort: nextEffort }
+          : {}),
+      });
+      return;
+    }
+
+    onUpdateDraftComposer?.({
+      providerId: nextProv,
+      model: nextModel,
+      effort: nextEffort,
+    });
+    void onUpdateRememberedDefaults?.({
+      providerId: nextProv,
+      model: nextModel,
+      effort: nextEffort,
+    });
+  }
 
   const isRunning = thread?.status === "running";
   const isRevoked = Boolean(principalMismatchError);
@@ -1256,6 +1377,7 @@ export function ThreadCanvas({
     readonly attachments?: readonly ThreadAttachment[];
     readonly providerId: string;
     readonly model: string | null;
+    readonly effort: string | null;
     readonly environmentKind: EnvironmentKind;
     readonly capabilityProfile: CapabilityProfile;
     readonly localApprovalMode: LocalApprovalMode;
@@ -1269,7 +1391,8 @@ export function ThreadCanvas({
         ? { attachments: submitPayload.attachments }
         : {}),
       providerId: submitPayload.providerId,
-      ...(submitPayload.model !== null ? { model: submitPayload.model } : {}),
+      model: submitPayload.model,
+      effort: submitPayload.effort,
       environmentKind: submitPayload.environmentKind,
       capabilityProfile: submitPayload.capabilityProfile,
       localApprovalMode: submitPayload.localApprovalMode,
@@ -1331,7 +1454,8 @@ export function ThreadCanvas({
           text,
           ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
           providerId: activeProvider.id,
-          model: selectedModel,
+          model: effectiveSelectedModel,
+          effort: effectiveSelectedEffort,
           environmentKind: envKind,
           capabilityProfile: resolved.capabilityProfile,
           localApprovalMode: resolved.localApprovalMode,
@@ -1350,7 +1474,8 @@ export function ThreadCanvas({
           text,
           ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
           providerId: activeProvider.id,
-          model: selectedModel,
+          model: effectiveSelectedModel,
+          effort: effectiveSelectedEffort,
           environmentKind: envKind,
           capabilityProfile: resolved.capabilityProfile,
           localApprovalMode: resolved.localApprovalMode,
@@ -1374,7 +1499,7 @@ export function ThreadCanvas({
       if (!thread) {
         await onCreateThread({
           providerId: activeProvider.id,
-          ...(selectedModel ? { model: selectedModel } : {}),
+          ...(effectiveSelectedModel ? { model: effectiveSelectedModel } : {}),
           initialText: text,
           ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
         });
@@ -1382,16 +1507,19 @@ export function ThreadCanvas({
         await onEnqueueFollowUp(
           text,
           attachmentsToSend,
-          selectedModel ?? undefined,
+          effectiveSelectedModel ?? null,
           effectiveApprovalMode,
+          activeProvider.id,
+          effectiveSelectedEffort ?? null,
         );
       } else {
         await onSendTurn(
           text,
           activeProvider.id,
           attachmentsToSend,
-          selectedModel ?? undefined,
+          effectiveSelectedModel ?? null,
           effectiveApprovalMode,
+          effectiveSelectedEffort ?? null,
         );
       }
       setComposerValue((cur: string) => (cur === rawValue ? "" : cur));
@@ -1457,10 +1585,86 @@ export function ThreadCanvas({
     return compatible?.id ?? activeProvider.id;
   }
 
+  const activeDiscoveredModels: readonly DriverModelOption[] =
+    activeCatalog?.models && activeCatalog.models.length > 0
+      ? activeCatalog.models
+      : (activeProvider.models ?? []);
+
   const activeModelOption: DriverModelOption | null =
-    (selectedModel
-      ? activeProvider.models?.find((m) => m.id === selectedModel)
+    (effectiveSelectedModel
+      ? activeDiscoveredModels.find((m) => m.id === effectiveSelectedModel)
       : null) ?? null;
+
+  const rawAvailableEfforts: readonly DriverReasoningEffortOption[] =
+    activeModelOption?.supportedReasoningEfforts &&
+    activeModelOption.supportedReasoningEfforts.length > 0
+      ? activeModelOption.supportedReasoningEfforts
+      : activeCatalog?.reasoningLevels &&
+          activeCatalog.reasoningLevels.length > 0
+        ? activeCatalog.reasoningLevels
+        : (activeProvider.supportedReasoningEfforts ?? []);
+
+  const availableEfforts: readonly DriverReasoningEffortOption[] =
+    activeModelOption?.supportsEffort === false ? [] : rawAvailableEfforts;
+
+  const activeEffortOption: DriverReasoningEffortOption | null =
+    (effectiveSelectedEffort
+      ? availableEfforts.find((e) => e.value === effectiveSelectedEffort)
+      : null) ?? null;
+
+  const showEffortPill = availableEfforts.length > 0;
+
+  function getProviderReadinessBadge(
+    prov: DriverCapabilities,
+    health: DriverHealth | undefined,
+    catalog: ProviderModelDiscoveryEntry | undefined,
+    profileSupported: boolean,
+  ): {
+    readonly label: string;
+    readonly tone: "warn" | "danger";
+  } | null {
+    if (!profileSupported) {
+      return { label: "workspace-only threads", tone: "warn" };
+    }
+    if (health?.installed === false || health?.errorCode === "BINARY_MISSING") {
+      return { label: "not installed", tone: "danger" };
+    }
+    if (health?.protocolCompatible === false) {
+      return { label: "incompatible", tone: "danger" };
+    }
+    if (
+      health?.authenticated === false ||
+      health?.authStatus === "unauthenticated" ||
+      health?.authStatus === "expired" ||
+      health?.errorCode === "UNAUTHENTICATED"
+    ) {
+      return {
+        label:
+          prov.id === "byok"
+            ? "sign in required · add key in Settings"
+            : "sign in required",
+        tone: "warn",
+      };
+    }
+    if (
+      catalog?.source === "fallback" ||
+      health?.discoveryStatus === "fallback" ||
+      catalog?.stale
+    ) {
+      return { label: "offline / cached", tone: "warn" };
+    }
+    if (health && (!health.available || health.usable === false)) {
+      return { label: "unavailable", tone: "warn" };
+    }
+    return null;
+  }
+
+  const activeProviderReadinessBadge = getProviderReadinessBadge(
+    activeProvider,
+    activeProviderHealth,
+    activeCatalog,
+    activeProvider.supportedProfiles.includes(effectiveProfile),
+  );
 
   const PROFILE_RANK: Record<CapabilityProfile, number> = {
     business: 0,
@@ -1675,12 +1879,13 @@ export function ThreadCanvas({
       onUpdateDraftComposer?.({
         localApprovalMode: nextMode,
         ...(compatibleProvider !== activeProvider.id
-          ? { providerId: compatibleProvider, model: null }
+          ? { providerId: compatibleProvider, model: null, effort: null }
           : {}),
       });
       if (compatibleProvider !== activeProvider.id) {
         setSelectedProviderId(compatibleProvider);
         setSelectedModel(null);
+        setSelectedEffort(null);
       }
       if (nextMode === "full-access") {
         setDraftFullAccessConfirmed(true);
@@ -1694,7 +1899,7 @@ export function ThreadCanvas({
           localApprovalMode: nextMode,
           autoAcceptEditsOptIn: nextMode === "accept-edits",
           ...(compatibleProvider !== activeProvider.id
-            ? { providerId: compatibleProvider, model: null }
+            ? { providerId: compatibleProvider, model: null, effort: null }
             : {}),
         });
       }
@@ -1751,10 +1956,15 @@ export function ThreadCanvas({
         useWorktree: selection.environmentKind === "git-worktree",
         localApprovalMode: selection.localApprovalMode,
         ...(chosenProviderId !== activeProvider.id
-          ? { providerId: chosenProviderId, model: null }
+          ? { providerId: chosenProviderId, model: null, effort: null }
           : {}),
       };
       onUpdateDraftComposer?.(nextDraftPatch);
+      if (chosenProviderId !== activeProvider.id) {
+        setSelectedProviderId(chosenProviderId);
+        setSelectedModel(null);
+        setSelectedEffort(null);
+      }
       if (selection.environmentKind === "git-worktree") {
         setDraftWorktreeConfig({
           ...(envBranchName.trim() ? { branchName: envBranchName.trim() } : {}),
@@ -1778,7 +1988,7 @@ export function ThreadCanvas({
           localApprovalMode: selection.localApprovalMode,
           autoAcceptEditsOptIn: selection.localApprovalMode === "accept-edits",
           ...(chosenProviderId !== activeProvider.id
-            ? { providerId: chosenProviderId, model: null }
+            ? { providerId: chosenProviderId, model: null, effort: null }
             : {}),
         });
       }
@@ -2236,7 +2446,11 @@ export function ThreadCanvas({
                             type="button"
                             className="btn p"
                             onClick={() =>
-                              setSelectedProviderId(alternateHealthyProvider.id)
+                              updateComposerSelection({
+                                providerId: alternateHealthyProvider.id,
+                                model: null,
+                                effort: null,
+                              })
                             }
                           >
                             Switch provider ({alternateHealthyProvider.displayName})
@@ -2582,13 +2796,42 @@ export function ThreadCanvas({
               <span>
                 {activeModelOption
                   ? `${activeProvider.displayName} · ${activeModelOption.label}`
-                  : activeProvider.displayName}
+                  : effectiveSelectedModel
+                    ? `${activeProvider.displayName} · ${effectiveSelectedModel}`
+                    : activeProvider.displayName}
               </span>
-              {activeProviderHealth && !activeProviderHealth.available && (
-                <span className="prov-warn">Unavailable</span>
+              {activeProviderReadinessBadge && (
+                <span className="prov-warn">
+                  {activeProviderReadinessBadge.label}
+                </span>
               )}
               <CockpitIcon name="chev" size={12} />
             </button>
+
+            {showEffortPill && (
+              <button
+                type="button"
+                className="mp effort-pill"
+                aria-haspopup="menu"
+                aria-expanded={popMenu === "effort"}
+                aria-label="Reasoning effort"
+                title={
+                  activeEffortOption?.description ??
+                  `Reasoning effort: ${activeEffortOption ? activeEffortOption.label : "Default"}`
+                }
+                disabled={isRevoked}
+                onClick={() =>
+                  setPopMenu((prev) => (prev === "effort" ? null : "effort"))
+                }
+              >
+                <span>
+                  {activeEffortOption
+                    ? `Effort · ${activeEffortOption.label}`
+                    : "Effort · Default"}
+                </span>
+                <CockpitIcon name="chev" size={12} />
+              </button>
+            )}
 
             {showPermissionPill && (
               <button
@@ -2668,47 +2911,127 @@ export function ThreadCanvas({
           {popMenu === "model" && (
             <div className="pop model" role="menu" aria-label="Select provider">
               {(providers.length > 0 ? providers : [activeProvider]).map(
-                (prov) => {
-                  const health = providerHealthById[prov.id];
-                  const unavailable = health && !health.available;
+                (prov, provIdx) => {
+                  const catalog = providerCatalogs[prov.id];
+                  const health = catalog?.health ?? providerHealthById[prov.id];
                   const profileSupported =
                     prov.supportedProfiles.includes(effectiveProfile);
-                  const hasModels = Boolean(prov.models && prov.models.length > 0);
-                  if (hasModels && prov.models) {
-                    const grouped = new Map<string, DriverModelOption[]>();
-                    for (const m of prov.models) {
-                      const list = grouped.get(m.provider) ?? [];
-                      list.push(m);
-                      grouped.set(m.provider, list);
-                    }
-                    return (
-                      <div key={prov.id}>
-                        <div className="pdiv" />
-                        <div className="shead" style={{ padding: "4px 10px" }}>
-                          {prov.displayName}
-                          {!profileSupported
-                            ? " · workspace-only threads"
-                            : unavailable
-                              ? " · add key in Settings"
-                              : ""}
-                        </div>
-                        {Array.from(grouped.entries()).map(([groupName, models]) => (
+                  const badge = getProviderReadinessBadge(
+                    prov,
+                    health,
+                    catalog,
+                    profileSupported,
+                  );
+                  const discoveredModels: readonly DriverModelOption[] =
+                    catalog?.models && catalog.models.length > 0
+                      ? catalog.models
+                      : (prov.models ?? []);
+                  const hasReadyModel =
+                    prov.id !== "byok" ||
+                    discoveredModels.some((m) => m.ready);
+                  const grouped = new Map<string, DriverModelOption[]>();
+                  for (const m of discoveredModels) {
+                    const list = grouped.get(m.provider) ?? [];
+                    list.push(m);
+                    grouped.set(m.provider, list);
+                  }
+                  const showSubProviderHeaders =
+                    grouped.size > 1 || prov.id === "byok";
+                  const defaultModelLabel =
+                    catalog?.defaultModel ?? prov.defaultModel ?? null;
+
+                  return (
+                    <div key={prov.id}>
+                      {provIdx > 0 && <div className="pdiv" />}
+                      <div className="shead model-shead">
+                        <span>{prov.displayName}</span>
+                        {badge && (
+                          <span className={`prov-badge ${badge.tone}`}>
+                            {badge.label}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="pi"
+                        role="menuitem"
+                        disabled={!profileSupported || !hasReadyModel}
+                        title={
+                          !profileSupported
+                            ? `${prov.displayName} does not support ${effectiveProfile}`
+                            : !hasReadyModel
+                              ? "Add API key in Settings"
+                              : defaultModelLabel
+                                ? `Provider default (${defaultModelLabel})`
+                                : `Use ${prov.displayName} default model`
+                        }
+                        onClick={() => {
+                          updateComposerSelection({
+                            providerId: prov.id,
+                            model: null,
+                            effort: null,
+                          });
+                          setPopMenu(null);
+                        }}
+                      >
+                        <span style={{ color: "var(--muted)" }}>
+                          <CockpitIcon
+                            name={providerIconName(prov.id)}
+                            size={14}
+                          />
+                        </span>
+                        <span className="nm">
+                          Default
+                          {defaultModelLabel ? (
+                            <>
+                              {" "}
+                              <span className="sub">· {defaultModelLabel}</span>
+                            </>
+                          ) : null}
+                        </span>
+                        {prov.id === activeProvider.id &&
+                          effectiveSelectedModel === null && (
+                            <span className="ck">
+                              <CockpitIcon name="check" size={13} />
+                            </span>
+                          )}
+                      </button>
+                      {Array.from(grouped.entries()).map(
+                        ([groupName, models]) => (
                           <div key={`${prov.id}:${groupName}`}>
-                            <div
-                              className="muted"
-                              style={{
-                                fontSize: 10.5,
-                                padding: "2px 10px",
-                                textTransform: "uppercase",
-                              }}
-                            >
-                              {groupName}
-                            </div>
+                            {showSubProviderHeaders && (
+                              <div
+                                className="muted"
+                                style={{
+                                  fontSize: 10.5,
+                                  padding: "2px 10px",
+                                  textTransform: "uppercase",
+                                }}
+                              >
+                                {groupName}
+                              </div>
+                            )}
                             {models.map((m) => {
-                              const disabled = !profileSupported || !m.ready;
+                              const disabled =
+                                !profileSupported ||
+                                (prov.id === "byok" && !m.ready);
                               const isSelected =
                                 activeProvider.id === prov.id &&
-                                selectedModel === m.id;
+                                effectiveSelectedModel === m.id;
+                              const modelSupportsCurrentEffort =
+                                effectiveSelectedEffort !== null &&
+                                m.supportsEffort !== false &&
+                                (!m.supportedReasoningEfforts ||
+                                  m.supportedReasoningEfforts.length === 0 ||
+                                  m.supportedReasoningEfforts.some(
+                                    (e) => e.value === effectiveSelectedEffort,
+                                  ));
+                              const nextEffort =
+                                prov.id !== activeProvider.id
+                                  ? null
+                                  : modelSupportsCurrentEffort
+                                    ? effectiveSelectedEffort
+                                    : null;
                               return (
                                 <button
                                   key={m.id}
@@ -2718,25 +3041,18 @@ export function ThreadCanvas({
                                   disabled={disabled}
                                   title={
                                     !profileSupported
-                                      ? `${prov.displayName} only supports workspace-only threads`
+                                      ? `${prov.displayName} does not support ${effectiveProfile}`
                                       : !m.ready
                                         ? "Add API key in Settings"
-                                        : m.id
+                                        : m.description ?? m.id
                                   }
                                   onClick={() => {
-                                    setSelectedProviderId(prov.id);
-                                    setSelectedModel(m.id);
+                                    updateComposerSelection({
+                                      providerId: prov.id,
+                                      model: m.id,
+                                      effort: nextEffort,
+                                    });
                                     setPopMenu(null);
-                                    if (!thread) {
-                                      onUpdateDraftComposer?.({
-                                        providerId: prov.id,
-                                        model: m.id,
-                                      });
-                                      void onUpdateRememberedDefaults?.({
-                                        providerId: prov.id,
-                                        model: m.id,
-                                      });
-                                    }
                                   }}
                                 >
                                   <span style={{ color: "var(--muted)" }}>
@@ -2747,10 +3063,16 @@ export function ThreadCanvas({
                                   </span>
                                   <span className="nm">
                                     {m.label}
-                                    {!m.ready && (
+                                    {prov.id === "byok" && !m.ready && (
                                       <>
                                         {" "}
                                         <span className="sub">· no key</span>
+                                      </>
+                                    )}
+                                    {m.source === "fallback" && (
+                                      <>
+                                        {" "}
+                                        <span className="sub">· cached</span>
                                       </>
                                     )}
                                   </span>
@@ -2763,74 +3085,66 @@ export function ThreadCanvas({
                               );
                             })}
                           </div>
-                        ))}
-                      </div>
-                    );
-                  }
-                  return (
-                    <button
-                      key={prov.id}
-                      type="button"
-                      className="pi"
-                      role="menuitem"
-                      disabled={!profileSupported}
-                      title={
-                        !profileSupported
-                          ? `${prov.displayName} does not support ${effectiveProfile}`
-                          : health?.error ??
-                            health?.version ??
-                            `Capabilities: ${prov.supportedProfiles.join(", ")}`
-                      }
-                      onClick={() => {
-                        setSelectedProviderId(prov.id);
-                        setSelectedModel(null);
-                        setPopMenu(null);
-                        if (!thread) {
-                          onUpdateDraftComposer?.({
-                            providerId: prov.id,
-                            model: null,
-                          });
-                          void onUpdateRememberedDefaults?.({
-                            providerId: prov.id,
-                            model: null,
-                          });
-                        }
-                      }}
-                    >
-                      <span style={{ color: "var(--muted)" }}>
-                        <CockpitIcon
-                          name={providerIconName(prov.id)}
-                          size={14}
-                        />
-                      </span>
-                      <span className="nm">
-                        {prov.displayName}
-                        {!profileSupported ? (
-                          <>
-                            {" "}
-                            <span className="sub">· unsupported</span>
-                          </>
-                        ) : unavailable ? (
-                          <>
-                            {" "}
-                            <span className="sub">· unavailable</span>
-                          </>
-                        ) : health?.version ? (
-                          <>
-                            {" "}
-                            <span className="sub">· ready</span>
-                          </>
-                        ) : null}
-                      </span>
-                      {prov.id === activeProvider.id && !selectedModel && (
-                        <span className="ck">
-                          <CockpitIcon name="check" size={13} />
-                        </span>
+                        ),
                       )}
-                    </button>
+                    </div>
                   );
                 },
               )}
+            </div>
+          )}
+
+          {popMenu === "effort" && showEffortPill && (
+            <div
+              className="pop effort"
+              role="menu"
+              aria-label="Reasoning effort"
+            >
+              <button
+                type="button"
+                className="pi perm-item"
+                role="menuitemradio"
+                aria-checked={effectiveSelectedEffort === null}
+                onClick={() => {
+                  updateComposerSelection({ effort: null });
+                  setPopMenu(null);
+                }}
+              >
+                <div className="perm-copy">
+                  <span className="nm">Default</span>
+                  <span className="sub">Use model / provider default effort</span>
+                </div>
+                {effectiveSelectedEffort === null && (
+                  <span className="ck">
+                    <CockpitIcon name="check" size={13} />
+                  </span>
+                )}
+              </button>
+              {availableEfforts.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className="pi perm-item"
+                  role="menuitemradio"
+                  aria-checked={effectiveSelectedEffort === opt.value}
+                  onClick={() => {
+                    updateComposerSelection({ effort: opt.value });
+                    setPopMenu(null);
+                  }}
+                >
+                  <div className="perm-copy">
+                    <span className="nm">{opt.label}</span>
+                    {opt.description && (
+                      <span className="sub">{opt.description}</span>
+                    )}
+                  </div>
+                  {effectiveSelectedEffort === opt.value && (
+                    <span className="ck">
+                      <CockpitIcon name="check" size={13} />
+                    </span>
+                  )}
+                </button>
+              ))}
             </div>
           )}
 
@@ -2947,13 +3261,14 @@ export function ThreadCanvas({
                           useWorktree: false,
                           localApprovalMode: "standard",
                           ...(providerChanged
-                            ? { providerId: compatibleProvider, model: null }
+                            ? { providerId: compatibleProvider, model: null, effort: null }
                             : {}),
                         });
                         markDraftEscalationConfirmed();
                         if (providerChanged) {
                           setSelectedProviderId(compatibleProvider);
                           setSelectedModel(null);
+                          setSelectedEffort(null);
                         }
                         setDraftFullAccessConfirmed(false);
                         void onUpdateRememberedDefaults?.({
@@ -2963,7 +3278,7 @@ export function ThreadCanvas({
                           localApprovalMode: "standard",
                           autoAcceptEditsOptIn: false,
                           ...(providerChanged
-                            ? { providerId: compatibleProvider, model: null }
+                            ? { providerId: compatibleProvider, model: null, effort: null }
                             : {}),
                         });
                       } else {
@@ -3015,6 +3330,7 @@ export function ThreadCanvas({
                                 ? {
                                     providerId: compatibleProvider,
                                     model: null,
+                                    effort: null,
                                   }
                                 : {}),
                             });
@@ -3022,6 +3338,7 @@ export function ThreadCanvas({
                             if (providerChanged) {
                               setSelectedProviderId(compatibleProvider);
                               setSelectedModel(null);
+                              setSelectedEffort(null);
                             }
                             setDraftFullAccessConfirmed(false);
                             void onUpdateRememberedDefaults?.({
@@ -3034,6 +3351,7 @@ export function ThreadCanvas({
                                 ? {
                                     providerId: compatibleProvider,
                                     model: null,
+                                    effort: null,
                                   }
                                 : {}),
                             });

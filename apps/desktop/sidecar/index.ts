@@ -17,6 +17,7 @@ import {
   prepareOAuthPairing,
 } from "./oauth-client.ts";
 import { ProcessLedger } from "./process-ledger.ts";
+import { mergeDiscoveryIntoCapabilities } from "./providers/discovery-cache.ts";
 import { FakeDriver } from "./providers/fake-driver.ts";
 import type { GeminiAcpDriver } from "./providers/gemini-acp-driver.ts";
 import { ProviderRegistry } from "./providers/registry.ts";
@@ -752,32 +753,55 @@ async function main(): Promise<void> {
           break;
         }
         case "provider.list": {
-          const providers = threadHost
+          const baseProviders = threadHost
             ? threadHost.listDrivers()
             : providerRegistry
               ? providerRegistry.listCapabilities()
               : [new FakeDriver().capabilities];
+          const catalogs = providerRegistry
+            ? providerRegistry.getCachedCatalogsSync()
+            : {};
+          const providers = providerRegistry
+            ? baseProviders.map((caps) =>
+                mergeDiscoveryIntoCapabilities(caps, catalogs[caps.id]),
+              )
+            : baseProviders;
           emit({
             type: "response",
             id: cmdId,
             ok: true,
-            result: { providers },
+            result: { providers, catalogs },
           });
           break;
         }
         case "provider.probe": {
-          const params = (cmd.params ?? {}) as { readonly providerId?: string };
+          const params = (cmd.params ?? {}) as {
+            readonly providerId?: string;
+            readonly forceRefresh?: boolean;
+          };
           const reg = providerRegistry ?? new ProviderRegistry();
           if (params.providerId) {
             const driver = reg.getDriver(params.providerId);
             if (!driver) {
               throw new Error(`Unknown provider driver: ${params.providerId}`);
             }
+            const { catalogs, providers: discoveredCaps } =
+              await reg.discoverModels(resolvedPath, providerOverrides, {
+                providerId: params.providerId,
+                ...(params.forceRefresh !== undefined
+                  ? { forceRefresh: params.forceRefresh }
+                  : {}),
+              });
+            const caps =
+              discoveredCaps.find((c) => c.id === params.providerId) ??
+              driver.capabilities;
+            const entryHealth = catalogs[params.providerId]?.health;
             const health = {
-              ...(await driver.probe(
-                resolvedPath,
-                providerOverrides[params.providerId],
-              )),
+              ...(entryHealth ??
+                (await driver.probe(
+                  resolvedPath,
+                  providerOverrides[params.providerId],
+                ))),
               overridePath: providerOverrides[params.providerId] ?? null,
             };
             emit({
@@ -786,29 +810,77 @@ async function main(): Promise<void> {
               ok: true,
               result: {
                 probes: { [driver.capabilities.id]: health },
-                providers: [{ capabilities: driver.capabilities, health }],
+                providers: [{ capabilities: caps, health }],
                 overrides: { ...providerOverrides },
+                catalogs,
               },
             });
           } else {
-            const rawProbes = await reg.probeAll(resolvedPath, providerOverrides);
+            const { catalogs, providers: discoveredCaps } =
+              await reg.discoverModels(resolvedPath, providerOverrides, {
+                ...(params.forceRefresh !== undefined
+                  ? { forceRefresh: params.forceRefresh }
+                  : {}),
+              });
             const probes = Object.fromEntries(
-              Object.entries(rawProbes).map(([id, h]) => [
-                id,
-                { ...h, overridePath: providerOverrides[id] ?? null },
-              ]),
+              reg.listDrivers().map((d) => {
+                const id = d.capabilities.id;
+                const h = catalogs[id]?.health;
+                return [
+                  id,
+                  {
+                    ...(h ?? {
+                      available: false,
+                      version: null,
+                      binaryPath: null,
+                      errorCode: "PROTOCOL_ERROR",
+                      error: "Probe unavailable",
+                    }),
+                    overridePath: providerOverrides[id] ?? null,
+                  },
+                ];
+              }),
             );
-            const providers = reg.listDrivers().map((d) => ({
-              capabilities: d.capabilities,
-              health: probes[d.capabilities.id]!,
+            const providers = discoveredCaps.map((caps) => ({
+              capabilities: caps,
+              health: probes[caps.id]!,
             }));
             emit({
               type: "response",
               id: cmdId,
               ok: true,
-              result: { probes, providers, overrides: { ...providerOverrides } },
+              result: {
+                probes,
+                providers,
+                overrides: { ...providerOverrides },
+                catalogs,
+              },
             });
           }
+          break;
+        }
+        case "provider.listModels": {
+          const params = (cmd.params ?? {}) as {
+            readonly providerId?: string;
+            readonly forceRefresh?: boolean;
+          };
+          const reg = providerRegistry ?? new ProviderRegistry();
+          const { catalogs, providers } = await reg.discoverModels(
+            resolvedPath,
+            providerOverrides,
+            {
+              ...(params.providerId ? { providerId: params.providerId } : {}),
+              ...(params.forceRefresh !== undefined
+                ? { forceRefresh: params.forceRefresh }
+                : {}),
+            },
+          );
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { catalogs, providers },
+          });
           break;
         }
         case "provider.usage": {
@@ -1668,6 +1740,7 @@ async function main(): Promise<void> {
             openai: byokCredentials.openai ?? null,
             google: byokCredentials.google ?? null,
           });
+          providerRegistry?.invalidateDiscoveryCache("byok");
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
@@ -1704,6 +1777,7 @@ async function main(): Promise<void> {
             providerOverrides = { ...p.providerOverrides };
           }
           threadHost?.setBinaryResolution(resolvedPath, providerOverrides);
+          providerRegistry?.invalidateDiscoveryCache();
           runner.setCliCommands(toCliCommandOverrides(providerOverrides));
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;

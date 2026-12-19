@@ -11,6 +11,7 @@ import type {
   NotificationPrefs,
   OperationState,
   ProviderOverridesMap,
+  ProviderModelDiscoveryEntry,
   ProviderUsageResult,
   SidecarStatusEvent,
   WorkspaceConnection,
@@ -56,6 +57,9 @@ export interface SettingsViewProps {
   readonly connections: readonly WorkspaceConnection[];
   readonly providers: readonly DriverCapabilities[];
   readonly providerHealthById: Readonly<Record<string, DriverHealth>>;
+  readonly providerCatalogs?: Readonly<
+    Record<string, ProviderModelDiscoveryEntry>
+  >;
   readonly providerUsageById: Readonly<Record<string, ProviderUsageResult>>;
   readonly grantedFolders: readonly string[];
   readonly cliProbes: readonly CliProbeResult[];
@@ -80,6 +84,7 @@ export interface SettingsViewProps {
     overrides: ProviderOverridesMap,
   ) => Promise<ProviderOverridesMap>;
   readonly onProbeProviders: () => Promise<void>;
+  readonly onRefreshProviderModels?: () => Promise<void>;
   readonly onRefreshUsage: (
     providerId?: "agy" | "codex" | "claude",
   ) => Promise<unknown>;
@@ -125,6 +130,7 @@ export function SettingsView({
   connections,
   providers,
   providerHealthById,
+  providerCatalogs = {},
   providerUsageById,
   grantedFolders,
   cliProbes,
@@ -147,6 +153,7 @@ export function SettingsView({
   onRemoveGrantedFolder,
   onSaveProviderOverrides,
   onProbeProviders,
+  onRefreshProviderModels,
   onRefreshUsage,
   onRefreshDeviceGrants,
   onGrantDeviceExecution,
@@ -189,7 +196,14 @@ export function SettingsView({
   const foldersBusy = operationsByKey["folders"]?.busy ?? false;
   const overridesOp = operationsByKey["providers:overrides"];
   const probeOp = operationsByKey["providers:probe"];
+  const catalogOp = operationsByKey["providers:catalog"];
   const connOp = operationsByKey["refresh:connections"];
+
+  useEffect(() => {
+    if (inTauri && onRefreshProviderModels) {
+      void onRefreshProviderModels().catch(() => {});
+    }
+  }, [inTauri]);
   const anyUsageBusy = USAGE_PROVIDER_IDS.some(
     (u) => operationsByKey[`providers:usage:${u.id}`]?.busy ?? false,
   );
@@ -586,35 +600,77 @@ export function SettingsView({
           <div className="ct" style={{ margin: 0 }}>
             Provider Drivers, Binary Overrides &amp; Usage
           </div>
-          <button
-            type="button"
-            className="btn"
-            disabled={!inTauri || (probeOp?.busy ?? false) || anyUsageBusy}
-            onClick={() => {
-              void onProbeProviders();
-              for (const u of USAGE_PROVIDER_IDS) {
-                void onRefreshUsage(u.id);
-              }
-            }}
-          >
-            {probeOp?.busy || anyUsageBusy
-              ? "Probing..."
-              : "Probe providers & usage"}
-          </button>
+          <div className="actions-inline">
+            {onRefreshProviderModels && (
+              <button
+                type="button"
+                className="btn"
+                disabled={!inTauri || (catalogOp?.busy ?? false)}
+                onClick={() => void onRefreshProviderModels()}
+              >
+                {catalogOp?.busy ? "Refreshing models..." : "Refresh Models"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn"
+              disabled={!inTauri || (probeOp?.busy ?? false) || anyUsageBusy}
+              onClick={() => {
+                void onProbeProviders();
+                for (const u of USAGE_PROVIDER_IDS) {
+                  void onRefreshUsage(u.id);
+                }
+              }}
+            >
+              {probeOp?.busy || anyUsageBusy
+                ? "Probing..."
+                : "Probe providers & usage"}
+            </button>
+          </div>
         </div>
 
         <form onSubmit={(e) => void handleSaveOverrides(e)} className="row-list">
           {OVERRIDE_PROVIDER_IDS.map((entry) => {
-            const driverHealth = providerHealthById[entry.id];
+            const catalog = providerCatalogs[entry.id];
+            const driverHealth = catalog?.health ?? providerHealthById[entry.id];
             const driverCaps = providers.find((p) => p.id === entry.id);
             const cliProbe = cliProbes.find((p) => p.preset === entry.id);
             const available =
               driverHealth?.available ?? cliProbe?.available ?? false;
+            const installed = driverHealth?.installed ?? available;
+            const protocolCompatible =
+              driverHealth?.protocolCompatible ?? available;
+            const authenticated = driverHealth?.authenticated;
+            const authLabel =
+              authenticated === true
+                ? "authenticated"
+                : authenticated === false
+                  ? driverHealth?.authStatus === "expired"
+                    ? "expired"
+                    : "sign in required"
+                  : driverHealth?.authStatus === "unauthenticated"
+                    ? "sign in required"
+                    : "auth unknown";
+            const usable =
+              driverHealth?.usable ??
+              (installed && protocolCompatible && authenticated !== false);
+            const discoveryStatus =
+              driverHealth?.discoveryStatus ??
+              (catalog
+                ? catalog.source === "static"
+                  ? "live"
+                  : catalog.source
+                : "unavailable");
             const versionText =
               driverHealth?.version ?? cliProbe?.version ?? null;
             const binaryPath =
               driverHealth?.binaryPath ?? cliProbe?.command ?? null;
-            const errText = driverHealth?.error ?? cliProbe?.error ?? null;
+            const errText =
+              driverHealth?.discoveryError ??
+              driverHealth?.authMessage ??
+              driverHealth?.error ??
+              cliProbe?.error ??
+              null;
 
             return (
               <div
@@ -627,11 +683,55 @@ export function SettingsView({
                   style={{ justifyContent: "space-between" }}
                 >
                   <strong>{driverCaps?.displayName ?? entry.label}</strong>
-                  <span className={`badge ${available ? "ok" : "warn"}`}>
-                    {available
+                  <span className={`badge ${usable ? "ok" : available ? "warn" : "danger"}`}>
+                    {usable
                       ? versionText ?? "Ready"
-                      : driverHealth?.errorCode ?? "Unavailable"}
+                      : !installed
+                        ? "Not installed"
+                        : !protocolCompatible
+                          ? "Incompatible"
+                          : authenticated === false
+                            ? "Sign in required"
+                            : driverHealth?.errorCode ?? "Unavailable"}
                   </span>
+                </div>
+                <div className="actions-inline" style={{ flexWrap: "wrap", gap: 6 }}>
+                  <span className={`badge ${installed ? "ok" : "danger"}`}>
+                    {installed ? "installed" : "not installed"}
+                  </span>
+                  <span className={`badge ${protocolCompatible ? "ok" : "danger"}`}>
+                    {protocolCompatible ? "protocolCompatible" : "incompatible"}
+                  </span>
+                  <span
+                    className={`badge ${
+                      authenticated === true
+                        ? "ok"
+                        : authenticated === false
+                          ? "warn"
+                          : ""
+                    }`}
+                  >
+                    {authLabel}
+                  </span>
+                  <span className={`badge ${usable ? "ok" : "warn"}`}>
+                    {usable ? "usable" : "not usable"}
+                  </span>
+                  <span
+                    className={`badge ${
+                      discoveryStatus === "live"
+                        ? "ok"
+                        : discoveryStatus === "cached" || discoveryStatus === "fallback"
+                          ? "warn"
+                          : ""
+                    }`}
+                  >
+                    discovery: {discoveryStatus}
+                  </span>
+                  {catalog && (
+                    <span className="muted">
+                      {catalog.models.length} model{catalog.models.length === 1 ? "" : "s"}
+                    </span>
+                  )}
                 </div>
                 {driverCaps && (
                   <div className="muted">
@@ -641,11 +741,15 @@ export function SettingsView({
                 {binaryPath && (
                   <div className="muted mono">Binary: {binaryPath}</div>
                 )}
-                {!available && errText && (
+                {(!usable || !available) && errText ? (
                   <div className="muted" style={{ color: "var(--danger)" }}>
                     {errText}
                   </div>
-                )}
+                ) : discoveryStatus === "fallback" ? (
+                  <div className="muted" style={{ color: "var(--warn)" }}>
+                    {errText ?? "Showing cached fallback model list."}
+                  </div>
+                ) : null}
                 <input
                   type="text"
                   placeholder={`Optional absolute binary path override for ${entry.id}`}

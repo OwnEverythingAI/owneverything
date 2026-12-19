@@ -13,8 +13,10 @@ import type {
   DriverHealth,
   DriverInteractionResolution,
   DriverModelOption,
+  DriverReasoningEffortOption,
   DriverSessionEvent,
   DriverTurnInput,
+  ProviderDiscoveryResult,
   ProviderDriver,
   ProviderSessionHandle,
   ProviderUsageSnapshot,
@@ -34,6 +36,11 @@ interface CatalogModelDef {
   readonly id: string;
   readonly provider: ByokProviderId;
   readonly label: string;
+  readonly description: string;
+  readonly isDefault?: boolean;
+  readonly supportsEffort?: boolean;
+  readonly supportedReasoningEfforts?: readonly DriverReasoningEffortOption[];
+  readonly defaultReasoningEffort?: string | null;
 }
 
 export const DEFAULT_BYOK_MODEL_CATALOG: readonly CatalogModelDef[] = [
@@ -41,31 +48,44 @@ export const DEFAULT_BYOK_MODEL_CATALOG: readonly CatalogModelDef[] = [
     id: "anthropic:claude-sonnet-4-5",
     provider: "anthropic",
     label: "Claude Sonnet 4.5 (Anthropic API)",
+    description: "Balanced Anthropic API model for general workspace tasks",
+    isDefault: true,
+    supportsEffort: false,
   },
   {
     id: "anthropic:claude-opus-4-1",
     provider: "anthropic",
     label: "Claude Opus 4.1 (Anthropic API)",
+    description: "High-capability Anthropic API model for complex analysis",
+    supportsEffort: false,
   },
   {
     id: "openai:gpt-4.1",
     provider: "openai",
     label: "GPT-4.1 (OpenAI API)",
+    description: "Flagship OpenAI API model with strong tool calling",
+    supportsEffort: false,
   },
   {
     id: "openai:o4-mini",
     provider: "openai",
     label: "o4-mini (OpenAI API)",
+    description: "Fast reasoning OpenAI API model",
+    supportsEffort: false,
   },
   {
     id: "google:gemini-2.5-pro",
     provider: "google",
     label: "Gemini 2.5 Pro (Google API)",
+    description: "Google Gemini Pro via direct API key",
+    supportsEffort: false,
   },
   {
     id: "google:gemini-2.5-flash",
     provider: "google",
     label: "Gemini 2.5 Flash (Google API)",
+    description: "Fast Google Gemini Flash via direct API key",
+    supportsEffort: false,
   },
 ];
 
@@ -492,6 +512,9 @@ export class ByokApiDriver implements ProviderDriver {
   }
 
   get capabilities(): DriverCapabilities {
+    const models = this.getAvailableModels();
+    const defaultModel =
+      models.find((m) => m.ready)?.id ?? models[0]?.id ?? null;
     return {
       id: "byok",
       displayName: "Bring Your Own Key (API)",
@@ -503,16 +526,36 @@ export class ByokApiDriver implements ProviderDriver {
       steerWhileRunning: false,
       compaction: false,
       supportsMcpHttp: true,
-      models: this.getAvailableModels(),
+      supportsEffort: false,
+      defaultModel,
+      defaultReasoningEffort: null,
+      supportedReasoningEfforts: [],
+      discoverySource: "static",
+      models,
     };
   }
 
   getAvailableModels(): readonly DriverModelOption[] {
+    const firstReadyId = DEFAULT_BYOK_MODEL_CATALOG.find((entry) =>
+      this.#credentials.has(entry.provider),
+    )?.id;
     return DEFAULT_BYOK_MODEL_CATALOG.map((entry) => ({
       id: entry.id,
       provider: entry.provider,
       label: entry.label,
       ready: this.#credentials.has(entry.provider),
+      description: entry.description,
+      isDefault: firstReadyId
+        ? entry.id === firstReadyId
+        : entry.isDefault === true,
+      supportsEffort: entry.supportsEffort ?? false,
+      ...(entry.supportedReasoningEfforts
+        ? { supportedReasoningEfforts: entry.supportedReasoningEfforts }
+        : {}),
+      ...(entry.defaultReasoningEffort !== undefined
+        ? { defaultReasoningEffort: entry.defaultReasoningEffort }
+        : {}),
+      source: "static",
     }));
   }
 
@@ -730,13 +773,21 @@ export class ByokApiDriver implements ProviderDriver {
   ): Promise<DriverHealth> {
     const configured = this.getConfiguredProviders();
     if (configured.length === 0) {
+      const msg =
+        "Add an Anthropic, OpenAI, or Google API key in Settings to use Bring Your Own Key.";
       return {
         available: false,
         version: "http-api",
         binaryPath: "keychain://byok",
         errorCode: "UNAUTHENTICATED",
-        error:
-          "Add an Anthropic, OpenAI, or Google API key in Settings to use Bring Your Own Key.",
+        error: msg,
+        installed: true,
+        protocolCompatible: true,
+        authenticated: false,
+        usable: false,
+        authStatus: "unauthenticated",
+        authMessage: msg,
+        discoveryStatus: "live",
       };
     }
 
@@ -745,6 +796,32 @@ export class ByokApiDriver implements ProviderDriver {
       version: `http-api (${configured.join(", ")})`,
       binaryPath: "keychain://byok",
       errorCode: null,
+      error: null,
+      installed: true,
+      protocolCompatible: true,
+      authenticated: true,
+      usable: true,
+      authStatus: "authenticated",
+      authMessage: null,
+      discoveryStatus: "live",
+    };
+  }
+
+  async discoverModels(
+    resolvedPath: string,
+    overridePath?: string,
+  ): Promise<ProviderDiscoveryResult> {
+    const health = await this.probe(resolvedPath, overridePath);
+    const models = this.getAvailableModels();
+    const defaultModel =
+      models.find((m) => m.ready)?.id ?? models[0]?.id ?? null;
+    return {
+      health,
+      models,
+      defaultModel,
+      reasoningLevels: [],
+      defaultReasoningEffort: null,
+      source: "static",
       error: null,
     };
   }
@@ -1132,6 +1209,8 @@ export class ByokApiDriver implements ProviderDriver {
           `No pending BYOK interaction found: ${interactionId}`,
         );
       },
+
+      applySelection: async () => !sessionState.closed,
 
       close: async () => {
         if (sessionState.closed) return;

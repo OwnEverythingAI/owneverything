@@ -2348,3 +2348,43 @@ input[type="password"] {
 .u.optimistic.unconfirmed .opt-status {
   color: var(--warn);
 }
+
+/* ---------- Stage 3: Reasoning effort pill & model discovery badges ---------- */
+.effort-pill {
+  border: 1px solid var(--border);
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.pop.effort {
+  left: 140px;
+  bottom: 44px;
+  width: 248px;
+}
+
+.shead.model-shead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+}
+
+.prov-badge {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  text-transform: none;
+}
+
+.prov-badge.warn {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.prov-badge.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
