@@ -422,9 +422,7 @@ async function checkApprovalGateInTx(
       options.expectedAction ||
         (options.expectedActions && options.expectedActions.length > 0),
     );
-    const hasScopeBinding = Boolean(
-      options.expectedTargetRecordRef || options.expectedContentFingerprint,
-    );
+    const hasScopeBinding = Boolean(options.expectedTargetRecordRef);
     if (!hasActionBinding || !hasScopeBinding) {
       return "authorization_invalid";
     }

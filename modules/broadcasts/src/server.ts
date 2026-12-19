@@ -2812,6 +2812,7 @@ export function createBroadcastsServerPlugin(
         riskTier: "external_effect",
         externalSend: true,
         allowPolicyGrant: true,
+        hasCircuitBreaker: true,
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         editableApprovalFields: ["scheduledAt"],

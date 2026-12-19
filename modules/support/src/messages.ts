@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  ExecutionAuthorizationPort,
   IngestSupportEmail,
   IngestSupportEmailResult,
   ListTicketMessages,
@@ -294,6 +295,7 @@ export function installMessages(
         from: "",
         approvedBy: null,
         approvedAt: null,
+        executionAuthorizationId: null,
         error: null,
       };
       if (input.id) {
@@ -345,6 +347,7 @@ export function installMessages(
     mutation: true,
     riskTier: "external_effect",
     externalSend: true,
+    allowPolicyGrant: true,
     agentInvocable: true,
     input: TicketReplyChange,
     output: TicketReplyResult,
@@ -366,6 +369,22 @@ export function installMessages(
         await loadTicket(ctx, reply.ticketId),
       );
       if (blocker) throw new ActionError("INVALID_INPUT", blocker);
+    },
+    approvalPolicyFacts: async (input, ctx) => {
+      const { reply } = await replyOnTicket(ctx, input.id);
+      const settings = await emailConfiguration(ctx.tx, ctx.organizationId);
+      return {
+        externalSend: true,
+        recipientCount: 1,
+        recipientEmail: reply.to.trim().toLowerCase(),
+        ...(settings.inbox ? { senderId: settings.inbox } : {}),
+        ticketId: reply.ticketId,
+        targetRecordRef: {
+          module: "support",
+          type: "message",
+          id: reply.id,
+        },
+      };
     },
     // What a reviewer sees in the Approvals Inbox: the saved version, read now.
     approvalSummary: async (input, ctx) => {
@@ -454,11 +473,68 @@ export function installMessages(
       const blocker = await sendBlocker(ctx, reply, ticket);
       if (blocker) throw new ActionError("INVALID_INPUT", blocker);
       const settings = await emailConfiguration(ctx.tx, ctx.organizationId);
+      if (ctx.executionAuthorizationId) {
+        const authPort = ports.get(ExecutionAuthorizationPort);
+        if (!authPort) {
+          throw new ActionError(
+            "CONFLICT",
+            "Execution authorization service unavailable",
+          );
+        }
+        const authRes = await authPort.verifyInTx(ctx.tx, {
+          organizationId: ctx.organizationId,
+          executionAuthorizationId: ctx.executionAuthorizationId,
+          action: "support.reply.send",
+          expectedTargetRecordRef: {
+            module: "support",
+            type: "message",
+            id: reply.id,
+          },
+          ...(ctx.actor.kind === "user" && !ctx.approvedBy
+            ? { expectedResponsibleMemberId: ctx.actor.id }
+            : {}),
+          requireUnpausedGrant: true,
+        });
+        if (!authRes.ok) {
+          throw new ActionError("CONFLICT", authRes.reason);
+        }
+        if (authRes.factsJson != null) {
+          const authRecipient = authRes.factsJson["recipientEmail"];
+          if (
+            authRecipient != null &&
+            reply.to.trim().toLowerCase() !==
+              String(authRecipient).trim().toLowerCase()
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Support reply recipient changed after authorization",
+            );
+          }
+          const authSender = authRes.factsJson["senderId"];
+          if (
+            authSender != null &&
+            (settings.inbox ?? null) !== String(authSender)
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Support inbox changed after authorization",
+            );
+          }
+          const authTicket = authRes.factsJson["ticketId"];
+          if (authTicket != null && reply.ticketId !== String(authTicket)) {
+            throw new ActionError(
+              "CONFLICT",
+              "Support ticket changed after authorization",
+            );
+          }
+        }
+      }
       const queued = await setMessage(publish, ctx, reply, {
         status: "queued",
         from: settings.inbox!,
         approvedBy,
         approvedAt: now(),
+        executionAuthorizationId: ctx.executionAuthorizationId ?? null,
         error: null,
       });
       return replyResult(queued);

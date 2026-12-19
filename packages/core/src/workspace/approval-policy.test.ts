@@ -4803,3 +4803,182 @@ test("validateTrustGrantRule and Wave 3A pinning/revocation/lineage trace guards
   assert.equal(overlongTrace.outcome, "require_approval");
   assert.equal(overlongTrace.matchedGrantId, null);
 });
+
+test("Phase 3 evaluator: ongoing validation, 90d check-in degradation, 30d dormancy, grantor standing, redraft bypass, and allowExpired", () => {
+  const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+  const now = new Date(nowMs);
+
+  // Expired bounded grant rejected normally, allowed when allowExpired=true (unchanged/disabled carryover).
+  const expiredGrant = makeGrant({
+    id: "grant-expired-bounded",
+    expiresAt: "2026-12-01T00:00:00.000Z",
+  });
+  assert.match(
+    validateTrustGrantRule(expiredGrant, { nowMs }) ?? "",
+    /in the future/i,
+  );
+  assert.equal(
+    validateTrustGrantRule(expiredGrant, { nowMs, allowExpired: true }),
+    null,
+  );
+
+  // Ongoing grant requires expiresAt=null and promotedFromDuration + valid promotedAt.
+  const ongoingGrant = makeGrant({
+    id: "grant-ongoing-valid",
+    duration: "ongoing",
+    expiresAt: null,
+    promotedFromDuration: "30d",
+    promotedAt: new Date(nowMs - 5 * 86_400_000).toISOString(),
+  });
+  assert.equal(validateTrustGrantRule(ongoingGrant, { nowMs }), null);
+  assert.match(
+    validateTrustGrantRule(
+      { ...ongoingGrant, expiresAt: "2027-01-18T00:00:00.000Z" },
+      { nowMs },
+    ) ?? "",
+    /expiresAt = null/i,
+  );
+
+  const ongoingPolicy = ApprovalPolicyConfigurationV2.parse({
+    ...DEFAULT_APPROVAL_POLICY_V2,
+    trustGrants: [ongoingGrant],
+  });
+
+  // 1. Healthy ongoing grant matches "auto".
+  const healthy = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: ongoingPolicy,
+      now,
+      grantStates: new Map([
+        [
+          ongoingGrant.id,
+          {
+            lastExecutedAt: new Date(nowMs - 2 * 86_400_000),
+            nextCheckInDueAt: new Date(nowMs + 85 * 86_400_000),
+            grantorStandingOk: true,
+          },
+        ],
+      ]),
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(healthy.outcome, "allow");
+  assert.equal(healthy.matchedGrantId, ongoingGrant.id);
+
+  // 2. Overdue 90-day check-in degrades "auto" -> "veto_window" (60m default).
+  const overdueCheckIn = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: ongoingPolicy,
+      now,
+      grantStates: new Map([
+        [
+          ongoingGrant.id,
+          {
+            lastExecutedAt: new Date(nowMs - 2 * 86_400_000),
+            nextCheckInDueAt: new Date(nowMs - 1_000),
+            grantorStandingOk: true,
+          },
+        ],
+      ]),
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(overdueCheckIn.outcome, "veto_window");
+  assert.equal(overdueCheckIn.matchedGrantId, ongoingGrant.id);
+  assert.equal(overdueCheckIn.vetoWindowMinutes, 60);
+
+  // 3. >30 days since lastExecutedAt triggers dormancy exclusion.
+  const dormant = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: ongoingPolicy,
+      now,
+      grantStates: new Map([
+        [
+          ongoingGrant.id,
+          {
+            lastExecutedAt: new Date(nowMs - 31 * 86_400_000),
+            nextCheckInDueAt: new Date(nowMs + 50 * 86_400_000),
+            grantorStandingOk: true,
+          },
+        ],
+      ]),
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(dormant.outcome, "require_approval");
+  assert.equal(dormant.matchedGrantId, null);
+
+  // 4. Grantor standing lost blocks Trust Grant match.
+  const standingLost = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: ongoingPolicy,
+      now,
+      grantStates: new Map([
+        [
+          ongoingGrant.id,
+          {
+            lastExecutedAt: new Date(nowMs - 2 * 86_400_000),
+            nextCheckInDueAt: new Date(nowMs + 50 * 86_400_000),
+            grantorStandingOk: false,
+          },
+        ],
+      ]),
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(standingLost.outcome, "require_approval");
+  assert.equal(standingLost.matchedGrantId, null);
+
+  // 5. Redraft resubmission (redraftAttempt > 0) always lands on manual approval floor.
+  const redraftBypass = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: ongoingPolicy,
+      now,
+      actor: {
+        requesterKind: "agent",
+        requesterId: "agent:newsletter",
+        agentId: "agent:newsletter",
+        redraftAttempt: 1,
+      },
+      grantStates: new Map([
+        [
+          ongoingGrant.id,
+          {
+            lastExecutedAt: new Date(nowMs - 2 * 86_400_000),
+            nextCheckInDueAt: new Date(nowMs + 50 * 86_400_000),
+            grantorStandingOk: true,
+          },
+        ],
+      ]),
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(redraftBypass.outcome, "require_approval");
+  assert.equal(redraftBypass.decidingLayer, "locked_floor");
+  assert.equal(redraftBypass.matchedGrantId, null);
+});

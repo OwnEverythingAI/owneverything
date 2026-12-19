@@ -1,0 +1,1 @@
+ALTER TABLE "support_messages" ADD COLUMN "execution_authorization_id" uuid;

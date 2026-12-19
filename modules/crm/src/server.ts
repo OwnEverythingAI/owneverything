@@ -637,6 +637,7 @@ export function registerCrmActions(
     permission: "person:write",
     mutation: true,
     riskTier: "admin",
+    governanceCategories: ["destructive"],
     input: MergeContacts,
     output: ContactMerge,
     authorize: async (_input, ctx) => {
@@ -950,10 +951,15 @@ export function registerCrmActions(
     permission: "deal:write",
     mutation: true,
     riskTier: "internal_write",
+    governanceCategories: ["money_movement"],
     agentInvocable: true,
     input: DealFields,
     output: DealRecord,
     touches: dealTouches,
+    approvalPolicyFacts: async (input) => ({
+      amountMinor: input.valueMinor,
+      currency: input.currency,
+    }),
     validate: (input) => attributes.validate("deal", input.attributes),
     handler: async (input, ctx) => {
       const { values, roles, customResult } = await dealValues(ctx, input, null);
@@ -984,10 +990,26 @@ export function registerCrmActions(
     permission: "deal:write",
     mutation: true,
     riskTier: "internal_write",
+    governanceCategories: ["money_movement"],
     agentInvocable: true,
     input: UpdateDeal,
     output: DealRecord,
     touches: dealTouches,
+    approvalPolicyFacts: async (input, ctx) => {
+      if (input.valueMinor !== undefined && input.currency !== undefined) {
+        return { amountMinor: input.valueMinor, currency: input.currency };
+      }
+      const existing = await loadDeal(ctx.tx, ctx.organizationId, input.id);
+      if (!existing) {
+        return input.valueMinor !== undefined
+          ? { amountMinor: input.valueMinor }
+          : {};
+      }
+      return {
+        amountMinor: input.valueMinor ?? existing.valueMinor,
+        currency: input.currency ?? existing.currency,
+      };
+    },
     validate: (input) => {
       if (input.attributes !== undefined)
         attributes.validate("deal", input.attributes);

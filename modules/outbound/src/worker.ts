@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
-import { OutboundEmail } from "@owneverything/contracts";
+import {
+  ExecutionAuthorizationPort,
+  OutboundEmail,
+} from "@owneverything/contracts";
 import {
   InMemoryEventBus,
   PreClaimDispatchError,
@@ -1907,12 +1910,27 @@ export async function runOutboundSequenceOnce(
       batchId: delivery.batchId,
       ...(sequence.approvalMode === "full_batch"
         ? {
-            approvalId: delivery.approvalId,
-            approvalVersion: null,
-            approvalContentVersion: delivery.approvalContentVersion,
-            approvalFingerprint: delivery.approvalFingerprint,
-            requesterKind: "user" as const,
-            approvedBy: delivery.approvedBy,
+            ...(delivery.approvedBy
+              ? {
+                  approvalId: delivery.approvalId,
+                  approvalVersion: null,
+                  approvalContentVersion: delivery.approvalContentVersion,
+                  approvalFingerprint: delivery.approvalFingerprint,
+                  requesterKind: "user" as const,
+                  approvedBy: delivery.approvedBy,
+                }
+              : {}),
+            ...(delivery.executionAuthorizationId
+              ? {
+                  executionAuthorizationId: delivery.executionAuthorizationId,
+                  expectedAction: "outbound.step.send",
+                  expectedTargetRecordRef: {
+                    module: "outbound",
+                    type: "delivery",
+                    id: delivery.id,
+                  },
+                }
+              : {}),
           }
         : {
             approvalId: sequence.templateApprovalId ?? null,
@@ -2097,9 +2115,60 @@ export async function runOutboundSequenceOnce(
         }
         if (
           liveSequence.approvalMode === "full_batch" &&
-          (!lockedDelivery.batchId || !lockedDelivery.approvedBy)
+          (!lockedDelivery.batchId ||
+            (!lockedDelivery.approvedBy &&
+              !lockedDelivery.executionAuthorizationId))
         ) {
           return { ok: false, reason: "approval_not_approved" };
+        }
+        if (lockedDelivery.executionAuthorizationId) {
+          const authPort = platform.ports.get(ExecutionAuthorizationPort);
+          if (!authPort) {
+            return { ok: false, reason: "authorization_port_unavailable" };
+          }
+          const authRes = await authPort.verifyInTx(tx, {
+            organizationId,
+            executionAuthorizationId: lockedDelivery.executionAuthorizationId,
+            action: "outbound.step.send",
+            expectedTargetRecordRef: {
+              module: "outbound",
+              type: "delivery",
+              id: lockedDelivery.id,
+            },
+            requireUnpausedGrant: true,
+          });
+          if (!authRes.ok) {
+            return {
+              ok: false,
+              reason: authRes.policyRevoked
+                ? "policy_revoked"
+                : "authorization_revoked",
+            };
+          }
+          if (authRes.factsJson != null) {
+            const authRecipient = authRes.factsJson["recipientEmail"];
+            if (
+              authRecipient != null &&
+              lockedDelivery.recipientNormalized.trim().toLowerCase() !==
+                String(authRecipient).trim().toLowerCase()
+            ) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+            const authSender = authRes.factsJson["senderId"];
+            if (
+              authSender != null &&
+              lockedDelivery.mailboxId !== String(authSender)
+            ) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+            const authSequence = authRes.factsJson["sequenceId"];
+            if (
+              authSequence != null &&
+              lockedDelivery.sequenceId !== String(authSequence)
+            ) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+          }
         }
 
         // The delivery was prepared, and for a batch approved, for one

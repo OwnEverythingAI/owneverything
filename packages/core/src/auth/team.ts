@@ -11,6 +11,7 @@ import {
 import { ActionError, type ActionContext } from "../actions/registry.ts";
 import type { ServerPlugin } from "../plugins/server.ts";
 import { account, invitations, memberships, session, user } from "./schema.ts";
+import { suspendGrantsForNonOwnerInTx } from "../workspace/grant-standing.ts";
 import { teamManifest } from "./team-manifest.ts";
 import { hashPassword } from "better-auth/crypto";
 export const tokenHash = (token: string) =>
@@ -137,6 +138,13 @@ export const teamPlugin: ServerPlugin = {
             .set({ role: input.role, version: old.version + 1 })
             .where(scope);
         await ctx.tx.delete(session).where(eq(session.userId, input.id));
+        if (input.role !== "owner") {
+          await suspendGrantsForNonOwnerInTx(
+            ctx.tx,
+            ctx.organizationId,
+            input.id,
+          );
+        }
         await event("team.membership.changed", input.id, ctx);
         return { id: input.id };
       },

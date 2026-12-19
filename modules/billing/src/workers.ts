@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
   EmailAddress,
   EmailSendReceipt,
+  ExecutionAuthorizationPort,
   OutboundEmail,
   PaymentsProviderPort,
 } from "@owneverything/contracts";
@@ -83,7 +84,11 @@ function bumpBillingDeferCount(key: string): number {
 }
 
 const AuthorizeEmailResult = z.discriminatedUnion("ok", [
-  z.strictObject({ ok: z.literal(true), message: OutboundEmail }),
+  z.strictObject({
+    ok: z.literal(true),
+    message: OutboundEmail,
+    executionAuthorizationId: z.uuid().nullable().optional(),
+  }),
   z.strictObject({ ok: z.literal(false), code: z.string().max(64) }),
 ]);
 
@@ -97,6 +102,7 @@ const AuthorizedPaymentLinkCreate = z.strictObject({
   description: z.string().min(1).max(300),
   generation: z.number().int().nonnegative(),
   requestKey: z.string().min(1).max(200),
+  executionAuthorizationId: z.uuid().nullable().optional(),
 });
 
 const AuthorizedPaymentLinkDeactivate = z.strictObject({
@@ -147,7 +153,7 @@ function buildBoundedSignal(externalSignal?: AbortSignal): AbortSignal {
 }
 
 function raceWithSignal<T>(
-  promise: Promise<T>,
+  fn: () => Promise<T>,
   signal: AbortSignal,
 ): Promise<T> {
   if (signal.aborted) {
@@ -161,16 +167,18 @@ function raceWithSignal<T>(
         new StripePaymentLinkError("provider_timeout", "Provider call timed out"),
       );
     signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
+    Promise.resolve()
+      .then(fn)
+      .then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
   });
 }
 
@@ -240,7 +248,10 @@ export function buildInvoiceEmailBody(
 }
 
 export function installBillingWorkerActions(
-  { actions }: Pick<Parameters<ServerPlugin["install"]>[0], "actions">,
+  {
+    actions,
+    ports,
+  }: Pick<Parameters<ServerPlugin["install"]>[0], "actions" | "ports">,
   config: BillingServerPluginConfig,
   publish: BillingEventPublisher,
 ) {
@@ -261,7 +272,87 @@ export function installBillingWorkerActions(
     }
   }
 
-  async function emailSendable(invoice: InvoiceRow, ctx: ActionContext) {
+  async function verifyInvoiceAuthorizationInExecutor(
+    tx: DbExecutor,
+    organizationId: string,
+    invoice: InvoiceRow,
+    settings: Awaited<ReturnType<typeof billingConfiguration>>,
+    options: {
+      checkRecipient: boolean;
+      lane: "email" | "payment_link";
+      expectedActions?: readonly string[];
+    },
+  ): Promise<{ ok: true } | { ok: false; code: string }> {
+    const execAuthId =
+      options.lane === "payment_link"
+        ? invoice.paymentLinkExecutionAuthorizationId
+        : invoice.executionAuthorizationId;
+    if (!execAuthId) {
+      return { ok: true };
+    }
+    const authPort = ports.get(ExecutionAuthorizationPort);
+    if (!authPort) {
+      return { ok: false, code: "authorization_port_unavailable" };
+    }
+    const expectedActions = options.expectedActions ?? ["billing.invoice.send"];
+    const authRes = await authPort.verifyInTx(tx, {
+      organizationId,
+      executionAuthorizationId: execAuthId,
+      expectedActions,
+      expectedTargetRecordRef: {
+        module: "billing",
+        type: "invoice",
+        id: invoice.id,
+      },
+      requireUnpausedGrant: true,
+    });
+    if (!authRes.ok) {
+      return {
+        ok: false,
+        code: authRes.policyRevoked ? "policy_revoked" : "authorization_revoked",
+      };
+    }
+    if (authRes.factsJson != null) {
+      const isCreatePaymentLink =
+        expectedActions.includes("billing.invoice.createPaymentLink") &&
+        authRes.factsJson["externalSend"] !== true;
+      const expectedAmount = isCreatePaymentLink
+        ? invoice.balanceDueMinor
+        : invoice.totalMinor;
+      const authAmount = authRes.factsJson["amountMinor"];
+      if (authAmount !== undefined && Number(authAmount) !== expectedAmount) {
+        return { ok: false, code: "authorization_mismatch" };
+      }
+      const authCurrency = authRes.factsJson["currency"];
+      if (authCurrency !== undefined && String(authCurrency) !== invoice.currency) {
+        return { ok: false, code: "authorization_mismatch" };
+      }
+      if (options.checkRecipient) {
+        const authRecipient = authRes.factsJson["recipientEmail"];
+        if (
+          authRecipient != null &&
+          (invoice.recipientEmail ?? "").trim().toLowerCase() !==
+            String(authRecipient).trim().toLowerCase()
+        ) {
+          return { ok: false, code: "authorization_mismatch" };
+        }
+        const authSender = authRes.factsJson["senderId"];
+        if (
+          authSender != null &&
+          (settings.emailFromAddress ?? null) !== String(authSender)
+        ) {
+          return { ok: false, code: "authorization_mismatch" };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  async function emailSendable(
+    invoice: InvoiceRow,
+    ctx: ActionContext,
+    options?: { readOnly?: boolean },
+  ) {
     if (!(await isAppEnabled(ctx.tx, ctx.organizationId, "billing"))) {
       return { ok: false as const, code: "app_disabled" };
     }
@@ -292,10 +383,26 @@ export function installBillingWorkerActions(
     if (!validSender || !settings.hasEmailApiKey) {
       return { ok: false as const, code: "sender_not_configured" };
     }
+    if (!options?.readOnly) {
+      const authCheck = await verifyInvoiceAuthorizationInExecutor(
+        ctx.tx,
+        ctx.organizationId,
+        invoice,
+        settings,
+        { checkRecipient: true, lane: "email" },
+      );
+      if (!authCheck.ok) {
+        return authCheck;
+      }
+    }
     return { ok: true as const, from: settings.emailFromAddress! };
   }
 
-  async function paymentLinkEligible(invoice: InvoiceRow, ctx: ActionContext) {
+  async function paymentLinkEligible(
+    invoice: InvoiceRow,
+    ctx: ActionContext,
+    options?: { readOnly?: boolean },
+  ) {
     if (!(await isAppEnabled(ctx.tx, ctx.organizationId, "billing"))) {
       return { ok: false as const, code: "app_disabled" };
     }
@@ -316,6 +423,26 @@ export function installBillingWorkerActions(
     );
     if (!authorized) {
       return { ok: false as const, code: "unauthorized" };
+    }
+    if (!options?.readOnly) {
+      const settings = await billingConfiguration(ctx.tx, ctx.organizationId);
+      const authCheck = await verifyInvoiceAuthorizationInExecutor(
+        ctx.tx,
+        ctx.organizationId,
+        invoice,
+        settings,
+        {
+          checkRecipient: false,
+          lane: "payment_link",
+          expectedActions: [
+            "billing.invoice.send",
+            "billing.invoice.createPaymentLink",
+          ],
+        },
+      );
+      if (!authCheck.ok) {
+        return authCheck;
+      }
     }
     return { ok: true as const };
   }
@@ -522,7 +649,7 @@ export function installBillingWorkerActions(
       ) {
         return { ok: false as const, code: "lease_invalid" };
       }
-      const check = await emailSendable(row, ctx);
+      const check = await emailSendable(row, ctx, { readOnly: true });
       if (!check.ok) {
         return { ok: false as const, code: check.code };
       }
@@ -542,7 +669,11 @@ export function installBillingWorkerActions(
       if (!parsed.success) {
         return { ok: false as const, code: "invalid_message" };
       }
-      return { ok: true as const, message: parsed.data };
+      return {
+        ok: true as const,
+        message: parsed.data,
+        executionAuthorizationId: row.executionAuthorizationId ?? null,
+      };
     },
   });
 
@@ -940,7 +1071,7 @@ export function installBillingWorkerActions(
       if (row.paymentLinkStatus !== "queued") {
         return { ok: false as const, code: "invalid_status" };
       }
-      const check = await paymentLinkEligible(row, ctx);
+      const check = await paymentLinkEligible(row, ctx, { readOnly: true });
       if (!check.ok) {
         return { ok: false as const, code: check.code };
       }
@@ -962,6 +1093,8 @@ export function installBillingWorkerActions(
             row.currency,
             row.paymentLinkGeneration,
           ),
+        executionAuthorizationId:
+          row.paymentLinkExecutionAuthorizationId ?? null,
       });
       if (!parsed.success) {
         return { ok: false as const, code: "invalid_request" };
@@ -1190,6 +1323,102 @@ export async function runBillingEmailOnce(
       sourceModule: "billing",
       sourceRecordId: claim.id,
       mailLaneHint: "transactional",
+      ...(auth.executionAuthorizationId
+        ? {
+            executionAuthorizationId: auth.executionAuthorizationId,
+            expectedAction: "billing.invoice.send",
+            expectedTargetRecordRef: {
+              module: "billing",
+              type: "invoice",
+              id: claim.id,
+            },
+          }
+        : {}),
+      beforeClaimCheck: async (tx) => {
+        const [lockedInv] = await tx
+          .select()
+          .from(billingInvoices)
+          .where(
+            and(
+              eq(billingInvoices.organizationId, organizationId),
+              eq(billingInvoices.id, claim.id),
+            ),
+          )
+          .limit(1)
+          .for("share");
+        if (
+          !lockedInv ||
+          lockedInv.emailStatus !== "sending" ||
+          lockedInv.emailLeaseToken !== claim.leaseToken
+        ) {
+          return { ok: false, reason: "lease_invalid" };
+        }
+        if (
+          (lockedInv.executionAuthorizationId ?? null) !==
+          (auth.executionAuthorizationId ?? null)
+        ) {
+          return { ok: false, reason: "authorization_mismatch" };
+        }
+        if (lockedInv.executionAuthorizationId) {
+          const authPort = platform.ports.get(ExecutionAuthorizationPort);
+          if (!authPort) {
+            return { ok: false, reason: "authorization_port_unavailable" };
+          }
+          const authRes = await authPort.verifyInTx(tx, {
+            organizationId,
+            executionAuthorizationId: lockedInv.executionAuthorizationId,
+            action: "billing.invoice.send",
+            expectedTargetRecordRef: {
+              module: "billing",
+              type: "invoice",
+              id: lockedInv.id,
+            },
+            requireUnpausedGrant: true,
+          });
+          if (!authRes.ok) {
+            return {
+              ok: false,
+              reason: authRes.policyRevoked
+                ? "policy_revoked"
+                : "authorization_revoked",
+            };
+          }
+          if (authRes.factsJson != null) {
+            const authAmount = authRes.factsJson["amountMinor"];
+            if (
+              authAmount !== undefined &&
+              Number(authAmount) !== lockedInv.totalMinor
+            ) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+            const authCurrency = authRes.factsJson["currency"];
+            if (
+              authCurrency !== undefined &&
+              String(authCurrency) !== lockedInv.currency
+            ) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+            const authRecipient = authRes.factsJson["recipientEmail"];
+            if (
+              authRecipient != null &&
+              (lockedInv.recipientEmail ?? "").trim().toLowerCase() !==
+                String(authRecipient).trim().toLowerCase()
+            ) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+            const authSender = authRes.factsJson["senderId"];
+            if (authSender != null) {
+              const liveSettings = await billingConfiguration(tx, organizationId);
+              if (
+                (liveSettings.emailFromAddress ?? null) !== String(authSender)
+              ) {
+                return { ok: false, reason: "authorization_mismatch" };
+              }
+            }
+          }
+        }
+        return { ok: true };
+      },
       ...(billingSenderId
         ? { senderId: billingSenderId }
         : { senderKey: "billing:default" }),
@@ -1476,6 +1705,12 @@ export async function runBillingPaymentLinkOnce(
       return true;
     }
     try {
+      if (callSignal.aborted) {
+        throw new StripePaymentLinkError(
+          "provider_timeout",
+          "Provider call timed out",
+        );
+      }
       await deactivateStripePaymentLink(
         providerApiKey,
         auth.deactivateId,
@@ -1511,20 +1746,169 @@ export async function runBillingPaymentLinkOnce(
     return true;
   }
 
+  const liveCheck = await platform.db.transaction(async (tx) => {
+    const [clockRow] = await tx.execute(sql`select clock_timestamp() as now`);
+    const rawClockNow = clockRow?.["now"];
+    const dbNow =
+      rawClockNow instanceof Date ? rawClockNow : new Date(String(rawClockNow));
+    const [lockedInv] = await tx
+      .select()
+      .from(billingInvoices)
+      .where(
+        and(
+          eq(billingInvoices.organizationId, organizationId),
+          eq(billingInvoices.id, auth.invoiceId),
+        ),
+      )
+      .limit(1)
+      .for("share");
+    if (!lockedInv) {
+      return { ok: false as const, finish: false as const, code: "not_found" };
+    }
+    const leaseStillHeld =
+      lockedInv.paymentLinkLeaseToken === claim.leaseToken &&
+      lockedInv.paymentLinkStatus === "queued";
+    const leaseExpiresMs = lockedInv.paymentLinkLeaseExpiresAt
+      ? Date.parse(lockedInv.paymentLinkLeaseExpiresAt)
+      : Number.NaN;
+    const leaseNotExpired =
+      Number.isFinite(leaseExpiresMs) && leaseExpiresMs > dbNow.getTime();
+    const expectedRequestKey =
+      lockedInv.paymentLinkRequestKey ??
+      buildPaymentLinkRequestKey(
+        organizationId,
+        lockedInv.id,
+        lockedInv.balanceDueMinor,
+        lockedInv.currency,
+        lockedInv.paymentLinkGeneration,
+      );
+    if (
+      !leaseStillHeld ||
+      !leaseNotExpired ||
+      lockedInv.voidedAt !== null ||
+      (lockedInv.status !== "sent" && lockedInv.status !== "partially_paid") ||
+      lockedInv.balanceDueMinor <= 0 ||
+      lockedInv.paymentLinkGeneration !== auth.generation ||
+      expectedRequestKey !== auth.requestKey ||
+      lockedInv.balanceDueMinor !== auth.amountMinor ||
+      lockedInv.currency !== auth.currency
+    ) {
+      return {
+        ok: false as const,
+        finish: leaseStillHeld,
+        code: !leaseNotExpired ? "lease_expired" : "stale_claim",
+      };
+    }
+    if (
+      (lockedInv.paymentLinkExecutionAuthorizationId ?? null) !==
+      (auth.executionAuthorizationId ?? null)
+    ) {
+      return {
+        ok: false as const,
+        finish: leaseStillHeld,
+        code: "authorization_mismatch",
+      };
+    }
+    if (auth.executionAuthorizationId) {
+      const authPort = platform.ports.get(ExecutionAuthorizationPort);
+      if (!authPort) {
+        return {
+          ok: false as const,
+          finish: leaseStillHeld,
+          code: "authorization_port_unavailable",
+        };
+      }
+      const authRes = await authPort.verifyInTx(tx, {
+        organizationId,
+        executionAuthorizationId: auth.executionAuthorizationId,
+        expectedActions: [
+          "billing.invoice.send",
+          "billing.invoice.createPaymentLink",
+        ],
+        expectedTargetRecordRef: {
+          module: "billing",
+          type: "invoice",
+          id: auth.invoiceId,
+        },
+        requireUnpausedGrant: true,
+      });
+      if (!authRes.ok) {
+        return {
+          ok: false as const,
+          finish: leaseStillHeld,
+          code: authRes.policyRevoked ? "policy_revoked" : "authorization_revoked",
+        };
+      }
+      if (authRes.factsJson != null) {
+        const isCreatePaymentLink =
+          authRes.factsJson["externalSend"] !== true;
+        const expectedAmount = isCreatePaymentLink
+          ? lockedInv.balanceDueMinor
+          : lockedInv.totalMinor;
+        const authAmount = authRes.factsJson["amountMinor"];
+        if (
+          authAmount !== undefined &&
+          Number(authAmount) !== expectedAmount
+        ) {
+          return {
+            ok: false as const,
+            finish: leaseStillHeld,
+            code: "authorization_mismatch",
+          };
+        }
+        const authCurrency = authRes.factsJson["currency"];
+        if (
+          authCurrency !== undefined &&
+          String(authCurrency) !== lockedInv.currency
+        ) {
+          return {
+            ok: false as const,
+            finish: leaseStillHeld,
+            code: "authorization_mismatch",
+          };
+        }
+      }
+    }
+    return { ok: true as const };
+  });
+  if (!liveCheck.ok) {
+    if (liveCheck.finish) {
+      try {
+        await call("billing.paymentLink.finish", {
+          ...claim,
+          outcome: "failed",
+          code: liveCheck.code,
+        });
+      } catch (err) {
+        if (!(err instanceof ActionError && err.code === "CONFLICT")) {
+          throw err;
+        }
+      }
+    }
+    return true;
+  }
+
   try {
+    if (callSignal.aborted) {
+      throw new StripePaymentLinkError(
+        "provider_timeout",
+        "Provider call timed out",
+      );
+    }
     const link = adapter
       ? await raceWithSignal(
-          adapter.createPaymentLink({
-            organizationId,
-            amountMinor: auth.amountMinor,
-            currency: auth.currency,
-            description: auth.description,
-            idempotencyKey: auth.requestKey,
-            metadata: {
-              invoiceId: auth.invoiceId,
-              invoiceNumber: auth.invoiceNumber,
-            },
-          }),
+          () =>
+            adapter.createPaymentLink({
+              organizationId,
+              amountMinor: auth.amountMinor,
+              currency: auth.currency,
+              description: auth.description,
+              idempotencyKey: auth.requestKey,
+              metadata: {
+                invoiceId: auth.invoiceId,
+                invoiceNumber: auth.invoiceNumber,
+              },
+            }),
           callSignal,
         )
       : await createStripePaymentLink(
@@ -1585,11 +1969,19 @@ export async function runBillingPaymentLinkOnce(
     }
   } catch (error) {
     const code = coded.safeParse(error);
-    await call("billing.paymentLink.finish", {
-      ...claim,
-      outcome: "failed",
-      ...(code.success ? { code: code.data.code } : { code: "provider_error" }),
-    });
+    try {
+      await call("billing.paymentLink.finish", {
+        ...claim,
+        outcome: "failed",
+        ...(code.success
+          ? { code: code.data.code }
+          : { code: "provider_error" }),
+      });
+    } catch (finishErr) {
+      if (!(finishErr instanceof ActionError && finishErr.code === "CONFLICT")) {
+        throw finishErr;
+      }
+    }
   }
   return true;
 }

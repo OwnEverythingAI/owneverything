@@ -480,9 +480,11 @@ test(
       card.blocks.at(-1) as { elements: Array<{ value: string }> }
     ).elements;
     assert.equal(buttons[0]?.value, encodeApprovalCardValue(pending));
-    assert.ok(
-      JSON.stringify(card.blocks).includes("Follow up with &lt;the customer&gt;"),
-    );
+    const cardText = JSON.stringify(card.blocks);
+    assert.ok(cardText.includes("teamtest.shared.send"));
+    assert.ok(cardText.includes("— details in Approvals Inbox"));
+    assert.ok(!cardText.includes("Follow up with"));
+    assert.ok(!cardText.includes("the customer"));
 
     const payload = click(ownerSlack, "approve", pending);
     const first = await deliver(workspace, payload);

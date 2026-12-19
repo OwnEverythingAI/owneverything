@@ -15,10 +15,13 @@ import { ShieldCheck } from "@phosphor-icons/react/ShieldCheck";
 import { Trash } from "@phosphor-icons/react/Trash";
 import { Warning } from "@phosphor-icons/react/Warning";
 import {
+  ApprovalConsequenceReplayResult,
+  ApprovalGrantSuggestionsResult,
   ApprovalPolicyCatalogResult,
   ApprovalPolicyConfigurationV2,
   ApprovalPolicyHistoryPage,
   ApprovalPolicyState,
+  ApprovalTrustDigestResult,
   ConfigurationRevision,
   CustomModuleSummary,
   DEFAULT_APPROVAL_POLICY_V2,
@@ -31,19 +34,23 @@ import {
   TrustGrantRule,
   TrustGrantStateView,
   type ActionRiskTier,
+  type ApprovalConsequenceReplayResult as ApprovalConsequenceReplayResultType,
   type ApprovalPolicyCatalogAction,
   type ApprovalPolicyCatalogExternalTool,
   type ApprovalPolicyCatalogResult as ApprovalPolicyCatalogResultType,
   type ApprovalPolicyConfigurationV2 as ApprovalPolicyConfigurationV2Type,
   type ApprovalPolicyDecisionLayer,
   type ApprovalPolicyOutcome,
+  type ApprovalTrustDigestResult as ApprovalTrustDigestResultType,
   type ApproverEligibility,
   type ExtraCheckRule as ExtraCheckRuleType,
   type GovernanceCategory,
   type InstalledExternalToolPin,
   type PersonalAiTokenMetadata,
   type RequesterKind,
+  type SuggestedTrustGrant,
   type TrustGrantActor,
+  type TrustGrantBudget,
   type TrustGrantPinnedScope,
   type TrustGrantRule as TrustGrantRuleType,
 } from "@owneverything/contracts";
@@ -483,15 +490,16 @@ export function buildSimulateInput(
 }
 
 export type BoundedGrantDuration = "30d" | "90d";
+export type TrustGrantDuration = BoundedGrantDuration | "ongoing";
 export type TrustGrantActorKind = TrustGrantActor["kind"];
 
 export interface TrustGrantPrefill {
   name: string;
   action: string;
   actor: TrustGrantActor;
-  budget?: {
-    maxRecipientsPerExecution?: number;
-  };
+  mode?: "auto" | "veto_window";
+  vetoWindowMinutes?: number;
+  budget?: Partial<TrustGrantBudget>;
   pinnedScope: TrustGrantPinnedScope;
   sourceApprovalId?: string;
 }
@@ -513,7 +521,9 @@ export interface TrustGrantDraft {
   action: string;
   mode: "auto" | "veto_window";
   vetoWindowMinutes: string;
-  duration: BoundedGrantDuration;
+  duration: TrustGrantDuration;
+  promotedFromDuration?: BoundedGrantDuration | undefined;
+  promotedAt?: string | undefined;
   expiresAt: string;
   maxExecutionsPerWindow: string;
   windowHours: string;
@@ -597,6 +607,11 @@ export function trustGrantFromPrefill(
     ...base,
     name: prefill.name,
     action: prefill.action,
+    mode: prefill.mode ?? "veto_window",
+    vetoWindowMinutes:
+      prefill.vetoWindowMinutes !== undefined
+        ? String(prefill.vetoWindowMinutes)
+        : base.vetoWindowMinutes,
     actorKind: actor.kind,
     personalTokenId: actor.kind === "personal_ai" ? actor.tokenId : "",
     automationRuleId: actor.kind === "automation_rule" ? actor.ruleId : "",
@@ -616,13 +631,44 @@ export function trustGrantFromPrefill(
     scheduleId: actor.kind === "schedule" ? actor.scheduleId : "",
     scheduleDefinitionHash:
       actor.kind === "schedule" ? actor.scheduleDefinitionHash : "",
+    maxExecutionsPerWindow:
+      prefill.budget?.maxExecutionsPerWindow !== undefined
+        ? String(prefill.budget.maxExecutionsPerWindow)
+        : "",
+    windowHours:
+      prefill.budget?.windowHours !== undefined
+        ? String(prefill.budget.windowHours)
+        : "",
     maxRecipientsPerExecution:
       prefill.budget?.maxRecipientsPerExecution !== undefined
         ? String(prefill.budget.maxRecipientsPerExecution)
         : "",
+    maxRecipientsPerWindow:
+      prefill.budget?.maxRecipientsPerWindow !== undefined
+        ? String(prefill.budget.maxRecipientsPerWindow)
+        : "",
+    maxAmountMinorPerWindow:
+      prefill.budget?.maxAmountMinorPerWindow !== undefined
+        ? String(prefill.budget.maxAmountMinorPerWindow)
+        : "",
+    currency: prefill.budget?.currency ?? "",
     audienceDefinitionHash: prefill.pinnedScope.audienceDefinitionHash ?? "",
     senderIdsText: prefill.pinnedScope.senderIds?.join(", ") ?? "",
     allowedRecipientScope: prefill.pinnedScope.allowedRecipientScope ?? "",
+  };
+}
+
+export function trustGrantPrefillFromSuggestion(
+  suggestion: SuggestedTrustGrant,
+): TrustGrantPrefill {
+  return {
+    name: `Suggested grant for ${suggestion.action}`.slice(0, 120),
+    action: suggestion.action,
+    actor: suggestion.actor,
+    mode: suggestion.suggestedMode,
+    vetoWindowMinutes: suggestion.suggestedVetoWindowMinutes,
+    budget: suggestion.suggestedBudget,
+    pinnedScope: suggestion.pinnedScope,
   };
 }
 
@@ -658,8 +704,14 @@ export function trustGrantToDraft(grant: TrustGrantRuleType): TrustGrantDraft {
         ? String(grant.vetoWindowMinutes)
         : "15",
     duration: grant.duration,
+    ...(grant.promotedFromDuration
+      ? { promotedFromDuration: grant.promotedFromDuration }
+      : {}),
+    ...(grant.promotedAt ? { promotedAt: grant.promotedAt } : {}),
     expiresAt:
-      grant.expiresAt ?? computeBoundedGrantExpiresAt(grant.duration),
+      grant.duration === "ongoing"
+        ? ""
+        : (grant.expiresAt ?? computeBoundedGrantExpiresAt(grant.duration)),
     maxExecutionsPerWindow:
       grant.budget.maxExecutionsPerWindow !== undefined
         ? String(grant.budget.maxExecutionsPerWindow)
@@ -719,10 +771,20 @@ export function buildTrustGrantRuleFromDraft(
   if (!name) return { ok: false, error: "Grant name is required." };
   if (!action) return { ok: false, error: "Select a grant-eligible action." };
 
-  if (draft.duration !== "30d" && draft.duration !== "90d") {
+  const isPromotedOngoing =
+    draft.duration === "ongoing" &&
+    (draft.promotedFromDuration === "30d" ||
+      draft.promotedFromDuration === "90d") &&
+    Boolean(draft.promotedAt?.trim());
+
+  if (
+    draft.duration !== "30d" &&
+    draft.duration !== "90d" &&
+    !isPromotedOngoing
+  ) {
     return {
       ok: false,
-      error: "Only bounded 30d or 90d trust grants are supported.",
+      error: "Only bounded 30d or 90d trust grants can be created directly.",
     };
   }
 
@@ -913,10 +975,14 @@ export function buildTrustGrantRuleFromDraft(
   }
 
   const trimmedExpiry = draft.expiresAt.trim();
-  const expiresAt =
-    trimmedExpiry && Number.isFinite(Date.parse(trimmedExpiry))
+  const expiresAt = isPromotedOngoing
+    ? null
+    : trimmedExpiry && Number.isFinite(Date.parse(trimmedExpiry))
       ? new Date(Date.parse(trimmedExpiry)).toISOString()
-      : computeBoundedGrantExpiresAt(draft.duration, nowMs);
+      : computeBoundedGrantExpiresAt(
+          draft.duration === "90d" ? "90d" : "30d",
+          nowMs,
+        );
 
   const rawRule: Record<string, unknown> = {
     id,
@@ -927,6 +993,12 @@ export function buildTrustGrantRuleFromDraft(
     mode: draft.mode,
     ...(vetoWindowMinutes !== undefined ? { vetoWindowMinutes } : {}),
     duration: draft.duration,
+    ...(isPromotedOngoing
+      ? {
+          promotedFromDuration: draft.promotedFromDuration,
+          promotedAt: draft.promotedAt,
+        }
+      : {}),
     expiresAt,
     budget,
     pinnedScope,
@@ -961,6 +1033,20 @@ export function VetoWindowChannelNotice() {
   );
 }
 
+export function formatCheckInCountdown(
+  nextCheckInDueAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  if (!nextCheckInDueAt) return null;
+  const dueMs = Date.parse(nextCheckInDueAt);
+  if (!Number.isFinite(dueMs)) return null;
+  const diffMs = dueMs - nowMs;
+  if (diffMs <= 0) return "90-day check-in overdue";
+  const days = Math.ceil(diffMs / 86_400_000);
+  if (days <= 1) return "90-day check-in due today";
+  return `90-day check-in due in ${days}d`;
+}
+
 export function computeTrustGrantStatus(
   grant: TrustGrantRuleType,
   state: TrustGrantStateView | undefined,
@@ -970,6 +1056,8 @@ export function computeTrustGrantStatus(
   tone: "" | " success" | " warn" | " danger";
   isPaused: boolean;
   isExpired: boolean;
+  isDegraded: boolean;
+  isDormant: boolean;
 } {
   if (state?.autoPausedByBreaker) {
     return {
@@ -977,6 +1065,18 @@ export function computeTrustGrantStatus(
       tone: " danger",
       isPaused: true,
       isExpired: false,
+      isDegraded: false,
+      isDormant: false,
+    };
+  }
+  if (state?.dormantExpiredAt) {
+    return {
+      label: "Dormant expired",
+      tone: " warn",
+      isPaused: false,
+      isExpired: true,
+      isDegraded: false,
+      isDormant: true,
     };
   }
   if (state?.pausedAt) {
@@ -985,6 +1085,18 @@ export function computeTrustGrantStatus(
       tone: " warn",
       isPaused: true,
       isExpired: false,
+      isDegraded: false,
+      isDormant: false,
+    };
+  }
+  if (state?.degradedToVetoAt) {
+    return {
+      label: "Degraded to veto window",
+      tone: " warn",
+      isPaused: false,
+      isExpired: false,
+      isDegraded: true,
+      isDormant: false,
     };
   }
   const expiresMs = grant.expiresAt ? Date.parse(grant.expiresAt) : NaN;
@@ -994,6 +1106,8 @@ export function computeTrustGrantStatus(
       tone: " warn",
       isPaused: false,
       isExpired: true,
+      isDegraded: false,
+      isDormant: false,
     };
   }
   if (!grant.enabled) {
@@ -1002,6 +1116,8 @@ export function computeTrustGrantStatus(
       tone: "",
       isPaused: false,
       isExpired: false,
+      isDegraded: false,
+      isDormant: false,
     };
   }
   return {
@@ -1009,6 +1125,8 @@ export function computeTrustGrantStatus(
     tone: " success",
     isPaused: false,
     isExpired: false,
+    isDegraded: false,
+    isDormant: false,
   };
 }
 
@@ -1365,36 +1483,85 @@ export interface ApprovalPolicyPanelProps {
   onPrefillConsumed?: () => void;
 }
 
+export function canPromoteTrustGrant(
+  grant: TrustGrantRuleType,
+  state: TrustGrantStateView | undefined,
+  actionMeta: ApprovalPolicyCatalogAction | undefined,
+  options: {
+    isOwner: boolean;
+    isSaved: boolean;
+    nowMs?: number;
+  },
+): boolean {
+  if (!options.isOwner || !options.isSaved || !grant.enabled) return false;
+  if (grant.duration !== "30d" && grant.duration !== "90d") return false;
+  const status = computeTrustGrantStatus(grant, state, options.nowMs);
+  if (status.isExpired || status.isPaused) return false;
+  if (actionMeta?.hasCircuitBreaker !== true) return false;
+  return Boolean(state?.lastExecutedAt);
+}
+
+export function canAcknowledgeGrantCheckIn(
+  grant: TrustGrantRuleType,
+  state: TrustGrantStateView | undefined,
+  options: {
+    isOwner: boolean;
+    canManageApproval: boolean;
+    isSaved: boolean;
+    nowMs?: number;
+  },
+): boolean {
+  if (
+    !options.isOwner ||
+    !options.canManageApproval ||
+    !options.isSaved ||
+    !grant.enabled
+  ) {
+    return false;
+  }
+  if (grant.duration !== "ongoing") return false;
+  const status = computeTrustGrantStatus(grant, state, options.nowMs);
+  return !status.isPaused && !status.isDormant;
+}
+
 export function TrustGrantsSection({
   trustGrants,
   savedGrantIds,
   grantStates,
   grantableActions,
+  actionMetaByName,
   isOwner,
   canManageApproval,
   loading,
   busy,
+  hasUnsavedChanges = false,
   onAddGrant,
   onToggleEnabled,
   onEditGrant,
   onRemoveGrant,
   onPauseGrant,
   onResumeGrant,
+  onPromoteGrant,
+  onCheckInGrant,
 }: {
   trustGrants: readonly TrustGrantRuleType[];
   savedGrantIds: ReadonlySet<string>;
   grantStates: ReadonlyMap<string, TrustGrantStateView>;
   grantableActions: readonly ApprovalPolicyCatalogAction[];
+  actionMetaByName?: ReadonlyMap<string, ApprovalPolicyCatalogAction>;
   isOwner: boolean;
   canManageApproval: boolean;
   loading: boolean;
   busy: boolean;
+  hasUnsavedChanges?: boolean;
   onAddGrant: () => void;
   onToggleEnabled: (index: number, enabled: boolean) => void;
   onEditGrant: (index: number) => void;
   onRemoveGrant: (index: number) => void;
   onPauseGrant: (grantId: string) => void;
   onResumeGrant: (grantId: string) => void;
+  onPromoteGrant?: (grantId: string) => void;
+  onCheckInGrant?: (grantId: string) => void;
 }) {
   const nowMs = Date.now();
   return (
@@ -1409,8 +1576,10 @@ export function TrustGrantsSection({
           </h2>
           <p>
             Time-bounded (30-day or 90-day) scoped delegations for eligible
-            actions using auto-allow or veto-window execution. Grants never
-            bypass the Locked Security Floor or matching Extra Checks.
+            actions using auto-allow or veto-window execution. Proven grants on
+            circuit-breaker actions can be promoted to ongoing with 90-day
+            check-ins. Grants never bypass the Locked Security Floor or matching
+            Extra Checks.
           </p>
         </div>
         {isOwner && (
@@ -1445,6 +1614,28 @@ export function TrustGrantsSection({
             const state = grantStates.get(grant.id);
             const status = computeTrustGrantStatus(grant, state, nowMs);
             const isSaved = savedGrantIds.has(grant.id);
+            const actionMeta =
+              actionMetaByName?.get(grant.action) ??
+              grantableActions.find((a) => a.name === grant.action);
+            const promotable =
+              Boolean(onPromoteGrant) &&
+              canPromoteTrustGrant(grant, state, actionMeta, {
+                isOwner,
+                isSaved,
+                nowMs,
+              });
+            const checkInEligible =
+              Boolean(onCheckInGrant) &&
+              canAcknowledgeGrantCheckIn(grant, state, {
+                isOwner,
+                canManageApproval,
+                isSaved,
+                nowMs,
+              });
+            const checkInCountdown =
+              grant.duration === "ongoing"
+                ? formatCheckInCountdown(state?.nextCheckInDueAt, nowMs)
+                : null;
             return (
               <article
                 key={grant.id}
@@ -1462,6 +1653,13 @@ export function TrustGrantsSection({
                         : "Auto"}
                     </span>{" "}
                     <span className="badge">{grant.duration}</span>{" "}
+                    {checkInCountdown && (
+                      <span
+                        className={`badge${checkInCountdown.includes("overdue") ? " warn" : ""}`}
+                      >
+                        {checkInCountdown}
+                      </span>
+                    )}{" "}
                     {state && (
                       <span className="badge">
                         Gen v{state.revocationGeneration}
@@ -1470,17 +1668,48 @@ export function TrustGrantsSection({
                   </div>
                   {isOwner && (
                     <div className="toolbar-actions">
+                      {promotable && onPromoteGrant && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          disabled={busy || hasUnsavedChanges}
+                          title={
+                            hasUnsavedChanges
+                              ? "Save changes before promoting"
+                              : undefined
+                          }
+                          onClick={() => onPromoteGrant(grant.id)}
+                        >
+                          Promote to Ongoing
+                        </button>
+                      )}
+                      {checkInEligible && onCheckInGrant && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          disabled={busy}
+                          onClick={() => onCheckInGrant(grant.id)}
+                        >
+                          Acknowledge 90-day Check-In
+                        </button>
+                      )}
                       {isSaved &&
                         canManageApproval &&
-                        (status.isPaused ? (
-                          <button
-                            type="button"
-                            className="quiet"
-                            disabled={busy}
-                            onClick={() => onResumeGrant(grant.id)}
-                          >
-                            Resume grant
-                          </button>
+                        (status.isPaused || status.isDormant ? (
+                          grant.enabled ? (
+                            <button
+                              type="button"
+                              className="quiet"
+                              disabled={busy}
+                              onClick={() => onResumeGrant(grant.id)}
+                            >
+                              Resume grant
+                            </button>
+                          ) : (
+                            <span className="record-caption">
+                              Enable grant before resuming
+                            </span>
+                          )
                         ) : (
                           <button
                             type="button"
@@ -1525,6 +1754,9 @@ export function TrustGrantsSection({
                 </div>
                 <p className="record-caption">
                   {formatTrustGrantSummary(grant)}
+                  {grant.duration === "ongoing" && grant.promotedFromDuration
+                    ? ` · Promoted from ${grant.promotedFromDuration}`
+                    : ""}
                   {grant.expiresAt
                     ? ` · Expires ${formatDateTime(grant.expiresAt)}`
                     : ""}
@@ -1532,6 +1764,35 @@ export function TrustGrantsSection({
                     ? ` · Last run ${formatDateTime(state.lastExecutedAt)}`
                     : ""}
                 </p>
+                {promotable && hasUnsavedChanges && (
+                  <p className="record-caption">
+                    Save changes before promoting this trust grant.
+                  </p>
+                )}
+                {isOwner &&
+                  isSaved &&
+                  grant.enabled &&
+                  (grant.duration === "30d" || grant.duration === "90d") &&
+                  !status.isExpired &&
+                  !status.isPaused &&
+                  actionMeta?.hasCircuitBreaker === true &&
+                  !state?.lastExecutedAt && (
+                    <p className="record-caption">
+                      Circuit-breaker eligible · record at least one execution to
+                      unlock Promote to Ongoing.
+                    </p>
+                  )}
+                {state?.degradedToVetoAt && (
+                  <p className="record-caption">
+                    Degraded to veto window ({formatDateTime(state.degradedToVetoAt)})
+                    {state.degradedReason ? `: ${state.degradedReason}` : ""}
+                  </p>
+                )}
+                {state?.dormantExpiredAt && (
+                  <p className="record-caption">
+                    Dormant expired ({formatDateTime(state.dormantExpiredAt)})
+                  </p>
+                )}
                 {state?.pauseReason && (
                   <p className="record-caption">
                     Pause reason: {state.pauseReason}
@@ -1540,6 +1801,254 @@ export function TrustGrantsSection({
               </article>
             );
           })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function ConsequenceReplaySection({
+  replay,
+  lookbackDays,
+  loading,
+  onChangeLookbackDays,
+}: {
+  replay: ApprovalConsequenceReplayResultType | null;
+  lookbackDays: number;
+  loading: boolean;
+  onChangeLookbackDays?: (days: number) => void;
+}) {
+  return (
+    <section
+      className="module-section"
+      aria-labelledby="policy-replay-heading"
+    >
+      <div className="module-section-heading">
+        <div>
+          <h2 id="policy-replay-heading">Consequence Replay</h2>
+          <p>
+            Historical breakdown of how approval gates and Trust Grants resolved
+            workspace actions over the selected lookback window.
+          </p>
+        </div>
+        {onChangeLookbackDays && (
+          <label>
+            <span className="sr-only">Replay lookback window</span>
+            <select
+              aria-label="Replay lookback window"
+              value={String(lookbackDays)}
+              disabled={loading}
+              onChange={(event) =>
+                onChangeLookbackDays(Number(event.target.value))
+              }
+            >
+              <option value="7">Last 7 days</option>
+              <option value="30">Last 30 days</option>
+              <option value="90">Last 90 days</option>
+            </select>
+          </label>
+        )}
+      </div>
+      {!replay ? (
+        <p className="module-empty">
+          {loading
+            ? "Loading historical replay…"
+            : "Consequence replay is unavailable."}
+        </p>
+      ) : (
+        <div className="approvals-policy-card">
+          <div className="approvals-policy-badges">
+            <span className="badge">Total evaluated: {replay.totalEvaluated}</span>
+            <span className="badge success">
+              Auto-executed: {replay.counts.autoExecuted}
+            </span>
+            <span className="badge success">
+              Veto auto-executed: {replay.counts.vetoAutoExecuted}
+            </span>
+            <span className="badge">
+              Manual approved: {replay.counts.manualApproved}
+            </span>
+            <span className="badge warn">Vetoed: {replay.counts.vetoed}</span>
+            <span className="badge danger">
+              Rejected: {replay.counts.rejected}
+            </span>
+            <span className="badge">
+              Redrafted: {replay.counts.redrafted}
+            </span>
+            <span className="badge warn">
+              Escalated: {replay.counts.escalated}
+            </span>
+            <span className="badge">Expired: {replay.counts.expired}</span>
+          </div>
+          {replay.byAction.length === 0 ? (
+            <p className="record-caption">
+              No evaluated approvals recorded in the last {replay.lookbackDays}{" "}
+              days.
+            </p>
+          ) : (
+            <div className="table-scroll">
+              <table
+                className="list-table"
+                aria-label="Consequence replay by action"
+              >
+                <thead>
+                  <tr>
+                    <th>Action</th>
+                    <th>Total</th>
+                    <th>Auto</th>
+                    <th>Veto auto</th>
+                    <th>Manual</th>
+                    <th>Vetoed</th>
+                    <th>Rejected</th>
+                    <th>Redrafted</th>
+                    <th>Escalated</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {replay.byAction.map((row) => (
+                    <tr key={row.action}>
+                      <td>
+                        <code>{row.action}</code>
+                      </td>
+                      <td>{row.total}</td>
+                      <td>{row.autoExecuted}</td>
+                      <td>{row.vetoAutoExecuted}</td>
+                      <td>{row.manualApproved}</td>
+                      <td>{row.vetoed}</td>
+                      <td>{row.rejected}</td>
+                      <td>{row.redrafted}</td>
+                      <td>{row.escalated}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function TrustDigestAndSuggestionsSection({
+  digest,
+  suggestions,
+  isOwner,
+  busy,
+  onCreateGrantFromSuggestion,
+}: {
+  digest: ApprovalTrustDigestResultType | null;
+  suggestions: readonly SuggestedTrustGrant[];
+  isOwner: boolean;
+  busy: boolean;
+  onCreateGrantFromSuggestion: (suggestion: SuggestedTrustGrant) => void;
+}) {
+  return (
+    <section
+      className="module-section"
+      aria-labelledby="policy-digest-heading"
+    >
+      <div className="module-section-heading">
+        <div>
+          <h2 id="policy-digest-heading">
+            Weekly Trust Digest &amp; Suggested Grants
+          </h2>
+          <p>
+            Weekly summary of automated and manual governance activity, plus
+            behavioral grant suggestions that prefill a reviewable draft without
+            auto-publishing.
+          </p>
+        </div>
+      </div>
+
+      {digest && (
+        <div className="approvals-policy-card" aria-label="Weekly trust digest">
+          <strong>Last {digest.lookbackDays}-day digest</strong>
+          <div className="approvals-policy-badges">
+            <span className="badge success">
+              Auto-executed: {digest.autoExecuted}
+            </span>
+            <span className="badge success">
+              Veto auto-executed: {digest.vetoAutoExecuted}
+            </span>
+            <span className="badge">
+              Manual approved: {digest.manualApproved}
+            </span>
+            <span className="badge warn">Vetoed: {digest.vetoed}</span>
+            <span className="badge danger">Rejected: {digest.rejected}</span>
+            <span className="badge">Redrafted: {digest.redrafted}</span>
+            {digest.degradedOngoing > 0 && (
+              <span className="badge warn">
+                Degraded ongoing: {digest.degradedOngoing}
+              </span>
+            )}
+            {digest.dormantExpired > 0 && (
+              <span className="badge warn">
+                Dormant expired: {digest.dormantExpired}
+              </span>
+            )}
+            {digest.pausedByBreaker > 0 && (
+              <span className="badge danger">
+                Paused by breaker: {digest.pausedByBreaker}
+              </span>
+            )}
+          </div>
+          {digest.topGrantedActions.length > 0 && (
+            <p className="record-caption">
+              Top granted actions:{" "}
+              {digest.topGrantedActions
+                .map((item) => `${item.action} (${item.count})`)
+                .join(", ")}
+            </p>
+          )}
+        </div>
+      )}
+
+      {suggestions.length === 0 ? (
+        <p className="module-empty">
+          No behavioral trust grant suggestions yet. Repeated manual approvals
+          for eligible actions appear here.
+        </p>
+      ) : (
+        <div className="approvals-policy-rules">
+          {suggestions.map((suggestion) => (
+            <article
+              key={suggestion.suggestionKey}
+              className="approvals-policy-rule-card"
+            >
+              <div className="approvals-policy-rule-head">
+                <div>
+                  <code>{suggestion.action}</code>{" "}
+                  <span className="badge">
+                    {suggestion.approvedCount} manual approvals
+                  </span>{" "}
+                  <span className="badge">
+                    {suggestion.suggestedMode === "veto_window"
+                      ? `Suggested: Veto window (${suggestion.suggestedVetoWindowMinutes}m)`
+                      : suggestion.suggestedMode}
+                  </span>{" "}
+                  <span className="badge">{suggestion.suggestedDuration}</span>
+                </div>
+                {isOwner && (
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    onClick={() => onCreateGrantFromSuggestion(suggestion)}
+                  >
+                    Create Grant from Suggestion
+                  </button>
+                )}
+              </div>
+              <p className="record-caption">
+                Requester: {suggestion.requesterKind} · Last approved{" "}
+                {formatDateTime(suggestion.lastApprovedAt)}
+                {suggestion.suggestedBudget.maxRecipientsPerExecution
+                  ? ` · Suggested max ${suggestion.suggestedBudget.maxRecipientsPerExecution} recipients/run`
+                  : ""}
+              </p>
+            </article>
+          ))}
         </div>
       )}
     </section>
@@ -1593,6 +2102,12 @@ export function ApprovalPolicyPanel({
   const [grantStates, setGrantStates] = useState<Map<string, TrustGrantStateView>>(
     () => new Map(),
   );
+  const [replayLookbackDays, setReplayLookbackDays] = useState(30);
+  const [replayResult, setReplayResult] =
+    useState<ApprovalConsequenceReplayResultType | null>(null);
+  const [digestResult, setDigestResult] =
+    useState<ApprovalTrustDigestResultType | null>(null);
+  const [suggestions, setSuggestions] = useState<SuggestedTrustGrant[]>([]);
   const [personalTokens, setPersonalTokens] = useState<PersonalAiTokenMetadata[]>(
     [],
   );
@@ -1695,6 +2210,11 @@ export function ApprovalPolicyPanel({
     [catalog.actions],
   );
 
+  const actionMetaByName = useMemo(
+    () => new Map(catalog.actions.map((action) => [action.name, action])),
+    [catalog.actions],
+  );
+
   const savedGrantIds = useMemo(
     () => new Set(savedPolicy.trustGrants.map((g) => g.id)),
     [savedPolicy.trustGrants],
@@ -1712,6 +2232,9 @@ export function ApprovalPolicyPanel({
         customRaw,
         whoamiRaw,
         grantStatesRaw,
+        replayRaw,
+        digestRaw,
+        suggestionsRaw,
       ] = await Promise.all([
         actions.execute("workspace.approval.policy.get", {}),
         actions.execute("workspace.approval.policy.catalog", {}),
@@ -1731,6 +2254,20 @@ export function ApprovalPolicyPanel({
         actions
           .execute("workspace.approval.grant.states", {})
           .catch(() => null),
+        actions
+          .execute("workspace.approval.replay", {
+            lookbackDays: replayLookbackDays,
+          })
+          .catch(() => null),
+        actions
+          .execute("workspace.approval.digest", { lookbackDays: 7 })
+          .catch(() => null),
+        actions
+          .execute("workspace.approval.suggestions", {
+            lookbackDays: 30,
+            minApprovals: 3,
+          })
+          .catch(() => null),
       ]);
       if (token !== loadEpoch.current) return;
 
@@ -1740,6 +2277,10 @@ export function ApprovalPolicyPanel({
       const parsedCustom = CustomModuleSummary.array().safeParse(customRaw);
       const parsedGrantStates =
         ListTrustGrantStatesResult.safeParse(grantStatesRaw);
+      const parsedReplay = ApprovalConsequenceReplayResult.safeParse(replayRaw);
+      const parsedDigest = ApprovalTrustDigestResult.safeParse(digestRaw);
+      const parsedSuggestions =
+        ApprovalGrantSuggestionsResult.safeParse(suggestionsRaw);
       const roleVal =
         whoamiRaw &&
         typeof whoamiRaw === "object" &&
@@ -1789,6 +2330,11 @@ export function ApprovalPolicyPanel({
         parsedGrantStates.success
           ? new Map(parsedGrantStates.data.states.map((s) => [s.grantId, s]))
           : new Map(),
+      );
+      setReplayResult(parsedReplay.success ? parsedReplay.data : null);
+      setDigestResult(parsedDigest.success ? parsedDigest.data : null);
+      setSuggestions(
+        parsedSuggestions.success ? parsedSuggestions.data.suggestions : [],
       );
       setPersonalTokens(
         parsedPersonalTokens.success ? parsedPersonalTokens.data.tokens : [],
@@ -2090,6 +2636,85 @@ export function ApprovalPolicyPanel({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function promoteGrant(grantId: string) {
+    if (!isOwner || busy || isDirty) return;
+    setBusy(true);
+    setNotice("");
+    setActionError("");
+    try {
+      const rev = ConfigurationRevision.parse(
+        await actions.execute(
+          "workspace.approval.grant.promote",
+          {
+            grantId,
+            expectedRevision: policyRevision,
+          },
+          crypto.randomUUID(),
+        ),
+      );
+      setNotice(
+        `Promoted trust grant "${grantId}" to ongoing (policy v${rev.revision}).`,
+      );
+      await loadAll();
+      onChanged?.();
+    } catch (cause) {
+      setActionError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function checkInGrant(grantId: string) {
+    if (!isOwner || !canManageApproval || busy) return;
+    setBusy(true);
+    setNotice("");
+    setActionError("");
+    try {
+      const updated = TrustGrantStateView.parse(
+        await actions.execute(
+          "workspace.approval.grant.checkIn",
+          { grantId },
+          crypto.randomUUID(),
+        ),
+      );
+      setGrantStates((prev) => {
+        const next = new Map(prev);
+        next.set(updated.grantId, updated);
+        return next;
+      });
+      setNotice(`Acknowledged 90-day check-in for "${grantId}".`);
+      onChanged?.();
+    } catch (cause) {
+      setActionError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function changeReplayWindow(days: number) {
+    setReplayLookbackDays(days);
+    try {
+      const raw = await actions.execute("workspace.approval.replay", {
+        lookbackDays: days,
+      });
+      const parsed = ApprovalConsequenceReplayResult.safeParse(raw);
+      if (parsed.success) setReplayResult(parsed.data);
+    } catch {
+      // Keep previous replay snapshot on transient error.
+    }
+  }
+
+  function openSuggestionGrant(suggestion: SuggestedTrustGrant) {
+    if (!isOwner) return;
+    setGrantFormError("");
+    setGrantDraft(
+      trustGrantFromPrefill(trustGrantPrefillFromSuggestion(suggestion), {
+        ...(callerMemberId ? { createdByUserId: callerMemberId } : {}),
+      }),
+    );
+    setEditingGrantIndex("new");
   }
 
   function openNewGrant() {
@@ -2601,10 +3226,12 @@ export function ApprovalPolicyPanel({
         savedGrantIds={savedGrantIds}
         grantStates={grantStates}
         grantableActions={grantableActions}
+        actionMetaByName={actionMetaByName}
         isOwner={isOwner}
         canManageApproval={canManageApproval}
         loading={loading}
         busy={busy}
+        hasUnsavedChanges={isDirty}
         onAddGrant={openNewGrant}
         onToggleEnabled={(index, enabled) =>
           setDraftPolicy((prev) => ({
@@ -2623,6 +3250,8 @@ export function ApprovalPolicyPanel({
         }
         onPauseGrant={(grantId) => void pauseGrant(grantId)}
         onResumeGrant={(grantId) => void resumeGrant(grantId)}
+        onPromoteGrant={(grantId) => void promoteGrant(grantId)}
+        onCheckInGrant={(grantId) => void checkInGrant(grantId)}
       />
 
       {isOwner && isDirty && draftPolicy.trustGrants.length > 0 && (
@@ -2638,6 +3267,21 @@ export function ApprovalPolicyPanel({
           </button>
         </div>
       )}
+
+      <ConsequenceReplaySection
+        replay={replayResult}
+        lookbackDays={replayLookbackDays}
+        loading={loading}
+        onChangeLookbackDays={(days) => void changeReplayWindow(days)}
+      />
+
+      <TrustDigestAndSuggestionsSection
+        digest={digestResult}
+        suggestions={suggestions}
+        isOwner={isOwner}
+        busy={busy}
+        onCreateGrantFromSuggestion={openSuggestionGrant}
+      />
 
       <section
         className="module-section"
@@ -4075,34 +4719,56 @@ export function ApprovalPolicyPanel({
                     </label>
                   )}
                 </div>
-                <div className="record-field-pair">
-                  <label>
-                    Bounded duration
-                    <select
-                      value={grantDraft.duration}
-                      onChange={(event) => {
-                        const nextDuration = event.target
-                          .value as BoundedGrantDuration;
-                        setGrantDraft((prev) => ({
-                          ...prev,
-                          duration: nextDuration,
-                          expiresAt: computeBoundedGrantExpiresAt(nextDuration),
-                        }));
-                      }}
-                    >
-                      <option value="30d">30 days</option>
-                      <option value="90d">90 days</option>
-                    </select>
-                  </label>
-                  <label>
-                    Expires at (UTC)
-                    <input
-                      type="text"
-                      readOnly
-                      value={grantDraft.expiresAt}
-                    />
-                  </label>
-                </div>
+                {grantDraft.duration === "ongoing" ? (
+                  <div className="record-field-pair">
+                    <label>
+                      Duration
+                      <input
+                        type="text"
+                        readOnly
+                        value={`Ongoing (promoted from ${grantDraft.promotedFromDuration ?? "bounded"})`}
+                      />
+                    </label>
+                    <label>
+                      Expires
+                      <input
+                        type="text"
+                        readOnly
+                        value="No fixed expiry (90-day check-in & dormant expiry)"
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <div className="record-field-pair">
+                    <label>
+                      Bounded duration
+                      <select
+                        value={grantDraft.duration}
+                        onChange={(event) => {
+                          const nextDuration = event.target
+                            .value as BoundedGrantDuration;
+                          setGrantDraft((prev) => ({
+                            ...prev,
+                            duration: nextDuration,
+                            expiresAt:
+                              computeBoundedGrantExpiresAt(nextDuration),
+                          }));
+                        }}
+                      >
+                        <option value="30d">30 days</option>
+                        <option value="90d">90 days</option>
+                      </select>
+                    </label>
+                    <label>
+                      Expires at (UTC)
+                      <input
+                        type="text"
+                        readOnly
+                        value={grantDraft.expiresAt}
+                      />
+                    </label>
+                  </div>
+                )}
                 {grantDraft.mode === "veto_window" && (
                   <VetoWindowChannelNotice />
                 )}

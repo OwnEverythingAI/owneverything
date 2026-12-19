@@ -40,6 +40,7 @@ import {
 } from "../workspace/approval-schema.ts";
 import {
   consumeGrantReservationInTx,
+  loadGrantStatesForEvaluationInTx,
   lockRuntimeStateShare,
   mintExecutionAuthorizationInTx,
   reserveGrantBudgetInTx,
@@ -140,8 +141,20 @@ async function resolveAgentOriginInTx(
   scheduleDefinitionHash: string | null;
   scheduleTriggerKind: "cron" | "manual" | "resumed" | null;
   scheduleStandingFailed: boolean;
+  redraftAttempt: number;
+  redraftedFromApprovalId: string | null;
 }> {
   if (agentActor.runId) {
+    const redraft = await ports
+      ?.get(AgentRunTriggererPort)
+      ?.lookupRedraftLineage?.(tx, {
+        organizationId,
+        runId: agentActor.runId,
+      });
+    const redraftAttempt = redraft?.redraftAttempt
+      ? Math.min(2, Math.max(1, redraft.redraftAttempt))
+      : 0;
+    const redraftedFromApprovalId = redraft?.redraftedFromApprovalId ?? null;
     const lineage = await ports?.get(ScheduleLineagePort)?.lookupRunLineage(tx, {
       organizationId,
       runId: agentActor.runId,
@@ -165,6 +178,8 @@ async function resolveAgentOriginInTx(
           : null,
         scheduleTriggerKind: standingOk ? lineage.triggerKind : null,
         scheduleStandingFailed: !standingOk,
+        redraftAttempt,
+        redraftedFromApprovalId,
       };
     }
     const triggererUserId = await ports
@@ -181,6 +196,8 @@ async function resolveAgentOriginInTx(
       scheduleDefinitionHash: null,
       scheduleTriggerKind: null,
       scheduleStandingFailed: false,
+      redraftAttempt,
+      redraftedFromApprovalId,
     };
   }
   return {
@@ -191,6 +208,8 @@ async function resolveAgentOriginInTx(
     scheduleDefinitionHash: null,
     scheduleTriggerKind: null,
     scheduleStandingFailed: false,
+    redraftAttempt: 0,
+    redraftedFromApprovalId: null,
   };
 }
 
@@ -747,6 +766,8 @@ export class ActionRuntime {
         let automationStandingFailed = false;
         let automationDefinitionHash: string | null = null;
         let pairedScheduleRunId: string | null = null;
+        let redraftAttempt = 0;
+        let redraftedFromApprovalId: string | null = null;
 
         const effectivePairedLease =
           options?.pairedScheduleLease ?? principal.pairedScheduleLease;
@@ -796,6 +817,8 @@ export class ActionRuntime {
             scheduleStandingFailed = resolvedOrigin.scheduleStandingFailed;
             originKind = resolvedOrigin.originKind;
             originRefId = resolvedOrigin.originRefId;
+            redraftAttempt = resolvedOrigin.redraftAttempt;
+            redraftedFromApprovalId = resolvedOrigin.redraftedFromApprovalId;
           } else if (automationActor) {
             const automationPort = this.ports?.get(AutomationApprovalPort);
             const standing = await automationPort?.standing(tx, {
@@ -833,33 +856,11 @@ export class ActionRuntime {
             tx,
             principal.organizationId,
           );
-          const grantStatesMap = new Map<
-            string,
-            {
-              pausedAt: Date | null;
-              revokedAt: Date | null;
-              pauseReason: string | null;
-              autoPausedByBreaker: boolean;
-              revocationGeneration: number;
-            }
-          >();
-          if (txApprovalPolicy.trustGrants.length > 0) {
-            const grantRows = await tx
-              .select()
-              .from(workspaceGrantState)
-              .where(
-                eq(workspaceGrantState.organizationId, principal.organizationId),
-              );
-            for (const g of grantRows) {
-              grantStatesMap.set(g.grantId, {
-                pausedAt: g.pausedAt,
-                revokedAt: g.revokedAt,
-                pauseReason: g.pauseReason,
-                autoPausedByBreaker: g.autoPausedByBreaker,
-                revocationGeneration: g.revocationGeneration,
-              });
-            }
-          }
+          const grantStatesMap = await loadGrantStatesForEvaluationInTx(
+            tx,
+            principal.organizationId,
+            txApprovalPolicy,
+          );
           const facts = action.approvalPolicyFacts
             ? await action.approvalPolicyFacts(parsed, {
                 ...principal,
@@ -898,6 +899,7 @@ export class ActionRuntime {
               identityEnabled: agentIdentityEnabled,
               hasApprovedBy,
               forceApproval: principal.forceApproval === true,
+              ...(redraftAttempt > 0 ? { redraftAttempt } : {}),
             },
             agentAutonomyDecision: rawAutonomyDecision,
             agentActionOverride,
@@ -1013,7 +1015,7 @@ export class ActionRuntime {
                   blockedReason: reservation.reason,
                 };
                 shouldInterceptApproval = true;
-              } else if (policyTrace.outcome === "allow") {
+              } else if (reservation.effectiveMode === "auto") {
                 const lockedNow = reservation.effectiveNow;
                 await consumeGrantReservationInTx(
                   tx,
@@ -1062,7 +1064,12 @@ export class ActionRuntime {
                 const vetoMinutes =
                   matchedGrant.vetoWindowMinutes ??
                   policyTrace.vetoWindowMinutes ??
-                  15;
+                  60;
+                policyTrace = {
+                  ...policyTrace,
+                  outcome: "veto_window",
+                  vetoWindowMinutes: vetoMinutes,
+                };
                 pendingVetoExpiresAt = new Date(
                   reservation.effectiveNow.getTime() + vetoMinutes * 60_000,
                 );
@@ -1115,6 +1122,8 @@ export class ActionRuntime {
             scheduleTriggerKind = resolvedOrigin.scheduleTriggerKind;
             originKind = resolvedOrigin.originKind;
             originRefId = resolvedOrigin.originRefId;
+            redraftAttempt = resolvedOrigin.redraftAttempt;
+            redraftedFromApprovalId = resolvedOrigin.redraftedFromApprovalId;
             const originalResponsibleUserIds = [
               ...new Set(
                 [requestedByMemberId, agentOwnerUserId].filter(
@@ -1223,6 +1232,8 @@ export class ActionRuntime {
             requestedByMemberId,
             originKind,
             originRefId,
+            redraftAttempt,
+            redraftedFromApprovalId,
           });
           const event = {
             id: randomUUID(),

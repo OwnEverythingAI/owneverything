@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { OutboundEmail } from "@owneverything/contracts";
+import {
+  ExecutionAuthorizationPort,
+  OutboundEmail,
+} from "@owneverything/contracts";
 import {
   PreClaimDispatchError,
   dispatchOutboundEmail,
@@ -12,6 +16,7 @@ import {
 } from "@owneverything/core";
 import { readSupportEmailSettings, SUPPORT_EMAIL_WORKER } from "./email.ts";
 import { ReplyClaim } from "./email-worker-actions.ts";
+import { messages } from "./schema.ts";
 
 /** Errors that carry a short adapter code. */
 const coded = z.object({ code: z.string().max(200) });
@@ -72,6 +77,16 @@ export async function runSupportEmailOnce(
     await call("support.email.finish", { ...claim, outcome: "blocked" });
     return true;
   }
+  const [msgAuth] = await platform.db
+    .select({
+      executionAuthorizationId: messages.executionAuthorizationId,
+    })
+    .from(messages)
+    .where(
+      and(eq(messages.organizationId, organizationId), eq(messages.id, claim.id)),
+    )
+    .limit(1);
+  const expectedExecAuthId = msgAuth?.executionAuthorizationId ?? null;
   let outcome: Awaited<ReturnType<typeof dispatchOutboundEmail>>;
   try {
     outcome = await dispatchOutboundEmail({
@@ -81,6 +96,86 @@ export async function runSupportEmailOnce(
       sourceModule: "support",
       sourceRecordId: claim.id,
       senderKey: "support:default",
+      ...(expectedExecAuthId
+        ? {
+            executionAuthorizationId: expectedExecAuthId,
+            expectedAction: "support.reply.send",
+            expectedTargetRecordRef: {
+              module: "support",
+              type: "message",
+              id: claim.id,
+            },
+          }
+        : {}),
+      beforeClaimCheck: async (tx) => {
+        const [current] = await tx
+          .select({
+            status: messages.status,
+            to: messages.to,
+            from: messages.from,
+            ticketId: messages.ticketId,
+            executionAuthorizationId: messages.executionAuthorizationId,
+          })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.organizationId, organizationId),
+              eq(messages.id, claim.id),
+            ),
+          )
+          .limit(1)
+          .for("share");
+        if (!current || current.status !== "sending") {
+          return { ok: false, reason: "reply_not_sending" };
+        }
+        if ((current.executionAuthorizationId ?? null) !== expectedExecAuthId) {
+          return { ok: false, reason: "authorization_mismatch" };
+        }
+        if (current.executionAuthorizationId) {
+          const authPort = platform.ports.get(ExecutionAuthorizationPort);
+          if (!authPort) {
+            return { ok: false, reason: "authorization_port_unavailable" };
+          }
+          const authRes = await authPort.verifyInTx(tx, {
+            organizationId,
+            executionAuthorizationId: current.executionAuthorizationId,
+            action: "support.reply.send",
+            expectedTargetRecordRef: {
+              module: "support",
+              type: "message",
+              id: claim.id,
+            },
+            requireUnpausedGrant: true,
+          });
+          if (!authRes.ok) {
+            return {
+              ok: false,
+              reason: authRes.policyRevoked
+                ? "policy_revoked"
+                : "authorization_revoked",
+            };
+          }
+          if (authRes.factsJson != null) {
+            const authRecipient = authRes.factsJson["recipientEmail"];
+            if (
+              authRecipient != null &&
+              current.to.trim().toLowerCase() !==
+                String(authRecipient).trim().toLowerCase()
+            ) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+            const authSender = authRes.factsJson["senderId"];
+            if (authSender != null && current.from !== String(authSender)) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+            const authTicket = authRes.factsJson["ticketId"];
+            if (authTicket != null && current.ticketId !== String(authTicket)) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+          }
+        }
+        return { ok: true };
+      },
       credentials: { apiKey },
       message,
       ...(options.signal ? { signal: options.signal } : {}),

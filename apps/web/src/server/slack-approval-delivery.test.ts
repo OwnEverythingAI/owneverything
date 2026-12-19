@@ -6,6 +6,8 @@ import { after, before, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import {
+  ApprovalPolicyConfigurationV2,
+  DEFAULT_APPROVAL_POLICY_V2,
   NotificationDelivery,
   OAuthBrokerPort,
   PLUGIN_API_VERSION,
@@ -74,7 +76,7 @@ const plugin: ServerPlugin = {
     permissions: ["cardtest:send"],
     publishes: [],
     subscribes: [],
-    actions: ["cardtest.message.send"],
+    actions: ["cardtest.message.send", "cardtest.external.send"],
   },
   install({ actions }) {
     actions.register("cardtest", {
@@ -83,6 +85,25 @@ const plugin: ServerPlugin = {
       permission: "cardtest:send",
       mutation: true,
       riskTier: "external_effect",
+      agentInvocable: true,
+      input: z.strictObject({ to: z.string().min(1).max(100) }),
+      output: z.object({ to: z.string() }),
+      handler: async (input, ctx) => {
+        sent.push({
+          organizationId: ctx.organizationId,
+          to: input.to,
+          ...(ctx.approvedBy ? { approvedBy: ctx.approvedBy } : {}),
+        });
+        return { to: input.to };
+      },
+    });
+    actions.register("cardtest", {
+      name: "cardtest.external.send",
+      description: "Records one categorized external effect",
+      permission: "cardtest:send",
+      mutation: true,
+      riskTier: "external_effect",
+      governanceCategories: ["external_send"],
       agentInvocable: true,
       input: z.strictObject({ to: z.string().min(1).max(100) }),
       output: z.object({ to: z.string() }),
@@ -494,10 +515,12 @@ test(
         unfurl_links: false,
         unfurl_media: false,
       });
-      // The card names the action and the reason, never the action's input.
+      // The card names the action and closed-set policy copy, never the action's input or free-text reason.
       const text = JSON.stringify(message.body);
       assert.ok(text.includes("cardtest.message.send"));
-      assert.ok(text.includes("Follow up with &lt;the customer&gt;"));
+      assert.ok(text.includes("— details in Approvals Inbox"));
+      assert.ok(!text.includes("Follow up with"));
+      assert.ok(!text.includes("the customer"));
       assert.ok(!text.includes("customer@example.test"));
     }
 
@@ -1147,5 +1170,65 @@ test(
     assert.match(gaveUp?.error ?? "", /ratelimited/);
     assert.equal(posted.length, MAX_RATE_LIMITED_ATTEMPTS);
     assert.equal((await approvalOf(t.platform, owner, second)).status, "pending");
+  },
+);
+
+test(
+  "extra check rule names and PII never leak into delivered Slack cards; closed-set categories and rule counts appear",
+  { skip },
+  async () => {
+    resetSlack();
+    const organizationId = randomUUID();
+    const owner = await createMember(t.platform, organizationId, "owner", {
+      rolePermissions: teamRoles,
+      name: "Ada Owner",
+    });
+    const channel = slackId("C");
+    await connectSlackApp(t.platform, owner, { channel });
+
+    await call(t.platform, owner.principal)("workspace.approval.policy.publish", {
+      content: ApprovalPolicyConfigurationV2.parse({
+        ...DEFAULT_APPROVAL_POLICY_V2,
+        extraChecks: [
+          {
+            id: "check-jane-doe-555-0100",
+            name: "Jane Doe 555-0100 <jane@victim.test>",
+            enabled: true,
+            actions: ["cardtest.external.send"],
+            effect: "require_approval",
+          },
+        ],
+      }),
+      expectedRevision: null,
+    });
+
+    const agent = agentPrincipal(
+      organizationId,
+      ["cardtest:send"],
+      `agent:ext-${randomUUID().slice(0, 8)}`,
+      `run-${randomUUID().slice(0, 8)}`,
+      { approvalReason: "Notify Jane Doe at jane@victim.test" },
+    );
+    const pending = PendingApprovalOutcome.parse(
+      await call(t.platform, agent)("cardtest.external.send", {
+        to: "jane@victim.test",
+      }),
+    );
+    await t.platform.events.drain();
+    await deliverAll(t.platform, organizationId);
+
+    assert.equal(posted.length, 1);
+    const payloadText = JSON.stringify(posted[0]!.body);
+    assert.ok(pending.approvalId);
+    assert.ok(payloadText.includes("cardtest.external.send"));
+    assert.ok(payloadText.includes("Categories: External send"));
+    assert.ok(payloadText.includes("Policy: Extra check (1 rule)"));
+
+    for (const leaked of ["Jane", "Doe", "555-0100", "jane", "victim.test", "Notify"]) {
+      assert.ok(
+        !payloadText.includes(leaked),
+        `Expected Slack payload to exclude ${leaked}, got: ${payloadText}`,
+      );
+    }
   },
 );

@@ -2,26 +2,33 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { TrustGrantStateView } from "@owneverything/contracts";
 import type { ActionClient } from "@owneverything/core/web";
 import {
   ApprovalPolicyPanel,
+  ConsequenceReplaySection,
   PinnedExternalToolsFieldset,
   PreservedActorSelectorsNotice,
+  TrustDigestAndSuggestionsSection,
   TrustGrantsSection,
   VetoWindowChannelNotice,
   buildExtraCheckRuleFromDraft,
   buildSimulateInput,
   buildTrustGrantRuleFromDraft,
+  canAcknowledgeGrantCheckIn,
+  canPromoteTrustGrant,
   collectModuleOptions,
   computeApproverWarnings,
   computeTrustGrantStatus,
   emptyExtraCheckDraft,
   emptyTrustGrantDraft,
   extraCheckToDraft,
+  formatCheckInCountdown,
   removeExternalToolPin,
   shouldLoadPersonalAiTokens,
   toggleExternalToolPin,
   trustGrantFromPrefill,
+  trustGrantPrefillFromSuggestion,
   trustGrantToDraft,
   updateExternalToolPinToCurrentSchema,
 } from "./approvals-policy.tsx";
@@ -725,4 +732,415 @@ test("TrustGrantsSection SSR renders live state badges, Pause/Resume controls, r
   assert.match(html, /Pause reason: Circuit breaker tripped/);
   assert.match(html, /Pause grant/);
   assert.match(html, /Resume grant/);
+});
+
+test("Ongoing Trust Grants lifecycle: promote eligibility, 90-day check-in countdown, degraded/dormant badges, and round-trip", () => {
+  const nowMs = Date.parse("2026-12-19T00:00:00.000Z");
+  const actionMeta = {
+    name: "broadcasts.campaign.schedule",
+    plugin: "broadcasts",
+    description: "Schedule campaign",
+    mutation: true,
+    riskTier: "external_effect" as const,
+    externalSend: true,
+    alwaysRequireAgentApproval: false,
+    governanceCategories: ["external_send" as const],
+    allowPolicyGrant: true,
+    editableApprovalFields: [],
+    governanceExcluded: false,
+    hasCircuitBreaker: true,
+  };
+  const actionMetaNoBreaker = { ...actionMeta, hasCircuitBreaker: false };
+
+  const provenBoundedGrant = {
+    id: "grant-proven",
+    name: "Proven Broadcast Grant",
+    enabled: true,
+    actor: { kind: "personal_ai" as const, tokenId: "tok_1" },
+    action: "broadcasts.campaign.schedule",
+    mode: "veto_window" as const,
+    vetoWindowMinutes: 15,
+    duration: "30d" as const,
+    expiresAt: "2027-01-18T00:00:00.000Z",
+    budget: { maxRecipientsPerExecution: 500, maxExecutionsPerWindow: 5, windowHours: 24 },
+    pinnedScope: {
+      audienceDefinitionHash: "audhash_1234567890abcdef",
+      senderIds: ["sender-1"],
+      allowedRecipientScope: "pinned_audience" as const,
+    },
+    createdByUserId: "owner-1",
+  };
+  const provenState = {
+    grantId: "grant-proven",
+    pausedAt: null,
+    pauseReason: null,
+    autoPausedByBreaker: false,
+    revocationGeneration: 1,
+    lastCheckedInAt: null,
+    lastExecutedAt: "2026-12-18T12:00:00.000Z",
+    updatedAt: "2026-12-18T12:00:00.000Z",
+  };
+
+  assert.equal(
+    canPromoteTrustGrant(provenBoundedGrant, provenState, actionMeta, {
+      isOwner: true,
+      isSaved: true,
+      nowMs,
+    }),
+    true,
+  );
+  assert.equal(
+    canPromoteTrustGrant(provenBoundedGrant, provenState, actionMetaNoBreaker, {
+      isOwner: true,
+      isSaved: true,
+      nowMs,
+    }),
+    false,
+  );
+  assert.equal(
+    canPromoteTrustGrant(provenBoundedGrant, { ...provenState, lastExecutedAt: null }, actionMeta, {
+      isOwner: true,
+      isSaved: true,
+      nowMs,
+    }),
+    false,
+  );
+  assert.equal(
+    canPromoteTrustGrant(provenBoundedGrant, provenState, actionMeta, {
+      isOwner: false,
+      isSaved: true,
+      nowMs,
+    }),
+    false,
+  );
+
+  const ongoingGrant = {
+    ...provenBoundedGrant,
+    id: "grant-ongoing",
+    name: "Ongoing Broadcast Grant",
+    mode: "auto" as const,
+    vetoWindowMinutes: undefined,
+    duration: "ongoing" as const,
+    promotedFromDuration: "30d" as const,
+    promotedAt: "2026-12-10T00:00:00.000Z",
+    expiresAt: null,
+  };
+  const roundTripped = buildTrustGrantRuleFromDraft(
+    trustGrantToDraft(ongoingGrant),
+    nowMs,
+  );
+  assert.equal(roundTripped.ok, true);
+  if (roundTripped.ok) {
+    assert.equal(roundTripped.rule.duration, "ongoing");
+    assert.equal(roundTripped.rule.promotedFromDuration, "30d");
+    assert.equal(roundTripped.rule.expiresAt, null);
+  }
+
+  const dormantGrant = {
+    ...ongoingGrant,
+    id: "grant-dormant",
+    name: "Dormant Grant",
+  };
+
+  assert.equal(
+    formatCheckInCountdown("2026-12-29T00:00:00.000Z", nowMs),
+    "90-day check-in due in 10d",
+  );
+  assert.equal(
+    formatCheckInCountdown("2026-12-18T00:00:00.000Z", nowMs),
+    "90-day check-in overdue",
+  );
+
+  const states = new Map<string, TrustGrantStateView>([
+    ["grant-proven", provenState],
+    [
+      "grant-ongoing",
+      {
+        grantId: "grant-ongoing",
+        pausedAt: null,
+        pauseReason: null,
+        autoPausedByBreaker: false,
+        revocationGeneration: 2,
+        lastCheckedInAt: "2026-12-10T00:00:00.000Z",
+        nextCheckInDueAt: "2027-03-10T00:00:00.000Z",
+        degradedToVetoAt: "2026-12-18T00:00:00.000Z",
+        degradedReason: "90-day check-in overdue",
+        dormantExpiredAt: null,
+        lastExecutedAt: "2026-12-18T09:00:00.000Z",
+        updatedAt: "2026-12-18T09:00:00.000Z",
+      },
+    ],
+    [
+      "grant-dormant",
+      {
+        grantId: "grant-dormant",
+        pausedAt: null,
+        pauseReason: "Grantor membership suspended",
+        autoPausedByBreaker: false,
+        revocationGeneration: 1,
+        lastCheckedInAt: null,
+        dormantExpiredAt: "2026-12-15T00:00:00.000Z",
+        lastExecutedAt: null,
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      },
+    ],
+  ]);
+
+  assert.equal(
+    canAcknowledgeGrantCheckIn(ongoingGrant, states.get("grant-ongoing"), {
+      isOwner: true,
+      canManageApproval: true,
+      isSaved: true,
+      nowMs,
+    }),
+    true,
+  );
+  assert.equal(
+    canAcknowledgeGrantCheckIn(ongoingGrant, states.get("grant-ongoing"), {
+      isOwner: true,
+      canManageApproval: false,
+      isSaved: true,
+      nowMs,
+    }),
+    false,
+  );
+  assert.equal(
+    canAcknowledgeGrantCheckIn(ongoingGrant, states.get("grant-ongoing"), {
+      isOwner: false,
+      canManageApproval: true,
+      isSaved: true,
+      nowMs,
+    }),
+    false,
+  );
+  assert.equal(
+    canAcknowledgeGrantCheckIn(dormantGrant, states.get("grant-dormant"), {
+      isOwner: true,
+      canManageApproval: true,
+      isSaved: true,
+      nowMs,
+    }),
+    false,
+  );
+
+  const dormantHtml = renderToStaticMarkup(
+    createElement(TrustGrantsSection, {
+      trustGrants: [dormantGrant],
+      savedGrantIds: new Set(["grant-dormant"]),
+      grantStates: states,
+      grantableActions: [actionMeta],
+      actionMetaByName: new Map([[actionMeta.name, actionMeta]]),
+      isOwner: true,
+      canManageApproval: true,
+      loading: false,
+      busy: false,
+      onAddGrant: () => {},
+      onToggleEnabled: () => {},
+      onEditGrant: () => {},
+      onRemoveGrant: () => {},
+      onPauseGrant: () => {},
+      onResumeGrant: () => {},
+      onPromoteGrant: () => {},
+      onCheckInGrant: () => {},
+    }),
+  );
+  assert.match(dormantHtml, /Dormant expired/);
+  assert.match(dormantHtml, /Resume grant/);
+  assert.doesNotMatch(dormantHtml, /Pause grant/);
+
+  const disabledDormantHtml = renderToStaticMarkup(
+    createElement(TrustGrantsSection, {
+      trustGrants: [{ ...dormantGrant, enabled: false }],
+      savedGrantIds: new Set(["grant-dormant"]),
+      grantStates: states,
+      grantableActions: [actionMeta],
+      actionMetaByName: new Map([[actionMeta.name, actionMeta]]),
+      isOwner: true,
+      canManageApproval: true,
+      loading: false,
+      busy: false,
+      onAddGrant: () => {},
+      onToggleEnabled: () => {},
+      onEditGrant: () => {},
+      onRemoveGrant: () => {},
+      onPauseGrant: () => {},
+      onResumeGrant: () => {},
+      onPromoteGrant: () => {},
+      onCheckInGrant: () => {},
+    }),
+  );
+  assert.match(disabledDormantHtml, /Enable grant before resuming/);
+  assert.doesNotMatch(disabledDormantHtml, /Resume grant/);
+  assert.doesNotMatch(disabledDormantHtml, /Pause grant/);
+
+  const html = renderToStaticMarkup(
+    createElement(TrustGrantsSection, {
+      trustGrants: [provenBoundedGrant, ongoingGrant, dormantGrant],
+      savedGrantIds: new Set(["grant-proven", "grant-ongoing", "grant-dormant"]),
+      grantStates: states,
+      grantableActions: [actionMeta],
+      actionMetaByName: new Map([[actionMeta.name, actionMeta]]),
+      isOwner: true,
+      canManageApproval: true,
+      loading: false,
+      busy: false,
+      onAddGrant: () => {},
+      onToggleEnabled: () => {},
+      onEditGrant: () => {},
+      onRemoveGrant: () => {},
+      onPauseGrant: () => {},
+      onResumeGrant: () => {},
+      onPromoteGrant: () => {},
+      onCheckInGrant: () => {},
+    }),
+  );
+
+  assert.match(html, /Promote to Ongoing/);
+  assert.match(html, /Acknowledge 90-day Check-In/);
+  assert.match(html, /Degraded to veto window/);
+  assert.match(html, /Dormant expired/);
+  assert.match(html, /90-day check-in due in/);
+  assert.match(html, /Pause reason: Grantor membership suspended/);
+
+  const dirtyPromoteHtml = renderToStaticMarkup(
+    createElement(TrustGrantsSection, {
+      trustGrants: [provenBoundedGrant],
+      savedGrantIds: new Set(["grant-proven"]),
+      grantStates: states,
+      grantableActions: [actionMeta],
+      actionMetaByName: new Map([[actionMeta.name, actionMeta]]),
+      isOwner: true,
+      canManageApproval: true,
+      loading: false,
+      busy: false,
+      hasUnsavedChanges: true,
+      onAddGrant: () => {},
+      onToggleEnabled: () => {},
+      onEditGrant: () => {},
+      onRemoveGrant: () => {},
+      onPauseGrant: () => {},
+      onResumeGrant: () => {},
+      onPromoteGrant: () => {},
+      onCheckInGrant: () => {},
+    }),
+  );
+  assert.match(dirtyPromoteHtml, /Save changes before promoting/);
+  assert.match(dirtyPromoteHtml, /disabled=""[^>]*>Promote to Ongoing/);
+});
+
+test("ConsequenceReplaySection, TrustDigestAndSuggestionsSection, and suggestion prefill render cleanly", () => {
+  const replayHtml = renderToStaticMarkup(
+    createElement(ConsequenceReplaySection, {
+      replay: {
+        lookbackDays: 30,
+        fromAt: "2026-11-19T00:00:00.000Z",
+        toAt: "2026-12-19T00:00:00.000Z",
+        totalEvaluated: 14,
+        counts: {
+          autoExecuted: 5,
+          vetoAutoExecuted: 3,
+          vetoed: 1,
+          manualApproved: 2,
+          rejected: 1,
+          expired: 1,
+          redrafted: 1,
+          escalated: 0,
+          pending: 0,
+          pendingVeto: 0,
+        },
+        byAction: [
+          {
+            action: "broadcasts.campaign.schedule",
+            total: 10,
+            autoExecuted: 5,
+            vetoAutoExecuted: 3,
+            vetoed: 1,
+            manualApproved: 1,
+            rejected: 0,
+            expired: 0,
+            redrafted: 0,
+            escalated: 0,
+          },
+        ],
+      },
+      lookbackDays: 30,
+      loading: false,
+      onChangeLookbackDays: () => {},
+    }),
+  );
+  assert.match(replayHtml, /Consequence Replay/);
+  assert.match(replayHtml, /Total evaluated: 14/);
+  assert.match(replayHtml, /Auto-executed: 5/);
+  assert.match(replayHtml, /broadcasts\.campaign\.schedule/);
+
+  const suggestion = {
+    suggestionKey: "sug-1",
+    action: "broadcasts.campaign.schedule",
+    requesterKind: "agent" as const,
+    actor: {
+      kind: "agent" as const,
+      agentId: "agent:newsletter",
+      scheduleId: "22222222-2222-4222-8222-222222222222",
+      scheduleDefinitionHash: "schedhash_1234567890abcdef",
+    },
+    pinnedScope: {
+      audienceDefinitionHash: "audhash_1234567890abcdef",
+      senderIds: ["sender-1"],
+      allowedRecipientScope: "pinned_audience" as const,
+    },
+    approvedCount: 4,
+    lastApprovedAt: "2026-12-18T12:00:00.000Z",
+    suggestedMode: "veto_window" as const,
+    suggestedVetoWindowMinutes: 15,
+    suggestedDuration: "30d" as const,
+    suggestedBudget: {
+      maxExecutionsPerWindow: 6,
+      windowHours: 24,
+      maxRecipientsPerExecution: 250,
+    },
+  };
+
+  const prefillDraft = trustGrantFromPrefill(
+    trustGrantPrefillFromSuggestion(suggestion),
+    {
+      createId: () => "grant-sug-1",
+      createdByUserId: "owner-1",
+      nowMs: Date.parse("2026-12-19T00:00:00.000Z"),
+    },
+  );
+  assert.equal(prefillDraft.action, "broadcasts.campaign.schedule");
+  assert.equal(prefillDraft.actorKind, "agent");
+  assert.equal(prefillDraft.agentId, "agent:newsletter");
+  assert.equal(prefillDraft.agentScheduleId, "22222222-2222-4222-8222-222222222222");
+  assert.equal(prefillDraft.agentScheduleDefinitionHash, "schedhash_1234567890abcdef");
+  assert.equal(prefillDraft.maxRecipientsPerExecution, "250");
+  assert.equal(prefillDraft.maxExecutionsPerWindow, "6");
+
+  const digestHtml = renderToStaticMarkup(
+    createElement(TrustDigestAndSuggestionsSection, {
+      digest: {
+        lookbackDays: 7,
+        fromAt: "2026-12-12T00:00:00.000Z",
+        toAt: "2026-12-19T00:00:00.000Z",
+        autoExecuted: 8,
+        vetoAutoExecuted: 2,
+        vetoed: 1,
+        manualApproved: 3,
+        rejected: 0,
+        redrafted: 2,
+        degradedOngoing: 1,
+        dormantExpired: 0,
+        pausedByBreaker: 0,
+        topGrantedActions: [{ action: "broadcasts.campaign.schedule", count: 10 }],
+      },
+      suggestions: [suggestion],
+      isOwner: true,
+      busy: false,
+      onCreateGrantFromSuggestion: () => {},
+    }),
+  );
+  assert.match(digestHtml, /Weekly Trust Digest/);
+  assert.match(digestHtml, /Last 7-day digest/);
+  assert.match(digestHtml, /4 manual approvals/);
+  assert.match(digestHtml, /Create Grant from Suggestion/);
 });

@@ -125,6 +125,13 @@ export function collectWakeActionNames(event: CommittedMutationEvent): string[] 
         }
       }
     }
+  } else if (
+    event.action === "workspace.approval.reject" &&
+    event.input &&
+    typeof event.input === "object" &&
+    (event.input as { requestRedraft?: unknown }).requestRedraft === true
+  ) {
+    names.push("workspace.approval.redraft_requested");
   } else if (event.action === "workspace.approval.expireSweep") {
     const expiredCount = Number(resultObj?.["expiredCount"] ?? 0);
     const vetoEscalatedCount = Number(resultObj?.["vetoEscalatedCount"] ?? 0);

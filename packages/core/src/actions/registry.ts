@@ -224,6 +224,11 @@ export interface ActionDefinition<I, O> {
    */
   allowPolicyGrant?: boolean;
   /**
+   * True when this action enforces downstream circuit-breaker auto-pause
+   * (required before an owner can promote a Trust Grant to ongoing duration).
+   */
+  hasCircuitBreaker?: boolean;
+  /**
    * Top-level output fields returned to this caller only, such as a one-time
    * secret (ADR 0039). They are omitted from the stored retry receipt, so a
    * replay returns the result without them. Each must be optional in `output`.
@@ -304,6 +309,7 @@ export interface RegisteredAction {
   governanceExcluded: boolean;
   governanceCategories: readonly GovernanceCategory[];
   allowPolicyGrant: boolean;
+  hasCircuitBreaker: boolean;
   secretResultFields: readonly string[];
   agent?: AgentPresentation<unknown, unknown>;
   input: z.ZodType;
@@ -422,6 +428,7 @@ export class ActionRegistry {
     const editableApprovalFields = [...(definition.editableApprovalFields ?? [])];
     const governanceCategories = [...(definition.governanceCategories ?? [])];
     const allowPolicyGrant = definition.allowPolicyGrant === true;
+    const hasCircuitBreaker = definition.hasCircuitBreaker === true;
     const {
       preValidate,
       prepareOutsideTx,
@@ -448,6 +455,7 @@ export class ActionRegistry {
       governanceExcluded,
       governanceCategories,
       allowPolicyGrant,
+      hasCircuitBreaker,
       secretResultFields,
       authorize: async (input, context) =>
         definition.authorize?.(definition.input.parse(input), context),
@@ -566,6 +574,7 @@ export class ActionRegistry {
       alwaysRequireAgentApproval: a.alwaysRequireAgentApproval,
       governanceCategories: [...a.governanceCategories],
       allowPolicyGrant: a.allowPolicyGrant,
+      hasCircuitBreaker: a.hasCircuitBreaker,
       editableApprovalFields: [...a.editableApprovalFields],
       governanceExcluded: a.governanceExcluded,
       agentInvocable: a.agentInvocable,

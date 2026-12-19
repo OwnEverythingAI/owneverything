@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { hashPassword } from "better-auth/crypto";
 import { z } from "zod";
 import type { Db } from "../db/index.ts";
+import { suspendGrantsForNonOwnerInTx } from "../workspace/grant-standing.ts";
 import { account, memberships, session, user, workspaceSetup } from "./schema.ts";
 import type { AuthConfig } from "./config.ts";
 
@@ -40,6 +41,9 @@ export async function setMembership(
         });
     }
     await tx.delete(session).where(eq(session.userId, userId));
+    if (role !== "owner") {
+      await suspendGrantsForNonOwnerInTx(tx, organizationId, userId);
+    }
   });
 }
 export async function resetLocalPassword(

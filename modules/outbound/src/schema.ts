@@ -243,6 +243,7 @@ export const outboundDeliveries = pgTable(
     approvalContentVersion: integer("approval_content_version"),
     approvalFingerprint: text("approval_fingerprint"),
     approvedBy: text("approved_by"),
+    executionAuthorizationId: uuid("execution_authorization_id"),
     fromAddress: text("from_address").notNull(),
     /**
      * The workspace email connection and provider inbox the mailbox was

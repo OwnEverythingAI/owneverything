@@ -214,6 +214,27 @@ export function createAgentsServerPlugin(
           const role = await workspaceRole(tx, organizationId, row.createdBy);
           return role ? row.createdBy : null;
         },
+        async lookupRedraftLineage(db, { organizationId, runId }) {
+          if (!z.uuid().safeParse(runId).success) return null;
+          const tx = db as DbExecutor;
+          const [row] = await tx
+            .select({
+              redraftAttempt: runs.redraftAttempt,
+              redraftedFromApprovalId: runs.redraftedFromApprovalId,
+            })
+            .from(runs)
+            .where(
+              and(eq(runs.organizationId, organizationId), eq(runs.id, runId)),
+            )
+            .limit(1);
+          if (!row || !row.redraftedFromApprovalId || row.redraftAttempt <= 0) {
+            return null;
+          }
+          return {
+            redraftAttempt: row.redraftAttempt,
+            redraftedFromApprovalId: row.redraftedFromApprovalId,
+          };
+        },
       });
       ports.provide(manifest.name, ScheduleLineagePort, {
         async lookupRunLineage(db, { organizationId, runId, scheduleId }) {
@@ -307,10 +328,25 @@ export function createAgentsServerPlugin(
         },
       });
 
+      const RedraftRequestedPayload = z.strictObject({
+        approvalId: z.uuid(),
+        agentId: z.string().min(1),
+        runId: z.uuid().nullable().optional(),
+        action: z.string().min(1).max(200),
+        redraftAttempt: z.number().int().min(1).max(2),
+      });
+
+      const EXCLUDED_APPROVAL_TRIGGER_EVENTS = new Set([
+        "workspace.approval.requested",
+        "workspace.approval.redraft_requested",
+        "workspace.approval.edited",
+        "workspace.approval.expired",
+      ]);
+
       bus.subscribe("*", async (event) => {
         if (
           event.type.startsWith("agents.") ||
-          event.type === "workspace.approval.requested"
+          EXCLUDED_APPROVAL_TRIGGER_EVENTS.has(event.type)
         ) {
           return;
         }
@@ -330,6 +366,27 @@ export function createAgentsServerPlugin(
             permissions: ["agents:run"],
           },
           `agent-trigger:event:${event.id}`,
+        );
+      });
+
+      bus.subscribe("workspace.approval.redraft_requested", async (event) => {
+        const parsed = RedraftRequestedPayload.safeParse(event.payload);
+        if (!parsed.success) return;
+        await execute(
+          "agents.worker.enqueueRedraft",
+          {
+            approvalId: parsed.data.approvalId,
+            agentId: parsed.data.agentId,
+            runId: parsed.data.runId ?? null,
+            action: parsed.data.action,
+            redraftAttempt: parsed.data.redraftAttempt,
+          },
+          {
+            organizationId: event.organizationId,
+            actor: { kind: "service", id: "agents.worker" },
+            permissions: ["agents:run"],
+          },
+          `redraft:${parsed.data.approvalId}`,
         );
       });
 

@@ -124,10 +124,22 @@ test("approval card buttons carry only the approval ID and version, and round-tr
       expectedVersion: 1,
     });
   assert.equal(actions.elements[2]?.url, "https://workspace.test/approvals");
-  // Free text is escaped so it cannot inject Slack markup such as mentions or links.
+  // Free-text approval.reason is never leaked onto external Slack alerts, and
+  // special markup characters in non-PII fields are escaped.
   const text = JSON.stringify(card.blocks);
-  assert.ok(text.includes("&lt;a refund&gt; &amp; an update"));
-  assert.ok(!text.includes("<a refund>"));
+  assert.ok(!text.includes("Customer asked for"));
+  assert.ok(!text.includes("a refund"));
+  assert.ok(text.includes("Policy review required — details in Approvals Inbox"));
+  const escapedCard = slackApprovalCard(
+    {
+      ...approval,
+      agentId: "agent:<ops>&team",
+    },
+    { inboxUrl: "https://workspace.test/approvals" },
+  );
+  const escapedText = JSON.stringify(escapedCard.blocks);
+  assert.ok(escapedText.includes("agent:&lt;ops&gt;&amp;team"));
+  assert.ok(!escapedText.includes("agent:<ops>&team"));
 
   assert.equal(
     encodeApprovalCardValue({ id: approval.id, version: 7 }),

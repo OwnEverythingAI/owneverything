@@ -401,6 +401,7 @@ export function installWorkflows({
       "Publish an immutable workflow revision for one project. Every task in a removed status must be mapped to a new status; mapped tasks move in the same transaction with their own events.",
     mutation: true,
     riskTier: "admin",
+    governanceCategories: ["destructive"],
     input: PublishTaskWorkflow,
     output: ConfigurationRevision,
     handler: (input, ctx) =>
@@ -419,6 +420,7 @@ export function installWorkflows({
       "Publish an earlier workflow revision as a new revision. Validated against today's schema and current tasks; removed statuses in use need a mapping.",
     mutation: true,
     riskTier: "admin",
+    governanceCategories: ["destructive"],
     input: RevertTaskWorkflow,
     output: ConfigurationRevision,
     handler: async (input, ctx) => {

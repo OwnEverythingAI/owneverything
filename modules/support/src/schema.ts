@@ -189,6 +189,7 @@ export const messages = pgTable(
     /** The member who sent the reply or approved an agent's send. */
     approvedBy: text("approved_by"),
     approvedAt: text("approved_at"),
+    executionAuthorizationId: uuid("execution_authorization_id"),
     sentAt: text("sent_at"),
     leaseToken: uuid("lease_token"),
     leaseExpiresAt: text("lease_expires_at"),

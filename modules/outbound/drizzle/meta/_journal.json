@@ -15,6 +15,13 @@
       "when": 1797385721820,
       "tag": "0001_boring_pepper_potts",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797660222351,
+      "tag": "0002_youthful_sphinx",
+      "breakpoints": true
     }
   ]
 }

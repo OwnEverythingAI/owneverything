@@ -1854,7 +1854,10 @@ test(
         ),
       );
       assert.equal(resumedState.pausedAt, null);
-      assert.equal(resumedState.revocationGeneration, pausedState.revocationGeneration);
+      assert.equal(
+        resumedState.revocationGeneration,
+        pausedState.revocationGeneration + 1,
+      );
       const verifyAfterResume = await db.transaction((tx) =>
         authPort.verifyInTx(tx, {
           organizationId: orgId,

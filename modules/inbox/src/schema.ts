@@ -193,6 +193,7 @@ export const replies = pgTable(
       .default("draft"),
     approvedBy: text("approved_by"),
     approvedAt: text("approved_at"),
+    executionAuthorizationId: uuid("execution_authorization_id"),
     credentialVersion: integer("credential_version"),
     providerId: text("provider_id"),
     error: text("error"),

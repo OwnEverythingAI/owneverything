@@ -176,10 +176,19 @@ function service(ctx: ActionContext) {
     throw new ActionError("FORBIDDEN", "Only the automations worker may dispatch");
 }
 
+const EXCLUDED_APPROVAL_EVENTS = new Set([
+  "workspace.approval.requested",
+  "workspace.approval.redraft_requested",
+  "workspace.approval.edited",
+  "workspace.approval.expired",
+]);
+
 export function createAutomationsPlugin(
   options: AutomationsOptions = {},
 ): ServerPlugin {
-  const definitions = options.events ?? [];
+  const definitions = (options.events ?? []).filter(
+    (d) => !EXCLUDED_APPROVAL_EVENTS.has(d.type),
+  );
   const grants = options.rolePermissions;
   return {
     manifest,
@@ -218,7 +227,9 @@ export function createAutomationsPlugin(
           actions.plugins.list(),
           definitions,
           {
-            events: dynamicEvents,
+            events: dynamicEvents.filter(
+              (d) => !EXCLUDED_APPROVAL_EVENTS.has(d.eventType),
+            ),
             externalTools: dynamicExternalTools,
           },
         );
@@ -1098,6 +1109,7 @@ export function createAutomationsPlugin(
         output: Planned,
         authorize: async (_, ctx) => service(ctx),
         handler: async (event, ctx) => {
+          if (EXCLUDED_APPROVAL_EVENTS.has(event.type)) return [];
           const { current, content } = await load(ctx);
           if (!current) return [];
           const planned: z.infer<typeof Planned> = [];
@@ -1183,6 +1195,7 @@ export function createAutomationsPlugin(
       const handleEvent = async (event: EventEnvelope) => {
         // No chaining: effects of an automation never trigger another.
         if (event.actor.kind === "user" && event.actor.automation) return;
+        if (EXCLUDED_APPROVAL_EVENTS.has(event.type)) return;
         const worker: Principal = {
           organizationId: event.organizationId,
           actor: { kind: "service", id: serviceId },

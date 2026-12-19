@@ -4,18 +4,25 @@ import { z } from "zod";
 import {
   AgentAutonomyPolicy,
   AgentRunTriggererPort,
+  ApprovalConsequenceReplayInput,
+  ApprovalConsequenceReplayResult,
+  ApprovalGrantSuggestionsInput,
+  ApprovalGrantSuggestionsResult,
   ApprovalPolicyCatalogResult,
   ApprovalPolicyConfigurationV2,
   ApprovalPolicyHistoryPage,
   ApprovalPolicyState,
   ApprovalRenderedPreview,
   ApprovalSummary,
+  ApprovalTrustDigestInput,
+  ApprovalTrustDigestResult,
   ApproveWorkspaceApproval,
   AutomationApprovalPort,
   BatchApproveWorkspaceApprovals,
   BatchApproveWorkspaceApprovalsResult,
   BatchRejectWorkspaceApprovals,
   BatchRejectWorkspaceApprovalsResult,
+  CheckInTrustGrantInput,
   ClaimApprovalCheckpointResume,
   ClaimApprovalCheckpointResumeResult,
   ConfigurationRevision,
@@ -32,6 +39,7 @@ import {
   ListWorkspaceApprovals,
   NotificationDeliveryPort,
   PauseTrustGrantInput,
+  PromoteTrustGrantInput,
   PublishApprovalPolicy,
   RecordReference,
   RejectWorkspaceApproval,
@@ -45,6 +53,7 @@ import {
   SetEmergencyPauseInput,
   SimulateApprovalPolicy,
   SimulateApprovalPolicyResult,
+  SuggestedTrustGrant,
   TrustGrantStateView,
   VetoWorkspaceApproval,
   WorkspaceApproval,
@@ -60,6 +69,8 @@ import {
   type ExternalToolDescriptor,
   type RequesterKind,
   type RunnerStepCheckpoint,
+  type TrustGrantActor,
+  type TrustGrantPinnedScope,
   type TrustGrantRule,
 } from "@owneverything/contracts";
 import {
@@ -83,6 +94,7 @@ import type { ConfigurationRegistry } from "../configuration/registry.ts";
 import { configurationRevisions } from "../configuration/schema.ts";
 import {
   configurationHistory,
+  currentConfiguration,
   publishConfiguration,
 } from "../configuration/store.ts";
 import type { DbExecutor } from "../db/index.ts";
@@ -94,10 +106,13 @@ import { requireManagedAgent, responsibleRole } from "./agents.ts";
 import { isAppEnabled, listEnabledAppIds } from "./app-enablement.ts";
 import {
   APPROVAL_POLICY_KEY,
+  ONGOING_CHECKIN_INTERVAL_MS,
+  ONGOING_DORMANCY_MS,
   computeGrantContentHash,
   evaluateApprovalPolicy,
   loadApprovalPolicyStrict,
   migrateApprovalPolicyV1ToV2,
+  resolveOngoingDormancyAnchorMs,
   validateTrustGrantRule,
 } from "./approval-policy.ts";
 import {
@@ -227,6 +242,8 @@ export async function reserveGrantBudgetInTx(
       grantState: typeof workspaceGrantState.$inferSelect;
       grantContentHash: string;
       effectiveNow: Date;
+      effectiveMode: "auto" | "veto_window";
+      degradedToVeto: boolean;
     }
   | { ok: false; reason: string }
 > {
@@ -252,7 +269,7 @@ export async function reserveGrantBudgetInTx(
       grantId: input.grant.id,
     })
     .onConflictDoNothing();
-  const [grantState] = await tx
+  const [grantStateRow] = await tx
     .select()
     .from(workspaceGrantState)
     .where(
@@ -262,15 +279,17 @@ export async function reserveGrantBudgetInTx(
       ),
     )
     .for("update");
-  if (!grantState) {
+  if (!grantStateRow) {
     return { ok: false, reason: "Trust grant state unavailable" };
   }
+  let grantState = grantStateRow;
   // Sample clock_timestamp() AFTER acquiring workspace_grant_state FOR UPDATE
   // so concurrent transactions serialize reservation timestamps monotonically.
   const effectiveNow = await resolveDbNow(tx);
   if (
     grantState.pausedAt !== null ||
     grantState.revokedAt !== null ||
+    grantState.dormantExpiredAt !== null ||
     grantState.autoPausedByBreaker
   ) {
     return { ok: false, reason: "Trust grant is paused" };
@@ -278,7 +297,91 @@ export async function reserveGrantBudgetInTx(
   if (!input.grant.enabled) {
     return { ok: false, reason: "Trust grant is disabled" };
   }
-  if (input.grant.expiresAt !== null) {
+  const grantorRole = await workspaceRole(
+    tx,
+    input.organizationId,
+    input.grant.createdByUserId,
+  );
+  if (grantorRole !== "owner") {
+    await tx
+      .update(workspaceGrantState)
+      .set({
+        pausedAt: effectiveNow,
+        pauseReason: "grantor_standing_lost",
+        revocationGeneration: grantState.revocationGeneration + 1,
+        updatedAt: effectiveNow,
+      })
+      .where(
+        and(
+          eq(workspaceGrantState.organizationId, input.organizationId),
+          eq(workspaceGrantState.grantId, input.grant.id),
+        ),
+      );
+    return {
+      ok: false,
+      reason: "Trust grant creator no longer holds workspace owner standing",
+    };
+  }
+  if (input.grant.duration === "ongoing") {
+    const anchorMs = resolveOngoingDormancyAnchorMs(
+      grantState.lastExecutedAt,
+      grantState.lastCheckedInAt,
+      input.grant.promotedAt,
+    );
+    if (
+      !Number.isFinite(anchorMs) ||
+      effectiveNow.getTime() - anchorMs > ONGOING_DORMANCY_MS
+    ) {
+      await tx
+        .update(workspaceGrantState)
+        .set({
+          dormantExpiredAt: effectiveNow,
+          pausedAt: effectiveNow,
+          pauseReason: "dormant_30d",
+          revocationGeneration: grantState.revocationGeneration + 1,
+          updatedAt: effectiveNow,
+        })
+        .where(
+          and(
+            eq(workspaceGrantState.organizationId, input.organizationId),
+            eq(workspaceGrantState.grantId, input.grant.id),
+          ),
+        );
+      return {
+        ok: false,
+        reason: "Ongoing trust grant expired due to 30 days of inactivity",
+      };
+    }
+    if (grantState.nextCheckInDueAt === null) {
+      return {
+        ok: false,
+        reason:
+          "Ongoing trust grant is missing a 90-day check-in deadline; owner check-in or resume required",
+      };
+    }
+    if (
+      grantState.nextCheckInDueAt.getTime() <= effectiveNow.getTime() &&
+      grantState.degradedToVetoAt === null
+    ) {
+      const [degradedRow] = await tx
+        .update(workspaceGrantState)
+        .set({
+          degradedToVetoAt: effectiveNow,
+          degradedReason: "checkin_overdue_90d",
+          updatedAt: effectiveNow,
+        })
+        .where(
+          and(
+            eq(workspaceGrantState.organizationId, input.organizationId),
+            eq(workspaceGrantState.grantId, input.grant.id),
+          ),
+        )
+        .returning();
+      if (degradedRow) {
+        grantState = degradedRow;
+      }
+    }
+  } else if (input.grant.expiresAt !== null) {
     const expiresMs = Date.parse(input.grant.expiresAt);
     if (!Number.isFinite(expiresMs) || expiresMs <= effectiveNow.getTime()) {
       return { ok: false, reason: "Trust grant has expired" };
@@ -498,12 +601,24 @@ export async function reserveGrantBudgetInTx(
     createdAt: effectiveNow,
   });
 
+  const degradedToVeto =
+    input.grant.duration === "ongoing" &&
+    (grantState.degradedToVetoAt !== null ||
+      (grantState.nextCheckInDueAt !== null &&
+        grantState.nextCheckInDueAt.getTime() <= effectiveNow.getTime()));
+  const effectiveMode: "auto" | "veto_window" =
+    input.grant.mode === "auto" && degradedToVeto
+      ? "veto_window"
+      : input.grant.mode;
+
   return {
     ok: true,
     reservationId,
     grantState,
     grantContentHash,
     effectiveNow,
+    effectiveMode,
+    degradedToVeto,
   };
 }
 
@@ -740,6 +855,7 @@ export async function verifyExecutionAuthorizationInTx(
       !grantState ||
       grantState.pausedAt !== null ||
       grantState.revokedAt !== null ||
+      grantState.dormantExpiredAt !== null ||
       grantState.autoPausedByBreaker
     ) {
       return {
@@ -781,6 +897,36 @@ export async function verifyExecutionAuthorizationInTx(
         policyRevoked: true,
       };
     }
+    if (liveGrant.duration === "ongoing") {
+      const anchorMs = resolveOngoingDormancyAnchorMs(
+        grantState.lastExecutedAt,
+        grantState.lastCheckedInAt,
+        liveGrant.promotedAt,
+      );
+      if (
+        !Number.isFinite(anchorMs) ||
+        dbNow.getTime() - anchorMs > ONGOING_DORMANCY_MS
+      ) {
+        return {
+          ok: false,
+          reason:
+            "Ongoing trust grant has exceeded 30-day inactivity dormancy window",
+          policyRevoked: true,
+        };
+      }
+    }
+    const liveGrantorRole = await workspaceRole(
+      tx,
+      input.organizationId,
+      liveGrant.createdByUserId,
+    );
+    if (liveGrantorRole !== "owner") {
+      return {
+        ok: false,
+        reason: "Trust grant creator no longer holds workspace owner standing",
+        policyRevoked: true,
+      };
+    }
     if (
       auth.grantContentHash &&
       computeGrantContentHash(liveGrant) !== auth.grantContentHash
@@ -802,6 +948,198 @@ export async function verifyExecutionAuthorizationInTx(
     reservationId: auth.reservationId ?? null,
     factsJson: auth.factsJson ?? null,
   };
+}
+
+export interface GrantEvalStateEntry {
+  pausedAt: Date | null;
+  revokedAt: Date | null;
+  pauseReason: string | null;
+  autoPausedByBreaker: boolean;
+  revocationGeneration: number;
+  lastCheckedInAt: Date | null;
+  nextCheckInDueAt: Date | null;
+  degradedToVetoAt: Date | null;
+  degradedReason: string | null;
+  dormantExpiredAt: Date | null;
+  lastExecutedAt: Date | null;
+  grantorStandingOk: boolean;
+}
+
+export async function loadGrantStatesForEvaluationInTx(
+  tx: DbExecutor,
+  organizationId: string,
+  policy: ApprovalPolicyConfigurationV2,
+): Promise<Map<string, GrantEvalStateEntry>> {
+  const result = new Map<string, GrantEvalStateEntry>();
+  if (policy.trustGrants.length === 0) return result;
+  const grantRows = await tx
+    .select()
+    .from(workspaceGrantState)
+    .where(eq(workspaceGrantState.organizationId, organizationId));
+  const grantorIds = [
+    ...new Set(
+      policy.trustGrants
+        .map((g) => g.createdByUserId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  ];
+  const grantorRoleById = new Map<string, string>();
+  if (grantorIds.length > 0) {
+    const memberRows = await tx
+      .select({ userId: memberships.userId, role: memberships.role })
+      .from(memberships)
+      .where(
+        and(
+          eq(memberships.organizationId, organizationId),
+          inArray(memberships.userId, grantorIds),
+        ),
+      );
+    for (const m of memberRows) {
+      grantorRoleById.set(m.userId, m.role);
+    }
+  }
+  const byId = new Map(grantRows.map((r) => [r.grantId, r]));
+  for (const grant of policy.trustGrants) {
+    const g = byId.get(grant.id);
+    const grantorRole = grantorRoleById.get(grant.createdByUserId);
+    const grantorStandingOk = grantorRole === "owner";
+    result.set(grant.id, {
+      pausedAt: g?.pausedAt ?? null,
+      revokedAt: g?.revokedAt ?? null,
+      pauseReason: g?.pauseReason ?? null,
+      autoPausedByBreaker: g?.autoPausedByBreaker ?? false,
+      revocationGeneration: g?.revocationGeneration ?? 1,
+      lastCheckedInAt: g?.lastCheckedInAt ?? null,
+      nextCheckInDueAt: g?.nextCheckInDueAt ?? null,
+      degradedToVetoAt: g?.degradedToVetoAt ?? null,
+      degradedReason: g?.degradedReason ?? null,
+      dormantExpiredAt: g?.dormantExpiredAt ?? null,
+      lastExecutedAt: g?.lastExecutedAt ?? null,
+      grantorStandingOk,
+    });
+  }
+  return result;
+}
+
+export async function reconcileOngoingGrantLifecycleInTx(
+  tx: DbExecutor,
+  organizationId: string,
+  dbNow: Date,
+): Promise<{ changed: number; degraded: number; dormant: number; standingSuspended: number }> {
+  const { content: policy } = await loadApprovalPolicyStrict(tx, organizationId);
+  if (policy.trustGrants.length === 0) {
+    return { changed: 0, degraded: 0, dormant: 0, standingSuspended: 0 };
+  }
+  let changed = 0;
+  let degraded = 0;
+  let dormant = 0;
+  let standingSuspended = 0;
+
+  for (const grant of policy.trustGrants) {
+    if (!grant.enabled) continue;
+    await tx
+      .insert(workspaceGrantState)
+      .values({ organizationId, grantId: grant.id, updatedAt: dbNow })
+      .onConflictDoNothing();
+    const [locked] = await tx
+      .select()
+      .from(workspaceGrantState)
+      .where(
+        and(
+          eq(workspaceGrantState.organizationId, organizationId),
+          eq(workspaceGrantState.grantId, grant.id),
+        ),
+      )
+      .for("update");
+    if (
+      !locked ||
+      locked.pausedAt !== null ||
+      locked.revokedAt !== null ||
+      locked.dormantExpiredAt !== null
+    ) {
+      continue;
+    }
+
+    const rowDbNow = await resolveDbNow(tx);
+    const grantorRole = await workspaceRole(
+      tx,
+      organizationId,
+      grant.createdByUserId,
+    );
+    if (grantorRole !== "owner") {
+      await tx
+        .update(workspaceGrantState)
+        .set({
+          pausedAt: rowDbNow,
+          pauseReason: "grantor_standing_lost",
+          revocationGeneration: locked.revocationGeneration + 1,
+          updatedAt: rowDbNow,
+        })
+        .where(
+          and(
+            eq(workspaceGrantState.organizationId, organizationId),
+            eq(workspaceGrantState.grantId, grant.id),
+          ),
+        );
+      changed += 1;
+      standingSuspended += 1;
+      continue;
+    }
+
+    if (grant.duration === "ongoing") {
+      const anchorMs = resolveOngoingDormancyAnchorMs(
+        locked.lastExecutedAt,
+        locked.lastCheckedInAt,
+        grant.promotedAt,
+      );
+      if (
+        !Number.isFinite(anchorMs) ||
+        rowDbNow.getTime() - anchorMs > ONGOING_DORMANCY_MS
+      ) {
+        await tx
+          .update(workspaceGrantState)
+          .set({
+            dormantExpiredAt: rowDbNow,
+            pausedAt: rowDbNow,
+            pauseReason: "dormant_30d",
+            revocationGeneration: locked.revocationGeneration + 1,
+            updatedAt: rowDbNow,
+          })
+          .where(
+            and(
+              eq(workspaceGrantState.organizationId, organizationId),
+              eq(workspaceGrantState.grantId, grant.id),
+            ),
+          );
+        changed += 1;
+        dormant += 1;
+        continue;
+      }
+      if (
+        locked.nextCheckInDueAt !== null &&
+        locked.nextCheckInDueAt.getTime() <= rowDbNow.getTime() &&
+        locked.degradedToVetoAt === null
+      ) {
+        await tx
+          .update(workspaceGrantState)
+          .set({
+            degradedToVetoAt: rowDbNow,
+            degradedReason: "checkin_overdue_90d",
+            updatedAt: rowDbNow,
+          })
+          .where(
+            and(
+              eq(workspaceGrantState.organizationId, organizationId),
+              eq(workspaceGrantState.grantId, grant.id),
+            ),
+          );
+        changed += 1;
+        degraded += 1;
+      }
+    }
+  }
+
+  return { changed, degraded, dormant, standingSuspended };
 }
 
 export async function autoPauseGrantByBreakerInTx(
@@ -1134,6 +1472,7 @@ async function normalizeEditedApprovalInput(
 function view(
   row: ApprovalRow,
   resolved?: { kind: RequesterKind; requesterId: string },
+  options?: { includeRedraftFeedback?: boolean },
 ): ApprovalView {
   const requesterKind = resolved?.kind ?? effectiveRequesterKind(row);
   const requesterId =
@@ -1196,6 +1535,16 @@ function view(
       : {}),
     ...(row.originRefId !== null && row.originRefId !== undefined
       ? { originRefId: row.originRefId }
+      : {}),
+    redraftAttempt: row.redraftAttempt ?? 0,
+    ...(row.redraftedFromApprovalId !== null &&
+    row.redraftedFromApprovalId !== undefined
+      ? { redraftedFromApprovalId: row.redraftedFromApprovalId }
+      : {}),
+    ...(options?.includeRedraftFeedback &&
+    row.redraftFeedback !== null &&
+    row.redraftFeedback !== undefined
+      ? { redraftFeedback: row.redraftFeedback }
       : {}),
   };
 }
@@ -1285,6 +1634,7 @@ export function registerApprovalActions(
   function viewRow(
     row: ApprovalRow,
     resolved?: { kind: RequesterKind; requesterId: string },
+    options?: { includeRedraftFeedback?: boolean },
   ): ApprovalView {
     const redactFields = secretInputFieldsForRow(row);
     const sanitizedRow: ApprovalRow =
@@ -1298,7 +1648,7 @@ export function registerApprovalActions(
                 : null,
           }
         : row;
-    return view(sanitizedRow, resolved);
+    return view(sanitizedRow, resolved, options);
   }
 
   /** Whether the requested action describes itself to a reviewer (ADR 0080). */
@@ -1321,8 +1671,9 @@ export function registerApprovalActions(
   const shown = (
     row: ApprovalRow,
     resolved?: { kind: RequesterKind; requesterId: string },
+    options?: { includeRedraftFeedback?: boolean },
   ): ApprovalView => ({
-    ...viewRow(row, resolved),
+    ...viewRow(row, resolved, options),
     ...(isExternalSendAction(row.action) ? { externalSend: true } : {}),
     ...((row.status === "pending" || row.status === "pending_veto") &&
     (row.batchId ?? null) === null &&
@@ -2956,7 +3307,7 @@ export function registerApprovalActions(
         throw new ActionError("NOT_FOUND", "Approval request not found");
       const resolved = await resolveEffectiveRequester(ctx.tx, row);
       return {
-        ...shown(row, resolved),
+        ...shown(row, resolved, { includeRedraftFeedback: true }),
         ...(await summarize(row, ctx)),
         ...(await summarizePreview(row, ctx)),
       };
@@ -3363,6 +3714,19 @@ export function registerApprovalActions(
           "expectedVersion is required when resolving approvals through a Personal AI Connection",
         );
       }
+      const wantsRedraft = input.requestRedraft === true;
+      if (wantsRedraft) {
+        if (
+          ctx.actor.kind !== "user" ||
+          Boolean(ctx.actor.personalAi) ||
+          Boolean(ctx.actor.automation)
+        ) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Redraft requests require a human reviewer in the workspace app or CLI",
+          );
+        }
+      }
       const [row] = await ctx.tx
         .select()
         .from(workspaceApprovals)
@@ -3396,6 +3760,31 @@ export function registerApprovalActions(
       ) {
         throw new ActionError("CONFLICT", "Approval request has expired");
       }
+      const resolvedRequester = await resolveEffectiveRequester(ctx.tx, row);
+      if (wantsRedraft) {
+        if (row.status !== "pending") {
+          throw new ActionError(
+            "CONFLICT",
+            "Redraft requests are only supported for pending approvals",
+          );
+        }
+        if (resolvedRequester.kind !== "agent") {
+          throw new ActionError(
+            "CONFLICT",
+            "Redraft requests are only supported for agent-initiated approvals",
+          );
+        }
+        if ((row.redraftAttempt ?? 0) >= 2) {
+          throw new ActionError(
+            "CONFLICT",
+            "Maximum of 2 redraft attempts reached for this request",
+          );
+        }
+      }
+      const sanitizedFeedback =
+        wantsRedraft && input.redraftFeedback?.trim()
+          ? input.redraftFeedback.trim().slice(0, 1000)
+          : null;
       if (row.reservationId) {
         await releaseGrantReservationInTx(
           ctx.tx,
@@ -3416,6 +3805,7 @@ export function registerApprovalActions(
           ...(row.action === RUNNER_STEP_CHECKPOINT_ACTION
             ? { checkpointState: "abandoned" as const }
             : {}),
+          ...(wantsRedraft ? { redraftFeedback: sanitizedFeedback } : {}),
           resolvedBy: ctx.actor.id,
           resolvedAt: now,
           resolutionNote: input.note ?? null,
@@ -3450,7 +3840,30 @@ export function registerApprovalActions(
         { tx: ctx.tx },
       );
 
-      return viewRow(updated!);
+      if (wantsRedraft) {
+        await bus.publish(
+          {
+            id: randomUUID(),
+            type: "workspace.approval.redraft_requested",
+            aggregateId: row.id,
+            organizationId: ctx.organizationId,
+            actor: ctx.actor,
+            occurredAt: now.toISOString(),
+            payload: {
+              approvalId: row.id,
+              agentId: row.agentId,
+              runId: row.runId,
+              action: row.action,
+              redraftAttempt: (row.redraftAttempt ?? 0) + 1,
+            },
+          },
+          { tx: ctx.tx },
+        );
+      }
+
+      return viewRow(updated!, resolvedRequester, {
+        includeRedraftFeedback: true,
+      });
     },
   });
 
@@ -4171,6 +4584,7 @@ export function registerApprovalActions(
       expiredCount: z.number().int().nonnegative(),
       vetoExecutedCount: z.number().int().nonnegative().optional(),
       vetoEscalatedCount: z.number().int().nonnegative().optional(),
+      grantLifecycleUpdatedCount: z.number().int().nonnegative().optional(),
       executedActions: z.array(z.string()).optional(),
     }),
     authorize: serviceOnly,
@@ -4259,7 +4673,13 @@ export function registerApprovalActions(
       return preparedById;
     },
     handler: async (input, ctx) => {
+      await lockRuntimeStateShare(ctx.tx, ctx.organizationId);
       const dbNow = await resolveDbNow(ctx.tx);
+      const grantLifecycleRes = await reconcileOngoingGrantLifecycleInTx(
+        ctx.tx,
+        ctx.organizationId,
+        dbNow,
+      );
       const dueRows = await ctx.tx
         .select()
         .from(workspaceApprovals)
@@ -4532,8 +4952,17 @@ export function registerApprovalActions(
               !grantState ||
               grantState.pausedAt !== null ||
               grantState.revokedAt !== null ||
+              grantState.dormantExpiredAt !== null ||
               grantState.autoPausedByBreaker
             ) {
+              return "escalate" as const;
+            }
+            const liveGrantorRole = await workspaceRole(
+              sp,
+              ctx.organizationId,
+              liveGrant.createdByUserId,
+            );
+            if (liveGrantorRole !== "owner") {
               return "escalate" as const;
             }
 
@@ -4678,14 +5107,26 @@ export function registerApprovalActions(
               }
             }
 
+            const enabledApps = await listEnabledAppIds(sp, ctx.organizationId);
+            const effectivePermissions = filterPermissionsByEnabledApps(
+              requesterPermissions,
+              enabledApps,
+            );
+            const executionActorCtx: ActionContext = {
+              ...spCtx,
+              actor: executionActor,
+              permissions: effectivePermissions,
+              ...(row.allowedActions ? { allowedActions: row.allowedActions } : {}),
+              tx: sp,
+              ...(preparedForRow !== undefined
+                ? { prepared: preparedForRow }
+                : {}),
+            };
             const facts = actionDef.approvalPolicyFacts
-              ? await actionDef.approvalPolicyFacts(lockedRow.input, {
-                  ...spCtx,
-                  tx: sp,
-                  ...(preparedForRow !== undefined
-                    ? { prepared: preparedForRow }
-                    : {}),
-                })
+              ? await actionDef.approvalPolicyFacts(
+                  lockedRow.input,
+                  executionActorCtx,
+                )
               : {};
             if (lockedReservation) {
               const rawLiveRecipients =
@@ -4865,11 +5306,6 @@ export function registerApprovalActions(
               .limit(1);
 
             if (!existingReceipt) {
-              const enabledApps = await listEnabledAppIds(sp, ctx.organizationId);
-              const effectivePermissions = filterPermissionsByEnabledApps(
-                requesterPermissions,
-                enabledApps,
-              );
               const touched = new Map<string, RecordReference>();
               const touch = (reference: RecordReference) => {
                 const parsedReference = RecordReference.safeParse(reference);
@@ -5002,6 +5438,7 @@ export function registerApprovalActions(
         expiredCount,
         vetoExecutedCount,
         vetoEscalatedCount,
+        grantLifecycleUpdatedCount: grantLifecycleRes.changed,
         executedActions: [...executedActions],
       };
     },
@@ -5083,6 +5520,10 @@ export function registerApprovalActions(
               pauseReason: sql`coalesce(${workspaceGrantState.pauseReason}, ${reason})`,
               revokedAt: sql`coalesce(${workspaceGrantState.revokedAt}, ${dbNow.toISOString()}::timestamptz)`,
               revocationGeneration: sql`${workspaceGrantState.revocationGeneration} + 1`,
+              nextCheckInDueAt: null,
+              degradedToVetoAt: null,
+              degradedReason: null,
+              dormantExpiredAt: null,
               updatedAt: dbNow,
             },
           });
@@ -5131,13 +5572,23 @@ export function registerApprovalActions(
               pauseReason: sql`coalesce(${workspaceGrantState.pauseReason}, ${reason})`,
               revokedAt: sql`coalesce(${workspaceGrantState.revokedAt}, ${dbNow.toISOString()}::timestamptz)`,
               revocationGeneration: sql`${workspaceGrantState.revocationGeneration} + 1`,
+              ...(next.duration !== "ongoing"
+                ? {
+                    nextCheckInDueAt: null,
+                    degradedToVetoAt: null,
+                    degradedReason: null,
+                    dormantExpiredAt: null,
+                  }
+                : {}),
               updatedAt: dbNow,
             },
           });
         continue;
       }
 
+      let reEnabledInPublish = false;
       if (options.mode === "publish" && next.enabled && !wasEnabledInPrev) {
+        reEnabledInPublish = true;
         const [existing] = await tx
           .select()
           .from(workspaceGrantState)
@@ -5179,10 +5630,13 @@ export function registerApprovalActions(
               ),
             );
         }
-        continue;
       }
 
-      if (contentChanged && next.enabled) {
+      if (
+        !reEnabledInPublish &&
+        contentChanged &&
+        next.enabled
+      ) {
         await tx
           .insert(workspaceGrantState)
           .values({
@@ -5201,6 +5655,84 @@ export function registerApprovalActions(
               updatedAt: dbNow,
             },
           });
+      }
+      if (next.enabled && next.duration === "ongoing") {
+        await tx
+          .insert(workspaceGrantState)
+          .values({
+            organizationId,
+            grantId: next.id,
+            revocationGeneration: 2,
+            lastCheckedInAt: dbNow,
+            nextCheckInDueAt: new Date(
+              dbNow.getTime() + ONGOING_CHECKIN_INTERVAL_MS,
+            ),
+            degradedToVetoAt: null,
+            degradedReason: null,
+            dormantExpiredAt: null,
+            lastExecutedAt: dbNow,
+            updatedAt: dbNow,
+          })
+          .onConflictDoNothing();
+        const [ongoingRow] = await tx
+          .select()
+          .from(workspaceGrantState)
+          .where(
+            and(
+              eq(workspaceGrantState.organizationId, organizationId),
+              eq(workspaceGrantState.grantId, next.id),
+            ),
+          )
+          .for("update");
+        if (
+          ongoingRow &&
+          (ongoingRow.nextCheckInDueAt === null ||
+            ongoingRow.lastCheckedInAt === null ||
+            prev?.duration !== "ongoing")
+        ) {
+          const nextCheckInDueAt = new Date(
+            dbNow.getTime() + ONGOING_CHECKIN_INTERVAL_MS,
+          );
+          await tx
+            .update(workspaceGrantState)
+            .set({
+              lastCheckedInAt: dbNow,
+              nextCheckInDueAt,
+              degradedToVetoAt: null,
+              degradedReason: null,
+              dormantExpiredAt: null,
+              lastExecutedAt: ongoingRow.lastExecutedAt ?? dbNow,
+              updatedAt: dbNow,
+            })
+            .where(
+              and(
+                eq(workspaceGrantState.organizationId, organizationId),
+                eq(workspaceGrantState.grantId, next.id),
+              ),
+            );
+        }
+      } else if (!next.enabled || next.duration !== "ongoing") {
+        await tx
+          .update(workspaceGrantState)
+          .set({
+            nextCheckInDueAt: null,
+            degradedToVetoAt: null,
+            degradedReason: null,
+            dormantExpiredAt: null,
+            updatedAt: dbNow,
+          })
+          .where(
+            and(
+              eq(workspaceGrantState.organizationId, organizationId),
+              eq(workspaceGrantState.grantId, next.id),
+              or(
+                isNotNull(workspaceGrantState.nextCheckInDueAt),
+                isNotNull(workspaceGrantState.degradedToVetoAt),
+                isNotNull(workspaceGrantState.degradedReason),
+                isNotNull(workspaceGrantState.dormantExpiredAt),
+              ),
+            ),
+          );
       }
     }
   }
@@ -5258,18 +5790,126 @@ export function registerApprovalActions(
           );
         }
         seenGrantIds.add(grant.id);
-        const validationError = validateTrustGrantRule(grant, {
-          nowMs: dbNow.getTime(),
-        });
-        if (validationError) {
-          throw new ActionError("INVALID_INPUT", validationError);
-        }
         const prev = prevGrantsById.get(grant.id);
         const unchanged =
           prev !== undefined &&
           computeGrantContentHash(prev) === computeGrantContentHash(grant);
+        const validationError = validateTrustGrantRule(grant, {
+          nowMs: dbNow.getTime(),
+          allowExpired: !grant.enabled || unchanged,
+        });
+        if (validationError) {
+          throw new ActionError("INVALID_INPUT", validationError);
+        }
+        let nextGrant: TrustGrantRule = grant;
+        if (grant.duration === "ongoing") {
+          if (grant.enabled) {
+            const targetAction = actions.get(grant.action);
+            if (!targetAction.hasCircuitBreaker) {
+              throw new ActionError(
+                "CONFLICT",
+                `Action "${grant.action}" must declare circuit-breaker protection before promotion to ongoing`,
+              );
+            }
+          }
+          if (!prev) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              `Ongoing trust grant "${grant.id}" cannot be created from scratch; promote an existing 30d or 90d grant`,
+            );
+          }
+          const coreSignature = (g: TrustGrantRule) =>
+            canonical({
+              action: g.action,
+              actor: g.actor,
+              pinnedScope: g.pinnedScope,
+              budget: g.budget,
+              mode: g.mode,
+              vetoWindowMinutes: g.vetoWindowMinutes ?? null,
+            });
+          if (coreSignature(grant) !== coreSignature(prev)) {
+            throw new ActionError(
+              "CONFLICT",
+              `Trust grant "${grant.id}" cannot change action, actor, scope, budget, or mode while ongoing or during promotion`,
+            );
+          }
+          if (prev.duration !== "ongoing") {
+            if (!prev.enabled || !grant.enabled) {
+              throw new ActionError(
+                "CONFLICT",
+                `Disabled trust grant "${grant.id}" cannot be promoted to ongoing`,
+              );
+            }
+            if (
+              prev.expiresAt === null ||
+              Date.parse(prev.expiresAt) <= dbNow.getTime()
+            ) {
+              throw new ActionError(
+                "CONFLICT",
+                `Expired trust grant "${grant.id}" cannot be promoted to ongoing`,
+              );
+            }
+            if (grant.promotedFromDuration !== prev.duration) {
+              throw new ActionError(
+                "INVALID_INPUT",
+                `Trust grant "${grant.id}" promotedFromDuration must match prior duration "${prev.duration}"`,
+              );
+            }
+            const [grantState] = await ctx.tx
+              .select()
+              .from(workspaceGrantState)
+              .where(
+                and(
+                  eq(workspaceGrantState.organizationId, ctx.organizationId),
+                  eq(workspaceGrantState.grantId, grant.id),
+                ),
+              )
+              .for("update");
+            if (
+              grantState &&
+              (grantState.pausedAt !== null ||
+                grantState.revokedAt !== null ||
+                grantState.dormantExpiredAt !== null ||
+                grantState.autoPausedByBreaker)
+            ) {
+              throw new ActionError(
+                "CONFLICT",
+                `Paused, revoked, or dormant trust grant "${grant.id}" cannot be promoted to ongoing`,
+              );
+            }
+            const prevContentHash = computeGrantContentHash(prev);
+            const [consumedRes] = await ctx.tx
+              .select({ reservationId: workspaceGrantReservations.reservationId })
+              .from(workspaceGrantReservations)
+              .where(
+                and(
+                  eq(workspaceGrantReservations.organizationId, ctx.organizationId),
+                  eq(workspaceGrantReservations.grantId, grant.id),
+                  eq(workspaceGrantReservations.grantContentHash, prevContentHash),
+                  eq(workspaceGrantReservations.status, "consumed"),
+                ),
+              )
+              .limit(1);
+            if (!consumedRes) {
+              throw new ActionError(
+                "CONFLICT",
+                `Trust grant "${grant.id}" must have at least one executed action under its current bounded scope before promotion to ongoing`,
+              );
+            }
+            nextGrant = {
+              ...grant,
+              promotedAt: dbNow.toISOString(),
+            };
+          } else {
+            nextGrant = {
+              ...grant,
+              promotedFromDuration: prev.promotedFromDuration ?? grant.promotedFromDuration,
+              promotedAt: prev.promotedAt ?? grant.promotedAt,
+            };
+          }
+        }
         stampedGrants.push({
-          ...grant,
+          ...nextGrant,
           createdByUserId: unchanged ? prev.createdByUserId : ctx.actor.id,
         });
       }
@@ -5430,31 +6070,11 @@ export function registerApprovalActions(
         .where(
           eq(workspaceApprovalRuntimeState.organizationId, ctx.organizationId),
         );
-      const grantStatesMap = new Map<
-        string,
-        {
-          pausedAt: Date | null;
-          revokedAt: Date | null;
-          pauseReason: string | null;
-          autoPausedByBreaker: boolean;
-          revocationGeneration: number;
-        }
-      >();
-      if (policy.trustGrants.length > 0) {
-        const grantRows = await ctx.tx
-          .select()
-          .from(workspaceGrantState)
-          .where(eq(workspaceGrantState.organizationId, ctx.organizationId));
-        for (const g of grantRows) {
-          grantStatesMap.set(g.grantId, {
-            pausedAt: g.pausedAt,
-            revokedAt: g.revokedAt,
-            pauseReason: g.pauseReason,
-            autoPausedByBreaker: g.autoPausedByBreaker,
-            revocationGeneration: g.revocationGeneration,
-          });
-        }
-      }
+      const grantStatesMap = await loadGrantStatesForEvaluationInTx(
+        ctx.tx,
+        ctx.organizationId,
+        policy,
+      );
 
       let extTool: ExternalToolDescriptor | null = null;
       if (input.externalTool) {
@@ -5724,6 +6344,7 @@ export function registerApprovalActions(
           alwaysRequireAgentApproval: a.alwaysRequireAgentApproval,
           governanceCategories: [...a.governanceCategories],
           allowPolicyGrant: a.allowPolicyGrant,
+          hasCircuitBreaker: a.hasCircuitBreaker,
           editableApprovalFields: [...a.editableApprovalFields],
           governanceExcluded: a.governanceExcluded,
         }))
@@ -5830,13 +6451,19 @@ export function registerApprovalActions(
   function formatGrantState(
     row: typeof workspaceGrantState.$inferSelect,
   ): z.infer<typeof TrustGrantStateView> {
+    const checkedInIso = row.lastCheckedInAt?.toISOString() ?? null;
     return {
       grantId: row.grantId,
       pausedAt: row.pausedAt?.toISOString() ?? null,
       pauseReason: row.pauseReason ?? null,
       autoPausedByBreaker: row.autoPausedByBreaker,
       revocationGeneration: row.revocationGeneration,
-      lastCheckedInAt: row.lastCheckedInAt?.toISOString() ?? null,
+      lastCheckedInAt: checkedInIso,
+      lastCheckInAt: checkedInIso,
+      nextCheckInDueAt: row.nextCheckInDueAt?.toISOString() ?? null,
+      degradedToVetoAt: row.degradedToVetoAt?.toISOString() ?? null,
+      degradedReason: row.degradedReason ?? null,
+      dormantExpiredAt: row.dormantExpiredAt?.toISOString() ?? null,
       lastExecutedAt: row.lastExecutedAt?.toISOString() ?? null,
       updatedAt: row.updatedAt.toISOString(),
     };
@@ -5918,6 +6545,19 @@ export function registerApprovalActions(
     handler: async (input, ctx) => {
       await lockRuntimeStateForPolicyMutation(ctx.tx, ctx.organizationId);
       const dbNow = await resolveDbNow(ctx.tx);
+      const { content: currentPolicy } = await loadApprovalPolicyStrict(
+        ctx.tx,
+        ctx.organizationId,
+      );
+      const targetGrant = currentPolicy.trustGrants.find(
+        (g) => g.id === input.grantId,
+      );
+      if (!targetGrant || !targetGrant.enabled) {
+        throw new ActionError(
+          "CONFLICT",
+          `Trust grant "${input.grantId}" is missing or disabled and cannot be resumed`,
+        );
+      }
       await ctx.tx
         .insert(workspaceGrantState)
         .values({
@@ -5928,7 +6568,8 @@ export function registerApprovalActions(
           updatedAt: dbNow,
         })
         .onConflictDoNothing();
-      await ctx.tx
+      const isOngoing = targetGrant.duration === "ongoing";
+      const [existing] = await ctx.tx
         .select()
         .from(workspaceGrantState)
         .where(
@@ -5938,6 +6579,9 @@ export function registerApprovalActions(
           ),
         )
         .for("update");
+      const nextCheckInDueAt = isOngoing
+        ? new Date(dbNow.getTime() + ONGOING_CHECKIN_INTERVAL_MS)
+        : (existing?.nextCheckInDueAt ?? null);
       const [updated] = await ctx.tx
         .update(workspaceGrantState)
         .set({
@@ -5945,7 +6589,20 @@ export function registerApprovalActions(
           pauseReason: null,
           autoPausedByBreaker: false,
           revokedAt: null,
+          dormantExpiredAt: null,
+          degradedToVetoAt: null,
+          degradedReason: null,
+          revocationGeneration: (existing?.revocationGeneration ?? 1) + 1,
           lastCheckedInAt: dbNow,
+          ...(isOngoing
+            ? {
+                nextCheckInDueAt,
+                lastExecutedAt:
+                  existing?.dormantExpiredAt || existing?.pausedAt
+                    ? dbNow
+                    : (existing?.lastExecutedAt ?? dbNow),
+              }
+            : {}),
           updatedAt: dbNow,
         })
         .where(
@@ -5956,6 +6613,886 @@ export function registerApprovalActions(
         )
         .returning();
       return formatGrantState(updated!);
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.grant.checkIn",
+    description:
+      "Owners only (browser/CLI): acknowledge a 90-day check-in for an active ongoing Trust Grant, restoring auto mode if degraded.",
+    permission: APPROVAL_MANAGE,
+    mutation: true,
+    riskTier: "admin",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: CheckInTrustGrantInput,
+    output: TrustGrantStateView,
+    authorize: liveOwner,
+    handler: async (input, ctx) => {
+      await lockRuntimeStateForPolicyMutation(ctx.tx, ctx.organizationId);
+      const dbNow = await resolveDbNow(ctx.tx);
+      const { content: policy } = await loadApprovalPolicyStrict(
+        ctx.tx,
+        ctx.organizationId,
+      );
+      const grant = policy.trustGrants.find((g) => g.id === input.grantId);
+      if (!grant || !grant.enabled) {
+        throw new ActionError("NOT_FOUND", `Trust grant "${input.grantId}" not found or disabled`);
+      }
+      if (grant.duration !== "ongoing") {
+        throw new ActionError(
+          "CONFLICT",
+          `Trust grant "${input.grantId}" is not an ongoing grant`,
+        );
+      }
+      await ctx.tx
+        .insert(workspaceGrantState)
+        .values({
+          organizationId: ctx.organizationId,
+          grantId: input.grantId,
+          revocationGeneration: 1,
+          updatedAt: dbNow,
+        })
+        .onConflictDoNothing();
+      const [existing] = await ctx.tx
+        .select()
+        .from(workspaceGrantState)
+        .where(
+          and(
+            eq(workspaceGrantState.organizationId, ctx.organizationId),
+            eq(workspaceGrantState.grantId, input.grantId),
+          ),
+        )
+        .for("update");
+      const rowDbNow = await resolveDbNow(ctx.tx);
+      if (
+        !existing ||
+        existing.pausedAt !== null ||
+        existing.revokedAt !== null ||
+        existing.dormantExpiredAt !== null ||
+        existing.autoPausedByBreaker
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          `Trust grant "${input.grantId}" is paused or dormant; resume it explicitly first`,
+        );
+      }
+      const anchorMs = resolveOngoingDormancyAnchorMs(
+        existing.lastExecutedAt,
+        existing.lastCheckedInAt,
+        grant.promotedAt,
+      );
+      if (
+        !Number.isFinite(anchorMs) ||
+        rowDbNow.getTime() - anchorMs > ONGOING_DORMANCY_MS
+      ) {
+        ctx.onAbort?.(async (abortTx) => {
+          await lockRuntimeStateForPolicyMutation(abortTx, ctx.organizationId);
+          const abortNow = await resolveDbNow(abortTx);
+          const { content: liveAbortPolicy } = await loadApprovalPolicyStrict(
+            abortTx,
+            ctx.organizationId,
+          );
+          const liveAbortGrant = liveAbortPolicy.trustGrants.find(
+            (g) => g.id === input.grantId,
+          );
+          if (
+            !liveAbortGrant ||
+            !liveAbortGrant.enabled ||
+            liveAbortGrant.duration !== "ongoing"
+          ) {
+            return;
+          }
+          const [locked] = await abortTx
+            .select()
+            .from(workspaceGrantState)
+            .where(
+              and(
+                eq(workspaceGrantState.organizationId, ctx.organizationId),
+                eq(workspaceGrantState.grantId, input.grantId),
+              ),
+            )
+            .for("update");
+          if (
+            locked &&
+            locked.pausedAt === null &&
+            locked.dormantExpiredAt === null
+          ) {
+            const abortAnchorMs = resolveOngoingDormancyAnchorMs(
+              locked.lastExecutedAt,
+              locked.lastCheckedInAt,
+              liveAbortGrant.promotedAt,
+            );
+            if (
+              !Number.isFinite(abortAnchorMs) ||
+              abortNow.getTime() - abortAnchorMs > ONGOING_DORMANCY_MS
+            ) {
+              await abortTx
+                .update(workspaceGrantState)
+                .set({
+                  dormantExpiredAt: abortNow,
+                  pausedAt: abortNow,
+                  pauseReason: "dormant_30d",
+                  revocationGeneration: locked.revocationGeneration + 1,
+                  updatedAt: abortNow,
+                })
+                .where(
+                  and(
+                    eq(workspaceGrantState.organizationId, ctx.organizationId),
+                    eq(workspaceGrantState.grantId, input.grantId),
+                  ),
+                );
+            }
+          }
+        });
+        await ctx.tx
+          .update(workspaceGrantState)
+          .set({
+            dormantExpiredAt: rowDbNow,
+            pausedAt: rowDbNow,
+            pauseReason: "dormant_30d",
+            revocationGeneration: existing.revocationGeneration + 1,
+            updatedAt: rowDbNow,
+          })
+          .where(
+            and(
+              eq(workspaceGrantState.organizationId, ctx.organizationId),
+              eq(workspaceGrantState.grantId, input.grantId),
+            ),
+          );
+        throw new ActionError(
+          "CONFLICT",
+          `Trust grant "${input.grantId}" expired from 30-day inactivity; resume explicitly first`,
+        );
+      }
+      const nextCheckInDueAt = new Date(
+        rowDbNow.getTime() + ONGOING_CHECKIN_INTERVAL_MS,
+      );
+      const [updated] = await ctx.tx
+        .update(workspaceGrantState)
+        .set({
+          lastCheckedInAt: rowDbNow,
+          nextCheckInDueAt,
+          degradedToVetoAt: null,
+          degradedReason: null,
+          updatedAt: rowDbNow,
+        })
+        .where(
+          and(
+            eq(workspaceGrantState.organizationId, ctx.organizationId),
+            eq(workspaceGrantState.grantId, input.grantId),
+          ),
+        )
+        .returning();
+      return formatGrantState(updated!);
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.grant.promote",
+    description:
+      "Owners only (browser/CLI): promote an existing proven 30d/90d Trust Grant on a circuit-breaker action to ongoing duration.",
+    permission: "configuration:publish",
+    mutation: true,
+    riskTier: "admin",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: PromoteTrustGrantInput,
+    output: ConfigurationRevision,
+    authorize: liveOwner,
+    handler: async (input, ctx) => {
+      await lockRuntimeStateForPolicyMutation(ctx.tx, ctx.organizationId);
+      const dbNow = await resolveDbNow(ctx.tx);
+      const current = await currentConfiguration(
+        ctx.tx,
+        ctx.organizationId,
+        APPROVAL_POLICY_KEY,
+      );
+      const currentRevision = current?.revision ?? null;
+      if (
+        input.expectedRevision !== undefined &&
+        currentRevision !== input.expectedRevision
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          `Approval policy changed (expected revision ${String(input.expectedRevision)}, found ${String(currentRevision)})`,
+        );
+      }
+      const { content: prevPolicy } = await loadApprovalPolicyStrict(
+        ctx.tx,
+        ctx.organizationId,
+      );
+      const target = prevPolicy.trustGrants.find((g) => g.id === input.grantId);
+      if (!target) {
+        throw new ActionError("NOT_FOUND", `Trust grant "${input.grantId}" not found`);
+      }
+      if (!target.enabled) {
+        throw new ActionError("CONFLICT", `Trust grant "${input.grantId}" is disabled`);
+      }
+      if (target.duration === "ongoing") {
+        throw new ActionError("CONFLICT", `Trust grant "${input.grantId}" is already ongoing`);
+      }
+      if (
+        target.expiresAt !== null &&
+        Date.parse(target.expiresAt) <= dbNow.getTime()
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          `Trust grant "${input.grantId}" has already expired`,
+        );
+      }
+      const targetAction = actions.get(target.action);
+      if (!targetAction.hasCircuitBreaker) {
+        throw new ActionError(
+          "CONFLICT",
+          `Action "${target.action}" does not declare circuit-breaker protection required for ongoing grants`,
+        );
+      }
+      const [grantState] = await ctx.tx
+        .select()
+        .from(workspaceGrantState)
+        .where(
+          and(
+            eq(workspaceGrantState.organizationId, ctx.organizationId),
+            eq(workspaceGrantState.grantId, target.id),
+          ),
+        )
+        .for("update");
+      if (
+        grantState &&
+        (grantState.pausedAt !== null ||
+          grantState.revokedAt !== null ||
+          grantState.dormantExpiredAt !== null ||
+          grantState.autoPausedByBreaker)
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          `Trust grant "${input.grantId}" is paused or revoked and cannot be promoted`,
+        );
+      }
+      const targetContentHash = computeGrantContentHash(target);
+      const [consumedRes] = await ctx.tx
+        .select({ reservationId: workspaceGrantReservations.reservationId })
+        .from(workspaceGrantReservations)
+        .where(
+          and(
+            eq(workspaceGrantReservations.organizationId, ctx.organizationId),
+            eq(workspaceGrantReservations.grantId, target.id),
+            eq(workspaceGrantReservations.grantContentHash, targetContentHash),
+            eq(workspaceGrantReservations.status, "consumed"),
+          ),
+        )
+        .limit(1);
+      if (!consumedRes) {
+        throw new ActionError(
+          "CONFLICT",
+          `Trust grant "${input.grantId}" must have at least one executed action before promotion to ongoing`,
+        );
+      }
+
+      const nextPolicy: ApprovalPolicyConfigurationV2 = {
+        ...prevPolicy,
+        trustGrants: prevPolicy.trustGrants.map((g) =>
+          g.id === target.id
+            ? {
+                ...g,
+                duration: "ongoing" as const,
+                expiresAt: null,
+                promotedFromDuration: target.duration as "30d" | "90d",
+                promotedAt: dbNow.toISOString(),
+                createdByUserId: ctx.actor.id,
+              }
+            : g,
+        ),
+      };
+      const rev = await publishConfiguration(
+        ctx,
+        bus,
+        APPROVAL_POLICY_KEY,
+        2,
+        nextPolicy,
+        currentRevision,
+      );
+      await syncGrantStateForPolicyChange(
+        ctx.tx,
+        ctx.organizationId,
+        prevPolicy,
+        nextPolicy,
+        dbNow,
+        { mode: "publish" },
+      );
+      return rev;
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.replay",
+    description:
+      "Owners and editors granted approval access: summarize approval outcomes and grant auto-executions over a lookback window.",
+    permission: APPROVAL_READ,
+    mutation: false,
+    riskTier: "read",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: ApprovalConsequenceReplayInput,
+    output: ApprovalConsequenceReplayResult,
+    authorize: liveApprover,
+    handler: async (input, ctx) => {
+      const dbNow = await resolveDbNow(ctx.tx);
+      const fromAt = new Date(
+        dbNow.getTime() - input.lookbackDays * 86_400_000,
+      );
+
+      const approvalGroups = await ctx.tx
+        .select({
+          action: workspaceApprovals.action,
+          total: sql<number>`count(*)::int`,
+          vetoAutoExecuted: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'approved' and ${workspaceApprovals.resolvedBy} = 'system:veto-elapsed')::int`,
+          manualApproved: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'approved' and coalesce(${workspaceApprovals.resolvedBy}, '') <> 'system:veto-elapsed')::int`,
+          vetoed: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'vetoed')::int`,
+          rejected: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'rejected')::int`,
+          expired: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'expired')::int`,
+          pending: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'pending')::int`,
+          pendingVeto: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'pending_veto')::int`,
+          redrafted: sql<number>`count(*) filter (where ${workspaceApprovals.redraftAttempt} > 0 or (${workspaceApprovals.status} = 'rejected' and ${workspaceApprovals.redraftFeedback} is not null))::int`,
+          escalated: sql<number>`count(*) filter (where ${workspaceApprovals.deliveryEscalationRequired} = true or ${workspaceApprovals.vetoAttempts} >= 3)::int`,
+        })
+        .from(workspaceApprovals)
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, ctx.organizationId),
+            gte(workspaceApprovals.requestedAt, fromAt),
+            input.action
+              ? eq(workspaceApprovals.action, input.action)
+              : undefined,
+            input.grantId
+              ? sql`${workspaceApprovals.policyDecision}->>'matchedGrantId' = ${input.grantId}`
+              : undefined,
+          ),
+        )
+        .groupBy(workspaceApprovals.action);
+
+      const autoAuthGroups = await ctx.tx
+        .select({
+          action: workspaceExecutionAuthorizations.action,
+          autoExecuted: sql<number>`count(*)::int`,
+        })
+        .from(workspaceExecutionAuthorizations)
+        .where(
+          and(
+            eq(workspaceExecutionAuthorizations.organizationId, ctx.organizationId),
+            eq(workspaceExecutionAuthorizations.basis, "policy_grant"),
+            gte(workspaceExecutionAuthorizations.createdAt, fromAt),
+            input.action
+              ? eq(workspaceExecutionAuthorizations.action, input.action)
+              : undefined,
+            input.grantId
+              ? eq(workspaceExecutionAuthorizations.grantId, input.grantId)
+              : undefined,
+          ),
+        )
+        .groupBy(workspaceExecutionAuthorizations.action);
+
+      const counts = {
+        autoExecuted: 0,
+        vetoAutoExecuted: 0,
+        vetoed: 0,
+        manualApproved: 0,
+        rejected: 0,
+        expired: 0,
+        redrafted: 0,
+        escalated: 0,
+        pending: 0,
+        pendingVeto: 0,
+      };
+      const byActionMap = new Map<
+        string,
+        {
+          action: string;
+          total: number;
+          autoExecuted: number;
+          vetoAutoExecuted: number;
+          vetoed: number;
+          manualApproved: number;
+          rejected: number;
+          expired: number;
+          redrafted: number;
+          escalated: number;
+        }
+      >();
+      const ensureAction = (actionName: string) => {
+        let entry = byActionMap.get(actionName);
+        if (!entry) {
+          entry = {
+            action: actionName,
+            total: 0,
+            autoExecuted: 0,
+            vetoAutoExecuted: 0,
+            vetoed: 0,
+            manualApproved: 0,
+            rejected: 0,
+            expired: 0,
+            redrafted: 0,
+            escalated: 0,
+          };
+          byActionMap.set(actionName, entry);
+        }
+        return entry;
+      };
+
+      let totalEvaluated = 0;
+      for (const grp of autoAuthGroups) {
+        const autoCount = Number(grp.autoExecuted);
+        totalEvaluated += autoCount;
+        counts.autoExecuted += autoCount;
+        const entry = ensureAction(grp.action);
+        entry.total += autoCount;
+        entry.autoExecuted += autoCount;
+      }
+
+      for (const grp of approvalGroups) {
+        const total = Number(grp.total);
+        const vetoAutoExecuted = Number(grp.vetoAutoExecuted);
+        const manualApproved = Number(grp.manualApproved);
+        const vetoed = Number(grp.vetoed);
+        const rejected = Number(grp.rejected);
+        const expired = Number(grp.expired);
+        const pending = Number(grp.pending);
+        const pendingVeto = Number(grp.pendingVeto);
+        const redrafted = Number(grp.redrafted);
+        const escalated = Number(grp.escalated);
+        totalEvaluated += total;
+        counts.vetoAutoExecuted += vetoAutoExecuted;
+        counts.manualApproved += manualApproved;
+        counts.vetoed += vetoed;
+        counts.rejected += rejected;
+        counts.expired += expired;
+        counts.pending += pending;
+        counts.pendingVeto += pendingVeto;
+        counts.redrafted += redrafted;
+        counts.escalated += escalated;
+
+        const entry = ensureAction(grp.action);
+        entry.total += total;
+        entry.vetoAutoExecuted += vetoAutoExecuted;
+        entry.manualApproved += manualApproved;
+        entry.vetoed += vetoed;
+        entry.rejected += rejected;
+        entry.expired += expired;
+        entry.redrafted += redrafted;
+        entry.escalated += escalated;
+      }
+
+      const byAction = [...byActionMap.values()].sort(
+        (a, b) => b.total - a.total || a.action.localeCompare(b.action),
+      );
+      return {
+        lookbackDays: input.lookbackDays,
+        fromAt: fromAt.toISOString(),
+        toAt: dbNow.toISOString(),
+        totalEvaluated,
+        counts,
+        byAction,
+      };
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.digest",
+    description:
+      "Owners and editors granted approval access: summarize trust grant health, check-ins, dormancy, and approvals over a window.",
+    permission: APPROVAL_READ,
+    mutation: false,
+    riskTier: "read",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: ApprovalTrustDigestInput,
+    output: ApprovalTrustDigestResult,
+    authorize: liveApprover,
+    handler: async (input, ctx) => {
+      const dbNow = await resolveDbNow(ctx.tx);
+      const fromAt = new Date(
+        dbNow.getTime() - input.lookbackDays * 86_400_000,
+      );
+
+      const approvalGroups = await ctx.tx
+        .select({
+          action: workspaceApprovals.action,
+          vetoAutoExecuted: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'approved' and ${workspaceApprovals.resolvedBy} = 'system:veto-elapsed')::int`,
+          manualApproved: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'approved' and coalesce(${workspaceApprovals.resolvedBy}, '') <> 'system:veto-elapsed')::int`,
+          vetoed: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'vetoed')::int`,
+          rejected: sql<number>`count(*) filter (where ${workspaceApprovals.status} = 'rejected')::int`,
+          redrafted: sql<number>`count(*) filter (where ${workspaceApprovals.redraftAttempt} > 0 or (${workspaceApprovals.status} = 'rejected' and ${workspaceApprovals.redraftFeedback} is not null))::int`,
+        })
+        .from(workspaceApprovals)
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, ctx.organizationId),
+            gte(workspaceApprovals.requestedAt, fromAt),
+          ),
+        )
+        .groupBy(workspaceApprovals.action);
+      const autoAuthGroups = await ctx.tx
+        .select({
+          action: workspaceExecutionAuthorizations.action,
+          autoExecuted: sql<number>`count(*)::int`,
+        })
+        .from(workspaceExecutionAuthorizations)
+        .where(
+          and(
+            eq(workspaceExecutionAuthorizations.organizationId, ctx.organizationId),
+            eq(workspaceExecutionAuthorizations.basis, "policy_grant"),
+            gte(workspaceExecutionAuthorizations.createdAt, fromAt),
+          ),
+        )
+        .groupBy(workspaceExecutionAuthorizations.action);
+      const [grantAgg] = await ctx.tx
+        .select({
+          degradedOngoing: sql<number>`count(*) filter (where ${workspaceGrantState.degradedToVetoAt} is not null)::int`,
+          dormantExpired: sql<number>`count(*) filter (where ${workspaceGrantState.dormantExpiredAt} is not null)::int`,
+          pausedByBreaker: sql<number>`count(*) filter (where ${workspaceGrantState.autoPausedByBreaker} = true)::int`,
+        })
+        .from(workspaceGrantState)
+        .where(eq(workspaceGrantState.organizationId, ctx.organizationId));
+
+      let autoExecuted = 0;
+      let vetoAutoExecuted = 0;
+      let vetoed = 0;
+      let manualApproved = 0;
+      let rejected = 0;
+      let redrafted = 0;
+      const grantedActionCounts = new Map<string, number>();
+
+      for (const grp of autoAuthGroups) {
+        const count = Number(grp.autoExecuted);
+        autoExecuted += count;
+        if (count > 0) {
+          grantedActionCounts.set(
+            grp.action,
+            (grantedActionCounts.get(grp.action) ?? 0) + count,
+          );
+        }
+      }
+      for (const grp of approvalGroups) {
+        const vetoCount = Number(grp.vetoAutoExecuted);
+        vetoAutoExecuted += vetoCount;
+        manualApproved += Number(grp.manualApproved);
+        vetoed += Number(grp.vetoed);
+        rejected += Number(grp.rejected);
+        redrafted += Number(grp.redrafted);
+        if (vetoCount > 0) {
+          grantedActionCounts.set(
+            grp.action,
+            (grantedActionCounts.get(grp.action) ?? 0) + vetoCount,
+          );
+        }
+      }
+
+      const degradedOngoing = Number(grantAgg?.degradedOngoing ?? 0);
+      const dormantExpired = Number(grantAgg?.dormantExpired ?? 0);
+      const pausedByBreaker = Number(grantAgg?.pausedByBreaker ?? 0);
+
+      const topGrantedActions = [...grantedActionCounts.entries()]
+        .map(([action, count]) => ({ action, count }))
+        .sort((a, b) => b.count - a.count || a.action.localeCompare(b.action))
+        .slice(0, 5);
+
+      return {
+        lookbackDays: input.lookbackDays,
+        fromAt: fromAt.toISOString(),
+        toAt: dbNow.toISOString(),
+        autoExecuted,
+        vetoAutoExecuted,
+        vetoed,
+        manualApproved,
+        rejected,
+        redrafted,
+        degradedOngoing,
+        dormantExpired,
+        pausedByBreaker,
+        topGrantedActions,
+      };
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.suggestions",
+    description:
+      "Owners and editors granted approval access: suggest scoped veto-window Trust Grants for repeated manually approved actions.",
+    permission: APPROVAL_READ,
+    mutation: false,
+    riskTier: "read",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: ApprovalGrantSuggestionsInput,
+    output: ApprovalGrantSuggestionsResult,
+    authorize: liveApprover,
+    handler: async (input, ctx) => {
+      const dbNow = await resolveDbNow(ctx.tx);
+      const fromAt = new Date(
+        dbNow.getTime() - input.lookbackDays * 86_400_000,
+      );
+      const { content: policy } = await loadApprovalPolicyStrict(
+        ctx.tx,
+        ctx.organizationId,
+      );
+
+      const rows = await ctx.tx
+        .select()
+        .from(workspaceApprovals)
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, ctx.organizationId),
+            eq(workspaceApprovals.status, "approved"),
+            isNotNull(workspaceApprovals.resolvedAt),
+            gte(workspaceApprovals.resolvedAt, fromAt),
+            ne(workspaceApprovals.resolvedBy, "system:veto-elapsed"),
+          ),
+        )
+        .orderBy(desc(workspaceApprovals.resolvedAt))
+        .limit(2000);
+
+      const legacyTokenIds = [
+        ...new Set(
+          rows
+            .filter(
+              (r) =>
+                r.requesterId === "" && r.agentId.startsWith("personal-ai:"),
+            )
+            .map((r) => r.agentId.slice("personal-ai:".length))
+            .filter((id) => id.length > 0),
+        ),
+      ];
+      const legacyTokenUserById = new Map<string, string>();
+      if (legacyTokenIds.length > 0) {
+        const tokRows = await ctx.tx
+          .select({ id: personalMcpTokens.id, userId: personalMcpTokens.userId })
+          .from(personalMcpTokens)
+          .where(
+            and(
+              eq(personalMcpTokens.organizationId, ctx.organizationId),
+              inArray(personalMcpTokens.id, legacyTokenIds),
+            ),
+          );
+        for (const t of tokRows) {
+          legacyTokenUserById.set(t.id, t.userId);
+        }
+      }
+
+      const catalogMap = new Map(actions.catalog().map((a) => [a.name, a]));
+      interface SuggestionBucket {
+        suggestionKey: string;
+        action: string;
+        requesterKind: RequesterKind;
+        actor: TrustGrantActor;
+        pinnedScope: TrustGrantPinnedScope;
+        approvedCount: number;
+        lastApprovedAt: Date;
+        maxRecipients: number;
+      }
+      const buckets = new Map<string, SuggestionBucket>();
+
+      for (const row of rows) {
+        const meta = catalogMap.get(row.action);
+        if (!meta || !meta.allowPolicyGrant || meta.governanceExcluded) {
+          continue;
+        }
+        let resolved: { kind: RequesterKind; requesterId: string };
+        if (row.requesterId !== "") {
+          resolved = { kind: row.requesterKind, requesterId: row.requesterId };
+        } else if (row.agentId.startsWith("personal-ai:")) {
+          const tokId = row.agentId.slice("personal-ai:".length);
+          const tokUserId = tokId ? legacyTokenUserById.get(tokId) : undefined;
+          resolved = tokUserId
+            ? { kind: "personal_ai", requesterId: tokUserId }
+            : { kind: "agent", requesterId: row.agentId };
+        } else {
+          const kind = effectiveRequesterKind(row);
+          resolved = { kind, requesterId: effectiveRequesterId(row, kind) };
+        }
+        if (resolved.kind === "user") continue;
+
+        let actor: TrustGrantActor | null = null;
+        if (resolved.kind === "personal_ai") {
+          const tokenId =
+            row.originKind === "personal_token"
+              ? (row.originRefId ??
+                (row.agentId.startsWith("personal-ai:")
+                  ? row.agentId.slice("personal-ai:".length)
+                  : null))
+              : row.agentId.startsWith("personal-ai:")
+                ? row.agentId.slice("personal-ai:".length)
+                : null;
+          if (!tokenId) continue;
+          actor = { kind: "personal_ai", tokenId };
+        } else if (resolved.kind === "automation") {
+          const schedId = row.policyDecision?.requesterScheduleId ?? null;
+          const schedHash =
+            row.policyDecision?.requesterScheduleDefinitionHash ?? null;
+          if (schedId && schedHash && z.uuid().safeParse(schedId).success) {
+            actor = {
+              kind: "schedule",
+              scheduleId: schedId,
+              scheduleDefinitionHash: schedHash,
+            };
+          } else {
+            const ruleId =
+              row.originKind === "automation_rule"
+                ? (row.originRefId ?? resolved.requesterId)
+                : row.agentId.startsWith("automation:")
+                  ? row.agentId.slice("automation:".length)
+                  : resolved.requesterId;
+            const defHash =
+              row.policyDecision?.requesterAutomationDefinitionHash ?? null;
+            if (!ruleId || !defHash) continue;
+            actor = {
+              kind: "automation_rule",
+              ruleId,
+              definitionHash: defHash,
+            };
+          }
+        } else {
+          const schedId = row.policyDecision?.requesterScheduleId ?? null;
+          const schedHash =
+            row.policyDecision?.requesterScheduleDefinitionHash ?? null;
+          actor = {
+            kind: "agent",
+            agentId: row.agentId,
+            ...(schedId && schedHash && z.uuid().safeParse(schedId).success
+              ? {
+                  scheduleId: schedId,
+                  scheduleDefinitionHash: schedHash,
+                }
+              : {}),
+          };
+        }
+
+        const facts = row.policyDecision?.factsSnapshot ?? {};
+        const audienceDefinitionHash =
+          typeof facts["audienceDefinitionHash"] === "string" &&
+          facts["audienceDefinitionHash"].length >= 16
+            ? facts["audienceDefinitionHash"]
+            : undefined;
+        const senderId =
+          typeof facts["senderId"] === "string" && facts["senderId"].length > 0
+            ? facts["senderId"]
+            : undefined;
+        const pinnedScope: TrustGrantPinnedScope = {
+          ...(audienceDefinitionHash ? { audienceDefinitionHash } : {}),
+          ...(senderId ? { senderIds: [senderId] } : {}),
+          ...(audienceDefinitionHash
+            ? { allowedRecipientScope: "pinned_audience" as const }
+            : {}),
+        };
+
+        const alreadyCovered = policy.trustGrants.some((g) => {
+          if (!g.enabled || g.action !== row.action) return false;
+          if (g.actor.kind !== actor!.kind) return false;
+          if (g.actor.kind === "agent" && actor!.kind === "agent") {
+            if (g.actor.agentId !== actor!.agentId) return false;
+          } else if (
+            g.actor.kind === "personal_ai" &&
+            actor!.kind === "personal_ai"
+          ) {
+            if (g.actor.tokenId !== actor!.tokenId) return false;
+          } else if (
+            g.actor.kind === "automation_rule" &&
+            actor!.kind === "automation_rule"
+          ) {
+            if (g.actor.ruleId !== actor!.ruleId) return false;
+          } else if (
+            g.actor.kind === "schedule" &&
+            actor!.kind === "schedule"
+          ) {
+            if (g.actor.scheduleId !== actor!.scheduleId) return false;
+          }
+          if (
+            g.pinnedScope.audienceDefinitionHash &&
+            g.pinnedScope.audienceDefinitionHash !== audienceDefinitionHash
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (alreadyCovered) continue;
+
+        const bucketKey = canonical({
+          action: row.action,
+          actor,
+          pinnedScope,
+        });
+        const recipientCount =
+          typeof facts["recipientCount"] === "number" &&
+          Number.isFinite(facts["recipientCount"])
+            ? Math.max(0, Math.trunc(facts["recipientCount"]))
+            : 0;
+        const approvedAt = row.resolvedAt ?? row.requestedAt;
+        const existingBucket = buckets.get(bucketKey);
+        if (existingBucket) {
+          existingBucket.approvedCount += 1;
+          if (approvedAt.getTime() > existingBucket.lastApprovedAt.getTime()) {
+            existingBucket.lastApprovedAt = approvedAt;
+          }
+          if (recipientCount > existingBucket.maxRecipients) {
+            existingBucket.maxRecipients = recipientCount;
+          }
+        } else {
+          buckets.set(bucketKey, {
+            suggestionKey: createHash("sha256")
+              .update(bucketKey)
+              .digest("hex")
+              .slice(0, 16),
+            action: row.action,
+            requesterKind: resolved.kind,
+            actor,
+            pinnedScope,
+            approvedCount: 1,
+            lastApprovedAt: approvedAt,
+            maxRecipients: recipientCount,
+          });
+        }
+      }
+
+      const suggestions = [...buckets.values()]
+        .filter((b) => b.approvedCount >= input.minApprovals)
+        .sort(
+          (a, b) =>
+            b.approvedCount - a.approvedCount ||
+            b.lastApprovedAt.getTime() - a.lastApprovedAt.getTime(),
+        )
+        .map((b) =>
+          SuggestedTrustGrant.parse({
+            suggestionKey: b.suggestionKey,
+            action: b.action,
+            requesterKind: b.requesterKind,
+            actor: b.actor,
+            pinnedScope: b.pinnedScope,
+            approvedCount: b.approvedCount,
+            lastApprovedAt: b.lastApprovedAt.toISOString(),
+            suggestedMode: "veto_window",
+            suggestedVetoWindowMinutes: 60,
+            suggestedDuration: "30d",
+            suggestedBudget: {
+              maxExecutionsPerWindow: Math.max(5, b.approvedCount * 2),
+              windowHours: 24,
+              ...(b.maxRecipients > 0
+                ? { maxRecipientsPerExecution: b.maxRecipients }
+                : {}),
+            },
+          }),
+        );
+
+      return { suggestions };
     },
   });
 
@@ -6164,6 +7701,27 @@ export function registerApprovalActions(
             ? ctx.actor.personalAi.tokenId
             : null;
 
+      let redraftAttempt = 0;
+      let redraftedFromApprovalId: string | null = null;
+      if (ctx.actor.kind === "agent" && ctx.actor.runId) {
+        const redraftLineage = await ports
+          ?.get(AgentRunTriggererPort)
+          ?.lookupRedraftLineage?.(ctx.tx, {
+            organizationId: ctx.organizationId,
+            runId: ctx.actor.runId,
+          });
+        if (redraftLineage) {
+          if (redraftLineage.redraftAttempt > 2) {
+            throw new ActionError(
+              "CONFLICT",
+              "Maximum of 2 redraft attempts reached for this request",
+            );
+          }
+          redraftAttempt = redraftLineage.redraftAttempt;
+          redraftedFromApprovalId = redraftLineage.redraftedFromApprovalId;
+        }
+      }
+
       await ctx.tx.insert(workspaceApprovals).values({
         organizationId: ctx.organizationId,
         id: approvalId,
@@ -6185,6 +7743,8 @@ export function registerApprovalActions(
         requestedByMemberId,
         originKind: checkpointOriginKind,
         originRefId: checkpointOriginRefId,
+        redraftAttempt,
+        redraftedFromApprovalId,
         checkpointJson: checkpoint,
         checkpointState: "awaiting_approval",
       });

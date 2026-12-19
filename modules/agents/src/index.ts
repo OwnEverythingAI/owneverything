@@ -64,6 +64,7 @@ export const manifest: PluginManifest = {
     "agents.paired.renewRunLease",
     "agents.paired.reportRun",
     "agents.worker.enqueueFromEvent",
+    "agents.worker.enqueueRedraft",
     "agents.worker.tickHeartbeats",
     "agents.worker.sweepExpiredRuns",
     "agents.worker.claimRun",

@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, lt } from "drizzle-orm";
 import { z } from "zod";
-import { EmailSendReceipt, OutboundEmail } from "@owneverything/contracts";
+import {
+  EmailSendReceipt,
+  ExecutionAuthorizationPort,
+  OutboundEmail,
+} from "@owneverything/contracts";
 import {
   ActionError,
   isSendBarrierActive,
@@ -56,7 +60,10 @@ const FinishReply = ReplyClaim.extend({
  * in `runSupportEmailOnce`, between these actions and outside any transaction.
  */
 export function installEmailWorkerActions(
-  { actions }: Pick<Parameters<ServerPlugin["install"]>[0], "actions">,
+  {
+    actions,
+    ports,
+  }: Pick<Parameters<ServerPlugin["install"]>[0], "actions" | "ports">,
   config: SupportEmailConfig,
   desk: {
     publish: Publish;
@@ -74,6 +81,7 @@ export function installEmailWorkerActions(
     reply: MessageRow,
     ticket: TicketRow,
     ctx: ActionContext,
+    options?: { readOnly?: boolean },
   ) {
     if (!rolePermissions || !reply.approvedBy || ticket.mergedIntoId)
       return false;
@@ -91,7 +99,47 @@ export function installEmailWorkerActions(
       return false;
     // The inbox the member approved sending from is still the configured one.
     const settings = await emailConfiguration(ctx.tx, ctx.organizationId);
-    return settings.hasApiKey && settings.inbox === reply.from;
+    if (!settings.hasApiKey || settings.inbox !== reply.from) {
+      return false;
+    }
+    if (reply.executionAuthorizationId && !options?.readOnly) {
+      const authPort = ports.get(ExecutionAuthorizationPort);
+      if (!authPort) return false;
+      const authRes = await authPort.verifyInTx(ctx.tx, {
+        organizationId: ctx.organizationId,
+        executionAuthorizationId: reply.executionAuthorizationId,
+        action: "support.reply.send",
+        expectedTargetRecordRef: {
+          module: "support",
+          type: "message",
+          id: reply.id,
+        },
+        requireUnpausedGrant: true,
+      });
+      if (!authRes.ok) return false;
+      if (authRes.factsJson != null) {
+        const authRecipient = authRes.factsJson["recipientEmail"];
+        if (
+          authRecipient != null &&
+          reply.to.trim().toLowerCase() !==
+            String(authRecipient).trim().toLowerCase()
+        ) {
+          return false;
+        }
+        const authSender = authRes.factsJson["senderId"];
+        if (
+          authSender != null &&
+          (settings.inbox ?? null) !== String(authSender)
+        ) {
+          return false;
+        }
+        const authTicket = authRes.factsJson["ticketId"];
+        if (authTicket != null && reply.ticketId !== String(authTicket)) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
   /** The ticket, then the reply, both locked: the order every reply action uses. */
   async function locked(candidate: MessageRow, ctx: ActionContext) {
@@ -255,7 +303,7 @@ export function installEmailWorkerActions(
         .select()
         .from(tickets)
         .where(and(inWorkspace(ctx), eq(tickets.id, reply.ticketId)));
-      if (!ticket || !(await sendable(reply, ticket, ctx))) return null;
+      if (!ticket || !(await sendable(reply, ticket, ctx, { readOnly: true }))) return null;
       const message = OutboundEmail.safeParse({
         from: reply.from,
         to: reply.to,

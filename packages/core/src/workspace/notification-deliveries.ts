@@ -3,8 +3,12 @@ import { and, asc, desc, eq, inArray, isNotNull, lt, lte, or } from "drizzle-orm
 import { z } from "zod";
 import {
   ActionRiskTier,
+  ApprovalPolicyDecisionLayer,
+  ApprovalPolicyOutcome,
+  ApproverEligibility,
   EnqueueNotificationDeliveries,
   EnqueueNotificationDeliveriesResult,
+  GovernanceCategory,
   ListNotificationDeliveries,
   NotificationDelivery,
   NotificationDeliveryKind,
@@ -12,6 +16,7 @@ import {
   OAuthBrokerPort,
   type NotificationDeliveryAdapter,
   type OAuthBroker,
+  type TrustGrantRule,
 } from "@owneverything/contracts";
 import {
   ActionError,
@@ -23,6 +28,7 @@ import type { ActionRuntime } from "../actions/runtime.ts";
 import type { Db } from "../db/index.ts";
 import type { EventBus } from "../events/bus.ts";
 import type { PortRegistry } from "../plugins/ports.ts";
+import { loadApprovalPolicyStrict } from "./approval-policy.ts";
 import { workspaceApprovals } from "./approval-schema.ts";
 import {
   APPROVAL_READ,
@@ -78,8 +84,84 @@ export const NotificationDeliveryPayload = z.strictObject({
     reason: z.string().nullable(),
     status: z.enum(["pending", "pending_veto"]).optional(),
     vetoExpiresAt: z.iso.datetime().nullable().optional(),
+    redraftAttempt: z.number().int().min(0).max(2).optional(),
+    governanceCategories: z.array(GovernanceCategory).optional(),
+    matchedExtraCheckCount: z.number().int().nonnegative().optional(),
+    grantSummary: z
+      .strictObject({
+        mode: z.enum(["auto", "veto_window"]),
+        vetoWindowMinutes: z.number().int().positive().nullable().optional(),
+        budgetSummary: z.string().optional(),
+      })
+      .optional(),
+    policyDecision: z
+      .strictObject({
+        outcome: ApprovalPolicyOutcome,
+        decidingLayer: ApprovalPolicyDecisionLayer,
+        requiredApproverRole: ApproverEligibility,
+        requireFourEyes: z.boolean(),
+        vetoWindowMinutes: z.number().int().positive().nullable().optional(),
+        governanceCategories: z.array(GovernanceCategory).optional(),
+        matchedExtraCheckCount: z.number().int().nonnegative().optional(),
+        grantSummary: z
+          .strictObject({
+            mode: z.enum(["auto", "veto_window"]),
+            vetoWindowMinutes: z.number().int().positive().nullable().optional(),
+            budgetSummary: z.string().optional(),
+          })
+          .optional(),
+      })
+      .nullable()
+      .optional(),
   }),
 });
+
+const ISO_CURRENCY_CODE = /^[A-Z]{3}$/;
+
+export function formatBudgetSummary(
+  budget: TrustGrantRule["budget"],
+): string | undefined {
+  const parts: string[] = [];
+  const windowSuffix =
+    budget.windowHours !== undefined ? `/${budget.windowHours}h` : "";
+  if (budget.maxExecutionsPerWindow !== undefined) {
+    parts.push(`${budget.maxExecutionsPerWindow} runs${windowSuffix}`);
+  }
+  if (budget.maxRecipientsPerExecution !== undefined) {
+    parts.push(`${budget.maxRecipientsPerExecution} rcpt/run`);
+  }
+  if (budget.maxRecipientsPerWindow !== undefined) {
+    parts.push(`${budget.maxRecipientsPerWindow} recipients${windowSuffix}`);
+  }
+  if (budget.maxAmountMinorPerWindow !== undefined) {
+    const currencyPart =
+      typeof budget.currency === "string" &&
+      ISO_CURRENCY_CODE.test(budget.currency)
+        ? ` ${budget.currency}`
+        : "";
+    parts.push(
+      `${budget.maxAmountMinorPerWindow}${currencyPart}${windowSuffix}`,
+    );
+  }
+  return parts.length > 0 ? parts.join(", ") : undefined;
+}
+
+function buildNumericGrantSummary(
+  grant: TrustGrantRule,
+  effectiveMode: "auto" | "veto_window",
+  vetoWindowMinutes: number | null | undefined,
+) {
+  const budgetSummary = formatBudgetSummary(grant.budget);
+  return {
+    mode: effectiveMode,
+    ...(vetoWindowMinutes !== undefined
+      ? { vetoWindowMinutes }
+      : grant.vetoWindowMinutes !== undefined
+        ? { vetoWindowMinutes: grant.vetoWindowMinutes }
+        : {}),
+    ...(budgetSummary ? { budgetSummary } : {}),
+  };
+}
 
 function view(row: Row): z.infer<typeof NotificationDelivery> {
   return {
@@ -453,6 +535,58 @@ export function registerNotificationDeliveryActions(
       (row.kind === "approval-veto-window" &&
         approval.status === "pending_veto");
     if (!statusMatches) return null;
+    let governanceCategories: z.infer<typeof GovernanceCategory>[] | undefined;
+    try {
+      const actionDef = actions.get(approval.action);
+      const cats = new Set<z.infer<typeof GovernanceCategory>>(
+        actionDef.governanceCategories,
+      );
+      if (actionDef.externalSend) {
+        cats.add("external_send");
+      }
+      if (cats.size > 0) {
+        governanceCategories = [...cats];
+      }
+    } catch {
+      governanceCategories = undefined;
+    }
+
+    const matchedIds = approval.policyDecision?.matchedExtraCheckIds ?? [];
+    const matchedExtraCheckCount =
+      approval.policyDecision !== null && approval.policyDecision !== undefined
+        ? matchedIds.length
+        : undefined;
+
+    let grantSummary:
+      | {
+          mode: "auto" | "veto_window";
+          vetoWindowMinutes?: number | null;
+          budgetSummary?: string;
+        }
+      | undefined;
+    const matchedGrantId = approval.policyDecision?.matchedGrantId ?? null;
+    if (matchedGrantId !== null) {
+      const { content: livePolicy } = await loadApprovalPolicyStrict(
+        ctx.tx,
+        ctx.organizationId,
+      );
+      const grant = livePolicy.trustGrants.find(
+        (g) => g.id === matchedGrantId,
+      );
+      if (grant) {
+        const effectiveMode: "auto" | "veto_window" =
+          approval.policyDecision?.decidingLayer === "trust_grant" &&
+          approval.status === "pending_veto"
+            ? "veto_window"
+            : grant.mode;
+        grantSummary = buildNumericGrantSummary(
+          grant,
+          effectiveMode,
+          approval.policyDecision?.vetoWindowMinutes,
+        );
+      }
+    }
+
     return {
       kind: row.kind,
       provider: row.provider,
@@ -468,6 +602,28 @@ export function registerNotificationDeliveryActions(
         reason: approval.reason,
         status: approval.status as "pending" | "pending_veto",
         vetoExpiresAt: approval.vetoExpiresAt?.toISOString() ?? null,
+        redraftAttempt: approval.redraftAttempt,
+        ...(governanceCategories ? { governanceCategories } : {}),
+        ...(matchedExtraCheckCount !== undefined && matchedExtraCheckCount > 0
+          ? { matchedExtraCheckCount }
+          : {}),
+        ...(grantSummary ? { grantSummary } : {}),
+        policyDecision: approval.policyDecision
+          ? {
+              outcome: approval.policyDecision.outcome,
+              decidingLayer: approval.policyDecision.decidingLayer,
+              requiredApproverRole: approval.policyDecision.requiredApproverRole,
+              requireFourEyes: approval.policyDecision.requireFourEyes,
+              ...(approval.policyDecision.vetoWindowMinutes !== undefined
+                ? { vetoWindowMinutes: approval.policyDecision.vetoWindowMinutes }
+                : {}),
+              ...(governanceCategories ? { governanceCategories } : {}),
+              ...(matchedExtraCheckCount !== undefined
+                ? { matchedExtraCheckCount }
+                : {}),
+              ...(grantSummary ? { grantSummary } : {}),
+            }
+          : null,
       },
     };
   }
@@ -939,6 +1095,21 @@ export async function runNotificationDeliveryOnce(
           : {}),
         ...(payload.approval.vetoExpiresAt !== undefined
           ? { vetoExpiresAt: payload.approval.vetoExpiresAt }
+          : {}),
+        ...(payload.approval.redraftAttempt !== undefined
+          ? { redraftAttempt: payload.approval.redraftAttempt }
+          : {}),
+        ...(payload.approval.policyDecision !== undefined
+          ? { policyDecision: payload.approval.policyDecision }
+          : {}),
+        ...(payload.approval.governanceCategories !== undefined
+          ? { governanceCategories: payload.approval.governanceCategories }
+          : {}),
+        ...(payload.approval.matchedExtraCheckCount !== undefined
+          ? { matchedExtraCheckCount: payload.approval.matchedExtraCheckCount }
+          : {}),
+        ...(payload.approval.grantSummary !== undefined
+          ? { grantSummary: payload.approval.grantSummary }
           : {}),
       },
       ...(options.signal ? { signal: options.signal } : {}),

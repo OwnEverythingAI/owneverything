@@ -15,6 +15,13 @@
       "when": 1797179805172,
       "tag": "0001_yielding_black_bolt",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797660221878,
+      "tag": "0002_typical_boomer",
+      "breakpoints": true
     }
   ]
 }

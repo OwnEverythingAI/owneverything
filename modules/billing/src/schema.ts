@@ -84,6 +84,10 @@ export const billingInvoices = pgTable(
     emailLeaseExpiresAt: text("email_lease_expires_at"),
     emailLeaseToken: uuid("email_lease_token"),
     emailErrorCode: text("email_error_code"),
+    executionAuthorizationId: uuid("execution_authorization_id"),
+    paymentLinkExecutionAuthorizationId: uuid(
+      "payment_link_execution_authorization_id",
+    ),
     version: integer("version").notNull().default(1),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),

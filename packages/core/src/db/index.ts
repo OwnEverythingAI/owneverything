@@ -111,17 +111,17 @@ export async function migratePlugin(
 }
 
 /** Refuse edited history and code downgrades before applying new migrations. Run as one deployment job. */
-async function checkedMigrate(
-  db: Db,
+async function runCheckedMigrateBody(
+  targetDb: Db,
+  migrations: ReturnType<typeof readMigrationFiles>,
   migrationsFolder: string,
   table: string,
 ): Promise<void> {
-  const migrations = readMigrationFiles({ migrationsFolder });
-  const [journal] = await db.execute(
+  const [journal] = await targetDb.execute(
     sql`select to_regclass(${`drizzle.${table}`}) as name`,
   );
   if (journal?.["name"]) {
-    const applied = await db.execute(
+    const applied = await targetDb.execute(
       sql`select hash, created_at from ${sql.identifier("drizzle")}.${sql.identifier(table)} order by created_at`,
     );
     for (const [index, row] of [...applied].entries()) {
@@ -136,7 +136,76 @@ async function checkedMigrate(
         );
     }
   }
-  await drizzleMigrate(db, { migrationsFolder, migrationsTable: table });
+  await drizzleMigrate(targetDb, { migrationsFolder, migrationsTable: table });
+}
+
+async function checkedMigrate(
+  db: Db,
+  migrationsFolder: string,
+  table: string,
+): Promise<void> {
+  const migrations = readMigrationFiles({ migrationsFolder });
+  const client = (db as unknown as { $client?: postgres.Sql }).$client;
+  if (client && typeof client.reserve === "function") {
+    const reserved = await client.reserve();
+    try {
+      await reserved`select pg_advisory_lock(hashtextextended('checkedMigrate', 0))`;
+      try {
+        // Relies on Drizzle's postgres-js migrator calling begin(cb) + unsafe(...)
+        // without nested savepoints or custom transaction options.
+        const pinnedClient = new Proxy(reserved, {
+          get(target, prop, receiver) {
+            if (prop === "options") {
+              return (
+                client as unknown as { options?: unknown }
+              ).options;
+            }
+            if (prop === "begin") {
+              return async <T>(
+                cbOrOptions: unknown,
+                maybeCb?: (txSql: postgres.TransactionSql) => T | Promise<T>,
+              ): Promise<T> => {
+                const cb =
+                  typeof cbOrOptions === "function"
+                    ? (cbOrOptions as (
+                        txSql: postgres.TransactionSql,
+                      ) => T | Promise<T>)
+                    : maybeCb!;
+                await reserved.unsafe("BEGIN");
+                try {
+                  const res = await cb(
+                    pinnedClient as unknown as postgres.TransactionSql,
+                  );
+                  await reserved.unsafe("COMMIT");
+                  return res;
+                } catch (error) {
+                  await reserved.unsafe("ROLLBACK").catch(() => {});
+                  throw error;
+                }
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        }) as unknown as postgres.Sql;
+        const pinnedDb = drizzle(pinnedClient, { schema: coreSchema });
+        await runCheckedMigrateBody(
+          pinnedDb,
+          migrations,
+          migrationsFolder,
+          table,
+        );
+      } finally {
+        await reserved`select pg_advisory_unlock(hashtextextended('checkedMigrate', 0))`.catch(
+          () => {},
+        );
+      }
+    } finally {
+      reserved.release();
+    }
+    return;
+  }
+  await runCheckedMigrateBody(db, migrations, migrationsFolder, table);
 }
 
 const TRANSIENT_PG_CODES = new Set([

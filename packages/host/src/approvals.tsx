@@ -544,6 +544,102 @@ export function buildTrustGrantPrefillFromApproval(
   };
 }
 
+export function canRequestRedraft(
+  row: Pick<WorkspaceApproval, "status" | "requesterKind" | "redraftAttempt">,
+): boolean {
+  return (
+    row.status === "pending" &&
+    row.requesterKind === "agent" &&
+    (row.redraftAttempt ?? 0) < 2
+  );
+}
+
+export function buildRedraftRejectInput(
+  target: Pick<WorkspaceApproval, "id" | "version">,
+  redraftFeedback: string,
+  note?: string,
+) {
+  const trimmedFeedback = redraftFeedback.trim().slice(0, 1000);
+  const trimmedNote = note?.trim().slice(0, 500);
+  return {
+    id: target.id,
+    expectedVersion: target.version,
+    requestRedraft: true as const,
+    ...(trimmedFeedback ? { redraftFeedback: trimmedFeedback } : {}),
+    ...(trimmedNote ? { note: trimmedNote } : {}),
+  };
+}
+
+interface KeyboardNavTargetLike {
+  tagName?: string;
+  isContentEditable?: boolean;
+  getAttribute?(name: string): string | null;
+  closest?(selector: string): unknown;
+}
+
+function isInteractiveOrEditableNode(
+  node: unknown,
+  key: string | undefined,
+): boolean {
+  if (!node || typeof node !== "object") return false;
+  const el = node as KeyboardNavTargetLike;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  if (el.isContentEditable) return true;
+  const ceAttr = el.getAttribute?.("contenteditable");
+  if (ceAttr === "" || ceAttr === "true" || ceAttr === "plaintext-only") {
+    return true;
+  }
+  if (
+    el.closest?.(
+      'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="dialog"], dialog',
+    )
+  ) {
+    return true;
+  }
+  if (key === "Enter") {
+    if (tag === "BUTTON" || tag === "A" || tag === "SUMMARY") return true;
+    if (el.closest?.('button, a, [role="button"], [role="link"], summary')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isKeyboardNavSuppressed(
+  event: {
+    defaultPrevented?: boolean;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    key?: string;
+    target?: unknown;
+  },
+  activeElement?: unknown,
+): boolean {
+  if (event.defaultPrevented) return true;
+  if (event.metaKey || event.ctrlKey || event.altKey) return true;
+  if (isInteractiveOrEditableNode(event.target, event.key)) return true;
+  if (isInteractiveOrEditableNode(activeElement, event.key)) return true;
+  return false;
+}
+
+export function nextApprovalSelectionIndex(
+  currentIndex: number,
+  totalCount: number,
+  key: "j" | "k",
+): number {
+  if (totalCount <= 0) return -1;
+  if (key === "j") {
+    if (currentIndex < 0) return 0;
+    return Math.min(totalCount - 1, currentIndex + 1);
+  }
+  if (currentIndex < 0) return totalCount - 1;
+  return Math.max(0, currentIndex - 1);
+}
+
 export function applyResolvedRows(
   rows: readonly WorkspaceApproval[],
   updated: readonly WorkspaceApproval[],
@@ -1198,16 +1294,18 @@ function LiveApprovals({
 
   const [inspecting, setInspecting] = useState<WorkspaceApproval | null>(null);
   const [mode, setMode] = useState<
-    "review" | "edit" | "reject" | "veto" | "run_now"
+    "review" | "edit" | "reject" | "redraft" | "veto" | "run_now"
   >("review");
   const [cancelled, setCancelled] = useState<
-    "edit" | "reject" | "veto" | "run_now" | null
+    "edit" | "reject" | "redraft" | "veto" | "run_now" | null
   >(null);
   const [editedInputJson, setEditedInputJson] = useState("");
   const [editEditorMode, setEditEditorMode] = useState<"structured" | "json">(
     "structured",
   );
   const [note, setNote] = useState("");
+  const [redraftFeedback, setRedraftFeedback] = useState("");
+  const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
 
   // Explicit human-confirmed Business Memory capture
@@ -1403,6 +1501,48 @@ function LiveApprovals({
   }, [actions]);
 
   useEffect(() => {
+    if (focusedRowId && !rows.some((row) => row.id === focusedRowId)) {
+      setFocusedRowId(null);
+    }
+  }, [focusedRowId, rows]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || policyView || slackView) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (inspecting || batchReviewOpen) return;
+      if (event.key !== "j" && event.key !== "k" && event.key !== "Enter") {
+        return;
+      }
+      if (isKeyboardNavSuppressed(event, document.activeElement)) return;
+      if (rows.length === 0) return;
+
+      if (event.key === "j" || event.key === "k") {
+        event.preventDefault();
+        const currentIndex = focusedRowId
+          ? rows.findIndex((row) => row.id === focusedRowId)
+          : -1;
+        const nextIndex = nextApprovalSelectionIndex(
+          currentIndex,
+          rows.length,
+          event.key,
+        );
+        const nextRow = nextIndex >= 0 ? rows[nextIndex] : undefined;
+        if (nextRow) setFocusedRowId(nextRow.id);
+        return;
+      }
+
+      if (event.key === "Enter" && focusedRowId) {
+        const target = rows.find((row) => row.id === focusedRowId);
+        if (!target) return;
+        event.preventDefault();
+        void openDetails(target);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [policyView, slackView, inspecting, batchReviewOpen, rows, focusedRowId]);
+
+  useEffect(() => {
     const dialog = detailDialog.current;
     if (!dialog) return;
     if (inspecting && !dialog.open) dialog.showModal();
@@ -1591,6 +1731,38 @@ function LiveApprovals({
       applyResolved([updated]);
       closeDetails();
       setNotice(`Rejected ${approvalDisplayLabel(updated)}.`);
+    } catch (cause) {
+      setDialogError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function confirmRedraft() {
+    const target = inspecting;
+    if (loading || pending || !canManage || !target || !canRequestRedraft(target)) {
+      return;
+    }
+    setPending(true);
+    setDialogError(null);
+    setNotice("");
+    const key =
+      rowKeys.current.get(`redraft:${target.id}`) ?? crypto.randomUUID();
+    rowKeys.current.set(`redraft:${target.id}`, key);
+    try {
+      const updated = WorkspaceApproval.parse(
+        await actions.execute(
+          "workspace.approval.reject",
+          buildRedraftRejectInput(target, redraftFeedback, note),
+          key,
+        ),
+      );
+      rowKeys.current.delete(`redraft:${target.id}`);
+      applyResolved([updated]);
+      closeDetails();
+      setNotice(
+        `Requested agent redraft for ${approvalDisplayLabel(updated)}.`,
+      );
     } catch (cause) {
       setDialogError(errorText(cause));
     } finally {
@@ -1904,6 +2076,7 @@ function LiveApprovals({
     setCancelled(null);
     setDialogError(null);
     setNote("");
+    setRedraftFeedback("");
     resetMemoryCapture();
     setInspecting(null);
     syncUrlAndViewState(requested, null);
@@ -2153,6 +2326,13 @@ function LiveApprovals({
           <button
             className="quiet"
             type="button"
+            onClick={() => show(POLICY_VIEW)}
+          >
+            Insights &amp; Replay
+          </button>
+          <button
+            className="quiet"
+            type="button"
             aria-disabled={loading || pending}
             aria-busy={loading}
             onClick={() => {
@@ -2309,10 +2489,17 @@ function LiveApprovals({
             <tbody>
               {rows.map((row) => {
                 const displayLabel = approvalDisplayLabel(row);
+                const rowClasses = [
+                  selected.has(row.id) ? "selected" : "",
+                  focusedRowId === row.id ? "approvals-row-focused" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
                 return (
                   <tr
                     key={row.id}
-                    className={selected.has(row.id) ? "selected" : undefined}
+                    className={rowClasses || undefined}
+                    data-focused={focusedRowId === row.id ? "true" : undefined}
                   >
                     {selectable && (
                       <td className="select-col">
@@ -2364,6 +2551,11 @@ function LiveApprovals({
                       {(row.batchLabel || row.batchId) && (
                         <span className="badge approvals-batch">
                           {row.batchLabel || `Batch ${short(row.batchId!)}`}
+                        </span>
+                      )}
+                      {(row.redraftAttempt ?? 0) > 0 && (
+                        <span className="badge">
+                          Redraft #{row.redraftAttempt}
                         </span>
                       )}
                       <ApprovalPolicyBadges approval={row} nowMs={nowMs} compact />
@@ -2571,6 +2763,11 @@ function LiveApprovals({
                 <span className={`badge${STATUS_TONE[inspecting.status]}`}>
                   {STATUS_LABELS[inspecting.status]}
                 </span>
+                {(inspecting.redraftAttempt ?? 0) > 0 && (
+                  <span className="badge">
+                    Redraft #{inspecting.redraftAttempt}
+                  </span>
+                )}
                 {inspecting.originalInput != null && (
                   <span className="badge">Edited</span>
                 )}
@@ -2694,6 +2891,16 @@ function LiveApprovals({
                 <>
                   <dt>Resolution note</dt>
                   <dd>{inspecting.resolutionNote}</dd>
+                </>
+              )}
+              {inspecting.redraftFeedback && (
+                <>
+                  <dt>Redraft feedback</dt>
+                  <dd>
+                    <pre className="approvals-excerpt">
+                      {inspecting.redraftFeedback}
+                    </pre>
+                  </dd>
                 </>
               )}
               {inspecting.executionReceiptKey && (
@@ -3130,6 +3337,56 @@ function LiveApprovals({
                     </button>
                   </div>
                 </fieldset>
+              ) : mode === "redraft" ? (
+                <fieldset className="record-fields approvals-resolve">
+                  <label>
+                    Redraft feedback for agent
+                    <textarea
+                      autoFocus
+                      rows={3}
+                      maxLength={1000}
+                      value={redraftFeedback}
+                      disabled={pending}
+                      placeholder="Explain what the agent should revise in the next draft"
+                      onChange={(event) =>
+                        setRedraftFeedback(event.target.value)
+                      }
+                    />
+                  </label>
+                  <label>
+                    Resolution note (optional)
+                    <textarea
+                      rows={2}
+                      maxLength={500}
+                      value={note}
+                      disabled={pending}
+                      placeholder="Optional note on the approval record"
+                      onChange={(event) => setNote(event.target.value)}
+                    />
+                  </label>
+                  <p className="record-caption">
+                    Rejects this draft and requests a revised agent draft (up to
+                    2 redraft attempts).
+                  </p>
+                  <div className="dialog-actions approvals-detail-actions">
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={pending}
+                      onClick={cancelForm}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={pending}
+                      onClick={() => void confirmRedraft()}
+                    >
+                      {pending ? "Requesting…" : "Confirm Request Redraft"}
+                    </button>
+                  </div>
+                </fieldset>
               ) : mode === "reject" ? (
                 <fieldset className="record-fields approvals-resolve">
                   <label>
@@ -3303,6 +3560,21 @@ function LiveApprovals({
                   >
                     Reject
                   </button>
+                  {canRequestRedraft(inspecting) && (
+                    <button
+                      type="button"
+                      autoFocus={cancelled === "redraft"}
+                      disabled={pending}
+                      onClick={() => {
+                        setRedraftFeedback("");
+                        setNote("");
+                        setDialogError(null);
+                        setMode("redraft");
+                      }}
+                    >
+                      Request Redraft
+                    </button>
+                  )}
                   <button
                     type="button"
                     autoFocus={cancelled === "edit"}

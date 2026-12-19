@@ -365,6 +365,7 @@ export function registerExternalAppActions(
     permission: APP_MANAGE,
     mutation: true,
     riskTier: "admin",
+    governanceCategories: ["destructive"],
     agentInvocable: false,
     input: ExternalAppChangeInput,
     output: ExternalAppView,
@@ -465,9 +466,31 @@ export function registerExternalAppActions(
     permission: CONNECTION_MANAGE,
     mutation: true,
     riskTier: "external_effect",
+    governanceCategories: ["external_send"],
     agentInvocable: true,
     managedAgentCallable: true,
     personalAiCallable: true,
+    approvalPolicyFacts: async (input, ctx) => {
+      const service = ports?.get(ExternalToolPort);
+      const tool = service
+        ? await service.findTool(
+            ctx.tx,
+            ctx.organizationId,
+            input.appSlug,
+            input.toolName,
+          )
+        : null;
+      return tool
+        ? {
+            installedExternalTool: {
+              installationId: tool.appId,
+              appSlug: tool.appSlug,
+              toolName: tool.toolName,
+              schemaHash: tool.pinnedHash ?? null,
+            },
+          }
+        : {};
+    },
     input: InvokeExternalToolInput,
     output: InvokeExternalToolResult,
     authorize: authorizeExternalToolInvoke,

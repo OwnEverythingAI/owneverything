@@ -9,6 +9,9 @@ import {
   DealWonPayload,
 } from "@owneverything/contracts";
 import {
+  PendingApprovalOutcome,
+} from "@owneverything/contracts";
+import {
   createDb,
   migrateCore,
   PluginRegistry,
@@ -21,6 +24,7 @@ import {
   setWorkspaceAppEnabled,
   type Principal,
 } from "@owneverything/core";
+import { workspacePlugin } from "@owneverything/core/workspace";
 import { DealWon, manifest } from "./index.ts";
 import { registerCrmActions, migrateCrm } from "./server.ts";
 
@@ -322,5 +326,180 @@ test(
       );
     }
     await migrateCrm(connection.db);
+  },
+);
+
+test(
+  "CRM actions declare governanceCategories and deal approvalPolicyFacts gate high-value deals",
+  { skip },
+  async () => {
+    assert.deepEqual(actions.get("crm.contact.merge").governanceCategories, [
+      "destructive",
+    ]);
+    assert.deepEqual(actions.get("crm.import.csv").governanceCategories, [
+      "destructive",
+    ]);
+    assert.deepEqual(actions.get("crm.export.csv").governanceCategories, [
+      "compliance",
+    ]);
+    assert.deepEqual(actions.get("crm.deal.create").governanceCategories, [
+      "money_movement",
+    ]);
+    assert.deepEqual(actions.get("crm.deal.update").governanceCategories, [
+      "money_movement",
+    ]);
+
+    const govOrg = `crm-gov-${randomUUID()}`;
+    const ownerId = `crm-owner-${randomUUID()}`;
+    const govPlugins = new PluginRegistry();
+    govPlugins.register(workspacePlugin.manifest);
+    govPlugins.register(manifest);
+    const govActions = new ActionRegistry(govPlugins);
+    const govAttributes = new AttributeRegistry(govPlugins);
+    const govBus = new PostgresOutboxEventBus(connection.db);
+    const govRuntime = new ActionRuntime(connection.db, govActions, govBus);
+    workspacePlugin.install({
+      actions: govActions,
+      configurations: new (await import("@owneverything/core")).ConfigurationRegistry(),
+      attributes: govAttributes,
+      bus: govBus,
+      execute: (a, i, p, k) => govRuntime.execute(a, i, p, k),
+      ports: new (await import("@owneverything/core")).PortRegistry(govPlugins),
+    });
+    registerCrmActions(govActions, govAttributes, govBus);
+
+    await connection.db.insert(coreSchema.user).values({
+      id: ownerId,
+      name: "CRM Gov Owner",
+      email: `${ownerId}@example.test`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await connection.db.insert(coreSchema.memberships).values({
+      organizationId: govOrg,
+      userId: ownerId,
+      role: "owner",
+    });
+    await setWorkspaceAppEnabled(connection.db, govOrg, "crm", true);
+
+    const govOwner: Principal = {
+      organizationId: govOrg,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...workspacePlugin.manifest.permissions, ...manifest.permissions],
+    };
+
+    try {
+      const company = CompanyRecord.parse(
+        await govRuntime.execute(
+          "crm.company.create",
+          { name: "Deal Gov Co" },
+          govOwner,
+          randomUUID(),
+        ),
+      );
+      await govRuntime.execute(
+        "workspace.approval.policy.publish",
+        {
+          expectedRevision: null,
+          content: {
+            schemaVersion: 2,
+            humanConfirmationForAiSends: true,
+            fourEyesApproval: false,
+            extraChecks: [
+              {
+                id: "high-value-deal",
+                name: "High value deal check",
+                enabled: true,
+                governanceCategories: ["money_movement"],
+                conditions: { minAmountMinor: 100_000, currency: "USD" },
+                effect: "require_approval",
+              },
+            ],
+            trustGrants: [],
+          },
+        },
+        govOwner,
+        randomUUID(),
+      );
+
+      // Small deal ($500) executes immediately
+      const smallDeal = DealRecord.parse(
+        await govRuntime.execute(
+          "crm.deal.create",
+          {
+            name: "Small Deal",
+            companyId: company.id,
+            currency: "USD",
+            valueMinor: 50_000,
+          },
+          govOwner,
+          randomUUID(),
+        ),
+      );
+
+      // High-value deal creation ($1,500) intercepts with amountMinor & currency facts
+      const pendingCreate = PendingApprovalOutcome.parse(
+        await govRuntime.execute(
+          "crm.deal.create",
+          {
+            name: "Big Deal",
+            companyId: company.id,
+            currency: "USD",
+            valueMinor: 150_000,
+          },
+          govOwner,
+          randomUUID(),
+        ),
+      );
+      const createApproval = (await govRuntime.execute(
+        "workspace.approval.get",
+        { id: pendingCreate.approvalId },
+        govOwner,
+      )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+      assert.deepEqual(createApproval.policyDecision?.factsSnapshot, {
+        amountMinor: 150_000,
+        currency: "USD",
+      });
+
+      // Updating smallDeal above threshold ($2,000) intercepts via crm.deal.update facts
+      const pendingUpdate = PendingApprovalOutcome.parse(
+        await govRuntime.execute(
+          "crm.deal.update",
+          {
+            id: smallDeal.id,
+            expectedVersion: smallDeal.version,
+            valueMinor: 200_000,
+          },
+          govOwner,
+          randomUUID(),
+        ),
+      );
+      const updateApproval = (await govRuntime.execute(
+        "workspace.approval.get",
+        { id: pendingUpdate.approvalId },
+        govOwner,
+      )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+      assert.deepEqual(updateApproval.policyDecision?.factsSnapshot, {
+        amountMinor: 200_000,
+        currency: "USD",
+      });
+    } finally {
+      await connection.db
+        .delete(coreSchema.workspaceApprovals)
+        .where(eq(coreSchema.workspaceApprovals.organizationId, govOrg));
+      await connection.db
+        .delete(coreSchema.configurationRevisions)
+        .where(eq(coreSchema.configurationRevisions.organizationId, govOrg));
+      await connection.db
+        .delete(coreSchema.workspaceApps)
+        .where(eq(coreSchema.workspaceApps.organizationId, govOrg));
+      await connection.db
+        .delete(coreSchema.memberships)
+        .where(eq(coreSchema.memberships.organizationId, govOrg));
+      await connection.db
+        .delete(coreSchema.user)
+        .where(eq(coreSchema.user.id, ownerId));
+    }
   },
 );

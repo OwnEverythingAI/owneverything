@@ -254,8 +254,10 @@ export const TrustGrantRule = z
     action: z.string().min(1).max(200),
     mode: z.enum(["auto", "veto_window"]),
     vetoWindowMinutes: z.number().int().min(1).max(1440).optional(),
-    duration: z.enum(["30d", "90d"]),
+    duration: z.enum(["30d", "90d", "ongoing"]),
     expiresAt: z.iso.datetime().nullable(),
+    promotedFromDuration: z.enum(["30d", "90d"]).optional(),
+    promotedAt: z.iso.datetime().optional(),
     budget: TrustGrantBudget,
     pinnedScope: TrustGrantPinnedScope,
     createdByUserId: z.string().min(1).max(200),
@@ -268,6 +270,23 @@ export const TrustGrantRule = z
         message:
           "Bounded trust grants (30d/90d) require an explicit expiresAt timestamp",
       });
+    }
+    if (rule.duration === "ongoing") {
+      if (rule.expiresAt !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["expiresAt"],
+          message: "Ongoing trust grants must have expiresAt set to null",
+        });
+      }
+      if (!rule.promotedFromDuration || !rule.promotedAt) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["duration"],
+          message:
+            "Ongoing trust grants must record promotedFromDuration and promotedAt from owner promotion",
+        });
+      }
     }
     if (rule.mode === "veto_window" && rule.vetoWindowMinutes === undefined) {
       ctx.addIssue({
@@ -429,6 +448,9 @@ export const WorkspaceApproval = z.object({
   requestedByMemberId: z.string().nullable().optional(),
   originKind: ApprovalOriginKind.nullable().optional(),
   originRefId: z.string().nullable().optional(),
+  redraftAttempt: z.number().int().min(0).max(2).optional(),
+  redraftedFromApprovalId: z.uuid().nullable().optional(),
+  redraftFeedback: z.string().max(1000).nullable().optional(),
 });
 export type WorkspaceApproval = z.infer<typeof WorkspaceApproval>;
 
@@ -510,10 +532,138 @@ export const TrustGrantStateView = z.object({
   autoPausedByBreaker: z.boolean(),
   revocationGeneration: z.number().int().positive(),
   lastCheckedInAt: z.iso.datetime().nullable(),
+  lastCheckInAt: z.iso.datetime().nullable().optional(),
+  nextCheckInDueAt: z.iso.datetime().nullable().optional(),
+  degradedToVetoAt: z.iso.datetime().nullable().optional(),
+  degradedReason: z.string().nullable().optional(),
+  dormantExpiredAt: z.iso.datetime().nullable().optional(),
   lastExecutedAt: z.iso.datetime().nullable(),
   updatedAt: z.iso.datetime(),
 });
 export type TrustGrantStateView = z.infer<typeof TrustGrantStateView>;
+
+export const CheckInTrustGrantInput = z.strictObject({
+  grantId: z.string().min(1).max(200),
+});
+export type CheckInTrustGrantInput = z.infer<typeof CheckInTrustGrantInput>;
+
+export const PromoteTrustGrantInput = z.strictObject({
+  grantId: z.string().min(1).max(200),
+  expectedRevision: z.number().int().positive().nullable().optional(),
+});
+export type PromoteTrustGrantInput = z.infer<typeof PromoteTrustGrantInput>;
+
+export const ApprovalConsequenceReplayInput = z.strictObject({
+  lookbackDays: z.number().int().min(1).max(90).default(30),
+  action: z.string().min(1).max(200).optional(),
+  grantId: z.string().min(1).max(200).optional(),
+});
+export type ApprovalConsequenceReplayInput = z.infer<
+  typeof ApprovalConsequenceReplayInput
+>;
+
+export const ApprovalConsequenceReplayCounts = z.object({
+  autoExecuted: z.number().int().nonnegative(),
+  vetoAutoExecuted: z.number().int().nonnegative(),
+  vetoed: z.number().int().nonnegative(),
+  manualApproved: z.number().int().nonnegative(),
+  rejected: z.number().int().nonnegative(),
+  expired: z.number().int().nonnegative(),
+  redrafted: z.number().int().nonnegative(),
+  escalated: z.number().int().nonnegative(),
+  pending: z.number().int().nonnegative(),
+  pendingVeto: z.number().int().nonnegative(),
+});
+export type ApprovalConsequenceReplayCounts = z.infer<
+  typeof ApprovalConsequenceReplayCounts
+>;
+
+export const ApprovalConsequenceReplayActionSummary = z.object({
+  action: z.string(),
+  total: z.number().int().nonnegative(),
+  autoExecuted: z.number().int().nonnegative(),
+  vetoAutoExecuted: z.number().int().nonnegative(),
+  vetoed: z.number().int().nonnegative(),
+  manualApproved: z.number().int().nonnegative(),
+  rejected: z.number().int().nonnegative(),
+  expired: z.number().int().nonnegative(),
+  redrafted: z.number().int().nonnegative(),
+  escalated: z.number().int().nonnegative(),
+});
+export type ApprovalConsequenceReplayActionSummary = z.infer<
+  typeof ApprovalConsequenceReplayActionSummary
+>;
+
+export const ApprovalConsequenceReplayResult = z.object({
+  lookbackDays: z.number().int().positive(),
+  fromAt: z.iso.datetime(),
+  toAt: z.iso.datetime(),
+  totalEvaluated: z.number().int().nonnegative(),
+  counts: ApprovalConsequenceReplayCounts,
+  byAction: z.array(ApprovalConsequenceReplayActionSummary),
+});
+export type ApprovalConsequenceReplayResult = z.infer<
+  typeof ApprovalConsequenceReplayResult
+>;
+
+export const ApprovalTrustDigestInput = z.strictObject({
+  lookbackDays: z.number().int().min(1).max(90).default(7),
+});
+export type ApprovalTrustDigestInput = z.infer<typeof ApprovalTrustDigestInput>;
+
+export const ApprovalTrustDigestResult = z.object({
+  lookbackDays: z.number().int().positive(),
+  fromAt: z.iso.datetime(),
+  toAt: z.iso.datetime(),
+  autoExecuted: z.number().int().nonnegative(),
+  vetoAutoExecuted: z.number().int().nonnegative(),
+  vetoed: z.number().int().nonnegative(),
+  manualApproved: z.number().int().nonnegative(),
+  rejected: z.number().int().nonnegative(),
+  redrafted: z.number().int().nonnegative(),
+  degradedOngoing: z.number().int().nonnegative(),
+  dormantExpired: z.number().int().nonnegative(),
+  pausedByBreaker: z.number().int().nonnegative(),
+  topGrantedActions: z.array(
+    z.object({
+      action: z.string(),
+      count: z.number().int().nonnegative(),
+    }),
+  ),
+});
+export type ApprovalTrustDigestResult = z.infer<
+  typeof ApprovalTrustDigestResult
+>;
+
+export const ApprovalGrantSuggestionsInput = z.strictObject({
+  lookbackDays: z.number().int().min(1).max(90).default(30),
+  minApprovals: z.number().int().min(2).max(50).default(3),
+});
+export type ApprovalGrantSuggestionsInput = z.infer<
+  typeof ApprovalGrantSuggestionsInput
+>;
+
+export const SuggestedTrustGrant = z.object({
+  suggestionKey: z.string(),
+  action: z.string(),
+  requesterKind: RequesterKind,
+  actor: TrustGrantActor,
+  pinnedScope: TrustGrantPinnedScope,
+  approvedCount: z.number().int().positive(),
+  lastApprovedAt: z.iso.datetime(),
+  suggestedMode: z.literal("veto_window"),
+  suggestedVetoWindowMinutes: z.number().int().positive(),
+  suggestedDuration: z.literal("30d"),
+  suggestedBudget: TrustGrantBudget,
+});
+export type SuggestedTrustGrant = z.infer<typeof SuggestedTrustGrant>;
+
+export const ApprovalGrantSuggestionsResult = z.object({
+  suggestions: z.array(SuggestedTrustGrant),
+});
+export type ApprovalGrantSuggestionsResult = z.infer<
+  typeof ApprovalGrantSuggestionsResult
+>;
 
 export const ListTrustGrantStatesResult = z.object({
   states: z.array(TrustGrantStateView),
@@ -552,6 +702,8 @@ export const RejectWorkspaceApproval = z.strictObject({
   id: z.uuid(),
   expectedVersion: z.number().int().positive().optional(),
   note: z.string().trim().max(500).optional(),
+  requestRedraft: z.boolean().optional(),
+  redraftFeedback: z.string().trim().max(1000).optional(),
 });
 export type RejectWorkspaceApproval = z.infer<typeof RejectWorkspaceApproval>;
 
@@ -694,6 +846,7 @@ export const ApprovalPolicyCatalogAction = z.object({
   allowPolicyGrant: z.boolean(),
   editableApprovalFields: z.array(z.string()),
   governanceExcluded: z.boolean(),
+  hasCircuitBreaker: z.boolean().optional(),
 });
 export type ApprovalPolicyCatalogAction = z.infer<
   typeof ApprovalPolicyCatalogAction
@@ -782,6 +935,10 @@ export interface AgentRunTriggererService {
     db: unknown,
     input: { organizationId: string; runId: string },
   ): Promise<string | null>;
+  lookupRedraftLineage?(
+    db: unknown,
+    input: { organizationId: string; runId: string },
+  ): Promise<{ redraftAttempt: number; redraftedFromApprovalId: string } | null>;
 }
 
 export const AgentRunTriggererPort = definePort<AgentRunTriggererService>(
@@ -837,6 +994,17 @@ export const ExecutionAuthorizationPort =
     "experimental",
   );
 
+export const ApprovalRedraftRequestedEvent = z.strictObject({
+  approvalId: z.uuid(),
+  agentId: z.string(),
+  runId: z.string().nullable(),
+  action: z.string(),
+  redraftAttempt: z.number().int().min(1).max(2),
+});
+export type ApprovalRedraftRequestedEvent = z.infer<
+  typeof ApprovalRedraftRequestedEvent
+>;
+
 export const workspaceApprovalEvents = [
   defineEvent(
     "workspace.approval.requested",
@@ -884,5 +1052,9 @@ export const workspaceApprovalEvents = [
       contentVersion: z.number().int().positive(),
       fingerprint: z.string(),
     }),
+  ),
+  defineEvent(
+    "workspace.approval.redraft_requested",
+    ApprovalRedraftRequestedEvent,
   ),
 ] as const;

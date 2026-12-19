@@ -102,6 +102,9 @@ export const workspaceApprovals = pgTable(
     deliveryEscalationRequired: boolean("delivery_escalation_required")
       .notNull()
       .default(false),
+    redraftAttempt: integer("redraft_attempt").notNull().default(0),
+    redraftedFromApprovalId: uuid("redrafted_from_approval_id"),
+    redraftFeedback: text("redraft_feedback"),
   },
   (t) => [
     primaryKey({ columns: [t.organizationId, t.id] }),
@@ -163,12 +166,21 @@ export const workspaceGrantState = pgTable(
     revocationGeneration: integer("revocation_generation").notNull().default(1),
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
     lastCheckedInAt: timestamp("last_checked_in_at", { withTimezone: true }),
+    nextCheckInDueAt: timestamp("next_check_in_due_at", { withTimezone: true }),
+    degradedToVetoAt: timestamp("degraded_to_veto_at", { withTimezone: true }),
+    degradedReason: text("degraded_reason"),
+    dormantExpiredAt: timestamp("dormant_expired_at", { withTimezone: true }),
     lastExecutedAt: timestamp("last_executed_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
   },
-  (t) => [primaryKey({ columns: [t.organizationId, t.grantId] })],
+  (t) => [
+    primaryKey({ columns: [t.organizationId, t.grantId] }),
+    index("workspace_grant_state_checkin_due_idx")
+      .on(t.organizationId, t.nextCheckInDueAt)
+      .where(sql`next_check_in_due_at is not null and paused_at is null`),
+  ],
 );
 
 /**
