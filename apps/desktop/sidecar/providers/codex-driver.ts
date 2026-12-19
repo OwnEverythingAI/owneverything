@@ -24,6 +24,7 @@ import type {
   DriverSessionEvent,
   DriverTurnInput,
   EnvironmentKind,
+  LocalApprovalMode,
   ProviderDriver,
   ProviderSessionHandle,
   ProviderUsageSnapshot,
@@ -127,6 +128,17 @@ export function assertSafeCodexThreadResponse(
   codexHome: string,
   cwd: string,
 ): void {
+  const respApprovalPolicy = resp["approvalPolicy"];
+  if (
+    typeof respApprovalPolicy === "string" &&
+    respApprovalPolicy !== "on-request" &&
+    !(capabilityProfile === "code-execution" && respApprovalPolicy === "untrusted")
+  ) {
+    throw makeDriverError(
+      "PROTOCOL_ERROR",
+      `Codex approvalPolicy '${respApprovalPolicy}' violates '${capabilityProfile}' isolation`,
+    );
+  }
   if (capabilityProfile === "business" || capabilityProfile === "folder-read") {
     const sandbox = resp["sandbox"];
     if (sandbox && typeof sandbox === "object" && !Array.isArray(sandbox)) {
@@ -480,27 +492,31 @@ function isCodexFileWriteAllowedInFolderWrite(
   reqParams: Record<string, unknown>,
   cwd: string,
   itemPaths?: readonly string[],
-): { readonly allowed: boolean; readonly reason?: string } {
+  profile: CapabilityProfile = "folder-write",
+): {
+  readonly allowed: boolean;
+  readonly missingPaths?: boolean;
+  readonly reason?: string;
+} {
   const targets = extractCodexFileApprovalPaths(reqParams, itemPaths);
   if (targets.length === 0) {
     return {
       allowed: false,
-      reason:
-        "File modification approval missing recognizable target paths in folder-write profile",
+      missingPaths: true,
+      reason: `File modification approval missing recognizable target paths in ${profile} profile`,
     };
   }
   for (const target of targets) {
     if (isPathInsideDotGit(target, cwd)) {
       return {
         allowed: false,
-        reason: "Writes inside .git/ are not permitted in folder-write profile",
+        reason: `Writes inside .git/ are not permitted in ${profile} profile`,
       };
     }
     if (!isPathContainedWithin(target, cwd)) {
       return {
         allowed: false,
-        reason:
-          "Writes outside granted folder are not permitted in folder-write profile",
+        reason: `Writes outside granted folder are not permitted in ${profile} profile`,
       };
     }
   }
@@ -869,7 +885,10 @@ export function resolveCodexBinary(
   };
 }
 
-function buildCodexSandboxSettings(profile: CapabilityProfile): {
+function buildCodexSandboxSettings(
+  profile: CapabilityProfile,
+  localApprovalMode?: LocalApprovalMode,
+): {
   readonly sandbox: "read-only" | "workspace-write";
   readonly approvalPolicy: "on-request" | "untrusted";
   readonly sandboxPolicy:
@@ -920,7 +939,10 @@ function buildCodexSandboxSettings(profile: CapabilityProfile): {
     case "code-execution":
       return {
         sandbox: "workspace-write",
-        approvalPolicy: "on-request",
+        approvalPolicy:
+          (localApprovalMode ?? "standard") === "standard"
+            ? "untrusted"
+            : "on-request",
         sandboxPolicy: {
           type: "workspaceWrite",
           writableRoots: [],
@@ -1110,6 +1132,7 @@ export class CodexDriver implements ProviderDriver {
         "folder-write",
         "code-execution",
       ],
+      supportedApprovalModes: ["standard", "accept-edits", "full-access"],
       streaming: true,
       durableResume: true,
       cooperativeInterrupt: true,
@@ -1314,6 +1337,7 @@ export class CodexDriver implements ProviderDriver {
       let activeTurn: {
         localTurnId: string;
         remoteTurnId: string | null;
+        localApprovalMode: LocalApprovalMode;
         startedEmitted: boolean;
         terminated: boolean;
         hadDelta: boolean;
@@ -1323,6 +1347,7 @@ export class CodexDriver implements ProviderDriver {
         resolveWaiter?: (() => void) | undefined;
       } | null = null;
       let latestRateLimitResetAt: string | null = null;
+      let sessionApprovedFileChanges = false;
       let rl: readline.Interface | null = null;
 
       const remoteToLocalTurnId = new Map<string, string>();
@@ -1597,6 +1622,14 @@ export class CodexDriver implements ProviderDriver {
               sendServerResponse(msg.id, { decision: "decline" });
               return;
             }
+            const mode =
+              activeTurn?.localTurnId === localTurnId
+                ? activeTurn.localApprovalMode
+                : "standard";
+            if (mode === "full-access") {
+              sendServerResponse(msg.id, { decision: "accept" });
+              return;
+            }
             const interactionId = `codex-cmd-${randomUUID()}`;
             const res = await awaitInteraction(
               msg.id,
@@ -1607,9 +1640,14 @@ export class CodexDriver implements ProviderDriver {
               `Run command: ${String(reqParams["command"] ?? "shell command")}`,
               reqParams,
             ).catch(() => null);
-            sendServerResponse(msg.id, {
-              decision: res?.decision === "approve" ? "accept" : "decline",
-            });
+            if (res?.decision === "approve") {
+              const forSession = res.input?.["scope"] === "session";
+              sendServerResponse(msg.id, {
+                decision: forSession ? "acceptForSession" : "accept",
+              });
+            } else {
+              sendServerResponse(msg.id, { decision: "decline" });
+            }
             return;
           }
 
@@ -1629,6 +1667,14 @@ export class CodexDriver implements ProviderDriver {
               sendServerResponse(msg.id, { decision: "abort" });
               return;
             }
+            const mode =
+              activeTurn?.localTurnId === localTurnId
+                ? activeTurn.localApprovalMode
+                : "standard";
+            if (mode === "full-access") {
+              sendServerResponse(msg.id, { decision: "approved" });
+              return;
+            }
             const interactionId = `codex-exec-${randomUUID()}`;
             const res = await awaitInteraction(
               msg.id,
@@ -1639,12 +1685,18 @@ export class CodexDriver implements ProviderDriver {
               `Execute command: ${JSON.stringify(reqParams["command"] ?? [])}`,
               reqParams,
             ).catch(() => null);
-            sendServerResponse(msg.id, {
-              decision:
-                res?.decision === "approve"
-                  ? "approved"
-                  : { denied: { rejection: res?.note ?? "User denied command" } },
-            });
+            if (res?.decision === "approve") {
+              const forSession = res.input?.["scope"] === "session";
+              sendServerResponse(msg.id, {
+                decision: forSession ? "approved_for_session" : "approved",
+              });
+            } else {
+              sendServerResponse(msg.id, {
+                decision: {
+                  denied: { rejection: res?.note ?? "User denied command" },
+                },
+              });
+            }
             return;
           }
 
@@ -1660,20 +1712,32 @@ export class CodexDriver implements ProviderDriver {
             const trackedPaths = itemId
               ? pendingFileChangePathsByItemId.get(itemId)
               : undefined;
-            if (profile === "folder-write") {
-              const check = isCodexFileWriteAllowedInFolderWrite(
-                reqParams,
-                params.cwd,
-                trackedPaths,
-              );
-              if (!check.allowed) {
-                sendServerResponse(msg.id, { decision: "decline" });
-                return;
-              }
+            const check = isCodexFileWriteAllowedInFolderWrite(
+              reqParams,
+              params.cwd,
+              trackedPaths,
+              profile,
+            );
+            if (!check.allowed && !(profile === "code-execution" && check.missingPaths)) {
+              sendServerResponse(msg.id, { decision: "decline" });
+              return;
             }
             const localTurnId = resolveLocalTurnId(reqParams["turnId"]);
             if (!localTurnId) {
               sendServerResponse(msg.id, { decision: "decline" });
+              return;
+            }
+            const mode =
+              activeTurn?.localTurnId === localTurnId
+                ? activeTurn.localApprovalMode
+                : "standard";
+            const autoAcceptFileChange =
+              check.allowed &&
+              (sessionApprovedFileChanges ||
+                mode === "accept-edits" ||
+                (profile === "code-execution" && mode === "full-access"));
+            if (autoAcceptFileChange) {
+              sendServerResponse(msg.id, { decision: "accept" });
               return;
             }
             const interactionId = `codex-file-${randomUUID()}`;
@@ -1686,9 +1750,17 @@ export class CodexDriver implements ProviderDriver {
               `Approve file changes${reqParams["grantRoot"] ? ` under ${String(reqParams["grantRoot"])}` : ""}`,
               reqParams,
             ).catch(() => null);
-            sendServerResponse(msg.id, {
-              decision: res?.decision === "approve" ? "accept" : "decline",
-            });
+            if (res?.decision === "approve") {
+              const forSession = check.allowed && res.input?.["scope"] === "session";
+              if (forSession) {
+                sessionApprovedFileChanges = true;
+              }
+              sendServerResponse(msg.id, {
+                decision: forSession ? "acceptForSession" : "accept",
+              });
+            } else {
+              sendServerResponse(msg.id, { decision: "decline" });
+            }
             return;
           }
 
@@ -1703,37 +1775,49 @@ export class CodexDriver implements ProviderDriver {
               });
               return;
             }
-            if (profile === "folder-write") {
-              const itemId =
-                typeof reqParams["itemId"] === "string"
-                  ? reqParams["itemId"]
-                  : typeof reqParams["callId"] === "string"
-                    ? reqParams["callId"]
-                    : "";
-              const trackedPaths = itemId
-                ? pendingFileChangePathsByItemId.get(itemId)
-                : undefined;
-              const check = isCodexFileWriteAllowedInFolderWrite(
-                reqParams,
-                params.cwd,
-                trackedPaths,
-              );
-              if (!check.allowed) {
-                sendServerResponse(msg.id, {
-                  decision: {
-                    denied: {
-                      rejection:
-                        check.reason ??
-                        "File patch rejected by folder-write policy",
-                    },
+            const itemId =
+              typeof reqParams["itemId"] === "string"
+                ? reqParams["itemId"]
+                : typeof reqParams["callId"] === "string"
+                  ? reqParams["callId"]
+                  : "";
+            const trackedPaths = itemId
+              ? pendingFileChangePathsByItemId.get(itemId)
+              : undefined;
+            const check = isCodexFileWriteAllowedInFolderWrite(
+              reqParams,
+              params.cwd,
+              trackedPaths,
+              profile,
+            );
+            if (!check.allowed && !(profile === "code-execution" && check.missingPaths)) {
+              sendServerResponse(msg.id, {
+                decision: {
+                  denied: {
+                    rejection:
+                      check.reason ??
+                      "File patch rejected by folder confinement policy",
                   },
-                });
-                return;
-              }
+                },
+              });
+              return;
             }
             const localTurnId = resolveLocalTurnId(reqParams["turnId"]);
             if (!localTurnId) {
               sendServerResponse(msg.id, { decision: "abort" });
+              return;
+            }
+            const mode =
+              activeTurn?.localTurnId === localTurnId
+                ? activeTurn.localApprovalMode
+                : "standard";
+            const autoAcceptPatch =
+              check.allowed &&
+              (sessionApprovedFileChanges ||
+                mode === "accept-edits" ||
+                (profile === "code-execution" && mode === "full-access"));
+            if (autoAcceptPatch) {
+              sendServerResponse(msg.id, { decision: "approved" });
               return;
             }
             const interactionId = `codex-patch-${randomUUID()}`;
@@ -1746,12 +1830,21 @@ export class CodexDriver implements ProviderDriver {
               "Approve file patch",
               reqParams,
             ).catch(() => null);
-            sendServerResponse(msg.id, {
-              decision:
-                res?.decision === "approve"
-                  ? "approved"
-                  : { denied: { rejection: res?.note ?? "User denied patch" } },
-            });
+            if (res?.decision === "approve") {
+              const forSession = check.allowed && res.input?.["scope"] === "session";
+              if (forSession) {
+                sessionApprovedFileChanges = true;
+              }
+              sendServerResponse(msg.id, {
+                decision: forSession ? "approved_for_session" : "approved",
+              });
+            } else {
+              sendServerResponse(msg.id, {
+                decision: {
+                  denied: { rejection: res?.note ?? "User denied patch" },
+                },
+              });
+            }
             return;
           }
 
@@ -2414,7 +2507,10 @@ export class CodexDriver implements ProviderDriver {
         }
         sendNotification("initialized");
 
-        const policySettings = buildCodexSandboxSettings(params.capabilityProfile);
+        const policySettings = buildCodexSandboxSettings(
+          params.capabilityProfile,
+          params.localApprovalMode,
+        );
 
         let threadResp: { thread: { id: string } } & Record<string, unknown>;
         if (params.remoteSessionId) {
@@ -2505,10 +2601,13 @@ export class CodexDriver implements ProviderDriver {
 
           const profileSettings = buildCodexSandboxSettings(
             input.executionPolicy.capabilityProfile,
+            input.executionPolicy.localApprovalMode,
           );
           const turnState = {
             localTurnId: input.turnId,
             remoteTurnId: null as string | null,
+            localApprovalMode:
+              input.executionPolicy.localApprovalMode ?? "standard",
             startedEmitted: false,
             terminated: false,
             hadDelta: false,

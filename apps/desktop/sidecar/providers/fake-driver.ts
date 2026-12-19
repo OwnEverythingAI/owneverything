@@ -11,6 +11,7 @@ import type {
   DriverInteractionResolution,
   DriverSessionEvent,
   DriverTurnInput,
+  LocalApprovalMode,
   ProviderDriver,
   ProviderSessionHandle,
   RiskTier,
@@ -41,6 +42,7 @@ export interface FakeDriverOptions {
   readonly id?: string;
   readonly displayName?: string;
   readonly supportedProfiles?: readonly CapabilityProfile[];
+  readonly supportedApprovalModes?: readonly LocalApprovalMode[];
   readonly chunkDelayMs?: number;
   readonly version?: string;
   readonly toolInvoker?: (
@@ -95,6 +97,11 @@ export class FakeDriver implements ProviderDriver {
         "folder-read",
         "folder-write",
         "code-execution",
+      ],
+      supportedApprovalModes: options.supportedApprovalModes ?? [
+        "standard",
+        "accept-edits",
+        "full-access",
       ],
       streaming: true,
       durableResume: true,

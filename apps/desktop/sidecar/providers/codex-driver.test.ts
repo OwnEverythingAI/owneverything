@@ -1577,4 +1577,354 @@ rl.on("line", (line) => {
       await intHandle.close();
     }
   });
+
+  it("supports Stage 2 localApprovalMode (standard / accept-edits / full-access) and Allow-for-session while blocking .git and outside-cwd in code-execution", async () => {
+    const base = makeTempDir("oe-codex-stage2-");
+    const binDir = path.join(base, "bin");
+    const cwd = path.join(base, "cwd");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+    const responsesLog = path.join(base, "responses.json");
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const responses = [];
+const fsMod = require("node:fs");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.id !== undefined && !msg.method) {
+    responses.push({ id: msg.id, result: msg.result });
+    fsMod.writeFileSync(${JSON.stringify(responsesLog)}, JSON.stringify(responses));
+    if (msg.id === 101) {
+      // Subsequent contained edit after Allow-for-session must auto-accept without prompting
+      process.stdout.write(JSON.stringify({ id: 102, method: "item/fileChange/requestApproval", params: { threadId: "t-s2", turnId: "rt-1", itemId: "fc-2", changes: [{ path: "src/b.ts", kind: "update" }] } }) + "\\n");
+    } else if (msg.id === 102) {
+      // .git and outside-cwd MUST be declined without prompting even after Allow-for-session!
+      process.stdout.write(JSON.stringify({ id: 103, method: "item/fileChange/requestApproval", params: { threadId: "t-s2", turnId: "rt-1", itemId: "fc-git", changes: [{ path: ".git/config", kind: "update" }] } }) + "\\n");
+    } else if (msg.id === 103) {
+      process.stdout.write(JSON.stringify({ id: 104, method: "item/fileChange/requestApproval", params: { threadId: "t-s2", turnId: "rt-1", itemId: "fc-out", changes: [{ path: "../outside.txt", kind: "add" }] } }) + "\\n");
+    } else if (msg.id === 104) {
+      process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "t-s2", turn: { id: "rt-1", status: "completed", items: [] } } }) + "\\n");
+    } else if (msg.id === 201 || msg.id === 202 || msg.id === 203) {
+      if (msg.id === 201) {
+        process.stdout.write(JSON.stringify({ id: 202, method: "applyPatchApproval", params: { turnId: "rt-2", callId: "p-git", fileChanges: { ".git/HEAD": { type: "update" } } } }) + "\\n");
+      } else if (msg.id === 202) {
+        // Command still prompts in accept-edits
+        process.stdout.write(JSON.stringify({ id: 203, method: "item/commandExecution/requestApproval", params: { threadId: "t-s2", turnId: "rt-2", itemId: "cmd-2", command: "npm test" } }) + "\\n");
+      } else {
+        process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "t-s2", turn: { id: "rt-2", status: "completed", items: [] } } }) + "\\n");
+      }
+    } else if (msg.id === 301 || msg.id === 302 || msg.id === 303) {
+      if (msg.id === 301) {
+        process.stdout.write(JSON.stringify({ id: 302, method: "item/fileChange/requestApproval", params: { threadId: "t-s2", turnId: "rt-3", itemId: "fc-3", changes: [{ path: "src/c.ts", kind: "update" }] } }) + "\\n");
+      } else if (msg.id === 302) {
+        process.stdout.write(JSON.stringify({ id: 303, method: "item/permissions/requestApproval", params: { threadId: "t-s2", turnId: "rt-3", itemId: "p-extra", permissions: { network: true } } }) + "\\n");
+      } else {
+        process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "t-s2", turn: { id: "rt-3", status: "completed", items: [] } } }) + "\\n");
+      }
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex-cli 0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "t-s2" } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    const prompt = msg.params.input?.[0]?.text || "";
+    const turnId = prompt.includes("TURN1") ? "rt-1" : prompt.includes("TURN2") ? "rt-2" : "rt-3";
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: turnId } } }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/started", params: { threadId: "t-s2", turn: { id: turnId } } }) + "\\n");
+    if (turnId === "rt-1") {
+      process.stdout.write(JSON.stringify({ id: 101, method: "item/fileChange/requestApproval", params: { threadId: "t-s2", turnId: "rt-1", itemId: "fc-1", changes: [{ path: "src/a.ts", kind: "update" }] } }) + "\\n");
+    } else if (turnId === "rt-2") {
+      process.stdout.write(JSON.stringify({ id: 201, method: "applyPatchApproval", params: { turnId: "rt-2", callId: "p-ok", fileChanges: { "src/ok.ts": { type: "update" } } } }) + "\\n");
+    } else {
+      process.stdout.write(JSON.stringify({ id: 301, method: "item/commandExecution/requestApproval", params: { threadId: "t-s2", turnId: "rt-3", itemId: "cmd-3", command: "npm test" } }) + "\\n");
+    }
+  }
+});
+`,
+      { versionOutput: "codex-cli 0.177.3" },
+    );
+
+    const driver = new CodexDriver({ sourceCodexHome: path.join(base, "none") });
+    assert.deepEqual(driver.capabilities.supportedApprovalModes, [
+      "standard",
+      "accept-edits",
+      "full-access",
+    ]);
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-codex-s2",
+        threadId: "th-codex-s2",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        cwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    try {
+      const auth = {
+        read: "allow",
+        internal_write: "allow",
+        external_effect: "confirm",
+        destructive: "confirm",
+        admin: "confirm",
+      } as const;
+
+      // Turn 1: standard + Allow for session on 101 -> 102 auto-accepted, 103 (.git) & 104 (outside) declined
+      await handle.sendTurn({
+        turnId: "lt-1",
+        prompt: "TURN1",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "standard",
+          workspaceAuthority: auth,
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "interaction_requested" && e.turnId === "lt-1"),
+      );
+      const inter1 = events.find(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested" && e.turnId === "lt-1",
+      )!;
+      await handle.resolveInteraction(inter1.interactionId, {
+        decision: "approve",
+        input: { scope: "session" },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "lt-1"),
+      );
+      assert.equal(
+        events.filter((e) => e.type === "interaction_requested" && e.turnId === "lt-1").length,
+        1,
+      );
+
+      // Turn 2: accept-edits -> 201 auto-approved, 202 (.git) denied, 203 (command) still prompts
+      await handle.sendTurn({
+        turnId: "lt-2",
+        prompt: "TURN2",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "accept-edits",
+          workspaceAuthority: auth,
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "interaction_requested" && e.turnId === "lt-2"),
+      );
+      const inter2 = events.find(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested" && e.turnId === "lt-2",
+      )!;
+      await handle.resolveInteraction(inter2.interactionId, { decision: "approve" });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "lt-2"),
+      );
+
+      // Turn 3: full-access -> 301 command + 302 contained file auto-accepted, 303 extra permissions rejected
+      await handle.sendTurn({
+        turnId: "lt-3",
+        prompt: "TURN3",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "full-access",
+          workspaceAuthority: auth,
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "lt-3"),
+      );
+      assert.equal(
+        events.some((e) => e.type === "interaction_requested" && e.turnId === "lt-3"),
+        false,
+      );
+
+      const recorded = JSON.parse(fs.readFileSync(responsesLog, "utf8")) as Array<{
+        id: number;
+        result: Record<string, unknown>;
+      }>;
+      const byId = new Map(recorded.map((r) => [r.id, r.result]));
+      assert.equal(byId.get(101)?.["decision"], "acceptForSession");
+      assert.equal(byId.get(102)?.["decision"], "accept");
+      assert.equal(byId.get(103)?.["decision"], "decline");
+      assert.equal(byId.get(104)?.["decision"], "decline");
+      assert.equal(byId.get(201)?.["decision"], "approved");
+      assert.ok((byId.get(202)?.["decision"] as Record<string, unknown>)?.["denied"]);
+      assert.equal(byId.get(203)?.["decision"], "accept");
+      assert.equal(byId.get(301)?.["decision"], "accept");
+      assert.equal(byId.get(302)?.["decision"], "accept");
+      assert.deepEqual(byId.get(303), { permissions: {}, scope: "turn" });
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("enforces Codex approvalPolicy untrusted vs on-request, drops blanket command bypass, and prompts on missing-path edits in code-execution", async () => {
+    const base = makeTempDir("oe-codex-fable-");
+    const binDir = path.join(base, "bin");
+    const cwd = path.join(base, "cwd");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+    const rpcLog = path.join(base, "rpc-log.json");
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const rpcCalls = [];
+const fsMod = require("node:fs");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.id !== undefined && !msg.method) {
+    rpcCalls.push({ kind: "response", id: msg.id, result: msg.result });
+    fsMod.writeFileSync(${JSON.stringify(rpcLog)}, JSON.stringify(rpcCalls));
+    if (msg.id === 501) {
+      // Second command MUST STILL prompt (no blanket sessionApprovedCommands bypass!)
+      process.stdout.write(JSON.stringify({ id: 502, method: "item/commandExecution/requestApproval", params: { threadId: "t-fable", turnId: "rt-f1", itemId: "cmd-2", command: "rm -rf build" } }) + "\\n");
+    } else if (msg.id === 502) {
+      // Missing-path fileChange in code-execution prompts interactively instead of auto-accepting or declining as folder-write
+      process.stdout.write(JSON.stringify({ id: 503, method: "item/fileChange/requestApproval", params: { threadId: "t-fable", turnId: "rt-f1", itemId: "fc-empty" } }) + "\\n");
+    } else if (msg.id === 503) {
+      process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "t-fable", turn: { id: "rt-f1", status: "completed", items: [] } } }) + "\\n");
+    }
+    return;
+  }
+  rpcCalls.push({ kind: "request", method: msg.method, params: msg.params });
+  fsMod.writeFileSync(${JSON.stringify(rpcLog)}, JSON.stringify(rpcCalls));
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex-cli 0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "t-fable" }, approvalPolicy: "untrusted" } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    const prompt = msg.params.input?.[0]?.text || "";
+    const turnId = prompt.includes("STD") ? "rt-f1" : "rt-f2";
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: turnId } } }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/started", params: { threadId: "t-fable", turn: { id: turnId } } }) + "\\n");
+    if (turnId === "rt-f1") {
+      process.stdout.write(JSON.stringify({ id: 501, method: "item/commandExecution/requestApproval", params: { threadId: "t-fable", turnId: "rt-f1", itemId: "cmd-1", command: "npm test" } }) + "\\n");
+    } else {
+      process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "t-fable", turn: { id: "rt-f2", status: "completed", items: [] } } }) + "\\n");
+    }
+  }
+});
+`,
+      { versionOutput: "codex-cli 0.177.3" },
+    );
+
+    const driver = new CodexDriver({ sourceCodexHome: path.join(base, "none") });
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-codex-fable",
+        threadId: "th-codex-fable",
+        capabilityProfile: "code-execution",
+        localApprovalMode: "standard",
+        environmentKind: "git-worktree",
+        cwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+    try {
+      const auth = {
+        read: "allow",
+        internal_write: "allow",
+        external_effect: "confirm",
+        destructive: "confirm",
+        admin: "confirm",
+      } as const;
+
+      await handle.sendTurn({
+        turnId: "tf-1",
+        prompt: "STD",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "standard",
+          workspaceAuthority: auth,
+        },
+      });
+      await waitUntil(() =>
+        events.filter((e) => e.type === "interaction_requested" && e.turnId === "tf-1").length === 1,
+      );
+      const i1 = events.filter(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested" && e.turnId === "tf-1",
+      )[0]!;
+      await handle.resolveInteraction(i1.interactionId, {
+        decision: "approve",
+        input: { scope: "session" },
+      });
+
+      // Second command MUST prompt despite scope: "session" on first command
+      await waitUntil(() =>
+        events.filter((e) => e.type === "interaction_requested" && e.turnId === "tf-1").length === 2,
+      );
+      const i2 = events.filter(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested" && e.turnId === "tf-1",
+      )[1]!;
+      await handle.resolveInteraction(i2.interactionId, { decision: "reject" });
+
+      // Missing-path fileChange in code-execution prompts instead of auto-accepting
+      await waitUntil(() =>
+        events.filter((e) => e.type === "interaction_requested" && e.turnId === "tf-1").length === 3,
+      );
+      const i3 = events.filter(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested" && e.turnId === "tf-1",
+      )[2]!;
+      await handle.resolveInteraction(i3.interactionId, { decision: "approve" });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "tf-1"),
+      );
+
+      // Turn 2 with accept-edits sends approvalPolicy: "on-request"
+      await handle.sendTurn({
+        turnId: "tf-2",
+        prompt: "AE",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "accept-edits",
+          workspaceAuthority: auth,
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "tf-2"),
+      );
+
+      const calls = JSON.parse(fs.readFileSync(rpcLog, "utf8")) as Array<{
+        kind: "request" | "response";
+        method?: string;
+        id?: number;
+        params?: Record<string, unknown>;
+        result?: Record<string, unknown>;
+      }>;
+      const threadStart = calls.find((c) => c.method === "thread/start");
+      const turnStarts = calls.filter((c) => c.method === "turn/start");
+      assert.equal(threadStart?.params?.["approvalPolicy"], "untrusted");
+      assert.equal(turnStarts[0]?.params?.["approvalPolicy"], "untrusted");
+      assert.equal(turnStarts[1]?.params?.["approvalPolicy"], "on-request");
+      assert.equal(calls.find((c) => c.id === 501)?.result?.["decision"], "acceptForSession");
+      assert.equal(calls.find((c) => c.id === 502)?.result?.["decision"], "decline");
+      assert.equal(calls.find((c) => c.id === 503)?.result?.["decision"], "accept");
+    } finally {
+      await handle.close();
+    }
+  });
 });

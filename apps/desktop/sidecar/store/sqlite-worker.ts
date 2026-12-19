@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
 import type {
   CapabilityProfile,
+  EnvironmentKind,
   ExecutionPolicy,
   ThreadAttachment,
 } from "../providers/types.ts";
@@ -12,9 +13,11 @@ import {
   ATTENTION_EVENT_KINDS,
   deriveTitleFallback,
   type ChildProcessRecord,
+  type ComposeDraftState,
   type DeviceExecutionGrant,
   type InteractionKind,
   type InteractionStatus,
+  type LocalApprovalMode,
   type MessageContentBlock,
   type MessageRole,
   type PausedCheckpointEntry,
@@ -22,6 +25,7 @@ import {
   type ProviderSessionStatus,
   type QueuedInput,
   type QueuedInputStatus,
+  type RememberedComposerDefaults,
   type ThreadEvent,
   type ThreadInteraction,
   type ThreadMessage,
@@ -487,6 +491,69 @@ const MIGRATIONS: ReadonlyArray<{
       ALTER TABLE queued_inputs ADD COLUMN execution_policy_json TEXT;
       ALTER TABLE queued_inputs ADD COLUMN provider_id TEXT;
       ALTER TABLE queued_inputs ADD COLUMN effort TEXT;
+    `,
+  },
+  {
+    version: 8,
+    sql: `
+      ALTER TABLE threads ADD COLUMN client_request_id TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_threads_ws_client_request
+        ON threads(workspace_connection_id, client_request_id)
+        WHERE client_request_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS compose_drafts (
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL DEFAULT '',
+        connection_generation INTEGER NOT NULL DEFAULT 1,
+        draft_id TEXT NOT NULL,
+        text TEXT NOT NULL DEFAULT '',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        provider_id TEXT,
+        model TEXT,
+        effort TEXT,
+        environment_kind TEXT NOT NULL DEFAULT 'workspace-only'
+          CHECK(environment_kind IN ('workspace-only','granted-folder','git-worktree')),
+        folder_path TEXT,
+        use_worktree INTEGER NOT NULL DEFAULT 0,
+        local_approval_mode TEXT NOT NULL DEFAULT 'standard'
+          CHECK(local_approval_mode IN ('standard','accept-edits','full-access')),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_connection_id, member_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS workspace_composer_defaults (
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL DEFAULT '',
+        connection_generation INTEGER NOT NULL DEFAULT 1,
+        provider_id TEXT,
+        model TEXT,
+        effort TEXT,
+        environment_kind TEXT NOT NULL DEFAULT 'workspace-only'
+          CHECK(environment_kind IN ('workspace-only','granted-folder','git-worktree')),
+        folder_path TEXT,
+        prefer_worktree INTEGER NOT NULL DEFAULT 0,
+        local_approval_mode TEXT NOT NULL DEFAULT 'standard'
+          CHECK(local_approval_mode IN ('standard','accept-edits')),
+        auto_accept_edits_opt_in INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_connection_id, member_id)
+      );
+    `,
+  },
+  {
+    version: 9,
+    sql: `
+      ALTER TABLE threads ADD COLUMN member_id TEXT NOT NULL DEFAULT '';
+      UPDATE threads
+      SET member_id = COALESCE(
+        (SELECT member_id FROM thread_workspaces WHERE thread_id = threads.id ORDER BY attached_at DESC LIMIT 1),
+        ''
+      )
+      WHERE member_id = '';
+      DROP INDEX IF EXISTS idx_threads_ws_client_request;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_threads_ws_member_client_request
+        ON threads(workspace_connection_id, member_id, client_request_id)
+        WHERE client_request_id IS NOT NULL;
     `,
   },
 ];
@@ -1027,6 +1094,84 @@ function mapConnection(row: Record<string, unknown>): WorkspaceConnection {
   };
 }
 
+function normalizeEnvironmentKind(raw: unknown): EnvironmentKind {
+  if (raw === "granted-folder" || raw === "git-worktree") {
+    return raw;
+  }
+  return "workspace-only";
+}
+
+function normalizeLocalApprovalMode(raw: unknown): LocalApprovalMode {
+  if (raw === "accept-edits" || raw === "full-access") {
+    return raw;
+  }
+  return "standard";
+}
+
+function clampDefaultApprovalMode(
+  environmentKind: EnvironmentKind,
+  autoAcceptEditsOptIn: boolean,
+  requested?: LocalApprovalMode | null,
+): "standard" | "accept-edits" {
+  if (environmentKind === "workspace-only") {
+    return "standard";
+  }
+  if (autoAcceptEditsOptIn && requested === "accept-edits") {
+    return "accept-edits";
+  }
+  return "standard";
+}
+
+function mapComposeDraft(row: Record<string, unknown>): ComposeDraftState {
+  const envKind = normalizeEnvironmentKind(row["environment_kind"]);
+  const rawMode = normalizeLocalApprovalMode(row["local_approval_mode"]);
+  return {
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    draftId: String(row["draft_id"]),
+    text: String(row["text"]),
+    attachments: safeJsonParse<ThreadAttachment[]>(
+      String(row["attachments_json"]),
+      [],
+    ),
+    providerId: row["provider_id"] != null ? String(row["provider_id"]) : null,
+    model: row["model"] != null ? String(row["model"]) : null,
+    effort: row["effort"] != null ? String(row["effort"]) : null,
+    environmentKind: envKind,
+    folderPath: row["folder_path"] != null ? String(row["folder_path"]) : null,
+    useWorktree: Number(row["use_worktree"]) === 1,
+    localApprovalMode: envKind === "workspace-only" ? "standard" : rawMode,
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function mapComposerDefaults(
+  row: Record<string, unknown>,
+): RememberedComposerDefaults {
+  const envKind = normalizeEnvironmentKind(row["environment_kind"]);
+  const rawMode = normalizeLocalApprovalMode(row["local_approval_mode"]);
+  const autoAcceptEditsOptIn =
+    envKind !== "workspace-only" &&
+    Number(row["auto_accept_edits_opt_in"]) === 1;
+  return {
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    memberId: String(row["member_id"]),
+    connectionGeneration: Number(row["connection_generation"]),
+    providerId: row["provider_id"] != null ? String(row["provider_id"]) : null,
+    model: row["model"] != null ? String(row["model"]) : null,
+    effort: row["effort"] != null ? String(row["effort"]) : null,
+    environmentKind: envKind,
+    folderPath: row["folder_path"] != null ? String(row["folder_path"]) : null,
+    preferWorktree: Number(row["prefer_worktree"]) === 1,
+    localApprovalMode: clampDefaultApprovalMode(
+      envKind,
+      autoAcceptEditsOptIn,
+      rawMode,
+    ),
+    autoAcceptEditsOptIn,
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
 class SqliteWorkerEngine {
   readonly #dbPath: string;
   readonly #blobsDir: string;
@@ -1253,6 +1398,7 @@ class SqliteWorkerEngine {
       unreadCount: Number(unreadRow.cnt),
       pendingInteractionCount: Number(pendingInterRow.cnt),
       queuedInputCount: Number(queuedRow.cnt),
+      hasTurns: latestTurnRow !== undefined,
     };
   }
 
@@ -2168,9 +2314,18 @@ class SqliteWorkerEngine {
           threadId: string;
           executionPolicy: ExecutionPolicy;
           environmentKind: string;
+          localApprovalMode?: LocalApprovalMode;
           environmentConfig: Record<string, unknown>;
         };
         const ts = nowIso();
+        const effectiveLocalApprovalMode =
+          p.localApprovalMode ?? p.executionPolicy.localApprovalMode;
+        const storedPolicy: ExecutionPolicy = effectiveLocalApprovalMode
+          ? {
+              ...p.executionPolicy,
+              localApprovalMode: effectiveLocalApprovalMode,
+            }
+          : p.executionPolicy;
         return this.#withTx(() => {
           const existing = this.#db
             .prepare("SELECT id FROM threads WHERE id = ?")
@@ -2186,7 +2341,7 @@ class SqliteWorkerEngine {
                WHERE id = ?`,
             )
             .run(
-              JSON.stringify(p.executionPolicy),
+              JSON.stringify(storedPolicy),
               p.environmentKind,
               JSON.stringify(p.environmentConfig ?? {}),
               ts,
@@ -2201,8 +2356,11 @@ class SqliteWorkerEngine {
             threadId: p.threadId,
             kind: "environment_updated",
             payload: {
-              capabilityProfile: p.executionPolicy.capabilityProfile,
+              capabilityProfile: storedPolicy.capabilityProfile,
               environmentKind: p.environmentKind,
+              ...(effectiveLocalApprovalMode
+                ? { localApprovalMode: effectiveLocalApprovalMode }
+                : {}),
               cwd: typeof envCfg["cwd"] === "string" ? envCfg["cwd"] : null,
               isGitRepo: Boolean(envCfg["isGitRepo"]),
               ...(typeof envCfg["worktreeRemovedAt"] === "string"
@@ -4460,6 +4618,990 @@ class SqliteWorkerEngine {
           matchKind: item.matchKind,
           snippet: buildPlainSearchSnippet(item.rawText, tokens, 180),
         }));
+      }
+
+      case "create_thread_and_accept_turn": {
+        const p = params as {
+          id: string;
+          turnId: string;
+          userMessageId: string;
+          title?: string;
+          workspaceConnectionId: string;
+          executionPolicy: ExecutionPolicy;
+          environmentKind: string;
+          environmentConfig: Record<string, unknown>;
+          originKind: string;
+          originRef: string | null;
+          scheduleId?: string | null;
+          scheduleRunId?: string | null;
+          agentRunId?: string | null;
+          threadKey?: string | null;
+          section?: string;
+          pinned?: boolean;
+          connection?: WorkspaceConnection | null;
+          memberId?: string;
+          draftId?: string;
+          clearComposeDraft?: boolean;
+          text: string;
+          attachments: ThreadAttachment[];
+          providerSessionId: string | null;
+          principalKind: string;
+          triggerKind: string;
+          providerId?: string;
+          model?: string | null;
+          clientRequestId: string;
+        };
+        const clientRequestId =
+          typeof p.clientRequestId === "string" ? p.clientRequestId.trim() : "";
+        if (!clientRequestId) {
+          throw new Error(
+            "create_thread_and_accept_turn requires a non-empty clientRequestId",
+          );
+        }
+        const ts = nowIso();
+        const principalMemberId = p.memberId ?? p.connection?.memberId ?? "";
+        return this.#withTx(() => {
+          const existingThreadRow = this.#db
+            .prepare(
+              "SELECT * FROM threads WHERE workspace_connection_id = ? AND member_id = ? AND client_request_id = ? LIMIT 1",
+            )
+            .get(p.workspaceConnectionId, principalMemberId, clientRequestId) as
+            | Record<string, unknown>
+            | undefined;
+
+          if (existingThreadRow) {
+            const existingThreadId = String(existingThreadRow["id"]);
+            const existingTurnRow = this.#db
+              .prepare(
+                "SELECT * FROM turns WHERE thread_id = ? AND (client_request_id = ? OR turn_seq = 1) ORDER BY turn_seq ASC LIMIT 1",
+              )
+              .get(existingThreadId, clientRequestId) as
+              | Record<string, unknown>
+              | undefined;
+            if (!existingTurnRow) {
+              throw new Error(
+                `Idempotent thread '${existingThreadId}' is missing initial turn`,
+              );
+            }
+            const turn = mapTurn(existingTurnRow);
+            const existingMsgRow = this.#db
+              .prepare(
+                "SELECT * FROM messages WHERE thread_id = ? AND turn_id = ? AND role = 'user' ORDER BY seq ASC LIMIT 1",
+              )
+              .get(existingThreadId, turn.id) as
+              | Record<string, unknown>
+              | undefined;
+            const existingCreatedEvRow = this.#db
+              .prepare(
+                "SELECT * FROM thread_events WHERE thread_id = ? AND kind = 'thread_created' ORDER BY seq ASC LIMIT 1",
+              )
+              .get(existingThreadId) as Record<string, unknown> | undefined;
+            const existingAcceptedEvRow = this.#db
+              .prepare(
+                "SELECT * FROM thread_events WHERE thread_id = ? AND turn_id = ? AND kind = 'turn_accepted' ORDER BY seq ASC LIMIT 1",
+              )
+              .get(existingThreadId, turn.id) as
+              | Record<string, unknown>
+              | undefined;
+            const threadSummary = this.#buildThreadSummary(existingThreadRow);
+            const userMessage = existingMsgRow
+              ? mapMessage(existingMsgRow)
+              : {
+                  id: `msg-idempotent-${turn.id}`,
+                  threadId: existingThreadId,
+                  turnId: turn.id,
+                  role: "user" as const,
+                  content: { text: p.text },
+                  attachments: p.attachments ?? [],
+                  blobPath: null,
+                  seq: 1,
+                  eventSeq: existingAcceptedEvRow
+                    ? Number(existingAcceptedEvRow["seq"])
+                    : 2,
+                  finalized: true,
+                  createdAt: turn.startedAt,
+                  updatedAt: turn.startedAt,
+                };
+            const threadCreatedEvent = existingCreatedEvRow
+              ? mapThreadEvent(existingCreatedEvRow)
+              : ({
+                  threadId: existingThreadId,
+                  seq: 1,
+                  eventId: `ev-idempotent-created-${existingThreadId}`,
+                  turnId: null,
+                  providerSessionId: null,
+                  kind: "thread_created",
+                  payload: {
+                    title: threadSummary.title,
+                    workspaceConnectionId: threadSummary.workspaceConnectionId,
+                    environmentKind: threadSummary.environmentKind,
+                    capabilityProfile:
+                      threadSummary.executionPolicy.capabilityProfile,
+                    thread: threadSummary,
+                  },
+                  createdAt: threadSummary.createdAt,
+                } as unknown as ThreadEvent);
+            const turnAcceptedEvent = existingAcceptedEvRow
+              ? mapThreadEvent(existingAcceptedEvRow)
+              : ({
+                  threadId: existingThreadId,
+                  seq: userMessage.eventSeq ?? threadSummary.lastSeq,
+                  eventId: `ev-idempotent-accepted-${turn.id}`,
+                  turnId: turn.id,
+                  providerSessionId: turn.providerSessionId,
+                  kind: "turn_accepted",
+                  payload: {
+                    turnId: turn.id,
+                    turnSeq: turn.turnSeq,
+                    userMessageId: userMessage.id,
+                    text: userMessage.content.text ?? p.text,
+                    turn,
+                    userMessage,
+                    clientRequestId,
+                  },
+                  createdAt: turn.startedAt,
+                } as unknown as ThreadEvent);
+            return {
+              idempotentHit: true,
+              thread: threadSummary,
+              turn,
+              userMessage,
+              event: turnAcceptedEvent,
+              threadCreatedEvent,
+              turnAcceptedEvent,
+              updatedThreadEvents: [] as ThreadEvent[],
+            };
+          }
+
+          const explicitTitle =
+            typeof p.title === "string" ? p.title.trim() : "";
+          const finalTitle =
+            explicitTitle.length > 0 && explicitTitle !== "New thread"
+              ? explicitTitle
+              : deriveTitleFallback(p.text);
+
+          const nextEnvConfig: Record<string, unknown> = {
+            ...(p.environmentConfig ?? {}),
+            ...(p.providerId !== undefined ? { providerId: p.providerId } : {}),
+            ...(p.model !== undefined ? { model: p.model } : {}),
+          };
+
+          this.#db
+            .prepare(
+              `INSERT INTO threads
+               (id, title, workspace_connection_id, member_id, archived_at, pinned, section, execution_policy_json, environment_kind, environment_config_json, origin_kind, origin_ref, schedule_id, schedule_run_id, agent_run_id, thread_key, client_request_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              p.id,
+              finalTitle,
+              p.workspaceConnectionId,
+              principalMemberId,
+              p.pinned ? 1 : 0,
+              p.section ?? "default",
+              JSON.stringify(p.executionPolicy),
+              p.environmentKind,
+              JSON.stringify(nextEnvConfig),
+              p.originKind,
+              p.originRef ?? null,
+              p.scheduleId ?? null,
+              p.scheduleRunId ?? null,
+              p.agentRunId ?? null,
+              p.threadKey ?? null,
+              clientRequestId,
+              ts,
+              ts,
+            );
+
+          this.#db
+            .prepare(
+              `INSERT INTO thread_view_state
+               (thread_id, draft_text, last_read_seq, scroll_offset, context_rail_open, updated_at)
+               VALUES (?, '', 0, 0, 0, ?)`,
+            )
+            .run(p.id, ts);
+
+          if (p.connection) {
+            this.#db
+              .prepare(
+                `INSERT INTO thread_workspaces
+                 (thread_id, workspace_connection_id, alias, installation_id, member_id, connection_generation, attached_at, detached_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+              )
+              .run(
+                p.id,
+                p.connection.id,
+                p.connection.name,
+                p.connection.installationId,
+                p.connection.memberId,
+                p.connection.generation,
+                ts,
+              );
+          }
+
+          const initialThreadRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          const initialThreadSummary = this.#buildThreadSummary(initialThreadRow);
+          const threadCreatedEvent = this.#appendEventInTx({
+            threadId: p.id,
+            kind: "thread_created",
+            payload: {
+              title: finalTitle,
+              workspaceConnectionId: p.workspaceConnectionId,
+              environmentKind: p.environmentKind,
+              capabilityProfile: p.executionPolicy.capabilityProfile,
+              thread: initialThreadSummary,
+            },
+            createdAt: ts,
+          });
+
+          this.#db
+            .prepare(
+              `INSERT INTO turns
+               (id, thread_id, provider_session_id, turn_seq, status, principal_kind, trigger_kind, client_request_id, started_at)
+               VALUES (?, ?, ?, 1, 'accepted', ?, ?, ?, ?)`,
+            )
+            .run(
+              p.turnId,
+              p.id,
+              p.providerSessionId,
+              p.principalKind,
+              p.triggerKind,
+              clientRequestId,
+              ts,
+            );
+
+          const nextEventSeqRow = this.#db
+            .prepare(
+              "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM thread_events WHERE thread_id = ?",
+            )
+            .get(p.id) as { next_seq: number };
+          const turnAcceptedEventSeq = Number(nextEventSeqRow.next_seq);
+
+          const spill = spillTextToBlob(this.#blobsDir, p.text);
+          const contentJson: ThreadMessageContent = spill.spilled
+            ? {
+                text: spill.preview,
+                preview: spill.preview,
+                byteLen: spill.byteLen,
+                truncated: true,
+              }
+            : { text: p.text };
+
+          this.#db
+            .prepare(
+              `INSERT INTO messages
+               (id, thread_id, turn_id, role, content_json, attachments_json, blob_path, seq, event_seq, finalized, created_at, updated_at)
+               VALUES (?, ?, ?, 'user', ?, ?, ?, 1, ?, 1, ?, ?)`,
+            )
+            .run(
+              p.userMessageId,
+              p.id,
+              p.turnId,
+              JSON.stringify(contentJson),
+              JSON.stringify(p.attachments ?? []),
+              spill.blobPath,
+              turnAcceptedEventSeq,
+              ts,
+              ts,
+            );
+
+          const turnRow = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ?")
+            .get(p.turnId) as Record<string, unknown>;
+          const msgRow = this.#db
+            .prepare("SELECT * FROM messages WHERE id = ?")
+            .get(p.userMessageId) as Record<string, unknown>;
+          const turn = mapTurn(turnRow);
+          const userMessage = mapMessage(msgRow);
+
+          const turnAcceptedEvent = this.#appendEventInTx({
+            threadId: p.id,
+            turnId: p.turnId,
+            providerSessionId: p.providerSessionId,
+            kind: "turn_accepted",
+            payload: {
+              turnId: p.turnId,
+              turnSeq: 1,
+              userMessageId: p.userMessageId,
+              text: contentJson.text ?? "",
+              turn,
+              userMessage,
+              clientRequestId,
+            },
+            createdAt: ts,
+          });
+
+          if (p.clearComposeDraft !== false) {
+            const draftMemberId = p.memberId ?? p.connection?.memberId ?? "";
+            if (typeof p.draftId === "string" && p.draftId.trim()) {
+              this.#db
+                .prepare(
+                  "DELETE FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ? AND draft_id = ?",
+                )
+                .run(p.workspaceConnectionId, draftMemberId, p.draftId.trim());
+            } else {
+              this.#db
+                .prepare(
+                  "DELETE FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+                )
+                .run(p.workspaceConnectionId, draftMemberId);
+            }
+          }
+
+          const finalThreadRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          return {
+            idempotentHit: false,
+            thread: this.#buildThreadSummary(finalThreadRow),
+            turn,
+            userMessage,
+            event: turnAcceptedEvent,
+            threadCreatedEvent,
+            turnAcceptedEvent,
+            updatedThreadEvents: [] as ThreadEvent[],
+          };
+        });
+      }
+
+      case "find_thread_by_client_request_id": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : "";
+        const clientRequestId = String(params["clientRequestId"] ?? "").trim();
+        if (!clientRequestId) return null;
+        const row = this.#db
+          .prepare(
+            "SELECT * FROM threads WHERE workspace_connection_id = ? AND member_id = ? AND client_request_id = ? LIMIT 1",
+          )
+          .get(workspaceConnectionId, memberId, clientRequestId) as
+          | Record<string, unknown>
+          | undefined;
+        return row ? this.#buildThreadSummary(row) : null;
+      }
+
+      case "get_compose_draft": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : "";
+        const connectionGeneration =
+          typeof params["connectionGeneration"] === "number"
+            ? params["connectionGeneration"]
+            : undefined;
+        return this.#withTx(() => {
+          const row = this.#db
+            .prepare(
+              "SELECT * FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(workspaceConnectionId, memberId) as
+            | Record<string, unknown>
+            | undefined;
+          if (!row) return null;
+          if (
+            connectionGeneration !== undefined &&
+            Number(row["connection_generation"]) !== connectionGeneration
+          ) {
+            this.#db
+              .prepare(
+                "DELETE FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+              )
+              .run(workspaceConnectionId, memberId);
+            return null;
+          }
+          return mapComposeDraft(row);
+        });
+      }
+
+      case "set_compose_draft": {
+        const p = params as {
+          workspaceConnectionId: string;
+          memberId?: string;
+          connectionGeneration?: number;
+          draftId: string;
+          text?: string;
+          attachments?: ThreadAttachment[];
+          providerId?: string | null;
+          model?: string | null;
+          effort?: string | null;
+          environmentKind?: EnvironmentKind;
+          folderPath?: string | null;
+          useWorktree?: boolean;
+          localApprovalMode?: LocalApprovalMode;
+        };
+        const memberId = p.memberId ?? "";
+        const connectionGeneration = p.connectionGeneration ?? 1;
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare(
+              "SELECT * FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(p.workspaceConnectionId, memberId) as
+            | Record<string, unknown>
+            | undefined;
+          const sameDraft =
+            existing &&
+            Number(existing["connection_generation"]) === connectionGeneration &&
+            String(existing["draft_id"]) === p.draftId;
+
+          const existingEnvKind = sameDraft
+            ? normalizeEnvironmentKind(existing["environment_kind"])
+            : "workspace-only";
+          const nextEnvKind =
+            p.environmentKind !== undefined
+              ? normalizeEnvironmentKind(p.environmentKind)
+              : existingEnvKind;
+
+          const existingMode = sameDraft
+            ? normalizeLocalApprovalMode(existing["local_approval_mode"])
+            : "standard";
+          const requestedMode =
+            p.localApprovalMode !== undefined
+              ? normalizeLocalApprovalMode(p.localApprovalMode)
+              : existingMode;
+          const nextLocalApprovalMode: LocalApprovalMode =
+            nextEnvKind === "workspace-only" ? "standard" : requestedMode;
+
+          const nextText =
+            p.text !== undefined
+              ? p.text
+              : sameDraft
+                ? String(existing["text"])
+                : "";
+          const nextAttachmentsJson =
+            p.attachments !== undefined
+              ? JSON.stringify(p.attachments)
+              : sameDraft
+                ? String(existing["attachments_json"])
+                : "[]";
+          const nextProviderId =
+            p.providerId !== undefined
+              ? p.providerId
+              : sameDraft && existing["provider_id"] != null
+                ? String(existing["provider_id"])
+                : null;
+          const nextModel =
+            p.model !== undefined
+              ? p.model
+              : sameDraft && existing["model"] != null
+                ? String(existing["model"])
+                : null;
+          const nextEffort =
+            p.effort !== undefined
+              ? p.effort
+              : sameDraft && existing["effort"] != null
+                ? String(existing["effort"])
+                : null;
+          const nextFolderPath =
+            p.folderPath !== undefined
+              ? p.folderPath
+              : sameDraft && existing["folder_path"] != null
+                ? String(existing["folder_path"])
+                : null;
+          const nextUseWorktree =
+            p.useWorktree !== undefined
+              ? p.useWorktree
+                ? 1
+                : 0
+              : sameDraft
+                ? Number(existing["use_worktree"])
+                : 0;
+
+          this.#db
+            .prepare(
+              `INSERT INTO compose_drafts
+               (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(workspace_connection_id, member_id) DO UPDATE SET
+                 connection_generation = excluded.connection_generation,
+                 draft_id = excluded.draft_id,
+                 text = excluded.text,
+                 attachments_json = excluded.attachments_json,
+                 provider_id = excluded.provider_id,
+                 model = excluded.model,
+                 effort = excluded.effort,
+                 environment_kind = excluded.environment_kind,
+                 folder_path = excluded.folder_path,
+                 use_worktree = excluded.use_worktree,
+                 local_approval_mode = excluded.local_approval_mode,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              p.workspaceConnectionId,
+              memberId,
+              connectionGeneration,
+              p.draftId,
+              nextText,
+              nextAttachmentsJson,
+              nextProviderId,
+              nextModel,
+              nextEffort,
+              nextEnvKind,
+              nextFolderPath,
+              nextUseWorktree,
+              nextLocalApprovalMode,
+              ts,
+            );
+
+          const updated = this.#db
+            .prepare(
+              "SELECT * FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(p.workspaceConnectionId, memberId) as Record<string, unknown>;
+          return mapComposeDraft(updated);
+        });
+      }
+
+      case "upsert_compose_draft_attachment": {
+        const p = params as {
+          workspaceConnectionId: string;
+          memberId?: string;
+          connectionGeneration?: number;
+          draftId: string;
+          attachment: ThreadAttachment;
+        };
+        const memberId = p.memberId ?? "";
+        const connectionGeneration = p.connectionGeneration ?? 1;
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare(
+              "SELECT * FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(p.workspaceConnectionId, memberId) as
+            | Record<string, unknown>
+            | undefined;
+
+          const reuseExisting =
+            existing &&
+            Number(existing["connection_generation"]) === connectionGeneration &&
+            String(existing["draft_id"]) === p.draftId;
+          const existingAttachments = reuseExisting
+            ? safeJsonParse<ThreadAttachment[]>(
+                String(existing["attachments_json"]),
+                [],
+              )
+            : [];
+          const nextAttachments = [
+            ...existingAttachments.filter((a) => a.id !== p.attachment.id),
+            p.attachment,
+          ];
+
+          if (
+            existing &&
+            Number(existing["connection_generation"]) === connectionGeneration &&
+            String(existing["draft_id"]) === p.draftId
+          ) {
+            this.#db
+              .prepare(
+                `UPDATE compose_drafts
+                 SET attachments_json = ?, updated_at = ?
+                 WHERE workspace_connection_id = ? AND member_id = ?`,
+              )
+              .run(
+                JSON.stringify(nextAttachments),
+                ts,
+                p.workspaceConnectionId,
+                memberId,
+              );
+          } else {
+            this.#db
+              .prepare(
+                `INSERT INTO compose_drafts
+                 (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, updated_at)
+                 VALUES (?, ?, ?, ?, '', ?, NULL, NULL, NULL, 'workspace-only', NULL, 0, 'standard', ?)
+                 ON CONFLICT(workspace_connection_id, member_id) DO UPDATE SET
+                   connection_generation = excluded.connection_generation,
+                   draft_id = excluded.draft_id,
+                   text = '',
+                   attachments_json = excluded.attachments_json,
+                   provider_id = NULL,
+                   model = NULL,
+                   effort = NULL,
+                   environment_kind = 'workspace-only',
+                   folder_path = NULL,
+                   use_worktree = 0,
+                   local_approval_mode = 'standard',
+                   updated_at = excluded.updated_at`,
+              )
+              .run(
+                p.workspaceConnectionId,
+                memberId,
+                connectionGeneration,
+                p.draftId,
+                JSON.stringify(nextAttachments),
+                ts,
+              );
+          }
+
+          const updated = this.#db
+            .prepare(
+              "SELECT * FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(p.workspaceConnectionId, memberId) as Record<string, unknown>;
+          return mapComposeDraft(updated);
+        });
+      }
+
+      case "remove_compose_draft_attachment": {
+        const p = params as {
+          workspaceConnectionId: string;
+          memberId?: string;
+          draftId?: string;
+          attachmentId: string;
+        };
+        const memberId = p.memberId ?? "";
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare(
+              "SELECT * FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(p.workspaceConnectionId, memberId) as
+            | Record<string, unknown>
+            | undefined;
+          if (!existing) return null;
+          if (p.draftId && String(existing["draft_id"]) !== p.draftId) {
+            return mapComposeDraft(existing);
+          }
+
+          const existingAttachments = safeJsonParse<ThreadAttachment[]>(
+            String(existing["attachments_json"]),
+            [],
+          );
+          const nextAttachments = existingAttachments.filter(
+            (a) => a.id !== p.attachmentId,
+          );
+          this.#db
+            .prepare(
+              `UPDATE compose_drafts
+               SET attachments_json = ?, updated_at = ?
+               WHERE workspace_connection_id = ? AND member_id = ?`,
+            )
+            .run(
+              JSON.stringify(nextAttachments),
+              ts,
+              p.workspaceConnectionId,
+              memberId,
+            );
+          const updated = this.#db
+            .prepare(
+              "SELECT * FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(p.workspaceConnectionId, memberId) as Record<string, unknown>;
+          return mapComposeDraft(updated);
+        });
+      }
+
+      case "clear_compose_draft_for_connection": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string"
+            ? params["memberId"]
+            : undefined;
+        const info =
+          memberId !== undefined
+            ? this.#db
+                .prepare(
+                  "DELETE FROM compose_drafts WHERE workspace_connection_id = ? AND member_id = ?",
+                )
+                .run(workspaceConnectionId, memberId)
+            : this.#db
+                .prepare(
+                  "DELETE FROM compose_drafts WHERE workspace_connection_id = ?",
+                )
+                .run(workspaceConnectionId);
+        return { deleted: Number(info.changes) };
+      }
+
+      case "list_active_compose_draft_keys": {
+        const workspaceConnectionId =
+          typeof params["workspaceConnectionId"] === "string"
+            ? params["workspaceConnectionId"]
+            : undefined;
+        const rows = (
+          workspaceConnectionId
+            ? this.#db
+                .prepare(
+                  "SELECT workspace_connection_id, member_id, connection_generation, draft_id, attachments_json FROM compose_drafts WHERE workspace_connection_id = ?",
+                )
+                .all(workspaceConnectionId)
+            : this.#db
+                .prepare(
+                  "SELECT workspace_connection_id, member_id, connection_generation, draft_id, attachments_json FROM compose_drafts",
+                )
+                .all()
+        ) as Array<Record<string, unknown>>;
+        return rows.map((row) => ({
+          workspaceConnectionId: String(row["workspace_connection_id"]),
+          memberId: String(row["member_id"]),
+          connectionGeneration: Number(row["connection_generation"]),
+          draftId: String(row["draft_id"]),
+          attachments: safeJsonParse<ThreadAttachment[]>(
+            String(row["attachments_json"]),
+            [],
+          ),
+        }));
+      }
+
+      case "get_composer_defaults": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : "";
+        const connectionGeneration =
+          typeof params["connectionGeneration"] === "number"
+            ? params["connectionGeneration"]
+            : undefined;
+        return this.#withTx(() => {
+          const row = this.#db
+            .prepare(
+              "SELECT * FROM workspace_composer_defaults WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(workspaceConnectionId, memberId) as
+            | Record<string, unknown>
+            | undefined;
+          if (!row) return null;
+          if (
+            connectionGeneration !== undefined &&
+            Number(row["connection_generation"]) !== connectionGeneration
+          ) {
+            this.#db
+              .prepare(
+                "DELETE FROM workspace_composer_defaults WHERE workspace_connection_id = ? AND member_id = ?",
+              )
+              .run(workspaceConnectionId, memberId);
+            return null;
+          }
+          return mapComposerDefaults(row);
+        });
+      }
+
+      case "set_composer_defaults": {
+        const p = params as {
+          workspaceConnectionId: string;
+          memberId?: string;
+          connectionGeneration?: number;
+          providerId?: string | null;
+          model?: string | null;
+          effort?: string | null;
+          environmentKind?: EnvironmentKind;
+          folderPath?: string | null;
+          preferWorktree?: boolean;
+          localApprovalMode?: LocalApprovalMode;
+          autoAcceptEditsOptIn?: boolean;
+        };
+        const memberId = p.memberId ?? "";
+        const connectionGeneration = p.connectionGeneration ?? 1;
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare(
+              "SELECT * FROM workspace_composer_defaults WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(p.workspaceConnectionId, memberId) as
+            | Record<string, unknown>
+            | undefined;
+          const sameGeneration =
+            existing &&
+            Number(existing["connection_generation"]) === connectionGeneration;
+
+          const existingEnvKind = sameGeneration
+            ? normalizeEnvironmentKind(existing["environment_kind"])
+            : "workspace-only";
+          const nextEnvKind =
+            p.environmentKind !== undefined
+              ? normalizeEnvironmentKind(p.environmentKind)
+              : existingEnvKind;
+
+          const existingOptIn = sameGeneration
+            ? Number(existing["auto_accept_edits_opt_in"]) === 1
+            : false;
+          const nextAutoAcceptOptIn =
+            nextEnvKind === "workspace-only"
+              ? false
+              : p.autoAcceptEditsOptIn !== undefined
+                ? p.autoAcceptEditsOptIn
+                : existingOptIn;
+
+          const existingMode = sameGeneration
+            ? normalizeLocalApprovalMode(existing["local_approval_mode"])
+            : "standard";
+          const requestedMode =
+            p.localApprovalMode !== undefined
+              ? normalizeLocalApprovalMode(p.localApprovalMode)
+              : existingMode;
+          const nextLocalApprovalMode = clampDefaultApprovalMode(
+            nextEnvKind,
+            nextAutoAcceptOptIn,
+            requestedMode,
+          );
+
+          const nextProviderId =
+            p.providerId !== undefined
+              ? p.providerId
+              : sameGeneration && existing["provider_id"] != null
+                ? String(existing["provider_id"])
+                : null;
+          const nextModel =
+            p.model !== undefined
+              ? p.model
+              : sameGeneration && existing["model"] != null
+                ? String(existing["model"])
+                : null;
+          const nextEffort =
+            p.effort !== undefined
+              ? p.effort
+              : sameGeneration && existing["effort"] != null
+                ? String(existing["effort"])
+                : null;
+          const nextFolderPath =
+            p.folderPath !== undefined
+              ? p.folderPath
+              : sameGeneration && existing["folder_path"] != null
+                ? String(existing["folder_path"])
+                : null;
+          const nextPreferWorktree =
+            p.preferWorktree !== undefined
+              ? p.preferWorktree
+                ? 1
+                : 0
+              : sameGeneration
+                ? Number(existing["prefer_worktree"])
+                : 0;
+
+          this.#db
+            .prepare(
+              `INSERT INTO workspace_composer_defaults
+               (workspace_connection_id, member_id, connection_generation, provider_id, model, effort, environment_kind, folder_path, prefer_worktree, local_approval_mode, auto_accept_edits_opt_in, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(workspace_connection_id, member_id) DO UPDATE SET
+                 connection_generation = excluded.connection_generation,
+                 provider_id = excluded.provider_id,
+                 model = excluded.model,
+                 effort = excluded.effort,
+                 environment_kind = excluded.environment_kind,
+                 folder_path = excluded.folder_path,
+                 prefer_worktree = excluded.prefer_worktree,
+                 local_approval_mode = excluded.local_approval_mode,
+                 auto_accept_edits_opt_in = excluded.auto_accept_edits_opt_in,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              p.workspaceConnectionId,
+              memberId,
+              connectionGeneration,
+              nextProviderId,
+              nextModel,
+              nextEffort,
+              nextEnvKind,
+              nextFolderPath,
+              nextPreferWorktree,
+              nextLocalApprovalMode,
+              nextAutoAcceptOptIn ? 1 : 0,
+              ts,
+            );
+
+          const updated = this.#db
+            .prepare(
+              "SELECT * FROM workspace_composer_defaults WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(p.workspaceConnectionId, memberId) as Record<string, unknown>;
+          return mapComposerDefaults(updated);
+        });
+      }
+
+      case "clear_composer_defaults_for_connection": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string"
+            ? params["memberId"]
+            : undefined;
+        const info =
+          memberId !== undefined
+            ? this.#db
+                .prepare(
+                  "DELETE FROM workspace_composer_defaults WHERE workspace_connection_id = ? AND member_id = ?",
+                )
+                .run(workspaceConnectionId, memberId)
+            : this.#db
+                .prepare(
+                  "DELETE FROM workspace_composer_defaults WHERE workspace_connection_id = ?",
+                )
+                .run(workspaceConnectionId);
+        return { deleted: Number(info.changes) };
+      }
+
+      case "list_empty_legacy_threads": {
+        const workspaceConnectionId =
+          typeof params["workspaceConnectionId"] === "string"
+            ? params["workspaceConnectionId"]
+            : undefined;
+        const rows = (
+          workspaceConnectionId
+            ? this.#db
+                .prepare(
+                  `SELECT t.* FROM threads t
+                   WHERE t.workspace_connection_id = ?
+                     AND t.environment_kind = 'workspace-only'
+                     AND t.title = 'New thread'
+                     AND t.origin_kind = 'user'
+                     AND t.archived_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM queued_inputs WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM interactions WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM thread_records WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM tool_executions WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM provider_sessions WHERE thread_id = t.id)
+                   ORDER BY t.created_at ASC`,
+                )
+                .all(workspaceConnectionId)
+            : this.#db
+                .prepare(
+                  `SELECT t.* FROM threads t
+                   WHERE t.environment_kind = 'workspace-only'
+                     AND t.title = 'New thread'
+                     AND t.origin_kind = 'user'
+                     AND t.archived_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM queued_inputs WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM interactions WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM thread_records WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM tool_executions WHERE thread_id = t.id)
+                     AND NOT EXISTS (SELECT 1 FROM provider_sessions WHERE thread_id = t.id)
+                   ORDER BY t.created_at ASC`,
+                )
+                .all()
+        ) as Array<Record<string, unknown>>;
+        return rows.map((row) => this.#buildThreadSummary(row));
+      }
+
+      case "delete_empty_legacy_thread": {
+        const threadId = String(params["threadId"]);
+        return this.#withTx(() => {
+          const info = this.#db
+            .prepare(
+              `DELETE FROM threads
+               WHERE id = ?
+                 AND environment_kind = 'workspace-only'
+                 AND title = 'New thread'
+                 AND origin_kind = 'user'
+                 AND archived_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id = threads.id)
+                 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = threads.id)
+                 AND NOT EXISTS (SELECT 1 FROM queued_inputs WHERE thread_id = threads.id)
+                 AND NOT EXISTS (SELECT 1 FROM interactions WHERE thread_id = threads.id)
+                 AND NOT EXISTS (SELECT 1 FROM thread_records WHERE thread_id = threads.id)
+                 AND NOT EXISTS (SELECT 1 FROM tool_executions WHERE thread_id = threads.id)
+                 AND NOT EXISTS (SELECT 1 FROM provider_sessions WHERE thread_id = threads.id)
+                 AND NOT EXISTS (SELECT 1 FROM thread_view_state WHERE thread_id = threads.id AND TRIM(draft_text) <> '')`,
+            )
+            .run(threadId);
+          return { deleted: Number(info.changes) > 0 };
+        });
       }
 
       case "close": {

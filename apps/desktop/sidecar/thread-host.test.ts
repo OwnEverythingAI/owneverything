@@ -111,6 +111,7 @@ describe("ThreadHost state machine & FakeDriver", () => {
         capabilityProfile: "code-execution",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: grantedDir },
+        confirmEscalation: true,
       });
       assert.equal(thread.executionPolicy.capabilityProfile, "code-execution");
       assert.equal(thread.environmentKind, "granted-folder");
@@ -819,6 +820,7 @@ describe("ThreadHost security & lifecycle hardening", () => {
         capabilityProfile: "folder-read",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: folderA },
+        confirmEscalation: true,
       });
       // Swap connection directly in store to simulate Alice connected while testing folder eviction
       const folderHost = new ThreadHost({
@@ -1210,6 +1212,7 @@ describe("ThreadHost security & lifecycle hardening", () => {
         workspaceConnectionId: "local",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: grantDir },
+        confirmEscalation: true,
         executionPolicy: {
           capabilityProfile: "folder-read",
           workspaceAuthority: {
@@ -3150,6 +3153,7 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
         capabilityProfile: "folder-read",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: plainDir, isGitRepo: true },
+        confirmEscalation: true,
       });
       assert.equal(nonGitThread.thread.environmentConfig["isGitRepo"], false);
 
@@ -3164,6 +3168,7 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
         capabilityProfile: "code-execution",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: repoDir, isGitRepo: false },
+        confirmEscalation: true,
       });
       assert.equal(codeFolderThread.thread.environmentConfig["isGitRepo"], true);
 
@@ -3174,6 +3179,7 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
         capabilityProfile: "code-execution",
         environmentKind: "git-worktree",
         environmentConfig: { cwd: repoDir },
+        confirmEscalation: true,
       });
       const wtCwd = String(wtThread.thread.environmentConfig["cwd"]);
       assert.equal(wtThread.thread.environmentConfig["managedWorktree"], true);
@@ -3303,6 +3309,7 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
         capabilityProfile: "code-execution",
         environmentKind: "git-worktree",
         environmentConfig: { cwd: repoDir },
+        confirmEscalation: true,
       });
       const abaWtCwd = String(abaThread.thread.environmentConfig["cwd"]);
       await host.sendTurn({ threadId: "th-aba-1", text: "turn A1" });
@@ -3377,6 +3384,7 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
         capabilityProfile: "folder-read",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: subOnly },
+        confirmEscalation: true,
       });
       assert.equal(subThread.thread.environmentConfig["isGitRepo"], false);
 
@@ -3387,6 +3395,7 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
         capabilityProfile: "code-execution",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: repoDir },
+        confirmEscalation: true,
       });
       await store.upsertProviderSession({
         id: "ps-already-closed-a",
@@ -4270,6 +4279,7 @@ rl.on("line", async (line) => {
         capabilityProfile: "folder-read",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: failFenceDir },
+        confirmEscalation: true,
       });
       const fenceTurn = await host.sendTurn({
         threadId: fenceThread.id,
@@ -4507,6 +4517,7 @@ rl.on("line", async (line) => {
         capabilityProfile: "folder-read",
         environmentKind: "granted-folder",
         environmentConfig: { cwd: folder2 },
+        confirmEscalation: true,
       });
       const turnPermBase = await host.sendTurn({
         threadId: permRejThread.id,

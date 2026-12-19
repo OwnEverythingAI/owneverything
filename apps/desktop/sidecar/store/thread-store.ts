@@ -4,16 +4,23 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import type { ExecutionPolicy, ThreadAttachment } from "../providers/types.ts";
+import type {
+  EnvironmentKind,
+  ExecutionPolicy,
+  ThreadAttachment,
+} from "../providers/types.ts";
 import type {
   ChildProcessRecord,
+  ComposeDraftState,
   DeviceExecutionGrant,
   InteractionKind,
   InteractionStatus,
+  LocalApprovalMode,
   MessageRole,
   PausedCheckpointEntry,
   ProviderSession,
   QueuedInput,
+  RememberedComposerDefaults,
   ThreadEvent,
   ThreadGetEventsResult,
   ThreadGetMessageBlobResult,
@@ -530,9 +537,190 @@ export class ThreadStore {
     readonly threadId: string;
     readonly executionPolicy: ExecutionPolicy;
     readonly environmentKind: string;
+    readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentConfig: Record<string, unknown>;
   }): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
     return this.#call("update_thread_environment", params);
+  }
+
+  createThreadAndAcceptTurn(params: {
+    readonly id: string;
+    readonly turnId: string;
+    readonly userMessageId: string;
+    readonly title?: string;
+    readonly workspaceConnectionId: string;
+    readonly executionPolicy: ExecutionPolicy;
+    readonly environmentKind: string;
+    readonly environmentConfig: Record<string, unknown>;
+    readonly originKind: string;
+    readonly originRef: string | null;
+    readonly scheduleId?: string | null;
+    readonly scheduleRunId?: string | null;
+    readonly agentRunId?: string | null;
+    readonly threadKey?: string | null;
+    readonly section?: string;
+    readonly pinned?: boolean;
+    readonly connection?: WorkspaceConnection | null;
+    readonly memberId?: string;
+    readonly draftId?: string;
+    readonly clearComposeDraft?: boolean;
+    readonly text: string;
+    readonly attachments: readonly ThreadAttachment[];
+    readonly providerSessionId: string | null;
+    readonly principalKind: string;
+    readonly triggerKind: string;
+    readonly providerId?: string;
+    readonly model?: string | null;
+    readonly clientRequestId: string;
+  }): Promise<{
+    readonly idempotentHit: boolean;
+    readonly thread: ThreadSummary;
+    readonly turn: ThreadTurn;
+    readonly userMessage: ThreadMessage;
+    readonly event: ThreadEvent;
+    readonly threadCreatedEvent: ThreadEvent;
+    readonly updatedThreadEvents: readonly ThreadEvent[];
+  }> {
+    return this.#call("create_thread_and_accept_turn", params);
+  }
+
+  findThreadByClientRequestId(
+    workspaceConnectionId: string,
+    clientRequestId: string,
+    memberId = "",
+  ): Promise<ThreadSummary | null> {
+    return this.#call("find_thread_by_client_request_id", {
+      workspaceConnectionId,
+      memberId,
+      clientRequestId,
+    });
+  }
+
+  getComposeDraft(
+    workspaceConnectionId: string,
+    memberId = "",
+    connectionGeneration?: number,
+  ): Promise<ComposeDraftState | null> {
+    return this.#call("get_compose_draft", {
+      workspaceConnectionId,
+      memberId,
+      ...(connectionGeneration !== undefined ? { connectionGeneration } : {}),
+    });
+  }
+
+  setComposeDraft(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId?: string;
+    readonly connectionGeneration?: number;
+    readonly draftId: string;
+    readonly text?: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId?: string | null;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly environmentKind?: EnvironmentKind;
+    readonly folderPath?: string | null;
+    readonly useWorktree?: boolean;
+    readonly localApprovalMode?: LocalApprovalMode;
+  }): Promise<ComposeDraftState> {
+    return this.#call("set_compose_draft", params);
+  }
+
+  upsertComposeDraftAttachment(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId?: string;
+    readonly connectionGeneration?: number;
+    readonly draftId: string;
+    readonly attachment: ThreadAttachment;
+  }): Promise<ComposeDraftState> {
+    return this.#call("upsert_compose_draft_attachment", params);
+  }
+
+  removeComposeDraftAttachment(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId?: string;
+    readonly draftId?: string;
+    readonly attachmentId: string;
+  }): Promise<ComposeDraftState | null> {
+    return this.#call("remove_compose_draft_attachment", params);
+  }
+
+  clearComposeDraftForConnection(
+    workspaceConnectionId: string,
+    memberId?: string,
+  ): Promise<{ readonly deleted: number }> {
+    return this.#call("clear_compose_draft_for_connection", {
+      workspaceConnectionId,
+      ...(memberId !== undefined ? { memberId } : {}),
+    });
+  }
+
+  listActiveComposeDraftKeys(
+    workspaceConnectionId?: string,
+  ): Promise<
+    Array<{
+      readonly workspaceConnectionId: string;
+      readonly memberId: string;
+      readonly connectionGeneration: number;
+      readonly draftId: string;
+      readonly attachments: readonly ThreadAttachment[];
+    }>
+  > {
+    return this.#call("list_active_compose_draft_keys", {
+      ...(workspaceConnectionId !== undefined ? { workspaceConnectionId } : {}),
+    });
+  }
+
+  getComposerDefaults(
+    workspaceConnectionId: string,
+    memberId = "",
+    connectionGeneration?: number,
+  ): Promise<RememberedComposerDefaults | null> {
+    return this.#call("get_composer_defaults", {
+      workspaceConnectionId,
+      memberId,
+      ...(connectionGeneration !== undefined ? { connectionGeneration } : {}),
+    });
+  }
+
+  setComposerDefaults(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId?: string;
+    readonly connectionGeneration?: number;
+    readonly providerId?: string | null;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly environmentKind?: EnvironmentKind;
+    readonly folderPath?: string | null;
+    readonly preferWorktree?: boolean;
+    readonly localApprovalMode?: LocalApprovalMode;
+    readonly autoAcceptEditsOptIn?: boolean;
+  }): Promise<RememberedComposerDefaults> {
+    return this.#call("set_composer_defaults", params);
+  }
+
+  clearComposerDefaultsForConnection(
+    workspaceConnectionId: string,
+    memberId?: string,
+  ): Promise<{ readonly deleted: number }> {
+    return this.#call("clear_composer_defaults_for_connection", {
+      workspaceConnectionId,
+      ...(memberId !== undefined ? { memberId } : {}),
+    });
+  }
+
+  listEmptyLegacyThreads(
+    workspaceConnectionId?: string,
+  ): Promise<ThreadSummary[]> {
+    return this.#call("list_empty_legacy_threads", {
+      ...(workspaceConnectionId !== undefined ? { workspaceConnectionId } : {}),
+    });
+  }
+
+  deleteEmptyLegacyThread(
+    threadId: string,
+  ): Promise<{ readonly deleted: boolean }> {
+    return this.#call("delete_empty_legacy_thread", { threadId });
   }
 
   upsertProviderSession(session: ProviderSession): Promise<ProviderSession> {

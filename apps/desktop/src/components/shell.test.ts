@@ -23,6 +23,7 @@ import { Rail } from "./Rail.tsx";
 import {
   Sidebar,
   buildWorkspaceOptions,
+  isHiddenLegacyEmptyThread,
   type SidebarWorkspaceOption,
 } from "./Sidebar.tsx";
 import { ThreadCanvas, type ThreadCanvasProps } from "./ThreadCanvas.tsx";
@@ -1106,5 +1107,414 @@ describe("True Single-Rail Desktop Shell", () => {
       (midStreamReconnectHtml.match(/<div class="a">/g) ?? []).length,
       1,
     );
+  });
+
+  it("Stage 2 M3: Sidebar hides legacy empty New thread rows, + New thread stays enabled, Permission pill respects driver/environment, and optimistic/escalation UI renders cleanly", () => {
+    const baseThread = (overrides: Partial<ThreadSummary> = {}): ThreadSummary => ({
+      id: "th_base",
+      title: "New thread",
+      workspaceConnectionId: "ws_north",
+      archivedAt: null,
+      pinned: false,
+      section: "default",
+      executionPolicy: {
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "business",
+        localApprovalMode: "standard",
+      },
+      environmentKind: "workspace-only",
+      environmentConfig: { providerId: "codex" },
+      originKind: "user",
+      originRef: null,
+      scheduleId: null,
+      scheduleRunId: null,
+      agentRunId: null,
+      threadKey: null,
+      createdAt: "2026-12-19T00:00:00.000Z",
+      updatedAt: "2026-12-19T00:00:00.000Z",
+      status: "idle",
+      activeTurnId: null,
+      providerId: "codex",
+      model: null,
+      lastSeq: 1,
+      lastReadSeq: 1,
+      unreadCount: 0,
+      pendingInteractionCount: 0,
+      queuedInputCount: 0,
+      hasTurns: false,
+      ...overrides,
+    });
+
+    const legacyEmpty = baseThread({ id: "th_legacy_empty" });
+    const legacyFolderThread = baseThread({
+      id: "th_legacy_folder",
+      environmentKind: "granted-folder",
+      executionPolicy: {
+        ...baseThread().executionPolicy,
+        capabilityProfile: "folder-read",
+      },
+    });
+    const realThread = baseThread({
+      id: "th_real",
+      title: "Fix billing math",
+      hasTurns: true,
+    });
+
+    assert.equal(isHiddenLegacyEmptyThread(legacyEmpty), true);
+    assert.equal(
+      isHiddenLegacyEmptyThread(legacyEmpty, { hasStagedAttachments: true }),
+      false,
+    );
+    assert.equal(
+      isHiddenLegacyEmptyThread(legacyEmpty, { hasDraftText: true }),
+      false,
+    );
+    assert.equal(isHiddenLegacyEmptyThread(legacyFolderThread), false);
+    assert.equal(isHiddenLegacyEmptyThread(realThread), false);
+
+    const sidebarHtml = renderToStaticMarkup(
+      createElement(Sidebar, {
+        activeInlineView: "threads",
+        workspaces: SAMPLE_WORKSPACES,
+        activeWorkspaceId: "ws_north",
+        localStatus: STOPPED_LOCAL,
+        threads: [legacyEmpty, legacyFolderThread, realThread],
+        activeThreadId: null,
+        creatingThread: true,
+        onCreateThread: () => {},
+        onSelectThread: () => {},
+        onArchiveThread: () => {},
+      }),
+    );
+    assert.match(sidebarHtml, />New thread</);
+    assert.equal(sidebarHtml.includes("Creating thread..."), false);
+    assert.match(sidebarHtml, /Fix billing math/);
+    // Legacy empty workspace-only "New thread" is hidden, while granted-folder empty thread stays visible
+    assert.equal((sidebarHtml.match(/role="listitem"/g) ?? []).length, 2);
+
+    const makeProps = (
+      overrides: Partial<ThreadCanvasProps> = {},
+    ): ThreadCanvasProps => ({
+      workspaceName: "Northstar Studio",
+      workspaceId: "ws_north",
+      composeMode: "thread",
+      thread: baseThread({ id: "th_1", title: "Repo thread", hasTurns: true }),
+      messages: [],
+      turns: [],
+      streamingDelta: null,
+      interactions: [],
+      queuedInputs: [],
+      records: [],
+      toolExecutions: [],
+      toolCalls: [],
+      rateLimitState: null,
+      principalMismatchError: null,
+      draftText: "",
+      scrollOffset: 0,
+      snapshotLoaded: true,
+      unreadCutoffSeq: null,
+      stagedAttachments: [],
+      contextRailOpen: false,
+      providers: [
+        {
+          id: "codex",
+          displayName: "Codex",
+          supportedProfiles: [
+            "business",
+            "folder-read",
+            "folder-write",
+            "code-execution",
+          ],
+          supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+          streaming: true,
+          durableResume: true,
+          cooperativeInterrupt: true,
+          steerWhileRunning: false,
+          compaction: false,
+          supportsMcpHttp: true,
+        },
+        {
+          id: "byok",
+          displayName: "API Keys (BYOK)",
+          supportedProfiles: ["business"],
+          supportedApprovalModes: ["standard"],
+          streaming: true,
+          durableResume: false,
+          cooperativeInterrupt: true,
+          steerWhileRunning: false,
+          compaction: false,
+          supportsMcpHttp: true,
+        },
+      ],
+      providerHealthById: {
+        codex: { available: true, version: "0.177.3", binaryPath: "/bin/codex" },
+        byok: { available: true, version: "1.0.0", binaryPath: null },
+      },
+      grantedFolders: ["/Users/example/repo"],
+      operationsByKey: {},
+      onToggleContextRail: () => {},
+      onCreateThread: async () => {},
+      onSendTurn: async () => {},
+      onEnqueueFollowUp: async () => {},
+      onAddGrantedFolder: async () => null,
+      onInspectGitRepo: async () => ({
+        isGitRepo: true,
+        repoRoot: "/Users/example/repo",
+        currentBranch: "main",
+        headSha: "abcdef1234567",
+        isDetached: false,
+        dirtyFileCount: 0,
+        branches: ["main"],
+      }),
+      onUpdateThreadEnvironment: async () => {},
+      onEditQueuedInput: async () => {},
+      onReorderQueuedInput: async () => {},
+      onCancelQueuedInput: async () => {},
+      onInterruptTurn: async () => {},
+      onResolveInteraction: async () => {},
+      onDraftChange: () => {},
+      onScrollOffsetChange: () => {},
+      onStageAttachment: async () => ({ threadId: "th_1" }),
+      onRemoveStagedAttachment: async () => {},
+      onOpenExternalUrl: () => {},
+      onOpenRecord: () => {},
+      ...overrides,
+    });
+
+    // Permission pill hidden on workspace-only
+    const wsOnlyHtml = renderToStaticMarkup(
+      createElement(ThreadCanvas, makeProps()),
+    );
+    assert.equal(wsOnlyHtml.includes("perm-pill"), false);
+
+    // Permission pill hidden when provider supports only ["standard"] (e.g. byok)
+    const byokFolderHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        makeProps({
+          thread: baseThread({
+            id: "th_byok",
+            providerId: "byok",
+            environmentKind: "granted-folder",
+            environmentConfig: {
+              providerId: "byok",
+              cwd: "/Users/example/repo",
+            },
+          }),
+        }),
+      ),
+    );
+    assert.equal(byokFolderHtml.includes("perm-pill"), false);
+
+    // Active waiting_interaction provider_permission disables permission pill and omits Switch to Accept edits
+    const waitingPermissionHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        makeProps({
+          thread: baseThread({
+            id: "th_folder_wait",
+            status: "waiting_interaction",
+            environmentKind: "granted-folder",
+            environmentConfig: {
+              providerId: "codex",
+              cwd: "/Users/example/repo",
+            },
+            executionPolicy: {
+              ...baseThread().executionPolicy,
+              capabilityProfile: "folder-read",
+              localApprovalMode: "standard",
+            },
+          }),
+          interactions: [
+            {
+              id: "ix_perm",
+              threadId: "th_folder_wait",
+              turnId: "t_1",
+              kind: "provider_permission",
+              status: "pending",
+              title: "Edit src/index.ts",
+              payload: {},
+              resolution: null,
+              createdAt: "2026-12-19T00:00:00.000Z",
+              resolvedAt: null,
+            },
+          ],
+        }),
+      ),
+    );
+    assert.match(
+      waitingPermissionHtml,
+      /class="mp perm-pill"[^>]*disabled=""[^>]*><span>Standard<\/span>/,
+    );
+    assert.match(waitingPermissionHtml, /Allow for session/);
+    assert.equal(waitingPermissionHtml.includes("Switch to Accept edits"), false);
+
+    // Terminal failed folder-read write-blocked turn keeps permission pill enabled and renders Switch to Accept edits
+    const folderStandardHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        makeProps({
+          thread: baseThread({
+            id: "th_folder",
+            environmentKind: "granted-folder",
+            environmentConfig: {
+              providerId: "codex",
+              cwd: "/Users/example/repo",
+            },
+            executionPolicy: {
+              ...baseThread().executionPolicy,
+              capabilityProfile: "folder-read",
+              localApprovalMode: "standard",
+            },
+          }),
+          turns: [
+            {
+              id: "t_1",
+              threadId: "th_folder",
+              providerSessionId: null,
+              turnSeq: 1,
+              status: "failed",
+              principalKind: "human",
+              triggerKind: "user_message",
+              errorCode: "POLICY_DENIED",
+              errorMessage: "Write blocked in folder-read mode",
+              rateLimitResetAt: null,
+              startedAt: "2026-12-19T00:00:00.000Z",
+              finishedAt: "2026-12-19T00:00:01.000Z",
+            },
+          ],
+        }),
+      ),
+    );
+    assert.match(folderStandardHtml, /class="mp perm-pill"[^>]*><span>Standard<\/span>/);
+    assert.equal(/class="mp perm-pill"[^>]*disabled=""/.test(folderStandardHtml), false);
+    assert.match(folderStandardHtml, /Switch to Accept edits/);
+
+    // Compact labels for accept-edits ("Edits") and full-access ("Full")
+    const editsHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        makeProps({
+          thread: baseThread({
+            id: "th_edits",
+            environmentKind: "git-worktree",
+            environmentConfig: {
+              providerId: "codex",
+              cwd: "/Users/example/repo",
+            },
+            executionPolicy: {
+              ...baseThread().executionPolicy,
+              capabilityProfile: "code-execution",
+              localApprovalMode: "accept-edits",
+            },
+          }),
+        }),
+      ),
+    );
+    assert.match(editsHtml, /class="mp perm-pill"[^>]*><span>Edits<\/span>/);
+
+    const fullHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        makeProps({
+          thread: baseThread({
+            id: "th_full",
+            environmentKind: "git-worktree",
+            environmentConfig: {
+              providerId: "codex",
+              cwd: "/Users/example/repo",
+            },
+            executionPolicy: {
+              ...baseThread().executionPolicy,
+              capabilityProfile: "code-execution",
+              localApprovalMode: "full-access",
+            },
+          }),
+        }),
+      ),
+    );
+    assert.match(fullHtml, /class="mp perm-pill"[^>]*><span>Full<\/span>/);
+
+    // Draft mode with optimistic sending & unconfirmed bubbles renders cleanly
+    const draftOptimisticHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        makeProps({
+          composeMode: "draft",
+          thread: null,
+          draftComposer: {
+            workspaceConnectionId: "ws_north",
+            draftId: "draft-1",
+            text: "",
+            attachments: [],
+            providerId: "codex",
+            model: null,
+            effort: null,
+            environmentKind: "granted-folder",
+            folderPath: "/Users/example/repo",
+            useWorktree: false,
+            localApprovalMode: "accept-edits",
+            updatedAt: "2026-12-19T00:00:00.000Z",
+          },
+          onRetryOptimisticSend: async () => {},
+          onDismissOptimisticSend: () => {},
+          optimisticSends: [
+            {
+              clientRequestId: "req_sending",
+              threadId: "__draft__:ws_north",
+              text: "Run tests in repo",
+              attachments: [],
+              createdAt: "2026-12-19T00:00:00.000Z",
+              status: "sending",
+            },
+            {
+              clientRequestId: "req_unconf",
+              threadId: "__draft__:ws_north",
+              text: "Unconfirmed prompt",
+              attachments: [],
+              createdAt: "2026-12-19T00:00:01.000Z",
+              status: "unconfirmed",
+              errorMessage:
+                "Could not confirm delivery — check thread before retrying",
+            },
+          ],
+        }),
+      ),
+    );
+    assert.match(draftOptimisticHtml, /Run tests in repo/);
+    assert.match(draftOptimisticHtml, /Sending\.\.\./);
+    assert.match(draftOptimisticHtml, /Unconfirmed prompt/);
+    assert.match(
+      draftOptimisticHtml,
+      /Could not confirm delivery — check thread before retrying/,
+    );
+    assert.match(draftOptimisticHtml, />Retry<\/button>/);
+    assert.match(draftOptimisticHtml, />Dismiss<\/button>/);
+    assert.match(
+      draftOptimisticHtml,
+      /class="mp perm-pill"[^>]*><span>Edits<\/span>/,
+    );
+
+    // Verify simplified Environment Modal replaces the 4 legacy capability cards & enforces draft escalation prompt
+    const canvasSource = fs.readFileSync(
+      path.join(
+        path.dirname(new URL(import.meta.url).pathname),
+        "ThreadCanvas.tsx",
+      ),
+      "utf8",
+    );
+    assert.equal(canvasSource.includes("Folder read"), false);
+    assert.equal(canvasSource.includes("Folder write"), false);
+    assert.match(canvasSource, /Attach folder \/ repo…/);
+    assert.match(canvasSource, /Use isolated Git worktree/);
+    assert.match(canvasSource, /Confirm Full access/);
+    assert.match(canvasSource, /Confirm local folder access/);
+    assert.match(canvasSource, /Confirm &amp; send|Confirm & send/);
   });
 });

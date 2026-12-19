@@ -496,6 +496,7 @@ export class ByokApiDriver implements ProviderDriver {
       id: "byok",
       displayName: "Bring Your Own Key (API)",
       supportedProfiles: ["business"],
+      supportedApprovalModes: ["standard"],
       streaming: true,
       durableResume: true,
       cooperativeInterrupt: true,

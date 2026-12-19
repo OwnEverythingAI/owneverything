@@ -7,17 +7,24 @@ import {
   type StreamingDeltaState,
 } from "../store/cockpitStore.ts";
 import {
+  LOCAL_APPROVAL_MODE_RANK,
+  clampLocalApprovalMode,
   getCapabilityBadgeLabel,
   hasCodePanelCapability,
   hasFolderGrant,
+  resolveEffectiveLocalApprovalMode,
   type CapabilityProfile,
+  type ComposeDraftState,
   type DriverCapabilities,
   type DriverHealth,
   type DriverModelOption,
   type EnvironmentKind,
   type GitRepoInspection,
+  type LocalApprovalMode,
   type OperationState,
+  type OptimisticUserMessage,
   type QueuedInput,
+  type RememberedComposerDefaults,
   type ThreadAttachment,
   type ThreadInteraction,
   type ThreadMessage,
@@ -29,11 +36,17 @@ import {
   type ToolExecution,
 } from "../types.ts";
 import { CockpitIcon, providerIconName } from "./Rail.tsx";
+import { buildTimelineProjection, type TimelineToolStep } from "./timeline.ts";
 
 export interface ThreadCanvasProps {
   readonly workspaceName: string;
   readonly workspaceId: string;
+  readonly composeMode?: "draft" | "thread";
   readonly thread: ThreadSummary | null;
+  readonly draftComposer?: ComposeDraftState | null;
+  readonly rememberedDefaults?: RememberedComposerDefaults | null;
+  readonly draftEscalationConfirmedById?: Readonly<Record<string, boolean>>;
+  readonly optimisticSends?: readonly OptimisticUserMessage[];
   readonly messages: readonly ThreadMessage[];
   readonly turns: readonly ThreadTurn[];
   readonly streamingDelta: StreamingDeltaState | null;
@@ -66,22 +79,70 @@ export interface ThreadCanvasProps {
     initialText?: string;
     attachments?: readonly ThreadAttachment[];
   }) => Promise<void>;
+  readonly onCreateAndSend?: (input: {
+    readonly text: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId?: string;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly environmentKind: EnvironmentKind;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly localApprovalMode: LocalApprovalMode;
+    readonly environmentConfig?: Record<string, unknown>;
+    readonly confirmEscalation?: boolean;
+  }) => Promise<void>;
+  readonly onUpdateDraftComposer?: (
+    patch: Partial<
+      Pick<
+        ComposeDraftState,
+        | "text"
+        | "providerId"
+        | "model"
+        | "effort"
+        | "environmentKind"
+        | "folderPath"
+        | "useWorktree"
+        | "localApprovalMode"
+      >
+    >,
+  ) => void;
+  readonly onConfirmDraftEscalation?: (draftId: string) => void;
+  readonly onRetryOptimisticSend?: (clientRequestId: string) => Promise<void>;
+  readonly onDismissOptimisticSend?: (clientRequestId: string) => void;
+  readonly onUpdateRememberedDefaults?: (
+    patch: Partial<
+      Pick<
+        RememberedComposerDefaults,
+        | "providerId"
+        | "model"
+        | "effort"
+        | "environmentKind"
+        | "folderPath"
+        | "preferWorktree"
+        | "localApprovalMode"
+        | "autoAcceptEditsOptIn"
+      >
+    >,
+  ) => Promise<unknown>;
   readonly onSendTurn: (
     text: string,
     providerId?: string,
     attachments?: readonly ThreadAttachment[],
     model?: string,
+    localApprovalMode?: LocalApprovalMode,
   ) => Promise<void>;
   readonly onEnqueueFollowUp: (
     text: string,
     attachments?: readonly ThreadAttachment[],
     modelOverride?: string,
+    localApprovalMode?: LocalApprovalMode,
   ) => Promise<void>;
   readonly onAddGrantedFolder: () => Promise<string | null>;
   readonly onInspectGitRepo: (folderPath: string) => Promise<GitRepoInspection>;
   readonly onUpdateThreadEnvironment: (params: {
     readonly capabilityProfile: CapabilityProfile;
     readonly environmentKind: EnvironmentKind;
+    readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
     readonly confirmEscalation: boolean;
   }) => Promise<void>;
@@ -376,14 +437,7 @@ function SafeMarkdown({
 function ToolStepsRow({
   calls,
 }: {
-  readonly calls: readonly {
-    readonly id?: string;
-    readonly name: string;
-    readonly inputSummary?: string;
-    readonly outputSummary?: string;
-    readonly status?: string;
-    readonly riskTier?: string;
-  }[];
+  readonly calls: readonly TimelineToolStep[];
 }) {
   const [expanded, setExpanded] = useState(false);
   if (calls.length === 0) return null;
@@ -718,7 +772,12 @@ function InteractionCard({
 export function ThreadCanvas({
   workspaceName,
   workspaceId,
+  composeMode = "thread",
   thread,
+  draftComposer = null,
+  rememberedDefaults = null,
+  draftEscalationConfirmedById = {},
+  optimisticSends = [],
   messages,
   turns,
   streamingDelta,
@@ -743,6 +802,12 @@ export function ThreadCanvas({
   operationsByKey,
   onToggleContextRail,
   onCreateThread,
+  onCreateAndSend,
+  onUpdateDraftComposer,
+  onConfirmDraftEscalation,
+  onRetryOptimisticSend,
+  onDismissOptimisticSend,
+  onUpdateRememberedDefaults,
   onSendTurn,
   onEnqueueFollowUp,
   onAddGrantedFolder,
@@ -769,23 +834,66 @@ export function ThreadCanvas({
     thread.environmentConfig["providerId"].trim()
       ? thread.environmentConfig["providerId"]
       : thread?.providerId;
-  const [composerValue, setComposerValue] = useState(draftText);
+  const activeDraftText = thread
+    ? draftText
+    : (draftComposer?.text ?? draftText);
+  const activeStagedAttachments = thread
+    ? stagedAttachments
+    : (draftComposer?.attachments ?? stagedAttachments);
+  const [composerValue, setComposerValue] = useState(activeDraftText);
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
-    effectiveThreadProviderId ?? providers[0]?.id ?? "codex",
+    effectiveThreadProviderId ??
+      draftComposer?.providerId ??
+      rememberedDefaults?.providerId ??
+      providers[0]?.id ??
+      "codex",
   );
   const [selectedModel, setSelectedModel] = useState<string | null>(
-    thread?.model ?? null,
+    thread
+      ? (thread.model ?? null)
+      : (draftComposer?.model ?? rememberedDefaults?.model ?? null),
   );
   const [loadingBlobId, setLoadingBlobId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
-  const [popMenu, setPopMenu] = useState<"model" | "attach" | null>(null);
+  const [popMenu, setPopMenu] = useState<
+    "model" | "attach" | "permission" | null
+  >(null);
   const [envModalOpen, setEnvModalOpen] = useState(false);
-  const [envProfile, setEnvProfile] = useState<CapabilityProfile>("business");
+  const [envAttachKind, setEnvAttachKind] = useState<
+    "workspace-only" | "local-folder"
+  >("workspace-only");
   const [envFolder, setEnvFolder] = useState<string>("");
-  const [envUseWorktree, setEnvUseWorktree] = useState<boolean>(true);
+  const [envUseWorktree, setEnvUseWorktree] = useState<boolean>(false);
   const [envBranchName, setEnvBranchName] = useState<string>("");
   const [envBaseRef, setEnvBaseRef] = useState<string>("HEAD");
+  const [envApprovalMode, setEnvApprovalMode] =
+    useState<LocalApprovalMode>("standard");
+  const [draftWorktreeConfig, setDraftWorktreeConfig] = useState<{
+    readonly branchName?: string;
+    readonly baseRef?: string;
+  }>({});
+  const [draftFullAccessConfirmed, setDraftFullAccessConfirmed] =
+    useState(false);
+  const [localConfirmedDraftIds, setLocalConfirmedDraftIds] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [draftSubmitConfirmOpen, setDraftSubmitConfirmOpen] = useState(false);
+  const [draftSubmitConfirmBusy, setDraftSubmitConfirmBusy] = useState(false);
+  const [pendingDraftSubmit, setPendingDraftSubmit] = useState<{
+    readonly rawValue: string;
+    readonly text: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId: string;
+    readonly model: string | null;
+    readonly environmentKind: EnvironmentKind;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly localApprovalMode: LocalApprovalMode;
+    readonly environmentConfig?: Record<string, unknown>;
+  } | null>(null);
+  const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
+  const [fullAccessBusy, setFullAccessBusy] = useState(false);
+  const [fullAccessError, setFullAccessError] = useState<string | null>(null);
   const [repoInspection, setRepoInspection] =
     useState<GitRepoInspection | null>(null);
   const [repoInspecting, setRepoInspecting] = useState(false);
@@ -797,39 +905,78 @@ export function ThreadCanvas({
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState<string>("");
   const [attachError, setAttachError] = useState<string | null>(null);
+  const [permError, setPermError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const chatRef = useRef<HTMLDivElement | null>(null);
   const compRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const restoredThreadRef = useRef<string | null>(null);
   const prevThreadIdRef = useRef<string | undefined>(thread?.id);
+  const prevDraftTextPropRef = useRef<string>(activeDraftText);
   const wasNearBottomRef = useRef<boolean>(true);
   const suppressScrollRef = useRef<boolean>(false);
 
   useEffect(() => {
     const prevId = prevThreadIdRef.current;
+    const prevPropText = prevDraftTextPropRef.current;
     prevThreadIdRef.current = thread?.id;
-    if (prevId === undefined && thread?.id !== undefined && draftText === "") {
-      return;
+    prevDraftTextPropRef.current = activeDraftText;
+    if (prevId !== thread?.id || prevPropText !== activeDraftText) {
+      setComposerValue(activeDraftText);
     }
-    setComposerValue(draftText);
-  }, [thread?.id, draftText]);
+  }, [thread?.id, activeDraftText]);
 
   useEffect(() => {
     setAttachError(null);
+    setPermError(null);
     restoredThreadRef.current = null;
     wasNearBottomRef.current = true;
-  }, [thread?.id]);
+    setDraftFullAccessConfirmed(false);
+    setDraftSubmitConfirmOpen(false);
+    setPendingDraftSubmit(null);
+  }, [thread?.id, workspaceId]);
 
   useEffect(() => {
-    if (effectiveThreadProviderId) {
-      setSelectedProviderId(effectiveThreadProviderId);
+    if (thread) {
+      if (effectiveThreadProviderId) {
+        setSelectedProviderId(effectiveThreadProviderId);
+      }
+      setSelectedModel(thread.model ?? null);
+      return;
     }
-    setSelectedModel(thread?.model ?? null);
-  }, [thread?.id, effectiveThreadProviderId, thread?.model]);
+    if (draftComposer?.providerId) {
+      setSelectedProviderId(draftComposer.providerId);
+      setSelectedModel(draftComposer.model ?? null);
+      return;
+    }
+    if (rememberedDefaults?.providerId) {
+      setSelectedProviderId(rememberedDefaults.providerId);
+      setSelectedModel(rememberedDefaults.model ?? null);
+      return;
+    }
+    const firstAvailable = providers.find(
+      (p) => providerHealthById[p.id]?.available !== false,
+    );
+    const preferredId = firstAvailable?.id ?? providers[0]?.id;
+    if (preferredId) {
+      setSelectedProviderId(preferredId);
+    }
+    setSelectedModel(null);
+  }, [
+    thread?.id,
+    workspaceId,
+    effectiveThreadProviderId,
+    thread?.model,
+    draftComposer?.providerId,
+    draftComposer?.model,
+    rememberedDefaults?.providerId,
+    rememberedDefaults?.model,
+    providers,
+    providerHealthById,
+  ]);
 
   useEffect(() => {
-    if (effectiveThreadProviderId) return;
+    if (effectiveThreadProviderId || draftComposer?.providerId) return;
     const firstAvailable = providers.find(
       (p) => providerHealthById[p.id]?.available !== false,
     );
@@ -837,7 +984,13 @@ export function ThreadCanvas({
     if (preferredId) {
       setSelectedProviderId((prev) => prev || preferredId);
     }
-  }, [thread?.id, effectiveThreadProviderId, providers, providerHealthById]);
+  }, [
+    thread?.id,
+    effectiveThreadProviderId,
+    draftComposer?.providerId,
+    providers,
+    providerHealthById,
+  ]);
 
   useEffect(() => {
     const el = chatRef.current;
@@ -922,44 +1075,28 @@ export function ThreadCanvas({
         (operationsByKey[`queue:${thread.id}`]?.busy ?? false)
       : (operationsByKey[`thread:create:${workspaceId}`]?.busy ?? false));
   const sendError = thread
-    ? operationsByKey[`thread:send:${thread.id}`]?.error
-    : null;
+    ? (operationsByKey[`thread:send:${thread.id}`]?.error ?? null)
+    : (operationsByKey[`thread:create:${workspaceId}`]?.error ?? null);
 
-  const uncertainExecutions = toolExecutions.filter(
-    (te) => te.status === "unknown_outcome",
-  );
-  const hasUnknownOutcome =
-    thread?.status === "unknown_outcome" ||
-    uncertainExecutions.length > 0 ||
-    turns.some((t) => t.status === "unknown_outcome");
-
-  const orderedTurns = [...turns].sort((a, b) => a.turnSeq - b.turnSeq);
-  let latestFailedTurn: ThreadTurn | null = null;
-  for (let i = orderedTurns.length - 1; i >= 0; i -= 1) {
-    const t = orderedTurns[i];
-    if (!t) continue;
-    if (t.status !== "failed") break;
-    latestFailedTurn = t;
-    break;
-  }
-  const activeRateLimit: ThreadRateLimitState | null =
-    rateLimitState ??
-    (latestFailedTurn &&
-    (latestFailedTurn.errorCode === "RATE_LIMITED" ||
-      latestFailedTurn.rateLimitResetAt)
-      ? {
-          errorCode: latestFailedTurn.errorCode ?? "RATE_LIMITED",
-          errorMessage:
-            latestFailedTurn.errorMessage ?? "Provider rate limit reached",
-          rateLimitResetAt: latestFailedTurn.rateLimitResetAt,
-        }
-      : null);
-  const isFailedRateLimit = Boolean(
-    latestFailedTurn &&
-      activeRateLimit &&
-      (latestFailedTurn.errorCode === "RATE_LIMITED" ||
-        latestFailedTurn.rateLimitResetAt !== null),
-  );
+  const timeline = buildTimelineProjection({
+    thread,
+    messages,
+    turns,
+    streamingDelta,
+    interactions,
+    records,
+    toolExecutions,
+    toolCalls,
+    optimisticSends,
+    unreadCutoffSeq,
+    rateLimitState,
+    principalMismatchError,
+  });
+  const {
+    rows: timelineRows,
+    latestFailedTurn,
+    activeRateLimit,
+  } = timeline;
   const formattedResetTime = formatResetTimestamp(
     activeRateLimit?.rateLimitResetAt,
   );
@@ -967,50 +1104,14 @@ export function ThreadCanvas({
   const activeQueued = queuedInputs.filter((q) => q.status === "queued");
   const attachmentSaveBusy = thread
     ? (operationsByKey[`attachment:save:${thread.id}`]?.busy ?? false)
-    : false;
+    : (operationsByKey[`attachment:save:__draft__:${workspaceId}`]?.busy ??
+        false);
   const alternateHealthyProvider =
     providers.find(
       (p) =>
         p.id !== activeProvider.id &&
         providerHealthById[p.id]?.available !== false,
     ) ?? null;
-  const firstUnreadIdx =
-    unreadCutoffSeq !== null
-      ? messages.findIndex((m) => {
-          if (typeof m.eventSeq === "number") {
-            return m.eventSeq > unreadCutoffSeq;
-          }
-          if (m.turnId) {
-            const turnIdx = turns.findIndex((t) => t.id === m.turnId);
-            if (turnIdx >= 0) {
-              const lastReadTurnId = [...messages]
-                .reverse()
-                .find(
-                  (prev) =>
-                    typeof prev.eventSeq === "number" &&
-                    prev.eventSeq <= unreadCutoffSeq,
-                )?.turnId;
-              if (lastReadTurnId) {
-                const readTurnIdx = turns.findIndex(
-                  (t) => t.id === lastReadTurnId,
-                );
-                if (readTurnIdx >= 0) return turnIdx > readTurnIdx;
-              }
-            }
-          }
-          return false;
-        })
-      : -1;
-
-  const coveredToolCallIds = new Set<string>();
-  for (const m of messages) {
-    for (const tc of m.content.toolCalls ?? []) {
-      if (tc.id) coveredToolCallIds.add(tc.id);
-    }
-  }
-  const unrenderedToolCalls = toolCalls.filter(
-    (tc) => !coveredToolCallIds.has(tc.toolCallId),
-  );
 
   function handleChatScroll() {
     const el = chatRef.current;
@@ -1026,7 +1127,7 @@ export function ThreadCanvas({
     const list = Array.from(files);
     if (list.length === 0) return;
     setAttachError(null);
-    let currentCount = stagedAttachments.length;
+    let currentCount = activeStagedAttachments.length;
     let targetThreadId: string | null = thread?.id ?? null;
 
     for (const file of list) {
@@ -1069,17 +1170,206 @@ export function ThreadCanvas({
     }
   }
 
+  const effectiveDraftEnvKind: EnvironmentKind =
+    draftComposer?.environmentKind ??
+    rememberedDefaults?.environmentKind ??
+    "workspace-only";
+  const effectiveDraftFolder: string | null =
+    effectiveDraftEnvKind === "workspace-only"
+      ? null
+      : (draftComposer?.folderPath ?? rememberedDefaults?.folderPath ?? null);
+  const rawRememberedMode: LocalApprovalMode =
+    rememberedDefaults?.localApprovalMode ?? "standard";
+  const effectiveDraftMode: LocalApprovalMode =
+    effectiveDraftEnvKind === "workspace-only"
+      ? "standard"
+      : (draftComposer?.localApprovalMode ?? rawRememberedMode);
+
+  const effectiveEnvKind: EnvironmentKind = thread
+    ? thread.environmentKind
+    : effectiveDraftEnvKind;
+  const effectiveProfile: CapabilityProfile = thread
+    ? thread.executionPolicy.capabilityProfile
+    : resolveEffectiveLocalApprovalMode(
+        effectiveDraftEnvKind,
+        effectiveDraftMode,
+      ).capabilityProfile;
+  const effectiveApprovalMode: LocalApprovalMode = thread
+    ? (thread.executionPolicy.localApprovalMode ??
+      clampLocalApprovalMode(thread.executionPolicy.capabilityProfile, "standard"))
+    : clampLocalApprovalMode(effectiveProfile, effectiveDraftMode);
+
+  const supportedApprovalModes: readonly LocalApprovalMode[] =
+    activeProvider.supportedApprovalModes &&
+    activeProvider.supportedApprovalModes.length > 0
+      ? activeProvider.supportedApprovalModes
+      : activeProvider.supportedProfiles.includes("code-execution")
+        ? ["standard", "accept-edits", "full-access"]
+        : activeProvider.supportedProfiles.includes("folder-write")
+          ? ["standard", "accept-edits"]
+          : ["standard"];
+
+  const showPermissionPill =
+    effectiveEnvKind !== "workspace-only" &&
+    supportedApprovalModes.length > 1;
+
+  function formatApprovalModeCompact(mode: LocalApprovalMode): string {
+    switch (mode) {
+      case "full-access":
+        return "Full";
+      case "accept-edits":
+        return "Edits";
+      case "standard":
+      default:
+        return "Standard";
+    }
+  }
+
+  function formatApprovalModeLabel(mode: LocalApprovalMode): string {
+    switch (mode) {
+      case "full-access":
+        return "Full access";
+      case "accept-edits":
+        return "Accept edits";
+      case "standard":
+      default:
+        return "Standard";
+    }
+  }
+
+  const currentDraftId =
+    draftComposer?.draftId ?? `__local_draft__:${workspaceId}`;
+  const isDraftEscalationConfirmed = Boolean(
+    draftEscalationConfirmedById[currentDraftId] ||
+      localConfirmedDraftIds[currentDraftId],
+  );
+  function markDraftEscalationConfirmed(draftId = currentDraftId) {
+    onConfirmDraftEscalation?.(draftId);
+    setLocalConfirmedDraftIds((prev) =>
+      prev[draftId] ? prev : { ...prev, [draftId]: true },
+    );
+  }
+
+  async function executeDraftCreateAndSend(submitPayload: {
+    readonly rawValue: string;
+    readonly text: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId: string;
+    readonly model: string | null;
+    readonly environmentKind: EnvironmentKind;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly localApprovalMode: LocalApprovalMode;
+    readonly environmentConfig?: Record<string, unknown>;
+    readonly confirmEscalation: boolean;
+  }) {
+    if (!onCreateAndSend) return;
+    await onCreateAndSend({
+      text: submitPayload.text,
+      ...(submitPayload.attachments
+        ? { attachments: submitPayload.attachments }
+        : {}),
+      providerId: submitPayload.providerId,
+      ...(submitPayload.model !== null ? { model: submitPayload.model } : {}),
+      environmentKind: submitPayload.environmentKind,
+      capabilityProfile: submitPayload.capabilityProfile,
+      localApprovalMode: submitPayload.localApprovalMode,
+      ...(submitPayload.environmentConfig
+        ? { environmentConfig: submitPayload.environmentConfig }
+        : {}),
+      ...(submitPayload.confirmEscalation ? { confirmEscalation: true } : {}),
+    });
+    setComposerValue((cur: string) =>
+      cur === submitPayload.rawValue ? "" : cur,
+    );
+  }
+
   async function handleSubmit() {
     if (submittingRef.current || isTurnBusy || isRevoked) return;
     const rawValue = composerValue;
     const text = rawValue.trim();
     if (!text) return;
+    const attachmentsToSend =
+      activeStagedAttachments.length > 0 ? activeStagedAttachments : undefined;
+    if (!thread && onCreateAndSend) {
+      const envKind = effectiveDraftEnvKind;
+      const resolved = resolveEffectiveLocalApprovalMode(
+        envKind,
+        effectiveDraftMode,
+      );
+      const envConfig =
+        envKind !== "workspace-only" && effectiveDraftFolder
+          ? {
+              cwd: effectiveDraftFolder,
+              folderPath: effectiveDraftFolder,
+              ...(envKind === "git-worktree"
+                ? {
+                    repoDir: effectiveDraftFolder,
+                    ...(draftWorktreeConfig.branchName
+                      ? { branchName: draftWorktreeConfig.branchName }
+                      : {}),
+                    ...(draftWorktreeConfig.baseRef
+                      ? { baseRef: draftWorktreeConfig.baseRef }
+                      : {}),
+                  }
+                : {}),
+            }
+          : undefined;
+      if (
+        resolved.localApprovalMode === "full-access" &&
+        !draftFullAccessConfirmed
+      ) {
+        setFullAccessError(null);
+        setFullAccessConfirmOpen(true);
+        return;
+      }
+      if (
+        resolved.capabilityProfile !== "business" &&
+        !isDraftEscalationConfirmed
+      ) {
+        setPendingDraftSubmit({
+          rawValue,
+          text,
+          ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
+          providerId: activeProvider.id,
+          model: selectedModel,
+          environmentKind: envKind,
+          capabilityProfile: resolved.capabilityProfile,
+          localApprovalMode: resolved.localApprovalMode,
+          ...(envConfig ? { environmentConfig: envConfig } : {}),
+        });
+        setDraftSubmitConfirmOpen(true);
+        return;
+      }
+      submittingRef.current = true;
+      setSubmitting(true);
+      setAttachError(null);
+      wasNearBottomRef.current = true;
+      try {
+        await executeDraftCreateAndSend({
+          rawValue,
+          text,
+          ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
+          providerId: activeProvider.id,
+          model: selectedModel,
+          environmentKind: envKind,
+          capabilityProfile: resolved.capabilityProfile,
+          localApprovalMode: resolved.localApprovalMode,
+          ...(envConfig ? { environmentConfig: envConfig } : {}),
+          confirmEscalation: resolved.capabilityProfile !== "business",
+        });
+      } catch {
+        setComposerValue((prev: string) => (prev ? prev : rawValue));
+      } finally {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
+      return;
+    }
+
     submittingRef.current = true;
     setSubmitting(true);
     setAttachError(null);
     wasNearBottomRef.current = true;
-    const attachmentsToSend =
-      stagedAttachments.length > 0 ? stagedAttachments : undefined;
     try {
       if (!thread) {
         await onCreateThread({
@@ -1093,6 +1383,7 @@ export function ThreadCanvas({
           text,
           attachmentsToSend,
           selectedModel ?? undefined,
+          effectiveApprovalMode,
         );
       } else {
         await onSendTurn(
@@ -1100,46 +1391,58 @@ export function ThreadCanvas({
           activeProvider.id,
           attachmentsToSend,
           selectedModel ?? undefined,
+          effectiveApprovalMode,
         );
       }
-      setComposerValue((cur) => (cur === rawValue ? "" : cur));
+      setComposerValue((cur: string) => (cur === rawValue ? "" : cur));
     } catch {
-      setComposerValue((prev) => (prev ? prev : rawValue));
+      setComposerValue((prev: string) => (prev ? prev : rawValue));
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
     }
   }
 
-  const effectiveProfile: CapabilityProfile =
-    thread?.executionPolicy.capabilityProfile ?? "business";
-  const hasGrantedFolder = hasFolderGrant(thread);
-  const showCodeMetadata = hasCodePanelCapability(thread);
-  const rawFolderPath =
-    (hasGrantedFolder || showCodeMetadata) &&
-    typeof thread?.environmentConfig["repoDir"] === "string"
+  const hasGrantedFolder = thread
+    ? hasFolderGrant(thread)
+    : effectiveDraftEnvKind === "granted-folder";
+  const showCodeMetadata = thread
+    ? hasCodePanelCapability(thread)
+    : effectiveDraftEnvKind === "git-worktree";
+  const rawFolderPath = thread
+    ? (hasGrantedFolder || showCodeMetadata) &&
+      typeof thread.environmentConfig["repoDir"] === "string"
       ? thread.environmentConfig["repoDir"]
       : (hasGrantedFolder || showCodeMetadata) &&
-          typeof thread?.environmentConfig["folderPath"] === "string"
+          typeof thread.environmentConfig["folderPath"] === "string"
         ? thread.environmentConfig["folderPath"]
         : (hasGrantedFolder || showCodeMetadata) &&
-            typeof thread?.environmentConfig["cwd"] === "string"
+            typeof thread.environmentConfig["cwd"] === "string"
           ? thread.environmentConfig["cwd"]
-          : null;
+          : null
+    : effectiveDraftFolder;
   const folderName = rawFolderPath
     ? rawFolderPath.split("/").filter(Boolean).pop() ?? rawFolderPath
     : null;
-  const capabilityLabel = thread
-    ? getCapabilityBadgeLabel(thread.executionPolicy.capabilityProfile)
-    : null;
+  const capabilityLabel =
+    effectiveEnvKind !== "workspace-only"
+      ? effectiveEnvKind === "git-worktree"
+        ? `worktree · ${formatApprovalModeCompact(effectiveApprovalMode)}`
+        : (getCapabilityBadgeLabel(effectiveProfile) ??
+            formatApprovalModeCompact(effectiveApprovalMode))
+      : null;
 
-  const branchName = showCodeMetadata
-    ? typeof thread?.environmentConfig["branchName"] === "string"
-      ? thread.environmentConfig["branchName"]
-      : typeof thread?.environmentConfig["branch"] === "string"
-        ? thread.environmentConfig["branch"]
-        : null
-    : null;
+  const branchName = thread
+    ? showCodeMetadata
+      ? typeof thread.environmentConfig["branchName"] === "string"
+        ? thread.environmentConfig["branchName"]
+        : typeof thread.environmentConfig["branch"] === "string"
+          ? thread.environmentConfig["branch"]
+          : null
+      : null
+    : effectiveDraftEnvKind === "git-worktree" && draftWorktreeConfig.branchName
+      ? draftWorktreeConfig.branchName
+      : null;
 
   function resolveProviderForProfile(profile: CapabilityProfile): string {
     if (activeProvider.supportedProfiles.includes(profile)) {
@@ -1191,29 +1494,51 @@ export function ThreadCanvas({
     }
   }
 
-  function openEnvironmentModal(presetProfile?: CapabilityProfile) {
-    const initialProfile =
-      presetProfile ?? thread?.executionPolicy.capabilityProfile ?? "business";
+  function openEnvironmentModal(opts?: {
+    readonly forceAttach?: boolean;
+    readonly folder?: string;
+    readonly useWorktree?: boolean;
+  }) {
+    const initialAttachKind: "workspace-only" | "local-folder" =
+      opts?.forceAttach || effectiveEnvKind !== "workspace-only"
+        ? "local-folder"
+        : "workspace-only";
     const initialFolder =
-      (typeof thread?.environmentConfig["repoDir"] === "string"
-        ? thread.environmentConfig["repoDir"]
-        : typeof thread?.environmentConfig["folderPath"] === "string"
-          ? thread.environmentConfig["folderPath"]
-          : typeof thread?.environmentConfig["cwd"] === "string"
-            ? thread.environmentConfig["cwd"]
-            : grantedFolders[0]) ?? "";
-    setEnvProfile(initialProfile);
+      opts?.folder ??
+      (rawFolderPath || grantedFolders[0]) ??
+      "";
+    const initialUseWorktree =
+      opts?.useWorktree ??
+      (thread
+        ? thread.environmentKind === "git-worktree"
+        : Boolean(
+            draftComposer?.useWorktree ??
+              rememberedDefaults?.preferWorktree ??
+              effectiveEnvKind === "git-worktree",
+          ));
+    const initialMode: LocalApprovalMode =
+      initialAttachKind === "workspace-only"
+        ? "standard"
+        : effectiveApprovalMode;
+
+    setEnvAttachKind(initialAttachKind);
     setEnvFolder(initialFolder);
-    setEnvUseWorktree(
-      thread?.environmentKind === "git-worktree" ||
-        initialProfile === "code-execution",
+    setEnvUseWorktree(initialUseWorktree);
+    setEnvBranchName(
+      !thread && draftWorktreeConfig.branchName
+        ? draftWorktreeConfig.branchName
+        : "",
     );
-    setEnvBranchName("");
-    setEnvBaseRef("HEAD");
+    setEnvBaseRef(
+      !thread && draftWorktreeConfig.baseRef
+        ? draftWorktreeConfig.baseRef
+        : "HEAD",
+    );
+    setEnvApprovalMode(initialMode);
     setPendingEscalationConfirm(false);
     setEnvError(null);
     setEnvModalOpen(true);
-    if (initialFolder && initialProfile === "code-execution") {
+    if (initialAttachKind === "local-folder" && initialFolder) {
       void probeFolderForModal(initialFolder);
     } else {
       setRepoInspection(null);
@@ -1227,15 +1552,8 @@ export function ThreadCanvas({
       const picked = await onAddGrantedFolder();
       if (picked) {
         setEnvFolder(picked);
-        if (envProfile === "business") {
-          setEnvProfile("folder-read");
-        }
-        if (envProfile === "code-execution") {
-          void probeFolderForModal(picked);
-        } else {
-          setRepoInspection(null);
-          setRepoInspectError(null);
-        }
+        setEnvAttachKind("local-folder");
+        void probeFolderForModal(picked);
       }
     } catch (err) {
       setEnvError(
@@ -1247,23 +1565,30 @@ export function ThreadCanvas({
   function computeEnvironmentSelection(): {
     capabilityProfile: CapabilityProfile;
     environmentKind: EnvironmentKind;
+    localApprovalMode: LocalApprovalMode;
     environmentConfig: Record<string, unknown>;
   } {
-    if (envProfile === "business") {
+    if (envAttachKind === "workspace-only") {
       return {
         capabilityProfile: "business",
         environmentKind: "workspace-only",
+        localApprovalMode: "standard",
         environmentConfig: {},
       };
     }
-    if (
-      envProfile === "code-execution" &&
-      envUseWorktree &&
-      repoInspection?.isGitRepo
-    ) {
+    const useWt = Boolean(envUseWorktree && repoInspection?.isGitRepo);
+    const nextEnvKind: EnvironmentKind = useWt
+      ? "git-worktree"
+      : "granted-folder";
+    const resolved = resolveEffectiveLocalApprovalMode(
+      nextEnvKind,
+      envApprovalMode,
+    );
+    if (useWt) {
       return {
-        capabilityProfile: "code-execution",
+        capabilityProfile: resolved.capabilityProfile,
         environmentKind: "git-worktree",
+        localApprovalMode: resolved.localApprovalMode,
         environmentConfig: {
           cwd: envFolder,
           repoDir: envFolder,
@@ -1275,8 +1600,9 @@ export function ThreadCanvas({
       };
     }
     return {
-      capabilityProfile: envProfile,
+      capabilityProfile: resolved.capabilityProfile,
       environmentKind: "granted-folder",
+      localApprovalMode: resolved.localApprovalMode,
       environmentConfig: {
         cwd: envFolder,
         folderPath: envFolder,
@@ -1285,61 +1611,179 @@ export function ThreadCanvas({
   }
 
   function requiresEscalationConfirmation(): boolean {
-    if (!thread) return false;
+    const selection = computeEnvironmentSelection();
+    if (selection.localApprovalMode === "full-access") {
+      return true;
+    }
+    if (!thread) {
+      if (selection.capabilityProfile === "business") {
+        return false;
+      }
+      return (
+        !isDraftEscalationConfirmed ||
+        selection.environmentKind !== effectiveDraftEnvKind ||
+        (Boolean(envFolder) && envFolder !== (effectiveDraftFolder ?? ""))
+      );
+    }
     const curRank = PROFILE_RANK[thread.executionPolicy.capabilityProfile];
-    const nextRank = PROFILE_RANK[envProfile];
+    const nextRank = PROFILE_RANK[selection.capabilityProfile];
     if (nextRank > curRank) return true;
-    if (envProfile !== "business") {
+    const curModeRank =
+      LOCAL_APPROVAL_MODE_RANK[
+        thread.executionPolicy.localApprovalMode ?? "standard"
+      ];
+    if (
+      LOCAL_APPROVAL_MODE_RANK[selection.localApprovalMode] > curModeRank
+    ) {
+      return true;
+    }
+    if (selection.environmentKind !== "workspace-only") {
       const curFolder =
         typeof thread.environmentConfig["repoDir"] === "string"
           ? thread.environmentConfig["repoDir"]
-          : typeof thread.environmentConfig["cwd"] === "string"
-            ? thread.environmentConfig["cwd"]
-            : "";
+          : typeof thread.environmentConfig["folderPath"] === "string"
+            ? thread.environmentConfig["folderPath"]
+            : typeof thread.environmentConfig["cwd"] === "string"
+              ? thread.environmentConfig["cwd"]
+              : "";
       if (envFolder && envFolder !== curFolder) return true;
-      const nextKind = computeEnvironmentSelection().environmentKind;
-      if (nextKind !== thread.environmentKind) return true;
+      if (selection.environmentKind !== thread.environmentKind) return true;
     }
     return false;
   }
 
-  async function submitEnvironmentModal(confirmed = false) {
-    setEnvError(null);
-    if (envProfile !== "business" && !envFolder) {
-      setEnvError("Select or grant a local folder first.");
+  async function applyLocalApprovalModeSelection(
+    nextMode: LocalApprovalMode,
+    confirmedFullAccess = false,
+  ) {
+    setPermError(null);
+    if (nextMode === "full-access" && !confirmedFullAccess) {
+      setFullAccessError(null);
+      setFullAccessConfirmOpen(true);
       return;
     }
-    const selection = computeEnvironmentSelection();
-
     if (!thread) {
-      setEnvBusy(true);
-      try {
-        const chosenProviderId = resolveProviderForProfile(
-          selection.capabilityProfile,
-        );
-        const includeModel =
-          chosenProviderId === activeProvider.id ? selectedModel : null;
-        await onCreateThread({
-          capabilityProfile: selection.capabilityProfile,
-          environmentKind: selection.environmentKind,
-          environmentConfig: selection.environmentConfig,
-          providerId: chosenProviderId,
-          ...(includeModel ? { model: includeModel } : {}),
+      const compatibleProvider =
+        nextMode !== "standard" &&
+        !(activeProvider.supportedApprovalModes ?? ["standard"]).includes(
+          nextMode,
+        )
+          ? resolveProviderForProfile(
+              nextMode === "full-access" ? "code-execution" : "folder-write",
+            )
+          : activeProvider.id;
+      onUpdateDraftComposer?.({
+        localApprovalMode: nextMode,
+        ...(compatibleProvider !== activeProvider.id
+          ? { providerId: compatibleProvider, model: null }
+          : {}),
+      });
+      if (compatibleProvider !== activeProvider.id) {
+        setSelectedProviderId(compatibleProvider);
+        setSelectedModel(null);
+      }
+      if (nextMode === "full-access") {
+        setDraftFullAccessConfirmed(true);
+        markDraftEscalationConfirmed();
+      } else {
+        setDraftFullAccessConfirmed(false);
+        if (nextMode === "accept-edits") {
+          markDraftEscalationConfirmed();
+        }
+        void onUpdateRememberedDefaults?.({
+          localApprovalMode: nextMode,
+          autoAcceptEditsOptIn: nextMode === "accept-edits",
+          ...(compatibleProvider !== activeProvider.id
+            ? { providerId: compatibleProvider, model: null }
+            : {}),
         });
-        setEnvModalOpen(false);
-      } catch (err) {
-        setEnvError(
-          err instanceof Error ? err.message : "Failed to create thread",
-        );
-      } finally {
-        setEnvBusy(false);
       }
       return;
     }
 
+    const nextEnv = resolveEffectiveLocalApprovalMode(
+      thread.environmentKind,
+      nextMode,
+    );
+    try {
+      await onUpdateThreadEnvironment({
+        capabilityProfile: nextEnv.capabilityProfile,
+        environmentKind: thread.environmentKind,
+        environmentConfig: thread.environmentConfig,
+        localApprovalMode: nextEnv.localApprovalMode,
+        confirmEscalation: true,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to update permission mode";
+      if (confirmedFullAccess) {
+        throw err;
+      }
+      setPermError(msg);
+    }
+  }
+
+  async function handleSwitchToAcceptEdits() {
+    await applyLocalApprovalModeSelection("accept-edits");
+  }
+
+  async function submitEnvironmentModal(confirmed = false) {
+    setEnvError(null);
+    if (envAttachKind === "local-folder" && !envFolder) {
+      setEnvError("Select or grant a local folder first.");
+      return;
+    }
+    const selection = computeEnvironmentSelection();
     const needsConfirm = requiresEscalationConfirmation();
     if (needsConfirm && !confirmed) {
       setPendingEscalationConfirm(true);
+      return;
+    }
+
+    if (!thread) {
+      const chosenProviderId = resolveProviderForProfile(
+        selection.capabilityProfile,
+      );
+      const nextDraftPatch = {
+        environmentKind: selection.environmentKind,
+        folderPath:
+          selection.environmentKind === "workspace-only" ? null : envFolder,
+        useWorktree: selection.environmentKind === "git-worktree",
+        localApprovalMode: selection.localApprovalMode,
+        ...(chosenProviderId !== activeProvider.id
+          ? { providerId: chosenProviderId, model: null }
+          : {}),
+      };
+      onUpdateDraftComposer?.(nextDraftPatch);
+      if (selection.environmentKind === "git-worktree") {
+        setDraftWorktreeConfig({
+          ...(envBranchName.trim() ? { branchName: envBranchName.trim() } : {}),
+          ...(envBaseRef.trim() ? { baseRef: envBaseRef.trim() } : {}),
+        });
+      } else {
+        setDraftWorktreeConfig({});
+      }
+      if (selection.capabilityProfile !== "business") {
+        markDraftEscalationConfirmed();
+      }
+      if (selection.localApprovalMode === "full-access") {
+        setDraftFullAccessConfirmed(true);
+      } else {
+        setDraftFullAccessConfirmed(false);
+        void onUpdateRememberedDefaults?.({
+          environmentKind: selection.environmentKind,
+          folderPath:
+            selection.environmentKind === "workspace-only" ? null : envFolder,
+          preferWorktree: selection.environmentKind === "git-worktree",
+          localApprovalMode: selection.localApprovalMode,
+          autoAcceptEditsOptIn: selection.localApprovalMode === "accept-edits",
+          ...(chosenProviderId !== activeProvider.id
+            ? { providerId: chosenProviderId, model: null }
+            : {}),
+        });
+      }
+      setEnvModalOpen(false);
+      setPendingEscalationConfirm(false);
       return;
     }
 
@@ -1348,6 +1792,7 @@ export function ThreadCanvas({
       await onUpdateThreadEnvironment({
         capabilityProfile: selection.capabilityProfile,
         environmentKind: selection.environmentKind,
+        localApprovalMode: selection.localApprovalMode,
         environmentConfig: selection.environmentConfig,
         confirmEscalation: confirmed || needsConfirm,
       });
@@ -1381,18 +1826,7 @@ export function ThreadCanvas({
         )}
       </header>
 
-      {!thread ||
-      (messages.length === 0 &&
-        turns.length === 0 &&
-        !isRunning &&
-        !streamingDelta &&
-        interactions.length === 0 &&
-        toolCalls.length === 0 &&
-        toolExecutions.length === 0 &&
-        !hasUnknownOutcome &&
-        !activeRateLimit &&
-        !sendError &&
-        !principalMismatchError) ? (
+      {timelineRows.length === 0 && !sendError ? (
         <div className="empty">
           <div>
             <CockpitIcon
@@ -1421,46 +1855,111 @@ export function ThreadCanvas({
             </div>
           )}
 
-          {(thread.originKind === "automation" ||
-            thread.originKind === "schedule" ||
-            thread.originKind === "agent_run" ||
-            (thread.originKind !== "user" && thread.originRef)) && (
-            <div className="origin">
-              <span>
-                {thread.originKind === "agent_run"
-                  ? `Started by agent run${thread.originRef ? ` · ${thread.originRef}` : ""}`
-                  : `Started by automation · ${thread.originRef ?? "Scheduled run"}`}
-              </span>
-              {onViewAutomations && (
-                <button
-                  type="button"
-                  className="ref"
-                  onClick={onViewAutomations}
-                >
-                  View in Automations
-                </button>
-              )}
-            </div>
-          )}
+          {timelineRows.map((row) => {
+            switch (row.kind) {
+              case "origin":
+                return (
+                  <div key={row.id} className="origin">
+                    <span>
+                      {row.originKind === "agent_run"
+                        ? `Started by agent run${row.originRef ? ` · ${row.originRef}` : ""}`
+                        : `Started by automation · ${row.originRef ?? "Scheduled run"}`}
+                    </span>
+                    {onViewAutomations && (
+                      <button
+                        type="button"
+                        className="ref"
+                        onClick={onViewAutomations}
+                      >
+                        View in Automations
+                      </button>
+                    )}
+                  </div>
+                );
 
-          {messages.map((msg, msgIdx) => {
-            const dividerNode =
-              msgIdx === firstUnreadIdx ? (
-                <div
-                  key={`unread-divider-${msg.id}`}
-                  className="unread-divider"
-                  role="separator"
-                  aria-label="New messages"
-                >
-                  <span>New messages</span>
-                </div>
-              ) : null;
+              case "unread_divider":
+                return (
+                  <div
+                    key={row.id}
+                    className="unread-divider"
+                    role="separator"
+                    aria-label="New messages"
+                  >
+                    <span>New messages</span>
+                  </div>
+                );
 
-            if (msg.role === "user") {
-              return (
-                <div key={msg.id}>
-                  {dividerNode}
-                  <div className="u">
+              case "user_message": {
+                if (row.optimistic) {
+                  const opt = row.optimistic;
+                  return (
+                    <div
+                      key={row.id}
+                      className={`u optimistic ${opt.status}`}
+                    >
+                      {opt.attachments.length > 0 && (
+                        <div className="att">
+                          {opt.attachments.map((a) => {
+                            const sz = formatByteSize(a.byteLen);
+                            return (
+                              <span key={a.id} className="att-chip">
+                                <CockpitIcon name="clip" size={12} />
+                                <span>{a.name}</span>
+                                {sz && <span className="att-sz">{sz}</span>}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <div className="bub">{opt.text}</div>
+                      <div
+                        className="opt-status"
+                        role={opt.status === "unconfirmed" ? "alert" : "status"}
+                      >
+                        {opt.status === "unconfirmed" ? (
+                          <span className="actions-inline">
+                            <span>
+                              {opt.errorMessage ??
+                                "Could not confirm delivery — check thread before retrying"}
+                            </span>
+                            {onRetryOptimisticSend && (
+                              <button
+                                type="button"
+                                className="btn small"
+                                disabled={isRevoked || isTurnBusy}
+                                onClick={() =>
+                                  void onRetryOptimisticSend(
+                                    opt.clientRequestId,
+                                  ).catch(() => {})
+                                }
+                              >
+                                Retry
+                              </button>
+                            )}
+                            {onDismissOptimisticSend && (
+                              <button
+                                type="button"
+                                className="btn small"
+                                disabled={isRevoked}
+                                onClick={() =>
+                                  onDismissOptimisticSend(opt.clientRequestId)
+                                }
+                              >
+                                Dismiss
+                              </button>
+                            )}
+                          </span>
+                        ) : (
+                          "Sending..."
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+                const msg = row.message;
+                if (!msg) return null;
+                return (
+                  <div key={row.id} className="u">
                     {msg.attachments.length > 0 && (
                       <div className="att">
                         {msg.attachments.map((a) => {
@@ -1477,361 +1976,314 @@ export function ThreadCanvas({
                     )}
                     <div className="bub">{msg.content.text ?? ""}</div>
                   </div>
-                </div>
-              );
-            }
+                );
+              }
 
-            if (msg.role === "tool_summary") {
-              return (
-                <div key={msg.id}>
-                  {dividerNode}
-                  <ToolStepsRow
-                    calls={
-                      msg.content.toolCalls ?? [
-                        {
-                          name: "tool",
-                          outputSummary:
-                            msg.content.preview ?? msg.content.text ?? "",
-                        },
-                      ]
-                    }
-                  />
-                </div>
-              );
-            }
+              case "tool_steps":
+                return <ToolStepsRow key={row.id} calls={row.calls} />;
 
-            const matchingDelta =
-              streamingDelta &&
-              !msg.finalized &&
-              msg.id === streamingDelta.messageId
-                ? streamingDelta
-                : null;
-            const mergedReasoning = matchingDelta
-              ? `${msg.content.reasoning ?? ""}${matchingDelta.reasoningText}`
-              : (msg.content.reasoning ?? "");
-            const mergedText = matchingDelta
-              ? `${msg.content.text ?? msg.content.preview ?? ""}${matchingDelta.answerText}`
-              : (msg.content.text ?? msg.content.preview ?? "");
-
-            return (
-              <div key={msg.id}>
-                {dividerNode}
-                <div className="a">
-                  {mergedReasoning && (
-                    <details
-                      className="reasoning-block"
-                      open={Boolean(matchingDelta?.reasoningText)}
-                    >
-                      <summary>
-                        {matchingDelta?.reasoningText ? "Thinking" : "Reasoning"}
-                      </summary>
-                      <div className="reasoning-body">
-                        <SafeMarkdown
-                          text={mergedReasoning}
-                          onOpenExternalUrl={onOpenExternalUrl}
-                        />
+              case "assistant_turn": {
+                const msg = row.message;
+                const matchingDelta = row.streamingDelta ?? null;
+                const mergedReasoning = msg
+                  ? matchingDelta
+                    ? `${msg.content.reasoning ?? ""}${matchingDelta.reasoningText}`
+                    : (msg.content.reasoning ?? "")
+                  : (matchingDelta?.reasoningText ?? "");
+                const mergedText = msg
+                  ? matchingDelta
+                    ? `${msg.content.text ?? msg.content.preview ?? ""}${matchingDelta.answerText}`
+                    : (msg.content.text ?? msg.content.preview ?? "")
+                  : (matchingDelta?.answerText ?? "");
+                return (
+                  <div key={row.id} className="a">
+                    {mergedReasoning && (
+                      <details
+                        className="reasoning-block"
+                        open={Boolean(matchingDelta?.reasoningText)}
+                      >
+                        <summary>
+                          {matchingDelta?.reasoningText ? "Thinking" : "Reasoning"}
+                        </summary>
+                        <div className="reasoning-body">
+                          <SafeMarkdown
+                            text={mergedReasoning}
+                            onOpenExternalUrl={onOpenExternalUrl}
+                          />
+                        </div>
+                      </details>
+                    )}
+                    {msg?.content.toolCalls &&
+                      msg.content.toolCalls.length > 0 && (
+                        <ToolStepsRow calls={msg.content.toolCalls} />
+                      )}
+                    {mergedText ? (
+                      <SafeMarkdown
+                        text={mergedText}
+                        onOpenExternalUrl={onOpenExternalUrl}
+                      />
+                    ) : (matchingDelta || !msg) && row.isRunning ? (
+                      <div className="stream">
+                        <span className="spin" aria-hidden="true" />
+                        Starting / Working in {workspaceName}...
                       </div>
-                    </details>
-                  )}
-                  {msg.content.toolCalls && msg.content.toolCalls.length > 0 && (
-                    <ToolStepsRow calls={msg.content.toolCalls} />
-                  )}
-                  {mergedText ? (
-                    <SafeMarkdown
-                      text={mergedText}
-                      onOpenExternalUrl={onOpenExternalUrl}
-                    />
-                  ) : matchingDelta && isRunning ? (
-                    <div className="stream">
-                      <span className="spin" aria-hidden="true" />
-                      Starting / Working in {workspaceName}...
-                    </div>
-                  ) : null}
-                  {(msg.content.truncated || msg.content.reasoningTruncated) && (
-                    <div
-                      className="muted"
-                      style={{
-                        marginTop: 6,
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span>
-                        Output truncated (
-                        {msg.content.byteLen ??
-                          msg.content.reasoningByteLen ??
-                          0}{" "}
-                        bytes stored on disk)
-                      </span>
-                      {onLoadFullMessage && (
-                        <button
-                          type="button"
-                          className="btn small"
-                          disabled={loadingBlobId === msg.id}
-                          onClick={() => {
-                            setLoadingBlobId(msg.id);
-                            void onLoadFullMessage(msg.id).finally(() => {
-                              setLoadingBlobId((cur) =>
-                                cur === msg.id ? null : cur,
-                              );
-                            });
+                    ) : null}
+                    {msg &&
+                      (msg.content.truncated ||
+                        msg.content.reasoningTruncated) && (
+                        <div
+                          className="muted"
+                          style={{
+                            marginTop: 6,
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            flexWrap: "wrap",
                           }}
                         >
-                          {loadingBlobId === msg.id
-                            ? "Loading..."
-                            : "Load full message"}
-                        </button>
+                          <span>
+                            Output truncated (
+                            {msg.content.byteLen ??
+                              msg.content.reasoningByteLen ??
+                              0}{" "}
+                            bytes stored on disk)
+                          </span>
+                          {onLoadFullMessage && (
+                            <button
+                              type="button"
+                              className="btn small"
+                              disabled={loadingBlobId === msg.id}
+                              onClick={() => {
+                                setLoadingBlobId(msg.id);
+                                void onLoadFullMessage(msg.id).finally(() => {
+                                  setLoadingBlobId((cur) =>
+                                    cur === msg.id ? null : cur,
+                                  );
+                                });
+                              }}
+                            >
+                              {loadingBlobId === msg.id
+                                ? "Loading..."
+                                : "Load full message"}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                  </div>
+                );
+              }
+
+              case "streaming_placeholder":
+                return (
+                  <div key={row.id} className="stream">
+                    <span className="spin" aria-hidden="true" />
+                    Starting / Working in {workspaceName}...
+                  </div>
+                );
+
+              case "interaction": {
+                const ix = row.interaction;
+                const opState = operationsByKey[`interaction:${ix.id}`];
+                return (
+                  <InteractionCard
+                    key={row.id}
+                    interaction={ix}
+                    disabled={isRevoked}
+                    {...(opState ? { opState } : {})}
+                    onResolve={onResolveInteraction}
+                  />
+                );
+              }
+
+              case "recovery": {
+                if (row.recoveryKind === "unknown_outcome") {
+                  const uncertainExecutions = row.uncertainExecutions ?? [];
+                  const recList = row.records ?? [];
+                  return (
+                    <div key={row.id} className="card recovery-card" role="alert">
+                      <div className="lab">
+                        <span>Crash recovery · uncertain outcome</span>
+                      </div>
+                      <div className="ct">
+                        An external action may have completed before interruption
+                      </div>
+                      <p className="muted" style={{ marginBottom: 8 }}>
+                        OwnEverything never automatically repeats unverified
+                        mutations. Inspect the affected workspace records before
+                        taking any action.
+                      </p>
+                      {uncertainExecutions.length > 0 && (
+                        <dl className="kv">
+                          {uncertainExecutions.map((te) => (
+                            <div key={te.id} style={{ display: "contents" }}>
+                              <dt className="mono">{te.canonicalAction}</dt>
+                              <dd className="mono">
+                                {te.viaTool} · retryKey {te.retryKey}
+                                {te.errorMessage ? ` · ${te.errorMessage}` : ""}
+                              </dd>
+                            </div>
+                          ))}
+                        </dl>
+                      )}
+                      {recList.length > 0 && (
+                        <div className="acts" style={{ marginTop: 10 }}>
+                          {recList.map((rec) => (
+                            <button
+                              key={`unknown-${rec.workspaceId}:${rec.module}:${rec.entity}:${rec.recordId}`}
+                              type="button"
+                              className="btn small"
+                              onClick={() => onOpenRecord(rec)}
+                            >
+                              Inspect {rec.entity}: {rec.label}
+                            </button>
+                          ))}
+                        </div>
                       )}
                     </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+                  );
+                }
 
-          {unrenderedToolCalls.length > 0 && (
-            <ToolStepsRow
-              calls={unrenderedToolCalls.map((tc) => {
-                const inputPairs = formatInputSummary(tc.inputSummary);
-                const inputStr =
-                  inputPairs.length > 0
-                    ? inputPairs.map(([k, v]) => `${k}=${v}`).join(", ")
-                    : undefined;
-                const outputStr = tc.error ?? tc.output;
-                return {
-                  id: tc.toolCallId,
-                  name: tc.canonicalAction ?? tc.toolName,
-                  ...(inputStr ? { inputSummary: inputStr } : {}),
-                  ...(outputStr ? { outputSummary: outputStr } : {}),
-                  status: tc.status,
-                  ...(tc.riskTier ? { riskTier: tc.riskTier } : {}),
-                };
-              })}
-            />
-          )}
-
-          {toolExecutions.length > 0 &&
-            unrenderedToolCalls.length === 0 &&
-            messages.every(
-              (m) => m.role !== "tool_summary" && !m.content.toolCalls?.length,
-            ) && (
-              <ToolStepsRow
-                calls={toolExecutions.map((te) => ({
-                  id: te.id,
-                  name: te.canonicalAction,
-                  status: te.status,
-                  riskTier: te.riskTier,
-                }))}
-              />
-            )}
-
-          {(() => {
-            const streamingMergedIntoMessage =
-              streamingDelta !== null &&
-              messages.some(
-                (m) => !m.finalized && m.id === streamingDelta.messageId,
-              );
-            if (streamingMergedIntoMessage) {
-              return null;
-            }
-            if (
-              streamingDelta &&
-              (streamingDelta.reasoningText || streamingDelta.answerText)
-            ) {
-              return (
-                <div className="a">
-                  {streamingDelta.reasoningText && (
-                    <details className="reasoning-block" open>
-                      <summary>Thinking</summary>
-                      <div className="reasoning-body">
-                        <SafeMarkdown
-                          text={streamingDelta.reasoningText}
-                          onOpenExternalUrl={onOpenExternalUrl}
-                        />
+                if (row.recoveryKind === "failed") {
+                  const failed = row.failedTurn;
+                  if (!failed) return null;
+                  const canOfferAcceptEdits = Boolean(
+                    thread &&
+                      effectiveEnvKind !== "workspace-only" &&
+                      effectiveApprovalMode === "standard" &&
+                      supportedApprovalModes.includes("accept-edits") &&
+                      /folder-read|write|read-only|permission|POLICY_DENIED/i.test(
+                        `${failed.errorCode ?? ""} ${failed.errorMessage ?? ""}`,
+                      ),
+                  );
+                  return (
+                    <div key={row.id} className="card recovery-card" role="alert">
+                      <div className="lab">
+                        <span>
+                          Turn failed
+                          {failed.errorCode ? ` (${failed.errorCode})` : ""}
+                        </span>
                       </div>
-                    </details>
-                  )}
-                  {streamingDelta.answerText ? (
-                    <SafeMarkdown
-                      text={streamingDelta.answerText}
-                      onOpenExternalUrl={onOpenExternalUrl}
-                    />
-                  ) : isRunning ? (
-                    <div className="stream">
-                      <span className="spin" aria-hidden="true" />
-                      Starting / Working in {workspaceName}...
+                      <div className="ct">
+                        {failed.errorMessage ??
+                          "The turn failed before completing."}
+                      </div>
+                      {canOfferAcceptEdits && (
+                        <div className="acts" style={{ marginTop: 10 }}>
+                          <button
+                            type="button"
+                            className="btn p"
+                            disabled={isRevoked}
+                            onClick={() => void handleSwitchToAcceptEdits()}
+                          >
+                            Switch to Accept edits
+                          </button>
+                        </div>
+                      )}
                     </div>
-                  ) : null}
-                </div>
-              );
-            }
-            if (isRunning) {
-              return (
-                <div className="stream">
-                  <span className="spin" aria-hidden="true" />
-                  Starting / Working in {workspaceName}...
-                </div>
-              );
-            }
-            return null;
-          })()}
+                  );
+                }
 
-          {interactions.map((ix) => {
-            const opState = operationsByKey[`interaction:${ix.id}`];
-            return (
-              <InteractionCard
-                key={ix.id}
-                interaction={ix}
-                disabled={isRevoked}
-                {...(opState ? { opState } : {})}
-                onResolve={onResolveInteraction}
-              />
-            );
+                if (row.recoveryKind === "rate_limit") {
+                  const rl = row.rateLimitState;
+                  if (!rl) return null;
+                  if (row.isRateLimitWarning) {
+                    return (
+                      <div
+                        key={row.id}
+                        className="card ratelimit-warning-card"
+                        role="status"
+                      >
+                        <div className="lab">
+                          <span>
+                            Approaching usage limit
+                            {rl.limitLabel ? ` · ${rl.limitLabel}` : ""}
+                          </span>
+                        </div>
+                        <div className="ct">{rl.errorMessage}</div>
+                        <div className="muted">
+                          {typeof rl.utilization === "number"
+                            ? `${Math.round(rl.utilization * 100)}% used`
+                            : null}
+                          {typeof rl.utilization === "number" &&
+                          formattedResetTime
+                            ? " · "
+                            : null}
+                          {formattedResetTime
+                            ? `Resets at ${formattedResetTime}`
+                            : null}
+                        </div>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div
+                      key={row.id}
+                      className="card ratelimit-card"
+                      role="alert"
+                    >
+                      <div className="lab">
+                        <span>Provider rate limit ({rl.errorCode})</span>
+                      </div>
+                      <div className="ct">{rl.errorMessage}</div>
+                      {formattedResetTime && (
+                        <div className="muted">
+                          Resets at <strong>{formattedResetTime}</strong>
+                        </div>
+                      )}
+                      {alternateHealthyProvider && (
+                        <div className="acts" style={{ marginTop: 10 }}>
+                          <button
+                            type="button"
+                            className="btn p"
+                            onClick={() =>
+                              setSelectedProviderId(alternateHealthyProvider.id)
+                            }
+                          >
+                            Switch provider ({alternateHealthyProvider.displayName})
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                if (row.recoveryKind === "principal_mismatch") {
+                  return (
+                    <div key={row.id} className="card recovery-card" role="alert">
+                      <div className="lab">
+                        <span>Principal mismatch (PRINCIPAL_MISMATCH)</span>
+                      </div>
+                      <div className="ct">
+                        This thread is bound to a different workspace credential
+                      </div>
+                      <p className="muted" style={{ marginBottom: 0 }}>
+                        {row.principalMismatchError}
+                      </p>
+                    </div>
+                  );
+                }
+                return null;
+              }
+
+              case "record_chips":
+                return (
+                  <div key={row.id} className="meta-refs">
+                    {row.records.map((rec) => (
+                      <button
+                        key={`${rec.workspaceId}:${rec.module}:${rec.entity}:${rec.recordId}`}
+                        type="button"
+                        className="ref chip"
+                        title={`${rec.entity} · ${rec.label}`}
+                        onClick={() => onOpenRecord(rec)}
+                      >
+                        <span className="ref-entity">{rec.entity}</span>
+                        <span>{rec.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                );
+            }
           })}
-
-          {hasUnknownOutcome && (
-            <div className="card recovery-card" role="alert">
-              <div className="lab">
-                <span>Crash recovery · uncertain outcome</span>
-              </div>
-              <div className="ct">
-                An external action may have completed before interruption
-              </div>
-              <p className="muted" style={{ marginBottom: 8 }}>
-                OwnEverything never automatically repeats unverified mutations.
-                Inspect the affected workspace records before taking any action.
-              </p>
-              {uncertainExecutions.length > 0 && (
-                <dl className="kv">
-                  {uncertainExecutions.map((te) => (
-                    <div key={te.id} style={{ display: "contents" }}>
-                      <dt className="mono">{te.canonicalAction}</dt>
-                      <dd className="mono">
-                        {te.viaTool} · retryKey {te.retryKey}
-                        {te.errorMessage ? ` · ${te.errorMessage}` : ""}
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              )}
-              {records.length > 0 && (
-                <div className="acts" style={{ marginTop: 10 }}>
-                  {records.map((rec) => (
-                    <button
-                      key={`unknown-${rec.workspaceId}:${rec.module}:${rec.entity}:${rec.recordId}`}
-                      type="button"
-                      className="btn small"
-                      onClick={() => onOpenRecord(rec)}
-                    >
-                      Inspect {rec.entity}: {rec.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {latestFailedTurn && !isFailedRateLimit && (
-            <div className="card recovery-card" role="alert">
-              <div className="lab">
-                <span>
-                  Turn failed
-                  {latestFailedTurn.errorCode
-                    ? ` (${latestFailedTurn.errorCode})`
-                    : ""}
-                </span>
-              </div>
-              <div className="ct">
-                {latestFailedTurn.errorMessage ??
-                  "The turn failed before completing."}
-              </div>
-            </div>
-          )}
-
-          {activeRateLimit &&
-            (activeRateLimit.status === "allowed_warning" ? (
-              <div className="card ratelimit-warning-card" role="status">
-                <div className="lab">
-                  <span>
-                    Approaching usage limit
-                    {activeRateLimit.limitLabel
-                      ? ` · ${activeRateLimit.limitLabel}`
-                      : ""}
-                  </span>
-                </div>
-                <div className="ct">{activeRateLimit.errorMessage}</div>
-                <div className="muted">
-                  {typeof activeRateLimit.utilization === "number"
-                    ? `${Math.round(activeRateLimit.utilization * 100)}% used`
-                    : null}
-                  {typeof activeRateLimit.utilization === "number" &&
-                  formattedResetTime
-                    ? " · "
-                    : null}
-                  {formattedResetTime
-                    ? `Resets at ${formattedResetTime}`
-                    : null}
-                </div>
-              </div>
-            ) : (
-              <div className="card ratelimit-card" role="alert">
-                <div className="lab">
-                  <span>Provider rate limit ({activeRateLimit.errorCode})</span>
-                </div>
-                <div className="ct">{activeRateLimit.errorMessage}</div>
-                {formattedResetTime && (
-                  <div className="muted">
-                    Resets at <strong>{formattedResetTime}</strong>
-                  </div>
-                )}
-                {alternateHealthyProvider && (
-                  <div className="acts" style={{ marginTop: 10 }}>
-                    <button
-                      type="button"
-                      className="btn p"
-                      onClick={() =>
-                        setSelectedProviderId(alternateHealthyProvider.id)
-                      }
-                    >
-                      Switch provider ({alternateHealthyProvider.displayName})
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-
-          {principalMismatchError && (
-            <div className="card recovery-card" role="alert">
-              <div className="lab">
-                <span>Principal mismatch (PRINCIPAL_MISMATCH)</span>
-              </div>
-              <div className="ct">
-                This thread is bound to a different workspace credential
-              </div>
-              <p className="muted" style={{ marginBottom: 0 }}>
-                {principalMismatchError}
-              </p>
-            </div>
-          )}
-
-          {records.length > 0 && (
-            <div className="meta-refs">
-              {records.map((rec) => (
-                <button
-                  key={`${rec.workspaceId}:${rec.module}:${rec.entity}:${rec.recordId}`}
-                  type="button"
-                  className="ref chip"
-                  title={`${rec.entity} · ${rec.label}`}
-                  onClick={() => onOpenRecord(rec)}
-                >
-                  <span className="ref-entity">{rec.entity}</span>
-                  <span>{rec.label}</span>
-                </button>
-              ))}
-            </div>
-          )}
         </div>
       )}
 
@@ -1944,13 +2396,38 @@ export function ThreadCanvas({
           </div>
         )}
 
-        {(sendError || attachError) && (
+        {(sendError || attachError || permError) && (
           <div
             className="muted"
-            style={{ color: "var(--danger)", marginBottom: 6 }}
+            style={{
+              color: "var(--danger)",
+              marginBottom: 6,
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
             role="alert"
           >
-            {attachError ?? sendError}
+            <span>{attachError ?? permError ?? sendError}</span>
+            {thread &&
+              !attachError &&
+              sendError &&
+              !isRunning &&
+              thread.status !== "waiting_interaction" &&
+              effectiveEnvKind !== "workspace-only" &&
+              effectiveApprovalMode === "standard" &&
+              supportedApprovalModes.includes("accept-edits") &&
+              /folder-read|write|read-only|POLICY_DENIED/i.test(sendError) && (
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={isRevoked}
+                  onClick={() => void handleSwitchToAcceptEdits()}
+                >
+                  Switch to Accept edits
+                </button>
+              )}
           </div>
         )}
 
@@ -1988,9 +2465,9 @@ export function ThreadCanvas({
             }
           }}
         >
-          {stagedAttachments.length > 0 && (
+          {activeStagedAttachments.length > 0 && (
             <div className="staged-atts" aria-label="Staged attachments">
-              {stagedAttachments.map((att) => {
+              {activeStagedAttachments.map((att) => {
                 const sz = formatByteSize(att.byteLen);
                 return (
                   <span key={att.id} className="staged-chip">
@@ -2018,8 +2495,8 @@ export function ThreadCanvas({
             placeholder={
               isRevoked
                 ? "Workspace credential changed — messaging disabled"
-                : stagedAttachments.length > 0
-                  ? `Add a message about ${stagedAttachments.length === 1 ? "this attachment" : "these attachments"}...`
+                : activeStagedAttachments.length > 0
+                  ? `Add a message about ${activeStagedAttachments.length === 1 ? "this attachment" : "these attachments"}...`
                   : isRunning
                     ? `Queue a follow-up in ${workspaceName}...`
                     : `Ask anything about ${workspaceName}`
@@ -2032,6 +2509,8 @@ export function ThreadCanvas({
               setComposerValue(next);
               if (thread) {
                 onDraftChange(next);
+              } else {
+                onUpdateDraftComposer?.({ text: next });
               }
             }}
             onPaste={(e) => {
@@ -2110,6 +2589,34 @@ export function ThreadCanvas({
               )}
               <CockpitIcon name="chev" size={12} />
             </button>
+
+            {showPermissionPill && (
+              <button
+                type="button"
+                className="mp perm-pill"
+                aria-haspopup="menu"
+                aria-expanded={popMenu === "permission"}
+                aria-label="Permission mode"
+                title={
+                  isRunning || thread?.status === "waiting_interaction"
+                    ? "Finish or pause the active turn before changing permission mode"
+                    : `Local approval mode: ${formatApprovalModeLabel(effectiveApprovalMode)}`
+                }
+                disabled={
+                  isRevoked ||
+                  isRunning ||
+                  thread?.status === "waiting_interaction"
+                }
+                onClick={() =>
+                  setPopMenu((prev) =>
+                    prev === "permission" ? null : "permission",
+                  )
+                }
+              >
+                <span>{formatApprovalModeCompact(effectiveApprovalMode)}</span>
+                <CockpitIcon name="chev" size={12} />
+              </button>
+            )}
 
             <span className="sp" />
 
@@ -2220,6 +2727,16 @@ export function ThreadCanvas({
                                     setSelectedProviderId(prov.id);
                                     setSelectedModel(m.id);
                                     setPopMenu(null);
+                                    if (!thread) {
+                                      onUpdateDraftComposer?.({
+                                        providerId: prov.id,
+                                        model: m.id,
+                                      });
+                                      void onUpdateRememberedDefaults?.({
+                                        providerId: prov.id,
+                                        model: m.id,
+                                      });
+                                    }
                                   }}
                                 >
                                   <span style={{ color: "var(--muted)" }}>
@@ -2268,6 +2785,16 @@ export function ThreadCanvas({
                         setSelectedProviderId(prov.id);
                         setSelectedModel(null);
                         setPopMenu(null);
+                        if (!thread) {
+                          onUpdateDraftComposer?.({
+                            providerId: prov.id,
+                            model: null,
+                          });
+                          void onUpdateRememberedDefaults?.({
+                            providerId: prov.id,
+                            model: null,
+                          });
+                        }
                       }}
                     >
                       <span style={{ color: "var(--muted)" }}>
@@ -2304,6 +2831,61 @@ export function ThreadCanvas({
                   );
                 },
               )}
+            </div>
+          )}
+
+          {popMenu === "permission" && showPermissionPill && (
+            <div
+              className="pop permission"
+              role="menu"
+              aria-label="Permission mode"
+            >
+              {(
+                [
+                  {
+                    id: "standard",
+                    label: "Standard",
+                    desc:
+                      effectiveEnvKind === "git-worktree"
+                        ? "Reads allowed; asks before edits and commands in worktree"
+                        : "Read-only in attached folder; asks before switching to edits",
+                  },
+                  {
+                    id: "accept-edits",
+                    label: "Accept edits",
+                    desc: "Auto-accepts file edits inside attached folder/worktree (never .git)",
+                  },
+                  {
+                    id: "full-access",
+                    label: "Full access",
+                    desc: "Auto-accepts edits & local commands; workspace external actions still require approval",
+                  },
+                ] as const
+              )
+                .filter((opt) => supportedApprovalModes.includes(opt.id))
+                .map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className="pi perm-item"
+                    role="menuitemradio"
+                    aria-checked={effectiveApprovalMode === opt.id}
+                    onClick={() => {
+                      setPopMenu(null);
+                      void applyLocalApprovalModeSelection(opt.id);
+                    }}
+                  >
+                    <div className="perm-copy">
+                      <span className="nm">{opt.label}</span>
+                      <span className="sub">{opt.desc}</span>
+                    </div>
+                    {effectiveApprovalMode === opt.id && (
+                      <span className="ck">
+                        <CockpitIcon name="check" size={13} />
+                      </span>
+                    )}
+                  </button>
+                ))}
             </div>
           )}
 
@@ -2354,8 +2936,42 @@ export function ThreadCanvas({
                   setPopMenu(null);
                   void onAddGrantedFolder().then((picked) => {
                     if (picked) {
-                      openEnvironmentModal("folder-read");
-                      setEnvFolder(picked);
+                      if (!thread && onUpdateDraftComposer) {
+                        const compatibleProvider =
+                          resolveProviderForProfile("folder-read");
+                        const providerChanged =
+                          compatibleProvider !== activeProvider.id;
+                        onUpdateDraftComposer({
+                          environmentKind: "granted-folder",
+                          folderPath: picked,
+                          useWorktree: false,
+                          localApprovalMode: "standard",
+                          ...(providerChanged
+                            ? { providerId: compatibleProvider, model: null }
+                            : {}),
+                        });
+                        markDraftEscalationConfirmed();
+                        if (providerChanged) {
+                          setSelectedProviderId(compatibleProvider);
+                          setSelectedModel(null);
+                        }
+                        setDraftFullAccessConfirmed(false);
+                        void onUpdateRememberedDefaults?.({
+                          environmentKind: "granted-folder",
+                          folderPath: picked,
+                          preferWorktree: false,
+                          localApprovalMode: "standard",
+                          autoAcceptEditsOptIn: false,
+                          ...(providerChanged
+                            ? { providerId: compatibleProvider, model: null }
+                            : {}),
+                        });
+                      } else {
+                        openEnvironmentModal({
+                          forceAttach: true,
+                          folder: picked,
+                        });
+                      }
                     }
                   });
                 }}
@@ -2385,22 +3001,56 @@ export function ThreadCanvas({
                         role="menuitem"
                         onClick={() => {
                           setPopMenu(null);
-                          void onCreateThread({
-                            capabilityProfile: "folder-read",
-                            environmentKind: "granted-folder",
-                            environmentConfig: {
-                              cwd: folder,
+                          if (!thread && onUpdateDraftComposer) {
+                            const compatibleProvider =
+                              resolveProviderForProfile("folder-read");
+                            const providerChanged =
+                              compatibleProvider !== activeProvider.id;
+                            onUpdateDraftComposer({
+                              environmentKind: "granted-folder",
                               folderPath: folder,
-                            },
-                            providerId: resolveProviderForProfile("folder-read"),
-                          });
+                              useWorktree: false,
+                              localApprovalMode: "standard",
+                              ...(providerChanged
+                                ? {
+                                    providerId: compatibleProvider,
+                                    model: null,
+                                  }
+                                : {}),
+                            });
+                            markDraftEscalationConfirmed();
+                            if (providerChanged) {
+                              setSelectedProviderId(compatibleProvider);
+                              setSelectedModel(null);
+                            }
+                            setDraftFullAccessConfirmed(false);
+                            void onUpdateRememberedDefaults?.({
+                              environmentKind: "granted-folder",
+                              folderPath: folder,
+                              preferWorktree: false,
+                              localApprovalMode: "standard",
+                              autoAcceptEditsOptIn: false,
+                              ...(providerChanged
+                                ? {
+                                    providerId: compatibleProvider,
+                                    model: null,
+                                  }
+                                : {}),
+                            });
+                          } else {
+                            openEnvironmentModal({
+                              forceAttach: true,
+                              folder,
+                              useWorktree: false,
+                            });
+                          }
                         }}
                       >
                         <span style={{ color: "var(--muted)" }}>
                           <CockpitIcon name="folder" size={14} />
                         </span>
                         <span className="nm">
-                          {shortName} (read-only)
+                          {shortName}
                         </span>
                       </button>
                       <button
@@ -2409,16 +3059,18 @@ export function ThreadCanvas({
                         role="menuitem"
                         onClick={() => {
                           setPopMenu(null);
-                          openEnvironmentModal("code-execution");
-                          setEnvFolder(folder);
-                          void probeFolderForModal(folder);
+                          openEnvironmentModal({
+                            forceAttach: true,
+                            folder,
+                            useWorktree: true,
+                          });
                         }}
                       >
                         <span style={{ color: "var(--muted)" }}>
                           <CockpitIcon name="branch" size={14} />
                         </span>
                         <span className="nm">
-                          Code &amp; Worktree · {shortName}…
+                          Worktree · {shortName}…
                         </span>
                       </button>
                     </div>
@@ -2502,12 +3154,17 @@ export function ThreadCanvas({
                     <div className="ct">
                       Grant{" "}
                       <code>{computeEnvironmentSelection().capabilityProfile}</code>{" "}
-                      ({computeEnvironmentSelection().environmentKind})
+                      ({computeEnvironmentSelection().environmentKind} ·{" "}
+                      {formatApprovalModeLabel(
+                        computeEnvironmentSelection().localApprovalMode,
+                      )}
+                      )
                     </div>
                     <p className="muted" style={{ marginBottom: 0 }}>
-                      Changing capabilities or folders closes the current model
-                      session and starts a fresh session with your conversation
-                      summary so lower-privilege sessions never carry over.
+                      {computeEnvironmentSelection().localApprovalMode ===
+                      "full-access"
+                        ? "Full access allows automatic edits and local commands under your OS user account / driver sandbox boundaries. External workspace actions (sending emails, CRM/billing writes, approvals) still require explicit approval."
+                        : "Changing capabilities or folders closes the current model session and starts a fresh session with your conversation summary so lower-privilege sessions never carry over."}
                     </p>
                   </div>
                   {envError && (
@@ -2536,55 +3193,52 @@ export function ThreadCanvas({
                 </div>
               ) : (
                 <div className="row-list">
-                  <div className="env-modes" role="radiogroup" aria-label="Capability mode">
-                    {(
-                      [
-                        {
-                          id: "business",
-                          title: "Workspace only",
-                          desc: "Business data only, isolated scratch folder",
-                        },
-                        {
-                          id: "folder-read",
-                          title: "Folder read",
-                          desc: "Read-only access to one granted local folder",
-                        },
-                        {
-                          id: "folder-write",
-                          title: "Folder write",
-                          desc: "Read & edit files inside one granted folder",
-                        },
-                        {
-                          id: "code-execution",
-                          title: "Code & Worktree",
-                          desc: "Git diff inspector, isolated worktree & scoped commands",
-                        },
-                      ] as const
-                    ).map((mode) => (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={envProfile === mode.id}
-                        className={`env-mode-card ${envProfile === mode.id ? "on" : ""}`}
-                        onClick={() => {
-                          setEnvProfile(mode.id);
-                          setEnvError(null);
-                          if (mode.id === "code-execution" && envFolder) {
-                            void probeFolderForModal(envFolder);
-                          } else {
-                            setRepoInspection(null);
-                            setRepoInspectError(null);
-                          }
-                        }}
-                      >
-                        <strong>{mode.title}</strong>
-                        <span className="muted">{mode.desc}</span>
-                      </button>
-                    ))}
+                  <div
+                    className="env-modes"
+                    role="radiogroup"
+                    aria-label="Environment mode"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={envAttachKind === "workspace-only"}
+                      className={`env-mode-card ${envAttachKind === "workspace-only" ? "on" : ""}`}
+                      onClick={() => {
+                        setEnvAttachKind("workspace-only");
+                        setEnvApprovalMode("standard");
+                        setEnvError(null);
+                        setRepoInspection(null);
+                        setRepoInspectError(null);
+                      }}
+                    >
+                      <strong>Workspace only</strong>
+                      <span className="muted">
+                        OwnEverything workspace data only, isolated scratch folder
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={envAttachKind === "local-folder"}
+                      className={`env-mode-card ${envAttachKind === "local-folder" ? "on" : ""}`}
+                      onClick={() => {
+                        setEnvAttachKind("local-folder");
+                        setEnvError(null);
+                        const targetFolder = envFolder || grantedFolders[0] || "";
+                        if (targetFolder) {
+                          setEnvFolder(targetFolder);
+                          void probeFolderForModal(targetFolder);
+                        }
+                      }}
+                    >
+                      <strong>Attach folder / repo…</strong>
+                      <span className="muted">
+                        Scope one granted local folder or Git repository
+                      </span>
+                    </button>
                   </div>
 
-                  {envProfile !== "business" && (
+                  {envAttachKind === "local-folder" && (
                     <>
                       <div
                         className="actions-inline"
@@ -2597,7 +3251,7 @@ export function ThreadCanvas({
                             onChange={(e) => {
                               const next = e.target.value;
                               setEnvFolder(next);
-                              if (envProfile === "code-execution" && next) {
+                              if (next) {
                                 void probeFolderForModal(next);
                               } else {
                                 setRepoInspection(null);
@@ -2632,17 +3286,23 @@ export function ThreadCanvas({
                         </div>
                       )}
 
-                      {envProfile === "code-execution" && repoInspection && (
-                        <div className="card" style={{ margin: "4px 0", padding: "10px 12px" }}>
+                      {repoInspection && (
+                        <div
+                          className="card"
+                          style={{ margin: "4px 0", padding: "10px 12px" }}
+                        >
                           {!repoInspection.isGitRepo ? (
-                            <div className="muted" style={{ color: "var(--warn)" }}>
-                              Selected folder is not inside a Git repository. You
-                              can still run directly in the granted folder without
-                              a worktree.
+                            <div className="muted">
+                              Selected folder is not a Git repository. Local
+                              folder mode will run directly inside{" "}
+                              <code>{envFolder}</code>.
                             </div>
                           ) : (
                             <div className="row-list">
-                              <div className="actions-inline" style={{ justifyContent: "space-between" }}>
+                              <div
+                                className="actions-inline"
+                                style={{ justifyContent: "space-between" }}
+                              >
                                 <span className="mono" style={{ fontSize: 12 }}>
                                   {repoInspection.currentBranch ?? "detached"} ·{" "}
                                   {repoInspection.headSha?.slice(0, 7) ?? ""}
@@ -2659,9 +3319,7 @@ export function ThreadCanvas({
                                     setEnvUseWorktree(e.target.checked)
                                   }
                                 />
-                                <span>
-                                  Create isolated git worktree (recommended)
-                                </span>
+                                <span>Use isolated Git worktree</span>
                               </label>
                               {envUseWorktree && (
                                 <div className="onboarding-grid">
@@ -2698,6 +3356,36 @@ export function ThreadCanvas({
                           )}
                         </div>
                       )}
+
+                      {supportedApprovalModes.length > 1 && (
+                        <label className="field-label">
+                          Permission mode
+                          <select
+                            value={envApprovalMode}
+                            onChange={(e) =>
+                              setEnvApprovalMode(
+                                e.target.value as LocalApprovalMode,
+                              )
+                            }
+                          >
+                            {supportedApprovalModes.includes("standard") && (
+                              <option value="standard">
+                                Standard (ask before edits/commands)
+                              </option>
+                            )}
+                            {supportedApprovalModes.includes("accept-edits") && (
+                              <option value="accept-edits">
+                                Accept edits (auto-accept contained file edits)
+                              </option>
+                            )}
+                            {supportedApprovalModes.includes("full-access") && (
+                              <option value="full-access">
+                                Full access (auto-accept edits & local commands)
+                              </option>
+                            )}
+                          </select>
+                        </label>
+                      )}
                     </>
                   )}
 
@@ -2721,8 +3409,8 @@ export function ThreadCanvas({
                       className="btn p"
                       disabled={
                         envBusy ||
-                        (envProfile !== "business" && !envFolder) ||
-                        (envProfile === "code-execution" && repoInspecting)
+                        (envAttachKind === "local-folder" &&
+                          (!envFolder || repoInspecting))
                       }
                       onClick={() => void submitEnvironmentModal(false)}
                     >
@@ -2730,7 +3418,7 @@ export function ThreadCanvas({
                         ? "Saving..."
                         : thread
                           ? "Apply environment"
-                          : "Create thread"}
+                          : "Use environment"}
                     </button>
                   </div>
                 </div>
@@ -2738,6 +3426,213 @@ export function ThreadCanvas({
             </div>
           </div>
         )}
+
+      {fullAccessConfirmOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Full access"
+        >
+          <div className="modal-card">
+            <div
+              className="actions-inline"
+              style={{ justifyContent: "space-between", marginBottom: 12 }}
+            >
+              <h2 style={{ margin: 0 }}>Confirm Full access</h2>
+              <button
+                type="button"
+                className="btn"
+                disabled={fullAccessBusy}
+                onClick={() => setFullAccessConfirmOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="row-list">
+              <div className="card recovery-card" style={{ margin: 0 }}>
+                <div className="lab">
+                  <span>Local OS execution boundary</span>
+                </div>
+                <div className="ct">
+                  Auto-accept local edits and commands in{" "}
+                  <code>{folderName ?? "the attached folder"}</code>
+                </div>
+                <p className="muted" style={{ marginBottom: 6 }}>
+                  {activeProvider.displayName} will run file edits and local
+                  commands under your local OS user / sandbox boundaries without
+                  asking per step. Full access is never saved as your default
+                  for future threads.
+                </p>
+                <p className="muted" style={{ marginBottom: 0 }}>
+                  Workspace external actions (sending emails, updating CRM or
+                  billing, deleting records, and approvals) still require your
+                  explicit approval.
+                </p>
+              </div>
+              {fullAccessError && (
+                <div className="muted" style={{ color: "var(--danger)" }}>
+                  {fullAccessError}
+                </div>
+              )}
+              <div className="acts">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={fullAccessBusy}
+                  onClick={() => setFullAccessConfirmOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn p"
+                  disabled={fullAccessBusy}
+                  onClick={() => {
+                    setFullAccessBusy(true);
+                    setFullAccessError(null);
+                    void applyLocalApprovalModeSelection("full-access", true)
+                      .then(() => {
+                        setFullAccessConfirmOpen(false);
+                      })
+                      .catch((err) => {
+                        setFullAccessError(
+                          err instanceof Error
+                            ? err.message
+                            : "Failed to enable Full access",
+                        );
+                      })
+                      .finally(() => {
+                        setFullAccessBusy(false);
+                      });
+                  }}
+                >
+                  {fullAccessBusy ? "Applying..." : "Confirm Full access"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {draftSubmitConfirmOpen && pendingDraftSubmit && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm local folder access"
+        >
+          <div className="modal-card">
+            <div
+              className="actions-inline"
+              style={{ justifyContent: "space-between", marginBottom: 12 }}
+            >
+              <h2 style={{ margin: 0 }}>Confirm local folder access</h2>
+              <button
+                type="button"
+                className="btn"
+                disabled={draftSubmitConfirmBusy}
+                onClick={() => {
+                  setDraftSubmitConfirmOpen(false);
+                  setPendingDraftSubmit(null);
+                }}
+              >
+                Close
+              </button>
+            </div>
+            <div className="row-list">
+              <div className="card recovery-card" style={{ margin: 0 }}>
+                <div className="lab">
+                  <span>Saved default environment</span>
+                </div>
+                <div className="ct">
+                  Grant{" "}
+                  <code>{pendingDraftSubmit.capabilityProfile}</code> (
+                  {pendingDraftSubmit.environmentKind} ·{" "}
+                  {formatApprovalModeLabel(
+                    pendingDraftSubmit.localApprovalMode,
+                  )}
+                  )
+                </div>
+                <p className="muted" style={{ marginBottom: 0 }}>
+                  This new thread inherited{" "}
+                  <code>{folderName ?? "a granted local folder"}</code> from your
+                  saved defaults or draft. Confirm to create the thread with
+                  local folder access, or switch back to Workspace only.
+                </p>
+              </div>
+              <div className="acts">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={draftSubmitConfirmBusy}
+                  onClick={() => {
+                    setDraftSubmitConfirmOpen(false);
+                    setPendingDraftSubmit(null);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={draftSubmitConfirmBusy}
+                  onClick={() => {
+                    onUpdateDraftComposer?.({
+                      environmentKind: "workspace-only",
+                      folderPath: null,
+                      useWorktree: false,
+                      localApprovalMode: "standard",
+                    });
+                    setDraftWorktreeConfig({});
+                    setDraftFullAccessConfirmed(false);
+                    setDraftSubmitConfirmOpen(false);
+                    setPendingDraftSubmit(null);
+                  }}
+                >
+                  Switch to Workspace only
+                </button>
+                <button
+                  type="button"
+                  className="btn p"
+                  disabled={draftSubmitConfirmBusy}
+                  onClick={() => {
+                    const submitData = pendingDraftSubmit;
+                    markDraftEscalationConfirmed();
+                    setDraftSubmitConfirmBusy(true);
+                    submittingRef.current = true;
+                    setSubmitting(true);
+                    setAttachError(null);
+                    wasNearBottomRef.current = true;
+                    void executeDraftCreateAndSend({
+                      ...submitData,
+                      confirmEscalation: true,
+                    })
+                      .then(() => {
+                        setDraftSubmitConfirmOpen(false);
+                        setPendingDraftSubmit(null);
+                      })
+                      .catch(() => {
+                        setDraftSubmitConfirmOpen(false);
+                        setPendingDraftSubmit(null);
+                        setComposerValue((prev: string) =>
+                          prev ? prev : submitData.rawValue,
+                        );
+                      })
+                      .finally(() => {
+                        setDraftSubmitConfirmBusy(false);
+                        submittingRef.current = false;
+                        setSubmitting(false);
+                      });
+                  }}
+                >
+                  {draftSubmitConfirmBusy ? "Sending..." : "Confirm & send"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

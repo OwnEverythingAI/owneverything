@@ -8,16 +8,26 @@ import type {
   CapabilityProfile,
   DriverCapabilities,
   DriverHealth,
+  EnvironmentKind,
+  ExecutionPolicy,
+  LocalApprovalMode,
   ProviderUsageSnapshot,
+  ThreadAttachment,
   ThreadSummary,
 } from "../shared/thread-contract.ts";
 
 export {
   ATTENTION_EVENT_KINDS,
+  LOCAL_APPROVAL_MODE_RANK,
+  clampLocalApprovalMode,
   deriveTitleFallback,
+  resolveEffectiveLocalApprovalMode,
   type AttentionEventKind,
   type ByokProviderId,
   type CapabilityProfile,
+  type ComposeDraftState,
+  type CreateAndSendInput,
+  type CreateAndSendResult,
   type DriverCapabilities,
   type DriverErrorCode,
   type DriverHealth,
@@ -31,6 +41,7 @@ export {
   type InteractionRequestedEvent,
   type InteractionResolvedEvent,
   type InteractionStatus,
+  type LocalApprovalMode,
   type MessageBlockKind,
   type MessageContentBlock,
   type MessageRole,
@@ -48,6 +59,7 @@ export {
   type QueuedInputsReorderedEvent,
   type RateLimitUpdatedEvent,
   type RecordAttachedEvent,
+  type RememberedComposerDefaults,
   type RiskTier,
   type SendTurnResult,
   type StreamDeltaPayload,
@@ -400,6 +412,56 @@ export interface OperationState {
   readonly busy: boolean;
   readonly error: string | null;
   readonly errorCode?: string | null;
+}
+
+export interface OptimisticRetryContext {
+  readonly mode: "create" | "send" | "followup";
+  readonly workspaceConnectionId?: string;
+  readonly draftId?: string;
+  readonly title?: string;
+  readonly providerId?: string;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly capabilityProfile?: CapabilityProfile;
+  readonly localApprovalMode?: LocalApprovalMode;
+  readonly executionPolicy?: ExecutionPolicy;
+  readonly environmentKind?: EnvironmentKind;
+  readonly environmentConfig?: Record<string, unknown>;
+  readonly confirmEscalation?: boolean;
+  readonly originKind?: string;
+  readonly originRef?: string | null;
+}
+
+export interface OptimisticUserMessage {
+  readonly clientRequestId: string;
+  readonly threadId: string;
+  readonly text: string;
+  readonly attachments: readonly ThreadAttachment[];
+  readonly createdAt: string;
+  readonly status: "sending" | "unconfirmed";
+  readonly errorMessage?: string | null;
+  readonly baseLastSeq?: number;
+  readonly retryContext?: OptimisticRetryContext;
+}
+
+export function isHiddenLegacyEmptyThread(
+  thread: ThreadSummary,
+  opts?: {
+    readonly hasStagedAttachments?: boolean;
+    readonly hasDraftText?: boolean;
+  },
+): boolean {
+  return (
+    thread.title === "New thread" &&
+    thread.originKind === "user" &&
+    thread.environmentKind === "workspace-only" &&
+    thread.hasTurns === false &&
+    thread.status === "idle" &&
+    thread.queuedInputCount === 0 &&
+    thread.pendingInteractionCount === 0 &&
+    !opts?.hasStagedAttachments &&
+    !opts?.hasDraftText
+  );
 }
 
 export type InlineView =

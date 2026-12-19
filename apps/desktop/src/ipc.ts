@@ -11,12 +11,16 @@ import type {
   ByokProviderId,
   CapabilityProfile,
   CliProbeResult,
+  ComposeDraftState,
+  CreateAndSendInput,
+  CreateAndSendResult,
   DesktopPrefsResponse,
   EnvironmentKind,
   GitDiffResult,
   GitRepoInspection,
   GitStatusResult,
   InlineWebviewBounds,
+  LocalApprovalMode,
   LocalModeStatus,
   MigrateLocalToCloudInput,
   MigrateLocalToCloudResponse,
@@ -29,6 +33,7 @@ import type {
   PairedRunSummary,
   ProviderOverridesMap,
   ProviderUsageResult,
+  RememberedComposerDefaults,
   RunUpdateEvent,
   ScheduledJobWithWorkspace,
   SetInlineWorkspaceViewInput,
@@ -512,6 +517,90 @@ export const desktopIpc = {
     );
   },
 
+  createAndSendThread(params: CreateAndSendInput): Promise<CreateAndSendResult> {
+    return desktopThreadRpc<CreateAndSendResult>(
+      "thread.createAndSend",
+      params as unknown as Record<string, unknown>,
+    );
+  },
+
+  getDraft(
+    workspaceConnectionId: string,
+  ): Promise<{ readonly draft: ComposeDraftState | null }> {
+    return desktopThreadRpc<{ readonly draft: ComposeDraftState | null }>(
+      "draft.get",
+      { workspaceConnectionId },
+    );
+  },
+
+  setDraft(params: {
+    readonly workspaceConnectionId: string;
+    readonly draftId: string;
+    readonly text?: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId?: string | null;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly environmentKind?: EnvironmentKind;
+    readonly folderPath?: string | null;
+    readonly useWorktree?: boolean;
+    readonly localApprovalMode?: LocalApprovalMode;
+  }): Promise<{ readonly draft: ComposeDraftState }> {
+    return desktopThreadRpc<{ readonly draft: ComposeDraftState }>(
+      "draft.set",
+      params,
+    );
+  },
+
+  saveDraftAttachment(params: {
+    readonly workspaceConnectionId: string;
+    readonly draftId: string;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly dataBase64: string;
+  }): Promise<{ readonly draftId: string; readonly attachment: ThreadAttachment }> {
+    return desktopThreadRpc<{
+      readonly draftId: string;
+      readonly attachment: ThreadAttachment;
+    }>("draft.attachment.save", params);
+  },
+
+  deleteDraftAttachment(params: {
+    readonly workspaceConnectionId: string;
+    readonly draftId: string;
+    readonly attachmentId: string;
+  }): Promise<{ readonly ok: true }> {
+    return desktopThreadRpc<{ readonly ok: true }>(
+      "draft.attachment.delete",
+      params,
+    );
+  },
+
+  getComposerDefaults(
+    workspaceConnectionId: string,
+  ): Promise<{ readonly defaults: RememberedComposerDefaults }> {
+    return desktopThreadRpc<{
+      readonly defaults: RememberedComposerDefaults;
+    }>("defaults.get", { workspaceConnectionId });
+  },
+
+  setComposerDefaults(params: {
+    readonly workspaceConnectionId: string;
+    readonly providerId?: string | null;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly environmentKind?: EnvironmentKind;
+    readonly folderPath?: string | null;
+    readonly preferWorktree?: boolean;
+    readonly localApprovalMode?: LocalApprovalMode;
+    readonly autoAcceptEditsOptIn?: boolean;
+  }): Promise<{ readonly defaults: RememberedComposerDefaults }> {
+    return desktopThreadRpc<{ readonly defaults: RememberedComposerDefaults }>(
+      "defaults.set",
+      params,
+    );
+  },
+
   getProviderUsage(
     providerId?: "agy" | "codex" | "claude",
   ): Promise<ProviderUsageResult> {
@@ -680,6 +769,7 @@ export const desktopIpc = {
     readonly threadId: string;
     readonly capabilityProfile: CapabilityProfile;
     readonly environmentKind: EnvironmentKind;
+    readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
     readonly confirmEscalation?: boolean;
   }): Promise<{

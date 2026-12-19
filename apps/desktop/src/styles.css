@@ -2293,3 +2293,58 @@ input[type="password"] {
 .adv-panel {
   margin-top: 10px;
 }
+
+/* ---------- Stage 2: Permission mode pill & optimistic user messages ---------- */
+.perm-pill {
+  border: 1px solid var(--border);
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.pop.permission {
+  left: 160px;
+  bottom: 44px;
+  width: 292px;
+}
+
+.pi.perm-item {
+  height: auto;
+  min-height: 36px;
+  padding: 7px 9px;
+  white-space: normal;
+  align-items: flex-start;
+}
+
+.perm-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.perm-copy .nm {
+  font-weight: 500;
+}
+
+.perm-copy .sub {
+  line-height: 1.35;
+}
+
+.u.optimistic.sending .bub {
+  opacity: 0.78;
+}
+
+.u.optimistic.unconfirmed .bub {
+  border: 1px solid var(--warn);
+}
+
+.opt-status {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.u.optimistic.unconfirmed .opt-status {
+  color: var(--warn);
+}

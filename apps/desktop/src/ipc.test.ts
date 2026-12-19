@@ -570,4 +570,97 @@ describe("Cockpit IPC isolation boundary", () => {
       globalObj.window = prevWindow;
     }
   });
+
+  it("routes Stage 2 lazy compose, draft, attachment, defaults, and localApprovalMode RPCs through desktop_thread_rpc", async () => {
+    const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd, args) => {
+          recorded.push({ cmd, ...(args !== undefined ? { args } : {}) });
+          return {};
+        },
+      },
+    };
+
+    try {
+      await desktopIpc.getDraft("ws_1");
+      await desktopIpc.setDraft({
+        workspaceConnectionId: "ws_1",
+        draftId: "draft-1",
+        text: "Hello",
+        environmentKind: "granted-folder",
+        folderPath: "/repo",
+        useWorktree: false,
+        localApprovalMode: "accept-edits",
+      });
+      await desktopIpc.saveDraftAttachment({
+        workspaceConnectionId: "ws_1",
+        draftId: "draft-1",
+        name: "spec.md",
+        mimeType: "text/markdown",
+        dataBase64: "IyBTcGVj",
+      });
+      await desktopIpc.deleteDraftAttachment({
+        workspaceConnectionId: "ws_1",
+        draftId: "draft-1",
+        attachmentId: "att_d1",
+      });
+      await desktopIpc.getComposerDefaults("ws_1");
+      await desktopIpc.setComposerDefaults({
+        workspaceConnectionId: "ws_1",
+        providerId: "codex",
+        environmentKind: "git-worktree",
+        folderPath: "/repo",
+        preferWorktree: true,
+        localApprovalMode: "accept-edits",
+        autoAcceptEditsOptIn: true,
+      });
+      await desktopIpc.createAndSendThread({
+        workspaceConnectionId: "ws_1",
+        text: "Start work",
+        clientRequestId: "req_1",
+        environmentKind: "granted-folder",
+        capabilityProfile: "folder-write",
+        localApprovalMode: "accept-edits",
+        confirmEscalation: true,
+      });
+      await desktopIpc.updateThreadEnvironment({
+        threadId: "th_1",
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        localApprovalMode: "full-access",
+        confirmEscalation: true,
+      });
+
+      assert.equal(
+        recorded.every((r) => r.cmd === "desktop_thread_rpc"),
+        true,
+      );
+      assert.deepEqual(
+        recorded.map((r) => r.args?.["method"]),
+        [
+          "draft.get",
+          "draft.set",
+          "draft.attachment.save",
+          "draft.attachment.delete",
+          "defaults.get",
+          "defaults.set",
+          "thread.createAndSend",
+          "thread.updateEnvironment",
+        ],
+      );
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
 });

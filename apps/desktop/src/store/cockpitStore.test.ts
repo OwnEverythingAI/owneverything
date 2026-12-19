@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http, { type Server } from "node:http";
 import type { Socket } from "node:net";
@@ -1492,13 +1493,21 @@ describe("cockpitStore", () => {
         if (method === "thread.search") {
           return { results: [searchHit] };
         }
-        if (method === "thread.create") {
+        if (method === "thread.createAndSend") {
           const created = makeThread({
             id: "th_lazy",
             workspaceConnectionId: String(params["workspaceConnectionId"]),
             title: String(params["title"] ?? "New thread"),
           });
-          return { thread: created, snapshot: makeSnapshot(created, 0) };
+          const snap = makeSnapshot(created, 1);
+          return {
+            thread: created,
+            snapshot: snap,
+            turn: snap.turns[0]!,
+            userMessage: snap.messages[0]!,
+            queued: false,
+            idempotentHit: false,
+          };
         }
         if (method === "thread.subscribe") {
           const tid = String(params["threadId"]);
@@ -1506,6 +1515,18 @@ describe("cockpitStore", () => {
           return makeSubscribeResult(makeSnapshot(base, 1), {
             subscriptionId: `sub_${tid}`,
           });
+        }
+        if (method === "draft.attachment.save") {
+          return {
+            draftId: String(params["draftId"]),
+            attachment: {
+              id: "att_1",
+              name: String(params["name"]),
+              mimeType: String(params["mimeType"]),
+              byteLen: 12,
+              path: "/tmp/scratch/att_1.txt",
+            },
+          };
         }
         if (method === "thread.attachment.save") {
           return {
@@ -1580,7 +1601,7 @@ describe("cockpitStore", () => {
         /Unsupported attachment type/,
       );
 
-      // Lazy thread creation when staging on empty New thread composer.
+      // Stage 2 lazy draft staging: staging on null thread stays in draft storage (0 thread.create calls) until createAndSend.
       const staged = await store.stageAttachment({
         threadId: null,
         workspaceConnectionId: "ws_other",
@@ -1589,20 +1610,29 @@ describe("cockpitStore", () => {
         byteLen: 12,
         dataBase64: "SGVsbG8=",
       });
-      assert.equal(staged.threadId, "th_lazy");
+      assert.equal(staged.threadId, "__draft__:ws_other");
       assert.equal(
-        store.getSnapshot().stagedAttachmentsByThread["th_lazy"]?.length,
+        store.getSnapshot().draftComposerByWorkspace["ws_other"]?.attachments
+          .length,
         1,
       );
+      assert.equal(
+        rpcCalls.filter((c) => c.method === "thread.create").length,
+        0,
+      );
 
-      await store.sendTurn({
-        threadId: "th_lazy",
+      await store.createAndSend({
+        workspaceConnectionId: "ws_other",
         text: "Summarize notes",
         attachments: [staged.attachment],
       });
       assert.equal(
-        store.getSnapshot().stagedAttachmentsByThread["th_lazy"]?.length,
-        0,
+        store.getSnapshot().draftComposerByWorkspace["ws_other"],
+        undefined,
+      );
+      assert.equal(
+        store.getSnapshot().activeThreadIdByWorkspace["ws_other"],
+        "th_lazy",
       );
 
       // Keep-awake active-turns state.
@@ -1649,7 +1679,7 @@ describe("cockpitStore", () => {
     }
   });
 
-  it("stages multiple files on an empty composer into a single lazy thread and flushes departing draft/scroll on jumpToSearchHit", async () => {
+  it("stages multiple files on a draft composer into draft.attachment.save with zero thread.create calls and flushes departing draft/scroll on jumpToSearchHit", async () => {
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
     let attCounter = 0;
     const departingThread = makeThread({
@@ -1666,13 +1696,21 @@ describe("cockpitStore", () => {
     const store = createCockpitStore(
       makeMockTransport(async (method, params) => {
         rpcCalls.push({ method, params });
-        if (method === "thread.create") {
+        if (method === "thread.createAndSend") {
           const created = makeThread({
             id: "th_single_lazy",
             workspaceConnectionId: String(params["workspaceConnectionId"]),
             providerId: String(params["providerId"] ?? "codex"),
           });
-          return { thread: created, snapshot: makeSnapshot(created, 0) };
+          const snap = makeSnapshot(created, 1);
+          return {
+            thread: created,
+            snapshot: snap,
+            turn: snap.turns[0]!,
+            userMessage: snap.messages[0]!,
+            queued: false,
+            idempotentHit: false,
+          };
         }
         if (method === "thread.subscribe") {
           const tid = String(params["threadId"]);
@@ -1686,9 +1724,10 @@ describe("cockpitStore", () => {
             subscriptionId: `sub_${tid}`,
           });
         }
-        if (method === "thread.attachment.save") {
+        if (method === "draft.attachment.save") {
           attCounter += 1;
           return {
+            draftId: String(params["draftId"]),
             attachment: {
               id: `att_multi_${attCounter}`,
               name: String(params["name"]),
@@ -1704,8 +1743,7 @@ describe("cockpitStore", () => {
     );
 
     try {
-      // 1. Multi-file empty-composer staging: simulate staging 3 files while capturing returned threadId.
-      let targetThreadId: string | null = null;
+      // 1. Multi-file draft-composer staging: stage 3 files into one lazy draft with 0 thread.create calls, then createAndSend.
       const files = [
         { name: "a.txt", mimeType: "text/plain", byteLen: 8, dataBase64: "QQ==" },
         { name: "b.md", mimeType: "text/markdown", byteLen: 8, dataBase64: "Qg==" },
@@ -1713,21 +1751,49 @@ describe("cockpitStore", () => {
       ];
       for (const f of files) {
         const res = await store.stageAttachment({
-          threadId: targetThreadId,
+          threadId: null,
           workspaceConnectionId: "ws_north",
           providerId: "claude",
           ...f,
         });
-        if (!targetThreadId) targetThreadId = res.threadId;
+        assert.equal(res.threadId, "__draft__:ws_north");
       }
 
-      const createCalls = rpcCalls.filter((c) => c.method === "thread.create");
-      assert.equal(createCalls.length, 1);
-      assert.equal(createCalls[0]?.params["providerId"], "claude");
-      assert.equal(targetThreadId, "th_single_lazy");
       assert.equal(
-        store.getSnapshot().stagedAttachmentsByThread["th_single_lazy"]?.length,
+        rpcCalls.filter((c) => c.method === "thread.create").length,
+        0,
+      );
+      const draftSaveCalls = rpcCalls.filter(
+        (c) => c.method === "draft.attachment.save",
+      );
+      assert.equal(draftSaveCalls.length, 3);
+      assert.equal(
+        new Set(draftSaveCalls.map((c) => String(c.params["draftId"]))).size,
+        1,
+      );
+      assert.equal(
+        store.getSnapshot().draftComposerByWorkspace["ws_north"]?.attachments
+          .length,
         3,
+      );
+
+      await store.createAndSend({
+        workspaceConnectionId: "ws_north",
+        text: "Process all three",
+        providerId: "claude",
+      });
+      const createAndSendCalls = rpcCalls.filter(
+        (c) => c.method === "thread.createAndSend",
+      );
+      assert.equal(createAndSendCalls.length, 1);
+      assert.equal(createAndSendCalls[0]?.params["providerId"], "claude");
+      assert.equal(
+        (createAndSendCalls[0]?.params["attachments"] as unknown[])?.length,
+        3,
+      );
+      assert.equal(
+        store.getSnapshot().activeThreadIdByWorkspace["ws_north"],
+        "th_single_lazy",
       );
 
       // 2. Cross-workspace jumpToSearchHit flushes departing thread's unsaved draft & scrollOffset.
@@ -2416,14 +2482,23 @@ describe("cockpitStore", () => {
         "paired-schedule:abc123",
       );
 
-      // 5. Tray actions switch views / create new threads & prefs save updates state.
+      // 5. Tray actions switch views / enter lazy draft mode (0 thread.create calls) & prefs save updates state.
       await store.handleTrayAction({ action: "approvals" });
       assert.equal(store.getSnapshot().activeInlineView, "approvals");
       await store.handleTrayAction({ action: "new_thread" });
       assert.equal(store.getSnapshot().activeInlineView, "threads");
       assert.equal(
+        store.getSnapshot().composeModeByWorkspace["ws_other"],
+        "draft",
+      );
+      assert.equal(
         store.getSnapshot().activeThreadIdByWorkspace["ws_other"],
-        "th_tray_new",
+        null,
+      );
+      assert.ok(store.getSnapshot().draftComposerByWorkspace["ws_other"]);
+      assert.equal(
+        rpcCalls.filter((c) => c.method === "thread.create").length,
+        0,
       );
 
       await store.saveNotificationPrefs(
@@ -4871,6 +4946,8 @@ interface WorkspaceChannelListener {
 
 async function createSidecarHarness(options: {
   readonly drivers?: readonly ProviderDriver[];
+  readonly appDataDir?: string;
+  readonly grantedFolders?: readonly string[];
   readonly workspaceId?: string;
   readonly workspaceBaseUrl?: string;
   readonly workspaceToken?: string;
@@ -4890,8 +4967,21 @@ async function createSidecarHarness(options: {
       reason: "channel_gap" | "principal_revoked" | "sidecar_restarted",
     ) => void;
   }) => Promise<void> | void;
+  readonly beforeSendTurnResolve?: (params: {
+    readonly threadId: string;
+    readonly request: Parameters<ThreadHost["sendTurn"]>[0];
+    readonly result: SendTurnResult;
+  }) => Promise<void> | void;
+  readonly beforeCreateAndSendResolve?: (params: {
+    readonly request: Parameters<ThreadHost["createAndSend"]>[0];
+    readonly result: Awaited<ReturnType<ThreadHost["createAndSend"]>>;
+  }) => Promise<void> | void;
+  readonly onThreadRpc?: (
+    method: string,
+    params: Record<string, unknown>,
+  ) => Promise<void> | void;
 } = {}) {
-  const appDataDir = makeTempDirForStage1("oe-m4-harness-");
+  const appDataDir = options.appDataDir ?? makeTempDirForStage1("oe-m4-harness-");
   const store = await ThreadStore.open({
     dbPath: path.join(appDataDir, "threads.db"),
     blobsDir: path.join(appDataDir, "blobs"),
@@ -4933,6 +5023,18 @@ async function createSidecarHarness(options: {
         threadId: ev.threadId,
         subscriptionId: sub.subscriptionId,
         payload: ev,
+      });
+    }
+  };
+
+  const pushWorkspaceEventToChannels = (ev: WorkspaceStreamEvent) => {
+    const subs = wsChannels.get(ev.workspaceConnectionId);
+    if (!subs) return;
+    for (const sub of subs) {
+      if (sub.disposed) continue;
+      sub.onEvent({
+        ...ev,
+        subscriptionId: sub.subscriptionId,
       });
     }
   };
@@ -4995,6 +5097,7 @@ async function createSidecarHarness(options: {
     appDataDir,
     streamFlushMs: 30,
     drivers: options.drivers ?? [new FakeDriver({ chunkDelayMs: 10 })],
+    ...(options.grantedFolders ? { grantedFolders: options.grantedFolders } : {}),
     connectionRegistry,
     ...(gateway ? { gateway } : {}),
     sessionPool,
@@ -5070,6 +5173,9 @@ async function createSidecarHarness(options: {
     makeMockTransport(
       async (method, params, onEvent, rpcOptions) => {
         rpcLog.push({ method, params });
+        if (options.onThreadRpc) {
+          await options.onThreadRpc(method, params);
+        }
         switch (method) {
           case "connection.list":
           case "connection.refresh":
@@ -5126,6 +5232,45 @@ async function createSidecarHarness(options: {
           case "thread.create":
             return host.createThread(
               params as Parameters<ThreadHost["createThread"]>[0],
+            );
+          case "thread.createAndSend": {
+            const req = params as unknown as Parameters<
+              ThreadHost["createAndSend"]
+            >[0];
+            const res = await host.createAndSend(req);
+            if (options.beforeCreateAndSendResolve) {
+              await options.beforeCreateAndSendResolve({
+                request: req,
+                result: res,
+              });
+            }
+            return res;
+          }
+          case "thread.updateEnvironment":
+            return host.updateEnvironment(
+              params as Parameters<ThreadHost["updateEnvironment"]>[0],
+            );
+          case "draft.get":
+            return host.getComposeDraft(String(params["workspaceConnectionId"]));
+          case "draft.set":
+            return host.setComposeDraft(
+              params as Parameters<ThreadHost["setComposeDraft"]>[0],
+            );
+          case "draft.attachment.save":
+            return host.stageDraftAttachment(
+              params as Parameters<ThreadHost["stageDraftAttachment"]>[0],
+            );
+          case "draft.attachment.delete":
+            return host.deleteDraftAttachment(
+              params as Parameters<ThreadHost["deleteDraftAttachment"]>[0],
+            );
+          case "defaults.get":
+            return host.getComposerDefaults(
+              String(params["workspaceConnectionId"]),
+            );
+          case "defaults.set":
+            return host.setComposerDefaults(
+              params as Parameters<ThreadHost["setComposerDefaults"]>[0],
             );
           case "thread.get":
             return {
@@ -5214,10 +5359,18 @@ async function createSidecarHarness(options: {
             return host.unsubscribe(
               params as { threadId: string; subscriptionId?: string },
             );
-          case "thread.sendTurn":
-            return host.sendTurn(
-              params as Parameters<ThreadHost["sendTurn"]>[0],
-            );
+          case "thread.sendTurn": {
+            const req = params as Parameters<ThreadHost["sendTurn"]>[0];
+            const res = await host.sendTurn(req);
+            if (options.beforeSendTurnResolve) {
+              await options.beforeSendTurnResolve({
+                threadId: String(params["threadId"]),
+                request: req,
+                result: res,
+              });
+            }
+            return res;
+          }
           case "thread.enqueueFollowUp":
             return host.enqueueFollowUp(
               params as Parameters<ThreadHost["enqueueFollowUp"]>[0],
@@ -5305,6 +5458,7 @@ async function createSidecarHarness(options: {
     gateway,
     rpcLog,
     disposedHandleIds,
+    pushWorkspaceEvent: pushWorkspaceEventToChannels,
     makeTransport,
     close: async () => {
       await host.close();
@@ -7326,6 +7480,842 @@ describe("Astra PR #50 P1/P2 Frontend Regressions", () => {
     } finally {
       storeA._disposeTimers();
       await harness.close();
+    }
+  });
+});
+
+describe("Stage 2 Integration & Live / Replay / Snapshot Equivalence", () => {
+  it("keeps activeThread null in draft mode with 0 thread.create calls across startNewThreadDraft, refreshThreads, workspace_thread_removed, and workspace switching", async () => {
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_draft_iso",
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      // Create one existing thread so workspace isn't empty, then enter draft mode
+      const created = await storeA.createAndSend({
+        workspaceConnectionId: harness.wsId,
+        text: "Existing thread message",
+      });
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[created.thread.id]?.[0]?.status ===
+          "completed",
+      );
+
+      await storeA.startNewThreadDraft(harness.wsId);
+      assert.equal(
+        storeA.getSnapshot().composeModeByWorkspace[harness.wsId],
+        "draft",
+      );
+      assert.equal(
+        storeA.getSnapshot().activeThreadIdByWorkspace[harness.wsId],
+        null,
+      );
+
+      // refreshThreads, workspace_thread_removed, and workspace switch-away/back must NOT exit draft mode or create threads
+      await storeA.refreshThreads(harness.wsId);
+      assert.equal(
+        storeA.getSnapshot().composeModeByWorkspace[harness.wsId],
+        "draft",
+      );
+      assert.equal(
+        storeA.getSnapshot().activeThreadIdByWorkspace[harness.wsId],
+        null,
+      );
+
+      harness.pushWorkspaceEvent({
+        type: "workspace_thread_removed",
+        workspaceConnectionId: harness.wsId,
+        subscriptionId: "ws_sub",
+        threadId: created.thread.id,
+      });
+      assert.equal(
+        storeA.getSnapshot().composeModeByWorkspace[harness.wsId],
+        "draft",
+      );
+      assert.equal(
+        storeA.getSnapshot().activeThreadIdByWorkspace[harness.wsId],
+        null,
+      );
+
+      await storeA.selectWorkspace("local");
+      await storeA.selectWorkspace(harness.wsId);
+      assert.equal(
+        storeA.getSnapshot().composeModeByWorkspace[harness.wsId],
+        "draft",
+      );
+      assert.equal(
+        storeA.getSnapshot().activeThreadIdByWorkspace[harness.wsId],
+        null,
+      );
+      assert.equal(
+        harness.rpcLog.filter((r) => r.method === "thread.create").length,
+        0,
+      );
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("stageAttachment({ threadId: null }) -> createAndSend (git-worktree, accept-edits + confirmEscalation) achieves Live/Replay/Snapshot equivalence, clears draft, and never auto-arms full-access", async () => {
+    const grantedRoot = makeTempDirForStage1("oe-stage2-wt-");
+    const repoDir = path.join(grantedRoot, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "stage2@example.com"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "Stage 2"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "hello\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_s2_wt",
+      grantedFolders: [grantedRoot],
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      await storeA.startNewThreadDraft(harness.wsId);
+
+      const staged = await storeA.stageAttachment({
+        threadId: null,
+        workspaceConnectionId: harness.wsId,
+        name: "spec.txt",
+        mimeType: "text/plain",
+        byteLen: 10,
+        dataBase64: Buffer.from("spec bytes").toString("base64"),
+      });
+      assert.equal(staged.threadId, `__draft__:${harness.wsId}`);
+      assert.equal(
+        storeA.getSnapshot().draftComposerByWorkspace[harness.wsId]?.attachments
+          .length,
+        1,
+      );
+      assert.equal(
+        harness.rpcLog.filter((r) => r.method === "thread.create").length,
+        0,
+      );
+
+      storeA.updateDraftComposer(harness.wsId, {
+        text: "Draft worktree prompt",
+        environmentKind: "git-worktree",
+        folderPath: repoDir,
+        useWorktree: true,
+        localApprovalMode: "accept-edits",
+      });
+      await storeA.updateRememberedDefaults(harness.wsId, {
+        environmentKind: "git-worktree",
+        folderPath: repoDir,
+        preferWorktree: true,
+        localApprovalMode: "accept-edits",
+        autoAcceptEditsOptIn: true,
+      });
+
+      const res = await storeA.createAndSend({
+        workspaceConnectionId: harness.wsId,
+        text: "Run worktree turn with attachment",
+        environmentKind: "git-worktree",
+        environmentConfig: { repoDir, folderPath: repoDir },
+        localApprovalMode: "accept-edits",
+        confirmEscalation: true,
+      });
+
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[res.thread.id]?.[0]?.status ===
+          "completed",
+      );
+
+      assert.equal(
+        storeA.getSnapshot().composeModeByWorkspace[harness.wsId],
+        "thread",
+      );
+      assert.equal(
+        storeA.getSnapshot().draftComposerByWorkspace[harness.wsId],
+        undefined,
+      );
+      assert.equal(
+        storeA.getSnapshot().optimisticSendsByThread[
+          `__draft__:${harness.wsId}`
+        ],
+        undefined,
+      );
+
+      // Remembered defaults updated to accept-edits + git-worktree
+      const remembered =
+        storeA.getSnapshot().defaultsByWorkspace[harness.wsId];
+      assert.equal(remembered?.environmentKind, "git-worktree");
+      assert.equal(remembered?.preferWorktree, true);
+      assert.equal(remembered?.localApprovalMode, "accept-edits");
+      assert.equal(remembered?.autoAcceptEditsOptIn, true);
+
+      // Live (State A) == Replay (State B) == Fresh SQLite Snapshot (State C)
+      const initialEmptySnap: ThreadSnapshot = {
+        thread: res.thread,
+        viewState: {
+          threadId: res.thread.id,
+          draftText: "",
+          lastReadSeq: 0,
+          scrollOffset: 0,
+          contextRailOpen: false,
+          updatedAt: res.thread.createdAt,
+        },
+        messages: [],
+        turns: [],
+        interactions: [],
+        queuedInputs: [],
+        records: [],
+        toolExecutions: [],
+        toolCalls: [],
+        providerSessions: [],
+        lastSeq: 0,
+        hasMoreMessages: false,
+        oldestMessageSeq: null,
+      };
+      const eq = await replayAndVerifyEquivalence({
+        harness,
+        storeA,
+        threadId: res.thread.id,
+        initialSnapshot: initialEmptySnap,
+        isVisibleActiveThread: true,
+      });
+      assert.equal(eq.viewC.messages[0]?.attachments.length, 1);
+      assert.equal(eq.viewC.messages[0]?.attachments[0]?.name, "spec.txt");
+      assert.equal(eq.viewC.turns[0]?.status, "completed");
+
+      const hostSnap = await harness.host.getThreadSnapshot(res.thread.id);
+      assert.equal(hostSnap.thread.environmentKind, "git-worktree");
+      assert.equal(
+        hostSnap.thread.executionPolicy.localApprovalMode,
+        "accept-edits",
+      );
+
+      // Even if a thread runs with full-access, remembered defaults NEVER auto-arm full-access
+      // (clamps to accept-edits when autoAcceptEditsOptIn was already opted in, never full-access)
+      await storeA.startNewThreadDraft(harness.wsId);
+      const fullRes = await storeA.createAndSend({
+        workspaceConnectionId: harness.wsId,
+        text: "One-off full access turn",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoDir, folderPath: repoDir },
+        localApprovalMode: "full-access",
+        confirmEscalation: true,
+      });
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[fullRes.thread.id]?.[0]?.status ===
+          "completed",
+      );
+      const defaultsAfterFull =
+        storeA.getSnapshot().defaultsByWorkspace[harness.wsId];
+      assert.notEqual(defaultsAfterFull?.localApprovalMode, "full-access");
+      assert.equal(defaultsAfterFull?.localApprovalMode, "accept-edits");
+
+      const { defaults: persistedDefaults } =
+        await harness.host.getComposerDefaults(harness.wsId);
+      assert.notEqual(persistedDefaults.localApprovalMode, "full-access");
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("reconciles optimistic user bubbles across out-of-order turn_accepted vs RPC ack, preserves newer draftRevision edits, rolls back on POLICY/ESCALATION rejection, and marks unconfirmed on uncertain failure", async () => {
+    let failMode: "none" | "uncertain_send" = "none";
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_s2_opt",
+      beforeSendTurnResolve: async () => {
+        // Yield 40ms so live turn_accepted event arrives over the channel BEFORE thread.sendTurn RPC resolves
+        await new Promise((r) => setTimeout(r, 40));
+      },
+      onThreadRpc: async (method) => {
+        if (method === "thread.sendTurn" && failMode === "uncertain_send") {
+          failMode = "none";
+          throw new Error("Channel closed while sending turn");
+        }
+      },
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+      draftDebounceMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      const first = await storeA.createAndSend({
+        workspaceConnectionId: harness.wsId,
+        text: "Bootstrap thread",
+      });
+      const tid = first.thread.id;
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[tid]?.[0]?.status === "completed",
+      );
+
+      // (a) + (b): Out-of-order turn_accepted arrives BEFORE sendTurn RPC resolves,
+      // AND user edits draft while sendTurn is awaiting -> zero duplicate user bubbles & newer draftRevision preserved!
+      const sendPromise = storeA.sendTurn({
+        threadId: tid,
+        text: "Out-of-order optimistic send",
+      });
+      assert.equal(storeA.getSnapshot().optimisticSendsByThread[tid]?.length, 1);
+
+      // Edit draft while RPC is still awaiting
+      storeA.setDraft(tid, "New draft typed mid-flight");
+      await sendPromise;
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[tid]?.[1]?.status === "completed",
+      );
+
+      const snapMid = storeA.getSnapshot();
+      assert.equal(snapMid.optimisticSendsByThread[tid]?.length ?? 0, 0);
+      const userMsgs = (snapMid.messagesByThread[tid] ?? []).filter(
+        (m) => m.role === "user",
+      );
+      assert.equal(
+        userMsgs.filter((m) => m.content.text === "Out-of-order optimistic send")
+          .length,
+        1,
+        "Reconciled optimistic bubble must not duplicate server userMessage",
+      );
+      assert.equal(
+        snapMid.viewStateByThread[tid]?.draftText,
+        "New draft typed mid-flight",
+      );
+
+      // (c) Definitive rejection (ESCALATION_CONFIRMATION_REQUIRED) rolls back optimistic draft bubble and restores draft text
+      await storeA.startNewThreadDraft(harness.wsId);
+      storeA.updateDraftComposer(harness.wsId, {
+        text: "Rejected escalation draft",
+        environmentKind: "workspace-only",
+      });
+      await assert.rejects(
+        () =>
+          storeA.createAndSend({
+            workspaceConnectionId: harness.wsId,
+            text: "Attempt disallowed escalation",
+            capabilityProfile: "code-execution",
+            environmentKind: "workspace-only",
+          }),
+        /ESCALATION|INVALID|UNSUPPORTED|POLICY/i,
+      );
+      assert.equal(
+        storeA.getSnapshot().optimisticSendsByThread[
+          `__draft__:${harness.wsId}`
+        ]?.length ?? 0,
+        0,
+      );
+      assert.equal(
+        storeA.getSnapshot().draftComposerByWorkspace[harness.wsId]?.text,
+        "Attempt disallowed escalation",
+      );
+
+      // (d) Uncertain delivery failure ("Channel closed") marks optimistic bubble as "unconfirmed"
+      await storeA.selectThread(tid);
+      failMode = "uncertain_send";
+      await assert.rejects(
+        () =>
+          storeA.sendTurn({
+            threadId: tid,
+            text: "Uncertain network drop message",
+          }),
+        /Channel closed/,
+      );
+      const unconfirmedList =
+        storeA.getSnapshot().optimisticSendsByThread[tid] ?? [];
+      assert.equal(unconfirmedList.length, 1);
+      assert.equal(unconfirmedList[0]?.status, "unconfirmed");
+      assert.match(
+        unconfirmedList[0]?.errorMessage ?? "",
+        /Could not confirm delivery/,
+      );
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("revalidates revoked remembered folderPath on defaults.get -> falls back to workspace-only and clears defaults on generation bump", async () => {
+    const grantedRoot = makeTempDirForStage1("oe-s2-defaults-");
+    const folderA = path.join(grantedRoot, "proj-a");
+    fs.mkdirSync(folderA, { recursive: true });
+    const appDataDir = makeTempDirForStage1("oe-s2-defaults-db-");
+
+    const harness1 = await createSidecarHarness({
+      appDataDir,
+      workspaceId: "ws_s2_def",
+      grantedFolders: [grantedRoot],
+    });
+    const store1 = createCockpitStore(harness1.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await store1.initialize();
+      const setRes = await harness1.host.setComposerDefaults({
+        workspaceConnectionId: harness1.wsId,
+        providerId: "fake",
+        environmentKind: "granted-folder",
+        folderPath: folderA,
+        localApprovalMode: "full-access", // must clamp to standard (never auto-arm full-access)
+        autoAcceptEditsOptIn: false,
+      });
+      assert.equal(setRes.defaults.environmentKind, "granted-folder");
+      assert.equal(setRes.defaults.folderPath, fs.realpathSync(folderA));
+      assert.equal(setRes.defaults.localApprovalMode, "standard");
+    } finally {
+      store1._disposeTimers();
+      await harness1.close();
+    }
+
+    // Reopen sidecar with grantedRoot REMOVED (revoked device grant) -> defaults.get must fall back to workspace-only
+    const harness2 = await createSidecarHarness({
+      appDataDir,
+      workspaceId: "ws_s2_def",
+      grantedFolders: [],
+    });
+    const store2 = createCockpitStore(harness2.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await store2.initialize();
+      await store2.startNewThreadDraft(harness2.wsId);
+      const { defaults: revalidated } = await harness2.host.getComposerDefaults(
+        harness2.wsId,
+      );
+      assert.equal(revalidated.environmentKind, "workspace-only");
+      assert.equal(revalidated.folderPath, null);
+      assert.ok(revalidated.folderStaleReason);
+
+      const loadedDefaults =
+        store2.getSnapshot().defaultsByWorkspace[harness2.wsId];
+      assert.equal(loadedDefaults?.environmentKind, "workspace-only");
+      assert.equal(loadedDefaults?.folderPath, null);
+
+      // Generation bump (re-pairing workspace with a new token) invalidates prior generation's defaults
+      await harness2.host.setComposerDefaults({
+        workspaceConnectionId: harness2.wsId,
+        providerId: "fake",
+        environmentKind: "workspace-only",
+      });
+      await harness2.connectionRegistry.syncPairedWorkspaces([
+        {
+          id: harness2.wsId,
+          name: "Re-paired Workspace",
+          baseUrl: "https://stage1.example",
+          token: "oe_user_stage1_rotated",
+        },
+      ]);
+      const { defaults: afterBump } = await harness2.host.getComposerDefaults(
+        harness2.wsId,
+      );
+      assert.equal(afterBump.providerId, null);
+    } finally {
+      store2._disposeTimers();
+      await harness2.close();
+    }
+  });
+
+  it("clears composeModeByWorkspace, draftComposerByWorkspace, defaultsByWorkspace, and optimisticSendsByThread (including __draft__) on principal_revoked and unpairWorkspace", async () => {
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_s2_revoke",
+      onThreadRpc: async (method) => {
+        if (method === "thread.createAndSend") {
+          throw new Error("Channel closed during createAndSend");
+        }
+      },
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      await storeA.startNewThreadDraft(harness.wsId);
+      storeA.updateDraftComposer(harness.wsId, { text: "Sensitive draft" });
+
+      // Trigger an unconfirmed optimistic send in __draft__:<wsId>
+      await assert.rejects(
+        () =>
+          storeA.createAndSend({
+            workspaceConnectionId: harness.wsId,
+            text: "Sensitive optimistic prompt",
+          }),
+        /Channel closed/,
+      );
+      assert.equal(
+        storeA.getSnapshot().composeModeByWorkspace[harness.wsId],
+        "draft",
+      );
+      assert.ok(storeA.getSnapshot().draftComposerByWorkspace[harness.wsId]);
+      assert.ok(storeA.getSnapshot().defaultsByWorkspace[harness.wsId]);
+      assert.equal(
+        storeA.getSnapshot().optimisticSendsByThread[
+          `__draft__:${harness.wsId}`
+        ]?.length,
+        1,
+      );
+
+      // 1. principal_revoked clears Stage 2 workspace state & __draft__ optimistic sends
+      harness.pushWorkspaceEvent({
+        type: "subscription_reset",
+        workspaceConnectionId: harness.wsId,
+        subscriptionId: "ws_sub",
+        reason: "principal_revoked",
+      });
+      const afterRevoke = storeA.getSnapshot();
+      assert.equal(afterRevoke.composeModeByWorkspace[harness.wsId], undefined);
+      assert.equal(afterRevoke.draftComposerByWorkspace[harness.wsId], undefined);
+      assert.equal(afterRevoke.defaultsByWorkspace[harness.wsId], undefined);
+      assert.equal(
+        afterRevoke.optimisticSendsByThread[`__draft__:${harness.wsId}`],
+        undefined,
+      );
+
+      // 2. unpairWorkspace also clears all Stage 2 workspace state & __draft__ optimistic sends
+      await storeA.startNewThreadDraft(harness.wsId);
+      storeA.updateDraftComposer(harness.wsId, { text: "Before unpair" });
+      await assert.rejects(
+        () =>
+          storeA.createAndSend({
+            workspaceConnectionId: harness.wsId,
+            text: "Unconfirmed before unpair",
+          }),
+        /Channel closed/,
+      );
+      await storeA.unpairWorkspace(harness.wsId);
+      const afterUnpair = storeA.getSnapshot();
+      assert.equal(afterUnpair.composeModeByWorkspace[harness.wsId], undefined);
+      assert.equal(afterUnpair.draftComposerByWorkspace[harness.wsId], undefined);
+      assert.equal(afterUnpair.defaultsByWorkspace[harness.wsId], undefined);
+      assert.equal(
+        afterUnpair.optimisticSendsByThread[`__draft__:${harness.wsId}`],
+        undefined,
+      );
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("Fable PR #51: clampDefaultApprovalMode & draft.get/defaults.get never infer accept-edits from full-access or omitted autoAcceptEditsOptIn", async () => {
+    const store = createCockpitStore(
+      makeMockTransport(async (method, params) => {
+        if (method === "defaults.get") {
+          return {
+            defaults: {
+              workspaceConnectionId: "ws_clamp",
+              memberId: "mem_1",
+              connectionGeneration: 1,
+              providerId: "codex",
+              model: null,
+              effort: null,
+              environmentKind: "granted-folder",
+              folderPath: "/tmp/granted",
+              preferWorktree: false,
+              localApprovalMode: "full-access",
+              autoAcceptEditsOptIn: false,
+              updatedAt: "2026-12-19T00:00:00.000Z",
+            },
+          };
+        }
+        if (method === "draft.get") {
+          return {
+            draft: {
+              workspaceConnectionId: "ws_clamp",
+              draftId: "draft_restored_1",
+              text: "Restored prompt",
+              attachments: [],
+              providerId: "codex",
+              model: null,
+              effort: null,
+              environmentKind: "granted-folder",
+              folderPath: "/tmp/granted",
+              useWorktree: false,
+              localApprovalMode: "full-access",
+              updatedAt: "2026-12-19T00:00:00.000Z",
+            },
+          };
+        }
+        if (method === "defaults.set") {
+          return {
+            defaults: {
+              workspaceConnectionId: "ws_clamp",
+              memberId: "mem_1",
+              connectionGeneration: 1,
+              providerId: "codex",
+              model: null,
+              effort: null,
+              environmentKind: String(params["environmentKind"] ?? "workspace-only"),
+              folderPath: (params["folderPath"] as string | null) ?? null,
+              preferWorktree: Boolean(params["preferWorktree"]),
+              localApprovalMode: params["localApprovalMode"] ?? "standard",
+              autoAcceptEditsOptIn: Boolean(params["autoAcceptEditsOptIn"]),
+              updatedAt: "2026-12-19T00:00:00.000Z",
+            },
+          };
+        }
+        return {};
+      }),
+    );
+
+    try {
+      await store.startNewThreadDraft("ws_clamp");
+      const snapAfterLoad = store.getSnapshot();
+      assert.equal(
+        snapAfterLoad.defaultsByWorkspace["ws_clamp"]?.localApprovalMode,
+        "standard",
+      );
+      assert.equal(
+        snapAfterLoad.defaultsByWorkspace["ws_clamp"]?.autoAcceptEditsOptIn,
+        false,
+      );
+      assert.equal(
+        snapAfterLoad.draftComposerByWorkspace["ws_clamp"]?.localApprovalMode,
+        "standard",
+      );
+
+      // updateRememberedDefaults without autoAcceptEditsOptIn: true must NOT infer opt-in
+      const updated = await store.updateRememberedDefaults("ws_clamp", {
+        environmentKind: "granted-folder",
+        folderPath: "/tmp/granted",
+        localApprovalMode: "accept-edits",
+      });
+      assert.equal(updated.autoAcceptEditsOptIn, false);
+      assert.equal(updated.localApprovalMode, "standard");
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("Fable PR #51: retryOptimisticSend reuses exact clientRequestId for idempotent deduplication and dismissOptimisticSend clears unconfirmed bubbles", async () => {
+    let failCreatePostCommitOnce = true;
+    let failNextSendRpc = false;
+
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_retry_opt",
+      beforeCreateAndSendResolve: async () => {
+        if (failCreatePostCommitOnce) {
+          failCreatePostCommitOnce = false;
+          throw new Error("Channel closed after createAndSend commit");
+        }
+      },
+      onThreadRpc: async (method) => {
+        if (method === "thread.sendTurn" && failNextSendRpc) {
+          failNextSendRpc = false;
+          throw new Error("Channel closed before sendTurn ack");
+        }
+      },
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      await storeA.startNewThreadDraft(harness.wsId);
+
+      // 1. Uncertain failure after createAndSend committed -> unconfirmed bubble in __draft__
+      await assert.rejects(
+        () =>
+          storeA.createAndSend({
+            workspaceConnectionId: harness.wsId,
+            text: "Idempotent createAndSend prompt",
+          }),
+        /Channel closed/,
+      );
+      const draftKey = `__draft__:${harness.wsId}`;
+      const unconfirmedDraft =
+        storeA.getSnapshot().optimisticSendsByThread[draftKey] ?? [];
+      assert.equal(unconfirmedDraft.length, 1);
+      assert.equal(unconfirmedDraft[0]?.status, "unconfirmed");
+      const originalCid = unconfirmedDraft[0]!.clientRequestId;
+
+      // Retry with exact same clientRequestId -> sidecar idempotentHit, zero duplicate threads/turns
+      await storeA.retryOptimisticSend(draftKey, originalCid);
+      const createCalls = harness.rpcLog.filter(
+        (r) => r.method === "thread.createAndSend",
+      );
+      assert.equal(createCalls.length, 2);
+      assert.equal(createCalls[0]?.params["clientRequestId"], originalCid);
+      assert.equal(createCalls[1]?.params["clientRequestId"], originalCid);
+
+      const tid = storeA.getSnapshot().activeThreadIdByWorkspace[harness.wsId]!;
+      assert.ok(tid);
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[tid]?.[0]?.status === "completed",
+      );
+
+      assert.equal(
+        storeA.getSnapshot().optimisticSendsByThread[draftKey],
+        undefined,
+      );
+      const hostThreads = await harness.host.listThreads({
+        workspaceConnectionId: harness.wsId,
+      });
+      assert.equal(hostThreads.length, 1);
+      const hostSnap = await harness.host.getThreadSnapshot(tid);
+      assert.equal(hostSnap.turns.length, 1);
+      assert.equal(
+        hostSnap.messages.filter((m) => m.role === "user").length,
+        1,
+      );
+
+      // 2. Uncertain failure on sendTurn -> dismissOptimisticSend clears the unconfirmed bubble
+      failNextSendRpc = true;
+      await assert.rejects(
+        () =>
+          storeA.sendTurn({
+            threadId: tid,
+            text: "Dismissable unconfirmed message",
+          }),
+        /Channel closed/,
+      );
+      const optList = storeA.getSnapshot().optimisticSendsByThread[tid] ?? [];
+      assert.equal(optList.length, 1);
+      assert.equal(optList[0]?.status, "unconfirmed");
+
+      storeA.dismissOptimisticSend(tid, optList[0]!.clientRequestId);
+      assert.equal(
+        storeA.getSnapshot().optimisticSendsByThread[tid],
+        undefined,
+      );
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("Fable PR #51: tracks draftEscalationConfirmedById across restored non-business drafts, confirmDraftEscalation, and revocation/send cleanup", async () => {
+    const grantedRoot = makeTempDirForStage1("oe-fable-esc-");
+    const folderPath = path.join(grantedRoot, "proj");
+    fs.mkdirSync(folderPath, { recursive: true });
+    const appDataDir = makeTempDirForStage1("oe-fable-esc-db-");
+
+    const harness1 = await createSidecarHarness({
+      appDataDir,
+      workspaceId: "ws_esc_confirm",
+      grantedFolders: [grantedRoot],
+    });
+    const store1 = createCockpitStore(harness1.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    const restoredDraftId = "draft-restored-esc-1";
+    try {
+      await store1.initialize();
+      await harness1.host.setComposeDraft({
+        workspaceConnectionId: harness1.wsId,
+        draftId: restoredDraftId,
+        text: "Run in granted folder",
+        environmentKind: "granted-folder",
+        folderPath,
+        localApprovalMode: "standard",
+      });
+    } finally {
+      store1._disposeTimers();
+      await harness1.close();
+    }
+
+    // Reopen fresh store: restored non-business draft must NOT be pre-confirmed in draftEscalationConfirmedById
+    const harness2 = await createSidecarHarness({
+      appDataDir,
+      workspaceId: "ws_esc_confirm",
+      grantedFolders: [grantedRoot],
+    });
+    const store2 = createCockpitStore(harness2.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await store2.initialize();
+      const draft = await store2.startNewThreadDraft(harness2.wsId);
+      assert.equal(draft.draftId, restoredDraftId);
+      assert.equal(draft.environmentKind, "granted-folder");
+      assert.equal(
+        Boolean(store2.getSnapshot().draftEscalationConfirmedById[restoredDraftId]),
+        false,
+      );
+
+      // Without confirmEscalation: true, sidecar rejects escalated folder draft
+      await assert.rejects(
+        () =>
+          store2.createAndSend({
+            workspaceConnectionId: harness2.wsId,
+            draftId: restoredDraftId,
+            text: "Run without confirmation",
+            environmentKind: "granted-folder",
+            environmentConfig: { cwd: folderPath, folderPath },
+          }),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "ESCALATION_CONFIRMATION_REQUIRED",
+      );
+
+      // Confirming records confirmation, and createAndSend clears draftEscalationConfirmedById for that draft
+      store2.confirmDraftEscalation(restoredDraftId, true);
+      assert.equal(
+        store2.getSnapshot().draftEscalationConfirmedById[restoredDraftId],
+        true,
+      );
+      const sent = await store2.createAndSend({
+        workspaceConnectionId: harness2.wsId,
+        draftId: restoredDraftId,
+        text: "Run after confirmation",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: folderPath, folderPath },
+        confirmEscalation: true,
+      });
+      await waitUntilStage1(
+        () =>
+          store2.getSnapshot().turnsByThread[sent.thread.id]?.[0]?.status ===
+          "completed",
+      );
+      assert.equal(
+        store2.getSnapshot().draftEscalationConfirmedById[restoredDraftId],
+        undefined,
+      );
+
+      // Revocation also clears any pending draftEscalationConfirmedById entries
+      const nextDraft = await store2.startNewThreadDraft(harness2.wsId);
+      store2.confirmDraftEscalation(nextDraft.draftId, true);
+      assert.equal(
+        store2.getSnapshot().draftEscalationConfirmedById[nextDraft.draftId],
+        true,
+      );
+      harness2.pushWorkspaceEvent({
+        type: "subscription_reset",
+        workspaceConnectionId: harness2.wsId,
+        subscriptionId: "ws_sub",
+        reason: "principal_revoked",
+      });
+      assert.equal(
+        store2.getSnapshot().draftEscalationConfirmedById[nextDraft.draftId],
+        undefined,
+      );
+    } finally {
+      store2._disposeTimers();
+      await harness2.close();
     }
   });
 });

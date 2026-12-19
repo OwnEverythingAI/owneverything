@@ -9,6 +9,71 @@ export type EnvironmentKind =
   | "granted-folder"
   | "git-worktree";
 
+export type LocalApprovalMode = "standard" | "accept-edits" | "full-access";
+
+export const LOCAL_APPROVAL_MODE_RANK: Readonly<
+  Record<LocalApprovalMode, number>
+> = {
+  standard: 0,
+  "accept-edits": 1,
+  "full-access": 2,
+};
+
+export function clampLocalApprovalMode(
+  profile: CapabilityProfile,
+  requested?: LocalApprovalMode | null,
+): LocalApprovalMode {
+  const maxMode: LocalApprovalMode =
+    profile === "business" || profile === "folder-read"
+      ? "standard"
+      : profile === "folder-write"
+        ? "accept-edits"
+        : "full-access";
+  if (!requested) {
+    return "standard";
+  }
+  return LOCAL_APPROVAL_MODE_RANK[requested] <= LOCAL_APPROVAL_MODE_RANK[maxMode]
+    ? requested
+    : maxMode;
+}
+
+export function resolveEffectiveLocalApprovalMode(
+  environmentKind: EnvironmentKind,
+  localApprovalMode?: LocalApprovalMode | null,
+): {
+  readonly capabilityProfile: CapabilityProfile;
+  readonly localApprovalMode: LocalApprovalMode;
+} {
+  if (environmentKind === "workspace-only") {
+    return {
+      capabilityProfile: "business",
+      localApprovalMode: "standard",
+    };
+  }
+  if (environmentKind === "granted-folder") {
+    if (localApprovalMode === "full-access") {
+      return {
+        capabilityProfile: "code-execution",
+        localApprovalMode: "full-access",
+      };
+    }
+    if (localApprovalMode === "accept-edits") {
+      return {
+        capabilityProfile: "folder-write",
+        localApprovalMode: "accept-edits",
+      };
+    }
+    return {
+      capabilityProfile: "folder-read",
+      localApprovalMode: "standard",
+    };
+  }
+  return {
+    capabilityProfile: "code-execution",
+    localApprovalMode: localApprovalMode ?? "standard",
+  };
+}
+
 export type RiskTier =
   | "read"
   | "internal_write"
@@ -32,6 +97,7 @@ export type WorkspaceAuthorityPolicy = Partial<WorkspaceAuthority>;
 export interface ExecutionPolicy {
   readonly workspaceAuthority: WorkspaceAuthority;
   readonly capabilityProfile: CapabilityProfile;
+  readonly localApprovalMode?: LocalApprovalMode;
 }
 
 export interface ThreadAttachment {
@@ -55,6 +121,7 @@ export interface DriverCapabilities {
   readonly id: string;
   readonly displayName: string;
   readonly supportedProfiles: readonly CapabilityProfile[];
+  readonly supportedApprovalModes?: readonly LocalApprovalMode[];
   readonly streaming: boolean;
   readonly durableResume: boolean;
   readonly cooperativeInterrupt: boolean;
@@ -367,6 +434,65 @@ export interface ThreadSummary {
   readonly unreadCount: number;
   readonly pendingInteractionCount: number;
   readonly queuedInputCount: number;
+  readonly hasTurns?: boolean;
+}
+
+export interface ComposeDraftState {
+  readonly workspaceConnectionId: string;
+  readonly draftId: string;
+  readonly text: string;
+  readonly attachments: readonly ThreadAttachment[];
+  readonly providerId: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly environmentKind: EnvironmentKind;
+  readonly folderPath: string | null;
+  readonly useWorktree: boolean;
+  readonly localApprovalMode: LocalApprovalMode;
+  readonly updatedAt: string;
+}
+
+export interface RememberedComposerDefaults {
+  readonly workspaceConnectionId: string;
+  readonly memberId: string;
+  readonly connectionGeneration: number;
+  readonly providerId: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly environmentKind: EnvironmentKind;
+  readonly folderPath: string | null;
+  readonly preferWorktree: boolean;
+  readonly localApprovalMode: "standard" | "accept-edits";
+  readonly autoAcceptEditsOptIn: boolean;
+  readonly folderStaleReason?: string | null;
+  readonly updatedAt: string;
+}
+
+export interface CreateAndSendInput {
+  readonly clientRequestId: string;
+  readonly workspaceConnectionId: string;
+  readonly draftId?: string;
+  readonly title?: string;
+  readonly text: string;
+  readonly attachments?: readonly ThreadAttachment[];
+  readonly providerId?: string;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly capabilityProfile?: CapabilityProfile;
+  readonly localApprovalMode?: LocalApprovalMode;
+  readonly executionPolicy?: ExecutionPolicy;
+  readonly environmentKind?: EnvironmentKind;
+  readonly environmentConfig?: Record<string, unknown>;
+  readonly confirmEscalation?: boolean;
+  readonly originKind?: string;
+  readonly originRef?: string | null;
+}
+
+export interface CreateAndSendResult {
+  readonly thread: ThreadSummary;
+  readonly snapshot: ThreadSnapshot;
+  readonly sendResult: SendTurnResult;
+  readonly idempotentHit: boolean;
 }
 
 export type ThreadSearchMatchKind = "title" | "message" | "record";
@@ -471,6 +597,7 @@ export interface EnvironmentUpdatedEvent extends ThreadEventBase {
   readonly payload: {
     readonly capabilityProfile: CapabilityProfile | string;
     readonly environmentKind: EnvironmentKind | string;
+    readonly localApprovalMode?: LocalApprovalMode;
     readonly cwd: string | null;
     readonly isGitRepo: boolean;
     readonly worktreeRemovedAt?: string;
@@ -820,6 +947,21 @@ export interface WorkspaceSubscribeResult {
 }
 
 export interface ThreadRpcContractMap {
+  "thread.createAndSend": {
+    readonly params: CreateAndSendInput;
+    readonly result: CreateAndSendResult;
+  };
+  "thread.updateEnvironment": {
+    readonly params: {
+      readonly threadId: string;
+      readonly capabilityProfile: CapabilityProfile;
+      readonly environmentKind: EnvironmentKind;
+      readonly localApprovalMode?: LocalApprovalMode;
+      readonly environmentConfig?: Record<string, unknown>;
+      readonly confirmEscalation?: boolean;
+    };
+    readonly result: { readonly thread: ThreadSummary };
+  };
   "thread.sendTurn": {
     readonly params: {
       readonly threadId: string;
@@ -828,6 +970,7 @@ export interface ThreadRpcContractMap {
       readonly providerId?: string;
       readonly model?: string | null;
       readonly effort?: string | null;
+      readonly localApprovalMode?: LocalApprovalMode;
       readonly executionPolicy?: ExecutionPolicy;
       readonly clientRequestId?: string;
     };
@@ -841,10 +984,71 @@ export interface ThreadRpcContractMap {
       readonly providerId?: string;
       readonly modelOverride?: string | null;
       readonly effort?: string | null;
+      readonly localApprovalMode?: LocalApprovalMode;
       readonly executionPolicy?: ExecutionPolicy;
       readonly clientRequestId?: string;
     };
     readonly result: SendTurnResult;
+  };
+  "draft.get": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+    };
+    readonly result: { readonly draft: ComposeDraftState | null };
+  };
+  "draft.set": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly draftId: string;
+      readonly text?: string;
+      readonly attachments?: readonly ThreadAttachment[];
+      readonly providerId?: string | null;
+      readonly model?: string | null;
+      readonly effort?: string | null;
+      readonly environmentKind?: EnvironmentKind;
+      readonly folderPath?: string | null;
+      readonly useWorktree?: boolean;
+      readonly localApprovalMode?: LocalApprovalMode;
+    };
+    readonly result: { readonly draft: ComposeDraftState };
+  };
+  "draft.attachment.save": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly draftId: string;
+      readonly name: string;
+      readonly mimeType: string;
+      readonly dataBase64: string;
+    };
+    readonly result: { readonly draftId: string; readonly attachment: ThreadAttachment };
+  };
+  "draft.attachment.delete": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly draftId: string;
+      readonly attachmentId: string;
+    };
+    readonly result: { readonly ok: true };
+  };
+  "defaults.get": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+    };
+    readonly result: { readonly defaults: RememberedComposerDefaults };
+  };
+  "defaults.set": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly providerId?: string | null;
+      readonly model?: string | null;
+      readonly effort?: string | null;
+      readonly environmentKind?: EnvironmentKind;
+      readonly folderPath?: string | null;
+      readonly preferWorktree?: boolean;
+      readonly localApprovalMode?: LocalApprovalMode;
+      readonly autoAcceptEditsOptIn?: boolean;
+    };
+    readonly result: { readonly defaults: RememberedComposerDefaults };
   };
   "thread.subscribe": {
     readonly params: {

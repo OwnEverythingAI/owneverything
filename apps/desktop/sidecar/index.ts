@@ -992,10 +992,42 @@ async function main(): Promise<void> {
           });
           break;
         }
+        case "thread.createAndSend": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.createAndSend" }
+          >;
+          const confirmEscalation = assertOptionalBoolean(
+            c.params.confirmEscalation,
+            "confirmEscalation",
+          );
+          const result = await host.createAndSend({
+            ...c.params,
+            ...(confirmEscalation !== undefined ? { confirmEscalation } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
         case "thread.create": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "thread.create" }>;
-          const created = await host.createThread(c.params);
+          const confirmEscalation = assertOptionalBoolean(
+            c.params.confirmEscalation,
+            "confirmEscalation",
+          );
+          const { id: _ignoredId, ...safeParams } = c.params as typeof c.params & {
+            readonly id?: unknown;
+          };
+          const created = await host.createThread({
+            ...safeParams,
+            ...(confirmEscalation !== undefined ? { confirmEscalation } : {}),
+          });
           emit({
             type: "response",
             id: cmdId,
@@ -1362,6 +1394,119 @@ async function main(): Promise<void> {
             { method: "thread.attachment.delete" }
           >;
           const result = await host.deleteAttachment(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "draft.get": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "draft.get" }>;
+          const result = await host.getComposeDraft(
+            c.params.workspaceConnectionId,
+          );
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "draft.set": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "draft.set" }>;
+          const useWorktree = assertOptionalBoolean(
+            c.params.useWorktree,
+            "useWorktree",
+          );
+          const result = await host.setComposeDraft({
+            ...c.params,
+            ...(useWorktree !== undefined ? { useWorktree } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "draft.attachment.save": {
+          const host = requireHost();
+          const p = (cmd.params ?? {}) as {
+            readonly workspaceConnectionId: string;
+            readonly draftId: string;
+            readonly name: string;
+            readonly mimeType: string;
+            readonly dataBase64?: string;
+            readonly base64?: string;
+          };
+          const result = await host.stageDraftAttachment({
+            workspaceConnectionId: p.workspaceConnectionId,
+            draftId: p.draftId,
+            name: p.name,
+            mimeType: p.mimeType,
+            dataBase64: p.dataBase64 ?? p.base64 ?? "",
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "draft.attachment.delete": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "draft.attachment.delete" }
+          >;
+          const result = await host.deleteDraftAttachment(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "defaults.get": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "defaults.get" }>;
+          const result = await host.getComposerDefaults(
+            c.params.workspaceConnectionId,
+          );
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "defaults.set": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "defaults.set" }>;
+          const preferWorktree = assertOptionalBoolean(
+            c.params.preferWorktree,
+            "preferWorktree",
+          );
+          const autoAcceptEditsOptIn = assertOptionalBoolean(
+            c.params.autoAcceptEditsOptIn,
+            "autoAcceptEditsOptIn",
+          );
+          const result = await host.setComposerDefaults({
+            ...c.params,
+            ...(preferWorktree !== undefined ? { preferWorktree } : {}),
+            ...(autoAcceptEditsOptIn !== undefined
+              ? { autoAcceptEditsOptIn }
+              : {}),
+          });
           emit({
             type: "response",
             id: cmdId,
