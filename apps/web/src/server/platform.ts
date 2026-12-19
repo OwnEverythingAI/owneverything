@@ -15,9 +15,9 @@ import {
   type ServerPlugin,
 } from "@owneverything/core";
 import {
-  corePlugins,
   createCloudScriptRunnerPlugin,
   createControlPlaneSuppressionMirrorPlugin,
+  createCorePlugins,
   createPlatform as createHostPlatform,
   resolveControlPlaneSuppressionMirrorConfig,
   resolveUnsubscribeSecret,
@@ -383,7 +383,7 @@ export function createDefaultPlugins(
     env["NODE_ENV"] === "test";
 
   return [
-    ...corePlugins,
+    ...createCorePlugins({ rolePermissions }),
     createCrmServerPlugin(
       googlePlacesApiKey ? { googlePlacesApiKey } : undefined,
     ),

@@ -2254,6 +2254,16 @@ test(
     assert.equal(sendAction?.externalSend, true);
     assert.equal(sendAction?.alwaysRequireAgentApproval, true);
     assert.equal(typeof sendAction?.approvalPreview, "function");
+    assert.equal(typeof sendAction?.approvalPolicyFacts, "function");
+    assert.equal(
+      typeof platform.actions.get("billing.invoice.void")?.approvalPolicyFacts,
+      "function",
+    );
+    assert.equal(
+      typeof platform.actions.get("billing.invoice.recordPayment")
+        ?.approvalPolicyFacts,
+      "function",
+    );
 
     const ownerPrincipal: Principal = {
       organizationId: org,
@@ -3470,5 +3480,427 @@ test(
     } finally {
       await new Promise<void>((resolve) => stripeServer.close(() => resolve()));
     }
+  },
+);
+
+test(
+  "billing approvalPolicyFacts exposes amountMinor & currency for send, void, and recordPayment Extra Checks",
+  { skip },
+  async () => {
+    const org = `billing-facts-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const companyId = randomUUID();
+    await connection.db
+      .insert(companies)
+      .values({ organizationId: org, id: companyId, name: "Facts Co" });
+
+    const platform = createPlatform(connection.db);
+    const ownerPrincipal: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "billing",
+        config: { emailFromAddress: "billing@example.test" },
+        secrets: { emailApiKey: "mail_key_facts" },
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+
+    const smallInv = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "small@example.test",
+          lineItems: [{ description: "Small", quantity: 1, unitAmountMinor: 4000 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const largeInv = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "large@example.test",
+          lineItems: [{ description: "Large", quantity: 1, unitAmountMinor: 15000 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const paymentInv = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "pay@example.test",
+          lineItems: [{ description: "Payable", quantity: 1, unitAmountMinor: 20000 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: paymentInv.id, createPaymentLink: false },
+      ownerPrincipal,
+      randomUUID(),
+    );
+
+    const policyState = (await platform.runtime.execute(
+      "workspace.approval.policy.get",
+      {},
+      ownerPrincipal,
+    )) as { revision: number };
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: policyState.revision,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [
+            {
+              id: "high-value-usd",
+              name: "High value USD billing actions",
+              enabled: true,
+              actions: [
+                "billing.invoice.send",
+                "billing.invoice.createPaymentLink",
+                "billing.invoice.void",
+                "billing.invoice.recordPayment",
+              ],
+              conditions: { minAmountMinor: 10000, currency: "USD" },
+              effect: "require_approval",
+            },
+          ],
+          trustGrants: [],
+        },
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+
+    // Below threshold ($40) sends immediately
+    const sentSmall = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: smallInv.id, createPaymentLink: false },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    assert.equal(sentSmall.status, "sent");
+
+    // Above threshold ($150) is intercepted with factsSnapshot
+    const pendingSend = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: largeInv.id, createPaymentLink: false },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const sendApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingSend.approvalId },
+      ownerPrincipal,
+    )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+    assert.deepEqual(sendApproval.policyDecision?.factsSnapshot, {
+      amountMinor: 15000,
+      currency: "USD",
+    });
+
+    // createPaymentLink uses balanceDueMinor & currency against ExtraCheck minAmountMinor/currency:
+    // paymentInv has balanceDueMinor = 20000 (>= 10000 USD) -> intercepted with factsSnapshot
+    const pendingCreateLink = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.createPaymentLink",
+        { id: paymentInv.id },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const createLinkApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingCreateLink.approvalId },
+      ownerPrincipal,
+    )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+    assert.deepEqual(createLinkApproval.policyDecision?.factsSnapshot, {
+      amountMinor: 20000,
+      currency: "USD",
+    });
+
+    // smallInv ($40 < $100) creates payment link immediately without approval
+    const smallLinkInv = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.createPaymentLink",
+        { id: smallInv.id },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    assert.equal(smallLinkInv.paymentLinkStatus, "queued");
+
+    // Void above threshold ($150) is intercepted with factsSnapshot
+    const pendingVoid = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.void",
+        { id: largeInv.id, reason: "Duplicate" },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const voidApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingVoid.approvalId },
+      ownerPrincipal,
+    )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+    assert.deepEqual(voidApproval.policyDecision?.factsSnapshot, {
+      amountMinor: 15000,
+      currency: "USD",
+    });
+
+    // recordPayment below threshold ($30 on $200 invoice) runs immediately
+    await platform.runtime.execute(
+      "billing.invoice.recordPayment",
+      { invoiceId: paymentInv.id, amountMinor: 3000, method: "manual" },
+      ownerPrincipal,
+      randomUUID(),
+    );
+
+    // recordPayment above threshold ($120 on $200 invoice) intercepts with input.amountMinor in factsSnapshot
+    const pendingPay = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.recordPayment",
+        { invoiceId: paymentInv.id, amountMinor: 12000, method: "manual" },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const payApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingPay.approvalId },
+      ownerPrincipal,
+    )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+    assert.deepEqual(payApproval.policyDecision?.factsSnapshot, {
+      amountMinor: 12000,
+      currency: "USD",
+    });
+
+    // Partial payment lowered paymentInv balanceDueMinor to $170 (still >= $100), then another $80 brings balanceDueMinor to $90 (< $100)
+    await platform.runtime.execute(
+      "billing.invoice.recordPayment",
+      { invoiceId: paymentInv.id, amountMinor: 8000, method: "manual" },
+      ownerPrincipal,
+      randomUUID(),
+    );
+    const partiallyPaidLinkInv = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.createPaymentLink",
+        { id: paymentInv.id },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    assert.equal(partiallyPaidLinkInv.balanceDueMinor, 9000);
+    assert.equal(partiallyPaidLinkInv.paymentLinkStatus, "queued");
+
+    // Missing invoice fails in authorize with NOT_FOUND even when an unconditional ExtraCheck applies to recordPayment
+    const policyState2 = (await platform.runtime.execute(
+      "workspace.approval.policy.get",
+      {},
+      ownerPrincipal,
+    )) as { revision: number };
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: policyState2.revision,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [
+            {
+              id: "always-check-record-payment",
+              name: "Require approval for every recordPayment",
+              enabled: true,
+              actions: ["billing.invoice.recordPayment"],
+              conditions: {},
+              effect: "require_approval",
+            },
+          ],
+          trustGrants: [],
+        },
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+    const approvalsBeforeMissing = (await platform.runtime.execute(
+      "workspace.approval.list",
+      {},
+      ownerPrincipal,
+    )) as { rows: unknown[] };
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "billing.invoice.recordPayment",
+          { invoiceId: randomUUID(), amountMinor: 12000, method: "manual" },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      (err: unknown) => err instanceof ActionError && err.code === "NOT_FOUND",
+    );
+    const approvalsAfterMissing = (await platform.runtime.execute(
+      "workspace.approval.list",
+      {},
+      ownerPrincipal,
+    )) as { rows: unknown[] };
+    assert.equal(
+      approvalsAfterMissing.rows.length,
+      approvalsBeforeMissing.rows.length,
+    );
+  },
+);
+
+test(
+  "billing.invoice.void binds expectedVersion at approval evaluation and rejects post-request invoice edits with CONFLICT",
+  { skip },
+  async () => {
+    const org = `org-bill-void-conflict-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const companyId = randomUUID();
+    await connection.db
+      .insert(companies)
+      .values({ organizationId: org, id: companyId, name: "Void Guard Co" });
+
+    const platform = createPlatform(connection.db);
+    const ownerPrincipal: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+
+    const invoice = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "void-guard@example.test",
+          lineItems: [
+            { description: "Consulting", quantity: 1, unitAmountMinor: 15000 },
+          ],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    assert.equal(invoice.version, 1);
+
+    const policyState = (await platform.runtime.execute(
+      "workspace.approval.policy.get",
+      {},
+      ownerPrincipal,
+    )) as { revision: number };
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: policyState.revision,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [
+            {
+              id: "money-movement-void-gate",
+              name: "Require approval for money movement",
+              enabled: true,
+              governanceCategories: ["money_movement"],
+              actions: ["billing.invoice.void"],
+              conditions: { minAmountMinor: 10000, currency: "USD" },
+              effect: "require_approval",
+            },
+          ],
+          trustGrants: [],
+        },
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+
+    const pendingVoid = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.void",
+        { id: invoice.id, reason: "Duplicate invoice" },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+
+    const storedApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingVoid.approvalId },
+      ownerPrincipal,
+    )) as { input: { expectedVersion?: number } };
+    assert.equal(storedApproval.input.expectedVersion, invoice.version);
+
+    const edited = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.update",
+        {
+          id: invoice.id,
+          expectedVersion: invoice.version,
+          lineItems: [
+            { description: "Consulting", quantity: 1, unitAmountMinor: 99900 },
+          ],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    assert.equal(edited.version, 2);
+    assert.equal(edited.totalMinor, 99900);
+
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "workspace.approval.approve",
+          { id: pendingVoid.approvalId },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "CONFLICT" &&
+        /Invoice changed/.test(err.message),
+    );
+
+    const afterAttempt = BillingInvoiceDetailView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.get",
+        { id: invoice.id },
+        ownerPrincipal,
+      ),
+    );
+    assert.equal(afterAttempt.status, "draft");
+    assert.equal(afterAttempt.totalMinor, 99900);
+    assert.equal(afterAttempt.version, 2);
   },
 );

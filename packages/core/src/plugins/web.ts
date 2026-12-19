@@ -1,7 +1,10 @@
 import type { ComponentPropsWithRef, ComponentType, ReactNode } from "react";
-import type { PluginManifest } from "@owneverything/contracts";
-import type { RecordReference } from "@owneverything/contracts";
-import type { WorkspaceSearchPage } from "@owneverything/contracts";
+import {
+  PendingApprovalOutcome,
+  type PluginManifest,
+  type RecordReference,
+  type WorkspaceSearchPage,
+} from "@owneverything/contracts";
 
 export type { RecordReference } from "@owneverything/contracts";
 export {
@@ -493,4 +496,43 @@ export function formatDateTime(
   return date.getFullYear() === now.getFullYear()
     ? `${day}, ${time}`
     : `${day}, ${date.getFullYear()}, ${time}`;
+}
+
+export interface PendingApprovalOutcomeDescriptor {
+  readonly status: "pending_approval";
+  readonly approvalId: string;
+  readonly approvalUrl: string;
+  readonly autoRunsAt?: string;
+  readonly message: string;
+}
+
+export function isPendingApprovalOutcome(
+  value: unknown,
+): value is PendingApprovalOutcome {
+  return PendingApprovalOutcome.safeParse(value).success;
+}
+
+export function parsePendingApprovalOutcome(
+  value: unknown,
+): PendingApprovalOutcomeDescriptor | null {
+  const parsed = PendingApprovalOutcome.safeParse(value);
+  if (!parsed.success) return null;
+  const { approvalId, autoRunsAt } = parsed.data;
+  const approvalUrl = `/approvals?id=${approvalId}`;
+  const message = autoRunsAt
+    ? `Held for review — scheduled to auto-run at ${formatDateTime(autoRunsAt)} unless vetoed.`
+    : "Submitted for approval. An owner or approver must review this request before it runs.";
+  return {
+    status: "pending_approval",
+    approvalId,
+    approvalUrl,
+    ...(autoRunsAt !== undefined ? { autoRunsAt } : {}),
+    message,
+  };
+}
+
+export function formatPendingApprovalNotice(
+  descriptor: PendingApprovalOutcomeDescriptor,
+): string {
+  return `${descriptor.message} Review in Approvals: ${descriptor.approvalUrl}`;
 }

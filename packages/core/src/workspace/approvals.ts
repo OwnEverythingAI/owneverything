@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, desc, eq, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   AgentAutonomyPolicy,
   AgentRunTriggererPort,
+  ApprovalPolicyCatalogResult,
   ApprovalPolicyConfigurationV2,
+  ApprovalPolicyHistoryPage,
   ApprovalPolicyState,
   ApprovalRenderedPreview,
   ApprovalSummary,
@@ -18,23 +20,34 @@ import {
   ClaimApprovalCheckpointResumeResult,
   ConfigurationRevision,
   CountWorkspaceApprovals,
+  DEFAULT_AGENT_AUTONOMY_POLICY,
   EditWorkspaceApproval,
+  EmergencyPauseState,
+  ExternalToolPort,
   GetWorkspaceApproval,
+  ListApprovalPolicyHistory,
   ListWorkspaceApprovals,
+  NotificationDeliveryPort,
   PublishApprovalPolicy,
   RecordReference,
   RejectWorkspaceApproval,
   RequestApprovalCheckpoint,
   RequestApprovalCheckpointResult,
+  RevertApprovalPolicy,
   ScheduleLineagePort,
   ScheduleStandingPort,
+  SetEmergencyPauseInput,
+  SimulateApprovalPolicy,
+  SimulateApprovalPolicyResult,
   WorkspaceApproval,
   WorkspaceApprovalPage,
   WorkspaceApprovalPendingCount,
   filterPermissionsByEnabledApps,
   type Actor,
   type ApprovalOriginKind,
+  type ApprovalPolicyDecisionTrace,
   type BatchApproveResultItem,
+  type ExternalToolDescriptor,
   type RequesterKind,
   type RunnerStepCheckpoint,
 } from "@owneverything/contracts";
@@ -53,8 +66,14 @@ import {
   resolveExternalToolAutonomyDecision,
   withoutSecretFields,
 } from "../actions/runtime.ts";
+import { memberships } from "../auth/schema.ts";
+import type { RolePermissions } from "../auth/index.ts";
 import type { ConfigurationRegistry } from "../configuration/registry.ts";
-import { publishConfiguration } from "../configuration/store.ts";
+import { configurationRevisions } from "../configuration/schema.ts";
+import {
+  configurationHistory,
+  publishConfiguration,
+} from "../configuration/store.ts";
 import type { DbExecutor } from "../db/index.ts";
 import { actionReceipts } from "../db/records.ts";
 import type { EventBus } from "../events/bus.ts";
@@ -64,10 +83,15 @@ import { requireManagedAgent, responsibleRole } from "./agents.ts";
 import { isAppEnabled, listEnabledAppIds } from "./app-enablement.ts";
 import {
   APPROVAL_POLICY_KEY,
+  evaluateApprovalPolicy,
   loadApprovalPolicyStrict,
   migrateApprovalPolicyV1ToV2,
 } from "./approval-policy.ts";
-import { workspaceApprovals } from "./approval-schema.ts";
+import {
+  workspaceApprovalRuntimeState,
+  workspaceApprovals,
+  workspaceGrantState,
+} from "./approval-schema.ts";
 import { workspaceRole } from "./members.ts";
 import { personalMcpTokens } from "./personal-token-schema.ts";
 
@@ -102,6 +126,31 @@ export async function liveApprover(_input: unknown, ctx: ActionContext) {
     throw new ActionError(
       "FORBIDDEN",
       "Only workspace owners, and editors granted approval access, can review and resolve approvals",
+    );
+  }
+}
+
+async function liveOwner(_input: unknown, ctx: ActionContext) {
+  if (ctx.actor.kind !== "user" || ctx.actor.automation) {
+    throw new ActionError(
+      "FORBIDDEN",
+      "Only workspace owners can manage approval policy",
+    );
+  }
+  const role = await workspaceRole(ctx.tx, ctx.organizationId, ctx.actor.id);
+  if (role !== "owner") {
+    throw new ActionError(
+      "FORBIDDEN",
+      "Only workspace owners can manage approval policy",
+    );
+  }
+}
+
+async function serviceOnly(_input: unknown, ctx: ActionContext) {
+  if (ctx.actor.kind !== "service") {
+    throw new ActionError(
+      "FORBIDDEN",
+      "Only internal service workers can run approval expiry sweeps",
     );
   }
 }
@@ -395,6 +444,7 @@ export function registerApprovalActions(
   bus: EventBus,
   ports?: PortRegistry,
   configurations?: ConfigurationRegistry,
+  rolePermissions?: RolePermissions,
 ): void {
   configurations?.register("workspace", {
     key: APPROVAL_POLICY_KEY,
@@ -402,6 +452,54 @@ export function registerApprovalActions(
     schema: ApprovalPolicyConfigurationV2,
     migrate: migrateApprovalPolicyV1ToV2,
   });
+
+  const LEGACY_SECRET_APPROVAL_ACTIONS = new Set([
+    "workspace.email.connection.connect",
+    "workspace.email.connection.setWebhookSecret",
+    "workspace.email.connection.provisionWebhook",
+  ]);
+  function secretInputFieldsForRow(row: ApprovalRow): readonly string[] {
+    let actionDef: RegisteredAction | null = null;
+    if (row.action !== RUNNER_STEP_CHECKPOINT_ACTION) {
+      try {
+        actionDef = actions.get(row.action);
+      } catch {
+        actionDef = null;
+      }
+    }
+    if (
+      actionDef?.governanceExcluded ||
+      LEGACY_SECRET_APPROVAL_ACTIONS.has(row.action)
+    ) {
+      return [
+        "apiKey",
+        "webhookSecret",
+        "secret",
+        "secrets",
+        "credentials",
+        "token",
+      ];
+    }
+    return [];
+  }
+  function viewRow(
+    row: ApprovalRow,
+    resolved?: { kind: RequesterKind; requesterId: string },
+  ): ApprovalView {
+    const redactFields = secretInputFieldsForRow(row);
+    const sanitizedRow: ApprovalRow =
+      redactFields.length > 0
+        ? {
+            ...row,
+            input: withoutSecretFields(row.input, redactFields),
+            originalInput:
+              row.originalInput !== null
+                ? withoutSecretFields(row.originalInput, redactFields)
+                : null,
+          }
+        : row;
+    return view(sanitizedRow, resolved);
+  }
 
   /** Whether the requested action describes itself to a reviewer (ADR 0080). */
   function describesItself(actionName: string): boolean {
@@ -424,7 +522,7 @@ export function registerApprovalActions(
     row: ApprovalRow,
     resolved?: { kind: RequesterKind; requesterId: string },
   ): ApprovalView => ({
-    ...view(row, resolved),
+    ...viewRow(row, resolved),
     ...(isExternalSendAction(row.action) ? { externalSend: true } : {}),
     ...(row.status === "pending" &&
     (row.batchId ?? null) === null &&
@@ -798,13 +896,12 @@ export function registerApprovalActions(
     }
   }
 
-  function assertPersonalAiCanResolve(
-    ctx: ActionContext,
+  function requiresDirectHumanConfirmation(
     action: RegisteredAction | null,
     policy: ApprovalPolicyConfigurationV2,
     row: ApprovalRow,
-  ): void {
-    if (ctx.actor.kind !== "user" || !ctx.actor.personalAi) return;
+    liveDecision?: ApprovalPolicyDecisionTrace | null,
+  ): boolean {
     const requiredApproverRole =
       row.requiredApproverRole ?? row.policyDecision?.requiredApproverRole;
     const requireFourEyes =
@@ -813,20 +910,37 @@ export function registerApprovalActions(
       row.policyDecision?.requireFourEyes === true;
     const decidingLayer = row.policyDecision?.decidingLayer;
 
-    if (
+    return Boolean(
       (action?.externalSend && policy.humanConfirmationForAiSends) ||
-      action?.alwaysRequireAgentApproval ||
-      row.riskTier === "admin" ||
-      action?.riskTier === "admin" ||
-      (action && !action.personalAiCallable) ||
-      (row.action === EXTERNAL_TOOL_INVOKE_ACTION && !row.policyDecision) ||
-      row.action === RUNNER_STEP_CHECKPOINT_ACTION ||
-      requiredApproverRole === "owner_only" ||
-      requireFourEyes ||
-      decidingLayer === "extra_check_approval" ||
-      decidingLayer === "locked_floor" ||
-      decidingLayer === "external_tool_ceiling"
-    ) {
+        action?.alwaysRequireAgentApproval ||
+        row.riskTier === "admin" ||
+        action?.riskTier === "admin" ||
+        (action && !action.personalAiCallable) ||
+        (row.action === EXTERNAL_TOOL_INVOKE_ACTION && !row.policyDecision) ||
+        row.action === RUNNER_STEP_CHECKPOINT_ACTION ||
+        requiredApproverRole === "owner_only" ||
+        requireFourEyes ||
+        decidingLayer === "extra_check_approval" ||
+        decidingLayer === "locked_floor" ||
+        decidingLayer === "external_tool_ceiling" ||
+        (liveDecision &&
+          (liveDecision.requiredApproverRole === "owner_only" ||
+            liveDecision.requireFourEyes ||
+            liveDecision.matchedExtraCheckIds.length > 0 ||
+            liveDecision.decidingLayer === "extra_check_approval" ||
+            liveDecision.decidingLayer === "locked_floor" ||
+            liveDecision.decidingLayer === "external_tool_ceiling")),
+    );
+  }
+
+  function assertPersonalAiCanResolve(
+    ctx: ActionContext,
+    action: RegisteredAction | null,
+    policy: ApprovalPolicyConfigurationV2,
+    row: ApprovalRow,
+  ): void {
+    if (ctx.actor.kind !== "user" || !ctx.actor.personalAi) return;
+    if (requiresDirectHumanConfirmation(action, policy, row)) {
       throw new ActionError(
         "FORBIDDEN",
         "This approval requires direct human confirmation in the browser or CLI and cannot be resolved through a Personal AI Connection",
@@ -864,25 +978,12 @@ export function registerApprovalActions(
     assertNoExternalSendRoutingChange(row.originalInput ?? row.input, editedInput);
   }
 
-  async function assertFourEyes(
+  async function collectProhibitedFourEyesMemberIds(
     tx: DbExecutor,
-    ctx: ActionContext,
     row: ApprovalRow,
-    policy: ApprovalPolicyConfigurationV2,
-  ): Promise<void> {
-    const fourEyesRequired =
-      policy.fourEyesApproval ||
-      row.requireFourEyes ||
-      row.policyDecision?.requireFourEyes === true;
-    if (!fourEyesRequired) return;
-
-    if (ctx.actor.kind === "user" && ctx.actor.personalAi) {
-      throw new ActionError(
-        "FORBIDDEN",
-        "Four-Eyes Approval is enabled: Personal AI Connections cannot satisfy Four-Eyes approval",
-      );
-    }
-
+    resolvedRequester?: { kind: RequesterKind; requesterId: string },
+    agentOwnerCache?: Map<string, string | null>,
+  ): Promise<Set<string>> {
     const blockedMemberIds = new Set<string>();
     if (row.requestedByMemberId) {
       blockedMemberIds.add(row.requestedByMemberId);
@@ -896,24 +997,29 @@ export function registerApprovalActions(
     if (row.checkpointJson?.ownerUserId) {
       blockedMemberIds.add(row.checkpointJson.ownerUserId);
     }
-    const { kind, requesterId: reqId } = await resolveEffectiveRequester(
-      tx,
-      row,
-    );
+    const { kind, requesterId: reqId } =
+      resolvedRequester ?? (await resolveEffectiveRequester(tx, row));
     if ((kind === "user" || kind === "personal_ai") && reqId) {
       blockedMemberIds.add(reqId);
     } else if (kind === "agent") {
-      const [identity] = await tx
-        .select({ ownerUserId: managedAgents.ownerUserId })
-        .from(managedAgents)
-        .where(
-          and(
-            eq(managedAgents.organizationId, row.organizationId),
-            eq(managedAgents.agentId, row.agentId),
-          ),
-        );
-      if (identity?.ownerUserId) {
-        blockedMemberIds.add(identity.ownerUserId);
+      let ownerUserId: string | null | undefined = agentOwnerCache?.get(
+        row.agentId,
+      );
+      if (ownerUserId === undefined) {
+        const [identity] = await tx
+          .select({ ownerUserId: managedAgents.ownerUserId })
+          .from(managedAgents)
+          .where(
+            and(
+              eq(managedAgents.organizationId, row.organizationId),
+              eq(managedAgents.agentId, row.agentId),
+            ),
+          );
+        ownerUserId = identity?.ownerUserId ?? null;
+        agentOwnerCache?.set(row.agentId, ownerUserId);
+      }
+      if (ownerUserId) {
+        blockedMemberIds.add(ownerUserId);
       }
       if (row.runId) {
         const lineage = await ports
@@ -961,13 +1067,256 @@ export function registerApprovalActions(
         }
       }
     }
+    return blockedMemberIds;
+  }
 
+  async function assertFourEyes(
+    tx: DbExecutor,
+    ctx: ActionContext,
+    row: ApprovalRow,
+    policy: ApprovalPolicyConfigurationV2,
+    liveFourEyesRequired = false,
+  ): Promise<void> {
+    const fourEyesRequired =
+      liveFourEyesRequired ||
+      policy.fourEyesApproval ||
+      row.requireFourEyes ||
+      row.policyDecision?.requireFourEyes === true;
+    if (!fourEyesRequired) return;
+
+    if (ctx.actor.kind === "user" && ctx.actor.personalAi) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Four-Eyes Approval is enabled: Personal AI Connections cannot satisfy Four-Eyes approval",
+      );
+    }
+
+    const blockedMemberIds = await collectProhibitedFourEyesMemberIds(tx, row);
     if (blockedMemberIds.has(ctx.actor.id)) {
       throw new ActionError(
         "FORBIDDEN",
         "Four-Eyes Approval is enabled: requester cannot approve their own request",
       );
     }
+  }
+
+  async function isRowNeedsMeEligible(
+    tx: DbExecutor,
+    ctx: ActionContext,
+    row: ApprovalRow,
+    callerRole: "owner" | "editor",
+    policy: ApprovalPolicyConfigurationV2,
+    dbNow: Date,
+    resolvedRequester: { kind: RequesterKind; requesterId: string },
+    agentOwnerCache: Map<string, string | null>,
+    externalToolCache?: Map<string, ExternalToolDescriptor | null>,
+  ): Promise<boolean> {
+    if (row.status !== "pending") return false;
+    if (row.expiresAt && row.expiresAt.getTime() <= dbNow.getTime()) {
+      return false;
+    }
+    if (!ctx.permissions.includes(APPROVAL_MANAGE)) {
+      return false;
+    }
+    let actionDef: RegisteredAction | null = null;
+    if (row.action !== RUNNER_STEP_CHECKPOINT_ACTION) {
+      try {
+        actionDef = actions.get(row.action);
+      } catch {
+        actionDef = null;
+      }
+    }
+    const hasExecutionPermission =
+      row.action === RUNNER_STEP_CHECKPOINT_ACTION
+        ? ctx.permissions.includes(APPROVAL_CHECKPOINT)
+        : Boolean(actionDef && ctx.permissions.includes(actionDef.permission));
+    if (!hasExecutionPermission) {
+      return false;
+    }
+    if (actionDef?.governanceExcluded) {
+      return false;
+    }
+    const requiredRole =
+      row.requiredApproverRole ?? row.policyDecision?.requiredApproverRole;
+    if (requiredRole === "owner_only" && callerRole !== "owner") {
+      return false;
+    }
+    let liveDecision: ApprovalPolicyDecisionTrace | null = null;
+    if (
+      actionDef &&
+      actionDef.mutation &&
+      !actionDef.governanceExcluded &&
+      (policy.extraChecks.length > 0 ||
+        row.action === EXTERNAL_TOOL_INVOKE_ACTION)
+    ) {
+      let rowExternalTool: ExternalToolDescriptor | null = null;
+      if (
+        row.action === EXTERNAL_TOOL_INVOKE_ACTION &&
+        isPlainObject(row.input) &&
+        typeof row.input["appSlug"] === "string" &&
+        typeof row.input["toolName"] === "string"
+      ) {
+        const cacheKey = `${row.input["appSlug"]}\0${row.input["toolName"]}`;
+        if (externalToolCache?.has(cacheKey)) {
+          rowExternalTool = externalToolCache.get(cacheKey) ?? null;
+        } else {
+          rowExternalTool =
+            (await ports
+              ?.get(ExternalToolPort)
+              ?.findTool(
+                tx,
+                ctx.organizationId,
+                row.input["appSlug"],
+                row.input["toolName"],
+              )) ?? null;
+          externalToolCache?.set(cacheKey, rowExternalTool);
+        }
+      }
+      liveDecision = evaluateApprovalPolicy({
+        policy,
+        now: dbNow,
+        action: {
+          name: actionDef.name,
+          plugin: actionDef.plugin,
+          mutation: actionDef.mutation,
+          riskTier: actionDef.riskTier,
+          externalSend: actionDef.externalSend,
+          alwaysRequireAgentApproval: actionDef.alwaysRequireAgentApproval,
+          governanceExcluded: actionDef.governanceExcluded,
+          governanceCategories: actionDef.governanceCategories,
+          allowPolicyGrant: actionDef.allowPolicyGrant,
+        },
+        actor: {
+          requesterKind: resolvedRequester.kind,
+          requesterId: resolvedRequester.requesterId,
+          userId:
+            resolvedRequester.kind === "user" ||
+            resolvedRequester.kind === "personal_ai"
+              ? resolvedRequester.requesterId
+              : row.requestedByMemberId ?? null,
+          agentId: resolvedRequester.kind === "agent" ? row.agentId : null,
+          personalTokenId:
+            resolvedRequester.kind === "personal_ai"
+              ? (row.originRefId ??
+                (row.agentId.startsWith("personal-ai:")
+                  ? row.agentId.slice("personal-ai:".length)
+                  : null))
+              : null,
+          automationRuleId:
+            resolvedRequester.kind === "automation"
+              ? row.originKind === "automation_rule"
+                ? row.originRefId
+                : row.agentId.startsWith("automation:")
+                  ? row.agentId.slice("automation:".length)
+                  : resolvedRequester.requesterId
+              : null,
+          scheduleId: row.originKind === "schedule" ? row.originRefId : null,
+          identityEnabled: true,
+          hasApprovedBy: true,
+          forceApproval: false,
+        },
+        externalTool: rowExternalTool
+          ? {
+              installationId: rowExternalTool.appId,
+              toolName: rowExternalTool.toolName,
+              schemaHash: rowExternalTool.pinnedHash ?? null,
+              defaultApproval: rowExternalTool.defaultApproval,
+              ...(rowExternalTool.requiresReconfirmation !== undefined
+                ? {
+                    requiresReconfirmation:
+                      rowExternalTool.requiresReconfirmation,
+                  }
+                : {}),
+            }
+          : null,
+        facts: row.policyDecision?.factsSnapshot ?? {},
+      });
+      if (liveDecision.outcome === "block") {
+        return false;
+      }
+      if (
+        liveDecision.requiredApproverRole === "owner_only" &&
+        callerRole !== "owner"
+      ) {
+        return false;
+      }
+    }
+    if (ctx.actor.kind === "user" && ctx.actor.personalAi) {
+      if (requiresDirectHumanConfirmation(actionDef, policy, row, liveDecision)) {
+        return false;
+      }
+    }
+    const fourEyesRequired =
+      policy.fourEyesApproval ||
+      row.requireFourEyes ||
+      row.policyDecision?.requireFourEyes === true ||
+      Boolean(liveDecision?.requireFourEyes);
+    if (fourEyesRequired) {
+      const blocked = await collectProhibitedFourEyesMemberIds(
+        tx,
+        row,
+        resolvedRequester,
+        agentOwnerCache,
+      );
+      if (blocked.has(ctx.actor.id)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async function countEligibleApproversInTx(
+    tx: DbExecutor,
+    ctx: ActionContext,
+    excludeUserIds?: ReadonlySet<string>,
+    actionPermission?: string,
+  ): Promise<{ owners: number; eligibleEditors: number }> {
+    const adapter = ports?.get(NotificationDeliveryPort);
+    const editorsCanApprove = adapter
+      ? adapter.approverRoles.includes("editor")
+      : rolePermissions
+        ? rolePermissions.editor.includes(APPROVAL_MANAGE)
+        : process.env["OWNEVERYTHING_TEAM_APPROVALS"] === "1";
+
+    const ownersCanExecute =
+      !actionPermission ||
+      !rolePermissions?.owner ||
+      rolePermissions.owner.includes(actionPermission);
+    const editorsCanApproveAndExecute =
+      editorsCanApprove &&
+      (!actionPermission ||
+        !rolePermissions?.editor ||
+        rolePermissions.editor.includes(actionPermission));
+
+    const excluded =
+      excludeUserIds && excludeUserIds.size > 0
+        ? [...excludeUserIds]
+        : null;
+
+    const roleCounts = await tx
+      .select({
+        role: memberships.role,
+        count: sql<number>`count(*)::int`,
+      })
+      .from(memberships)
+      .where(
+        and(
+          eq(memberships.organizationId, ctx.organizationId),
+          excluded ? notInArray(memberships.userId, excluded) : undefined,
+        ),
+      )
+      .groupBy(memberships.role);
+
+    let owners = 0;
+    let editors = 0;
+    for (const r of roleCounts) {
+      if (r.role === "owner") owners = Number(r.count);
+      else if (r.role === "editor") editors = Number(r.count);
+    }
+    return {
+      owners: ownersCanExecute ? owners : 0,
+      eligibleEditors: editorsCanApproveAndExecute ? editors : 0,
+    };
   }
 
   async function approveOne(
@@ -978,6 +1327,7 @@ export function registerApprovalActions(
     note: string | undefined,
     editedInput?: unknown,
     expectedContentVersion?: number | undefined,
+    preparedForRow?: unknown,
   ): Promise<ApprovalView> {
     const [row] = await tx
       .select()
@@ -1030,7 +1380,13 @@ export function registerApprovalActions(
     await assertRequiredApproverRole(tx, ctx, row);
     assertPersonalAiCanResolve(ctx, action, approvalPolicy, row);
     await assertFourEyes(tx, ctx, row, approvalPolicy);
-    await assertRequesterStandingInTx(tx, ctx, row, action, dbNow);
+    const standing = await assertRequesterStandingInTx(
+      tx,
+      ctx,
+      row,
+      action,
+      dbNow,
+    );
 
     if (isCheckpoint) {
       if (editedInput !== undefined) {
@@ -1091,6 +1447,7 @@ export function registerApprovalActions(
             runId: row.runId,
             action: row.action,
             status: "approved",
+            resolution: "approved",
             resolvedBy: ctx.actor.id,
             requesterKind: effectiveRequesterKind(row),
             requesterId: effectiveRequesterId(row, effectiveRequesterKind(row)),
@@ -1100,7 +1457,14 @@ export function registerApprovalActions(
         },
         { tx },
       );
-      return view(updated!);
+      return viewRow(updated!);
+    }
+
+    if (action!.governanceExcluded) {
+      throw new ActionError(
+        "CONFLICT",
+        "This action is excluded from approval governance and cannot be approved; reject the stale request.",
+      );
     }
 
     const wasEdited = editedInput !== undefined;
@@ -1124,6 +1488,119 @@ export function registerApprovalActions(
       throw new ActionError(
         "FORBIDDEN",
         `Action "${row.action}" is not allowed for this approval's run credential`,
+      );
+    }
+
+    const facts = action!.approvalPolicyFacts
+      ? await action!.approvalPolicyFacts(targetInput, {
+          ...ctx,
+          tx,
+          ...(preparedForRow !== undefined ? { prepared: preparedForRow } : {}),
+        })
+      : {};
+    let txExternalTool: ExternalToolDescriptor | null = null;
+    if (
+      row.action === EXTERNAL_TOOL_INVOKE_ACTION &&
+      isPlainObject(targetInput) &&
+      typeof targetInput["appSlug"] === "string" &&
+      typeof targetInput["toolName"] === "string"
+    ) {
+      txExternalTool =
+        (await ports
+          ?.get(ExternalToolPort)
+          ?.findTool(
+            tx,
+            ctx.organizationId,
+            targetInput["appSlug"],
+            targetInput["toolName"],
+          )) ?? null;
+    }
+    const liveDecision = evaluateApprovalPolicy({
+      policy: approvalPolicy,
+      now: dbNow,
+      action: {
+        name: action!.name,
+        plugin: action!.plugin,
+        mutation: action!.mutation,
+        riskTier: action!.riskTier,
+        externalSend: action!.externalSend,
+        alwaysRequireAgentApproval: action!.alwaysRequireAgentApproval,
+        governanceExcluded: action!.governanceExcluded,
+        governanceCategories: action!.governanceCategories,
+        allowPolicyGrant: action!.allowPolicyGrant,
+      },
+      actor: {
+        requesterKind: standing.kind,
+        requesterId: standing.reqId,
+        userId:
+          standing.kind === "user" || standing.kind === "personal_ai"
+            ? standing.reqId
+            : (row.requestedByMemberId ??
+              standing.identity?.ownerUserId ??
+              null),
+        agentId: standing.kind === "agent" ? row.agentId : null,
+        personalTokenId:
+          standing.kind === "personal_ai"
+            ? (row.originRefId ??
+              (row.agentId.startsWith("personal-ai:")
+                ? row.agentId.slice("personal-ai:".length)
+                : null))
+            : null,
+        automationRuleId:
+          standing.kind === "automation"
+            ? row.originKind === "automation_rule"
+              ? row.originRefId
+              : row.agentId.startsWith("automation:")
+                ? row.agentId.slice("automation:".length)
+                : standing.reqId
+            : null,
+        scheduleId: row.originKind === "schedule" ? row.originRefId : null,
+        identityEnabled: standing.identity ? standing.identity.enabled : true,
+        hasApprovedBy: true,
+        forceApproval: false,
+      },
+      externalTool: txExternalTool
+        ? {
+            installationId: txExternalTool.appId,
+            toolName: txExternalTool.toolName,
+            schemaHash: txExternalTool.pinnedHash ?? null,
+            defaultApproval: txExternalTool.defaultApproval,
+            ...(txExternalTool.requiresReconfirmation !== undefined
+              ? { requiresReconfirmation: txExternalTool.requiresReconfirmation }
+              : {}),
+          }
+        : null,
+      facts,
+    });
+    if (liveDecision.outcome === "block") {
+      throw new ActionError(
+        "CONFLICT",
+        "Approval blocked by current workspace approval policy",
+      );
+    }
+    if (liveDecision.requiredApproverRole === "owner_only") {
+      const callerRole =
+        ctx.actor.kind === "user"
+          ? await workspaceRole(tx, ctx.organizationId, ctx.actor.id)
+          : null;
+      if (callerRole !== "owner") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace owners can resolve this owner-only approval",
+        );
+      }
+    }
+    if (liveDecision.requireFourEyes) {
+      await assertFourEyes(tx, ctx, row, approvalPolicy, true);
+    }
+    if (
+      ctx.actor.kind === "user" &&
+      ctx.actor.personalAi &&
+      requiresDirectHumanConfirmation(action!, approvalPolicy, row, liveDecision)
+    ) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "This approval requires direct human confirmation in the browser or CLI and cannot be resolved through a Personal AI Connection",
       );
     }
 
@@ -1175,6 +1652,7 @@ export function registerApprovalActions(
         contentVersion: nextContentVersion,
         fingerprint: executionFingerprint,
       },
+      ...(preparedForRow !== undefined ? { prepared: preparedForRow } : {}),
     });
 
     await tx.insert(actionReceipts).values({
@@ -1230,6 +1708,7 @@ export function registerApprovalActions(
           runId: row.runId,
           action: row.action,
           status: "approved",
+          resolution: "approved",
           resolvedBy: ctx.actor.id,
           requesterKind: resolved.kind,
           requesterId: resolved.requesterId,
@@ -1241,7 +1720,7 @@ export function registerApprovalActions(
       { tx },
     );
 
-    return view(updated!, resolved);
+    return viewRow(updated!, resolved);
   }
 
   actions.register("workspace", {
@@ -1260,6 +1739,133 @@ export function registerApprovalActions(
     authorize: liveApprover,
     handler: async (input, ctx) => {
       const cursor = input.after ? parseCursor(input.after) : null;
+      if (input.needsMe === true) {
+        if (input.status && input.status !== "pending") {
+          return { rows: [], nextAfter: null };
+        }
+        const callerRole =
+          ctx.actor.kind === "user"
+            ? await workspaceRole(ctx.tx, ctx.organizationId, ctx.actor.id)
+            : null;
+        if (callerRole !== "owner" && callerRole !== "editor") {
+          return { rows: [], nextAfter: null };
+        }
+        if (!ctx.permissions.includes(APPROVAL_MANAGE)) {
+          return { rows: [], nextAfter: null };
+        }
+        const { content: approvalPolicy } = await loadApprovalPolicyStrict(
+          ctx.tx,
+          ctx.organizationId,
+        );
+        const dbNow = await resolveDbNow(ctx.tx);
+        const agentOwnerCache = new Map<string, string | null>();
+        const externalToolCache = new Map<
+          string,
+          ExternalToolDescriptor | null
+        >();
+        const batchSize = Math.min(Math.max(input.limit * 2, 100), 500);
+        const matched: Array<{
+          row: ApprovalRow;
+          resolved: { kind: RequesterKind; requesterId: string };
+        }> = [];
+        let scanCursor = cursor;
+        for (;;) {
+          const batch: ApprovalRow[] = await ctx.tx
+            .select()
+            .from(workspaceApprovals)
+            .where(
+              and(
+                eq(workspaceApprovals.organizationId, ctx.organizationId),
+                eq(workspaceApprovals.status, "pending"),
+                or(
+                  isNull(workspaceApprovals.expiresAt),
+                  sql`${workspaceApprovals.expiresAt} > clock_timestamp()`,
+                ),
+                callerRole !== "owner"
+                  ? and(
+                      or(
+                        isNull(workspaceApprovals.requiredApproverRole),
+                        ne(
+                          workspaceApprovals.requiredApproverRole,
+                          "owner_only",
+                        ),
+                      ),
+                      sql`coalesce(${workspaceApprovals.policyDecision}->>'requiredApproverRole', '') <> 'owner_only'`,
+                    )
+                  : undefined,
+                input.agentId
+                  ? eq(workspaceApprovals.agentId, input.agentId)
+                  : undefined,
+                input.riskTier
+                  ? eq(workspaceApprovals.riskTier, input.riskTier)
+                  : undefined,
+                input.batchId
+                  ? eq(workspaceApprovals.batchId, input.batchId)
+                  : undefined,
+                input.requesterKind
+                  ? eq(workspaceApprovals.requesterKind, input.requesterKind)
+                  : undefined,
+                scanCursor
+                  ? or(
+                      lt(workspaceApprovals.requestedAt, scanCursor.at),
+                      and(
+                        eq(workspaceApprovals.requestedAt, scanCursor.at),
+                        lt(workspaceApprovals.id, scanCursor.id),
+                      ),
+                    )
+                  : undefined,
+              ),
+            )
+            .orderBy(
+              desc(workspaceApprovals.requestedAt),
+              desc(workspaceApprovals.id),
+            )
+            .limit(batchSize);
+
+          if (batch.length === 0) break;
+          for (const row of batch) {
+            const resolved = await resolveEffectiveRequester(ctx.tx, row);
+            if (
+              await isRowNeedsMeEligible(
+                ctx.tx,
+                ctx,
+                row,
+                callerRole,
+                approvalPolicy,
+                dbNow,
+                resolved,
+                agentOwnerCache,
+                externalToolCache,
+              )
+            ) {
+              matched.push({ row, resolved });
+              if (matched.length > input.limit) break;
+            }
+          }
+          if (matched.length > input.limit || batch.length < batchSize) break;
+          const tail = batch.at(-1)!;
+          scanCursor = { at: tail.requestedAt, id: tail.id };
+        }
+        const page = matched.slice(0, input.limit);
+        const mapped: ApprovalView[] = [];
+        for (const { row, resolved } of page) {
+          const base = shown(row, resolved);
+          if (
+            row.status === "pending" &&
+            ((row.batchId ?? null) !== null || !describesItself(row.action))
+          ) {
+            mapped.push({ ...base, ...(await summarizePreview(row, ctx)) });
+          } else {
+            mapped.push(base);
+          }
+        }
+        return {
+          rows: mapped,
+          nextAfter:
+            matched.length > input.limit ? cursorOf(page.at(-1)!.row) : null,
+        };
+      }
+
       const rows = await ctx.tx
         .select()
         .from(workspaceApprovals)
@@ -1367,6 +1973,101 @@ export function registerApprovalActions(
     output: WorkspaceApprovalPendingCount,
     authorize: liveApprover,
     handler: async (input, ctx) => {
+      if (input.needsMe === true) {
+        const callerRole =
+          ctx.actor.kind === "user"
+            ? await workspaceRole(ctx.tx, ctx.organizationId, ctx.actor.id)
+            : null;
+        if (callerRole !== "owner" && callerRole !== "editor") {
+          return { pending: 0, more: false };
+        }
+        if (!ctx.permissions.includes(APPROVAL_MANAGE)) {
+          return { pending: 0, more: false };
+        }
+        const { content: approvalPolicy } = await loadApprovalPolicyStrict(
+          ctx.tx,
+          ctx.organizationId,
+        );
+        const dbNow = await resolveDbNow(ctx.tx);
+        const agentOwnerCache = new Map<string, string | null>();
+        const externalToolCache = new Map<
+          string,
+          ExternalToolDescriptor | null
+        >();
+        const batchSize = Math.min(Math.max(input.limit * 2, 100), 500);
+        let count = 0;
+        let scanCursor: { at: Date; id: string } | null = null;
+        for (;;) {
+          const batch: ApprovalRow[] = await ctx.tx
+            .select()
+            .from(workspaceApprovals)
+            .where(
+              and(
+                eq(workspaceApprovals.organizationId, ctx.organizationId),
+                eq(workspaceApprovals.status, "pending"),
+                or(
+                  isNull(workspaceApprovals.expiresAt),
+                  sql`${workspaceApprovals.expiresAt} > clock_timestamp()`,
+                ),
+                callerRole !== "owner"
+                  ? and(
+                      or(
+                        isNull(workspaceApprovals.requiredApproverRole),
+                        ne(
+                          workspaceApprovals.requiredApproverRole,
+                          "owner_only",
+                        ),
+                      ),
+                      sql`coalesce(${workspaceApprovals.policyDecision}->>'requiredApproverRole', '') <> 'owner_only'`,
+                    )
+                  : undefined,
+                scanCursor
+                  ? or(
+                      lt(workspaceApprovals.requestedAt, scanCursor.at),
+                      and(
+                        eq(workspaceApprovals.requestedAt, scanCursor.at),
+                        lt(workspaceApprovals.id, scanCursor.id),
+                      ),
+                    )
+                  : undefined,
+              ),
+            )
+            .orderBy(
+              desc(workspaceApprovals.requestedAt),
+              desc(workspaceApprovals.id),
+            )
+            .limit(batchSize);
+
+          if (batch.length === 0) break;
+          for (const row of batch) {
+            const resolved = await resolveEffectiveRequester(ctx.tx, row);
+            if (
+              await isRowNeedsMeEligible(
+                ctx.tx,
+                ctx,
+                row,
+                callerRole,
+                approvalPolicy,
+                dbNow,
+                resolved,
+                agentOwnerCache,
+                externalToolCache,
+              )
+            ) {
+              count += 1;
+              if (count > input.limit) break;
+            }
+          }
+          if (count > input.limit || batch.length < batchSize) break;
+          const tail = batch.at(-1)!;
+          scanCursor = { at: tail.requestedAt, id: tail.id };
+        }
+        return {
+          pending: Math.min(count, input.limit),
+          more: count > input.limit,
+        };
+      }
+
       const rows = await ctx.tx
         .select({ id: workspaceApprovals.id })
         .from(workspaceApprovals)
@@ -1398,6 +2099,69 @@ export function registerApprovalActions(
     input: ApproveWorkspaceApproval,
     output: WorkspaceApproval,
     authorize: liveApprover,
+    prepareOutsideTx: async (input, prepCtx) => {
+      if (prepCtx.actor.kind !== "user" || prepCtx.actor.automation) {
+        return undefined;
+      }
+      const callerRole = await workspaceRole(
+        prepCtx.db,
+        prepCtx.organizationId,
+        prepCtx.actor.id,
+      );
+      if (callerRole !== "owner" && callerRole !== "editor") {
+        return undefined;
+      }
+      const [row] = await prepCtx.db
+        .select({
+          id: workspaceApprovals.id,
+          action: workspaceApprovals.action,
+          input: workspaceApprovals.input,
+          status: workspaceApprovals.status,
+          requiredApproverRole: workspaceApprovals.requiredApproverRole,
+          policyDecision: workspaceApprovals.policyDecision,
+        })
+        .from(workspaceApprovals)
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, prepCtx.organizationId),
+            eq(workspaceApprovals.id, input.id),
+          ),
+        )
+        .limit(1);
+      if (
+        !row ||
+        row.status !== "pending" ||
+        row.action === RUNNER_STEP_CHECKPOINT_ACTION
+      ) {
+        return undefined;
+      }
+      const requiredRole =
+        row.requiredApproverRole ?? row.policyDecision?.requiredApproverRole;
+      if (requiredRole === "owner_only" && callerRole !== "owner") {
+        return undefined;
+      }
+      let actionDef: RegisteredAction;
+      try {
+        actionDef = actions.get(row.action);
+      } catch {
+        return undefined;
+      }
+      if (actionDef.governanceExcluded || !actionDef.prepareOutsideTx) {
+        return undefined;
+      }
+      const rawTargetInput =
+        input.input !== undefined
+          ? isPlainObject(input.input) &&
+            isPlainObject(row.input) &&
+            input.input["expectedVersion"] === undefined &&
+            row.input["expectedVersion"] !== undefined
+            ? { ...input.input, expectedVersion: row.input["expectedVersion"] }
+            : input.input
+          : row.input;
+      const parsedTarget = actionDef.input.safeParse(rawTargetInput);
+      if (!parsedTarget.success) return undefined;
+      return await actionDef.prepareOutsideTx(parsedTarget.data, prepCtx);
+    },
     handler: async (input, ctx) => {
       if (
         ctx.actor.kind === "user" &&
@@ -1416,6 +2180,8 @@ export function registerApprovalActions(
         input.expectedVersion,
         input.note,
         input.input,
+        undefined,
+        ctx.prepared,
       );
     },
   });
@@ -1470,6 +2236,10 @@ export function registerApprovalActions(
       if (row.status !== "pending") {
         throw new ActionError("CONFLICT", `Approval is already ${row.status}`);
       }
+      const dbNow = await resolveDbNow(ctx.tx);
+      if (row.expiresAt && new Date(row.expiresAt).getTime() <= dbNow.getTime()) {
+        throw new ActionError("CONFLICT", "Approval request has expired");
+      }
       const now = new Date();
       const [updated] = await ctx.tx
         .update(workspaceApprovals)
@@ -1505,13 +2275,14 @@ export function registerApprovalActions(
             runId: row.runId,
             action: row.action,
             status: "rejected",
+            resolution: "rejected",
             resolvedBy: ctx.actor.id,
           },
         },
         { tx: ctx.tx },
       );
 
-      return view(updated!);
+      return viewRow(updated!);
     },
   });
 
@@ -1555,6 +2326,10 @@ export function registerApprovalActions(
       }
       if (row.status !== "pending") {
         throw new ActionError("CONFLICT", `Approval is already ${row.status}`);
+      }
+      const dbNow = await resolveDbNow(ctx.tx);
+      if (row.expiresAt && new Date(row.expiresAt).getTime() <= dbNow.getTime()) {
+        throw new ActionError("CONFLICT", "Approval request has expired");
       }
       if (row.action === RUNNER_STEP_CHECKPOINT_ACTION) {
         throw new ActionError(
@@ -1659,10 +2434,15 @@ export function registerApprovalActions(
         { tx: ctx.tx },
       );
 
+      const resolved = await resolveEffectiveRequester(ctx.tx, updated!);
+      const freshSummary = await summarize(updated!, ctx);
+      const freshPreview = await summarizePreview(updated!, ctx);
       return {
-        ...shown(updated!),
-        ...(await summarize(updated!, ctx)),
-        ...(await summarizePreview(updated!, ctx)),
+        ...shown(updated!, resolved),
+        summary: null,
+        ...freshSummary,
+        renderedPreview: null,
+        ...freshPreview,
       };
     },
   });
@@ -1681,7 +2461,90 @@ export function registerApprovalActions(
     input: BatchApproveWorkspaceApprovals,
     output: BatchApproveWorkspaceApprovalsResult,
     authorize: liveApprover,
+    prepareOutsideTx: async (input, prepCtx) => {
+      if (prepCtx.actor.kind !== "user" || prepCtx.actor.automation) {
+        return undefined;
+      }
+      const callerRole = await workspaceRole(
+        prepCtx.db,
+        prepCtx.organizationId,
+        prepCtx.actor.id,
+      );
+      if (callerRole !== "owner" && callerRole !== "editor") {
+        return undefined;
+      }
+      const uniqueIds = [...new Set(input.ids)];
+      if (uniqueIds.length === 0) {
+        return new Map<
+          string,
+          { ok: true; value: unknown } | { ok: false; error: unknown }
+        >();
+      }
+      const rows = await prepCtx.db
+        .select({
+          id: workspaceApprovals.id,
+          action: workspaceApprovals.action,
+          input: workspaceApprovals.input,
+          status: workspaceApprovals.status,
+          batchId: workspaceApprovals.batchId,
+          requiredApproverRole: workspaceApprovals.requiredApproverRole,
+          policyDecision: workspaceApprovals.policyDecision,
+        })
+        .from(workspaceApprovals)
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, prepCtx.organizationId),
+            inArray(workspaceApprovals.id, uniqueIds),
+          ),
+        );
+      const preparedById = new Map<
+        string,
+        { ok: true; value: unknown } | { ok: false; error: unknown }
+      >();
+      for (const row of rows) {
+        if (row.status !== "pending") continue;
+        if (
+          row.action === RUNNER_STEP_CHECKPOINT_ACTION ||
+          ((row.batchId ?? null) === null && describesItself(row.action))
+        ) {
+          continue;
+        }
+        const requiredRole =
+          row.requiredApproverRole ?? row.policyDecision?.requiredApproverRole;
+        if (requiredRole === "owner_only" && callerRole !== "owner") {
+          continue;
+        }
+        let actionDef: RegisteredAction;
+        try {
+          actionDef = actions.get(row.action);
+        } catch {
+          continue;
+        }
+        if (actionDef.governanceExcluded || !actionDef.prepareOutsideTx) {
+          continue;
+        }
+        try {
+          const parsedTarget = actionDef.input.safeParse(row.input);
+          if (!parsedTarget.success) continue;
+          const value = await actionDef.prepareOutsideTx(
+            parsedTarget.data,
+            prepCtx,
+          );
+          preparedById.set(row.id, { ok: true, value });
+        } catch (error) {
+          preparedById.set(row.id, { ok: false, error });
+        }
+      }
+      return preparedById;
+    },
     handler: async (input, ctx) => {
+      const preparedMap =
+        ctx.prepared instanceof Map
+          ? (ctx.prepared as Map<
+              string,
+              { ok: true; value: unknown } | { ok: false; error: unknown }
+            >)
+          : null;
       const results: BatchApproveResultItem[] = [];
       let approvedCount = 0;
       let failedCount = 0;
@@ -1710,6 +2573,11 @@ export function registerApprovalActions(
               "INVALID_INPUT",
               "Review this request individually: open it to see what approving will do",
             );
+          const prepEntry = preparedMap?.get(id);
+          if (prepEntry && !prepEntry.ok) {
+            throw prepEntry.error;
+          }
+          const preparedForRow = prepEntry?.ok ? prepEntry.value : undefined;
           const expectedVersion = input.expectedVersions?.[id];
           const expectedContentVersion = input.expectedContentVersions?.[id];
           const savepointHooks: Array<() => void | Promise<void>> = [];
@@ -1729,6 +2597,7 @@ export function registerApprovalActions(
               input.note,
               undefined,
               expectedContentVersion,
+              preparedForRow,
             );
           });
           for (const hook of savepointHooks) {
@@ -1808,6 +2677,13 @@ export function registerApprovalActions(
                 `Approval is already ${row.status}`,
               );
             }
+            const dbNow = await resolveDbNow(sp);
+            if (
+              row.expiresAt &&
+              new Date(row.expiresAt).getTime() <= dbNow.getTime()
+            ) {
+              throw new ActionError("CONFLICT", "Approval request has expired");
+            }
             const now = new Date();
             const [updated] = await sp
               .update(workspaceApprovals)
@@ -1844,6 +2720,7 @@ export function registerApprovalActions(
                   runId: row.runId,
                   action: row.action,
                   status: "rejected",
+                  resolution: "rejected",
                   resolvedBy: ctx.actor.id,
                   requesterKind: kind,
                   requesterId: effectiveRequesterId(row, kind),
@@ -1854,7 +2731,7 @@ export function registerApprovalActions(
               { tx: sp },
             );
 
-            return view(updated!);
+            return viewRow(updated!);
           });
           rejectedCount++;
           results.push({ id, ok: true, approval });
@@ -1880,9 +2757,98 @@ export function registerApprovalActions(
   });
 
   actions.register("workspace", {
+    name: "workspace.approval.expireSweep",
+    description:
+      "Internal expiry worker: expire overdue pending approvals in bounded batches.",
+    permission: APPROVAL_MANAGE,
+    mutation: true,
+    riskTier: "admin",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: z.strictObject({
+      limit: z.number().int().min(1).max(500).default(100),
+    }),
+    output: z.strictObject({
+      expiredCount: z.number().int().nonnegative(),
+    }),
+    authorize: serviceOnly,
+    handler: async (input, ctx) => {
+      const dbNow = await resolveDbNow(ctx.tx);
+      const dueRows = await ctx.tx
+        .select()
+        .from(workspaceApprovals)
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, ctx.organizationId),
+            eq(workspaceApprovals.status, "pending"),
+            isNotNull(workspaceApprovals.expiresAt),
+            sql`${workspaceApprovals.expiresAt} <= clock_timestamp()`,
+          ),
+        )
+        .orderBy(asc(workspaceApprovals.expiresAt), asc(workspaceApprovals.id))
+        .limit(input.limit)
+        .for("update", { skipLocked: true });
+
+      let expiredCount = 0;
+      for (const row of dueRows) {
+        const [updated] = await ctx.tx
+          .update(workspaceApprovals)
+          .set({
+            status: "expired",
+            ...(row.action === RUNNER_STEP_CHECKPOINT_ACTION
+              ? { checkpointState: "abandoned" as const }
+              : {}),
+            resolvedBy: "system:expiry",
+            resolvedAt: dbNow,
+            version: row.version + 1,
+          })
+          .where(
+            and(
+              eq(workspaceApprovals.organizationId, ctx.organizationId),
+              eq(workspaceApprovals.id, row.id),
+              eq(workspaceApprovals.status, "pending"),
+            ),
+          )
+          .returning();
+        if (!updated) continue;
+        expiredCount += 1;
+        const resolved = await resolveEffectiveRequester(ctx.tx, updated);
+        await bus.publish(
+          {
+            id: randomUUID(),
+            type: "workspace.approval.resolved",
+            aggregateId: updated.id,
+            organizationId: ctx.organizationId,
+            actor: ctx.actor,
+            occurredAt: dbNow.toISOString(),
+            payload: {
+              approvalId: updated.id,
+              agentId: updated.agentId,
+              runId: updated.runId,
+              action: updated.action,
+              status: "rejected",
+              resolution: "expired",
+              resolvedBy: "system:expiry",
+              requesterKind: resolved.kind,
+              requesterId: resolved.requesterId,
+              batchId: updated.batchId ?? null,
+              contentVersion: updated.contentVersion ?? 1,
+            },
+          },
+          { tx: ctx.tx },
+        );
+      }
+
+      return { expiredCount };
+    },
+  });
+
+  actions.register("workspace", {
     name: "workspace.approval.policy.get",
     description:
-      "Owners and editors granted approval access: read workspace approval policy (human confirmation, four-eyes, extra checks, and trust grants).",
+      "Owners and editors granted approval access: read workspace approval policy (human confirmation, four-eyes, extra checks, and trust grants) and emergency pause state.",
     permission: APPROVAL_READ,
     mutation: false,
     riskTier: "read",
@@ -1893,8 +2859,27 @@ export function registerApprovalActions(
     input: z.strictObject({}),
     output: ApprovalPolicyState,
     authorize: liveApprover,
-    handler: async (_input, ctx) =>
-      loadApprovalPolicyStrict(ctx.tx, ctx.organizationId),
+    handler: async (_input, ctx) => {
+      const policyState = await loadApprovalPolicyStrict(
+        ctx.tx,
+        ctx.organizationId,
+      );
+      const [runtimeState] = await ctx.tx
+        .select()
+        .from(workspaceApprovalRuntimeState)
+        .where(
+          eq(workspaceApprovalRuntimeState.organizationId, ctx.organizationId),
+        );
+      return {
+        ...policyState,
+        emergencyPause: {
+          paused: Boolean(runtimeState?.emergencyPausedAt),
+          emergencyPausedAt:
+            runtimeState?.emergencyPausedAt?.toISOString() ?? null,
+          emergencyPausedBy: runtimeState?.emergencyPausedBy ?? null,
+        },
+      };
+    },
   });
 
   actions.register("workspace", {
@@ -1945,6 +2930,503 @@ export function registerApprovalActions(
         parsed,
         expectedRevision,
       );
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.policy.history",
+    description:
+      "Owners and editors granted approval access: list paginated historical revisions of the workspace approval policy.",
+    permission: APPROVAL_READ,
+    mutation: false,
+    riskTier: "read",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: ListApprovalPolicyHistory,
+    output: ApprovalPolicyHistoryPage,
+    authorize: liveApprover,
+    handler: async (input, ctx) => {
+      const rows = await configurationHistory(
+        ctx.tx,
+        ctx.organizationId,
+        APPROVAL_POLICY_KEY,
+        input.limit + 1,
+        input.before,
+      );
+      const revisions = rows.slice(0, input.limit);
+      return {
+        revisions,
+        nextBefore:
+          rows.length > input.limit
+            ? (revisions.at(-1)?.revision ?? null)
+            : null,
+      };
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.policy.revert",
+    description:
+      "Owners only: revert workspace approval policy to an earlier revision without clearing emergency pause or grant operational state.",
+    permission: "configuration:publish",
+    mutation: true,
+    riskTier: "admin",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: RevertApprovalPolicy,
+    output: ConfigurationRevision,
+    authorize: liveOwner,
+    handler: async ({ targetRevision, expectedRevision }, ctx) => {
+      const [target] = await ctx.tx
+        .select()
+        .from(configurationRevisions)
+        .where(
+          and(
+            eq(configurationRevisions.organizationId, ctx.organizationId),
+            eq(configurationRevisions.key, APPROVAL_POLICY_KEY),
+            eq(configurationRevisions.revision, targetRevision),
+          ),
+        )
+        .limit(1);
+      if (!target) {
+        throw new ActionError(
+          "NOT_FOUND",
+          `Approval policy revision ${targetRevision} not found`,
+        );
+      }
+      let upgraded: ApprovalPolicyConfigurationV2;
+      try {
+        upgraded = migrateApprovalPolicyV1ToV2(
+          target.content,
+          target.schemaVersion,
+        );
+      } catch (err) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          err instanceof Error ? err.message : "Invalid approval policy revision",
+        );
+      }
+      if (upgraded.trustGrants.length > 0) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "Trust grants require Phase 2A execution authorization and budget reservations",
+        );
+      }
+      return publishConfiguration(
+        ctx,
+        bus,
+        APPROVAL_POLICY_KEY,
+        2,
+        upgraded,
+        expectedRevision,
+      );
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.policy.simulate",
+    description:
+      "Owners and editors granted approval access (browser/CLI only): simulate the effective approval policy decision for an action and actor.",
+    permission: APPROVAL_READ,
+    mutation: false,
+    riskTier: "read",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: SimulateApprovalPolicy,
+    output: SimulateApprovalPolicyResult,
+    authorize: liveApprover,
+    handler: async (input, ctx) => {
+      const registeredAction = actions.get(input.action);
+      const { content: policy } = await loadApprovalPolicyStrict(
+        ctx.tx,
+        ctx.organizationId,
+      );
+      const dbNow = await resolveDbNow(ctx.tx);
+      const [runtimeStateRow] = await ctx.tx
+        .select({
+          emergencyPausedAt: workspaceApprovalRuntimeState.emergencyPausedAt,
+          emergencyPausedBy: workspaceApprovalRuntimeState.emergencyPausedBy,
+        })
+        .from(workspaceApprovalRuntimeState)
+        .where(
+          eq(workspaceApprovalRuntimeState.organizationId, ctx.organizationId),
+        );
+      const grantStatesMap = new Map<
+        string,
+        {
+          pausedAt: Date | null;
+          pauseReason: string | null;
+          autoPausedByBreaker: boolean;
+          revocationGeneration: number;
+        }
+      >();
+      if (policy.trustGrants.length > 0) {
+        const grantRows = await ctx.tx
+          .select()
+          .from(workspaceGrantState)
+          .where(eq(workspaceGrantState.organizationId, ctx.organizationId));
+        for (const g of grantRows) {
+          grantStatesMap.set(g.grantId, {
+            pausedAt: g.pausedAt,
+            pauseReason: g.pauseReason,
+            autoPausedByBreaker: g.autoPausedByBreaker,
+            revocationGeneration: g.revocationGeneration,
+          });
+        }
+      }
+
+      let extTool: ExternalToolDescriptor | null = null;
+      if (input.externalTool) {
+        extTool =
+          (await ports
+            ?.get(ExternalToolPort)
+            ?.findTool(
+              ctx.tx,
+              ctx.organizationId,
+              input.externalTool.appSlug,
+              input.externalTool.toolName,
+            )) ?? null;
+      }
+
+      let identityEnabled = true;
+      let agentAutonomyDecision: ReturnType<typeof resolveAutonomyDecision> | null =
+        null;
+      let agentActionOverride: ReturnType<typeof resolveAutonomyDecision> | null =
+        null;
+      let simulatedUserId: string | null = null;
+      const prohibitedFourEyesMemberIds = new Set<string>();
+      if (input.requesterKind === "user") {
+        simulatedUserId = ctx.actor.id;
+        prohibitedFourEyesMemberIds.add(ctx.actor.id);
+      } else if (input.requesterKind === "agent") {
+        let agentRow: typeof managedAgents.$inferSelect | undefined;
+        if (input.agentId) {
+          [agentRow] = await ctx.tx
+            .select()
+            .from(managedAgents)
+            .where(
+              and(
+                eq(managedAgents.organizationId, ctx.organizationId),
+                eq(managedAgents.agentId, input.agentId),
+              ),
+            );
+          if (agentRow) {
+            identityEnabled = agentRow.enabled;
+            if (agentRow.ownerUserId) {
+              simulatedUserId = agentRow.ownerUserId;
+              prohibitedFourEyesMemberIds.add(agentRow.ownerUserId);
+            }
+          }
+        }
+        if (input.scheduleId) {
+          const schedStanding = await ports
+            ?.get(ScheduleStandingPort)
+            ?.standing(ctx.tx, {
+              organizationId: ctx.organizationId,
+              scheduleId: input.scheduleId,
+              allowOneShotDisabled: true,
+            });
+          if (schedStanding?.ok && schedStanding.responsibleMemberId) {
+            simulatedUserId ??= schedStanding.responsibleMemberId;
+            prohibitedFourEyesMemberIds.add(schedStanding.responsibleMemberId);
+          }
+        }
+        const agentPolicy = AgentAutonomyPolicy.parse(
+          agentRow?.autonomyPolicy ?? DEFAULT_AGENT_AUTONOMY_POLICY,
+        );
+        agentActionOverride =
+          agentPolicy.actionOverrides[registeredAction.name] ?? null;
+        agentAutonomyDecision =
+          registeredAction.name === EXTERNAL_TOOL_INVOKE_ACTION && extTool
+            ? resolveExternalToolAutonomyDecision(
+                agentPolicy,
+                registeredAction,
+                `ext.${extTool.appSlug}.${extTool.toolName}`,
+                extTool,
+              )
+            : resolveAutonomyDecision(agentPolicy, registeredAction);
+      } else if (input.requesterKind === "personal_ai") {
+        if (input.personalTokenId) {
+          const [tokenRow] = await ctx.tx
+            .select({
+              userId: personalMcpTokens.userId,
+              revokedAt: personalMcpTokens.revokedAt,
+              expiresAt: personalMcpTokens.expiresAt,
+            })
+            .from(personalMcpTokens)
+            .where(
+              and(
+                eq(personalMcpTokens.organizationId, ctx.organizationId),
+                eq(personalMcpTokens.id, input.personalTokenId),
+              ),
+            )
+            .limit(1);
+          if (tokenRow) {
+            if (
+              tokenRow.revokedAt !== null ||
+              (tokenRow.expiresAt !== null &&
+                tokenRow.expiresAt.getTime() <= dbNow.getTime())
+            ) {
+              identityEnabled = false;
+            }
+            if (tokenRow.userId) {
+              simulatedUserId = tokenRow.userId;
+              prohibitedFourEyesMemberIds.add(tokenRow.userId);
+            }
+          } else {
+            simulatedUserId = ctx.actor.id;
+            prohibitedFourEyesMemberIds.add(ctx.actor.id);
+          }
+        } else {
+          simulatedUserId = ctx.actor.id;
+          prohibitedFourEyesMemberIds.add(ctx.actor.id);
+        }
+      } else if (input.requesterKind === "automation") {
+        if (input.automationRuleId) {
+          const standing = await ports
+            ?.get(AutomationApprovalPort)
+            ?.standing(ctx.tx, {
+              organizationId: ctx.organizationId,
+              automationId: input.automationRuleId,
+              retryKey: null,
+              allowMissingRetryKey: true,
+            });
+          if (standing?.ok && standing.responsibleMemberId) {
+            simulatedUserId = standing.responsibleMemberId;
+            prohibitedFourEyesMemberIds.add(standing.responsibleMemberId);
+          }
+        }
+        if (input.scheduleId) {
+          const schedStanding = await ports
+            ?.get(ScheduleStandingPort)
+            ?.standing(ctx.tx, {
+              organizationId: ctx.organizationId,
+              scheduleId: input.scheduleId,
+              allowOneShotDisabled: true,
+            });
+          if (schedStanding?.ok && schedStanding.responsibleMemberId) {
+            simulatedUserId ??= schedStanding.responsibleMemberId;
+            prohibitedFourEyesMemberIds.add(schedStanding.responsibleMemberId);
+          }
+        }
+      }
+
+      const requesterId =
+        input.requesterKind === "agent"
+          ? (input.agentId ?? "agent:simulated")
+          : input.requesterKind === "automation"
+            ? (input.automationRuleId ??
+              input.scheduleId ??
+              "automation:simulated")
+            : (simulatedUserId ?? ctx.actor.id);
+
+      const decision = evaluateApprovalPolicy({
+        policy,
+        now: dbNow,
+        action: {
+          name: registeredAction.name,
+          plugin: registeredAction.plugin,
+          mutation: registeredAction.mutation,
+          riskTier: registeredAction.riskTier,
+          externalSend: registeredAction.externalSend,
+          alwaysRequireAgentApproval:
+            registeredAction.alwaysRequireAgentApproval,
+          governanceExcluded: registeredAction.governanceExcluded,
+          governanceCategories: registeredAction.governanceCategories,
+          allowPolicyGrant: registeredAction.allowPolicyGrant,
+        },
+        actor: {
+          requesterKind: input.requesterKind,
+          requesterId,
+          userId: simulatedUserId,
+          agentId: input.agentId ?? null,
+          personalTokenId: input.personalTokenId ?? null,
+          automationRuleId: input.automationRuleId ?? null,
+          scheduleId: input.scheduleId ?? null,
+          identityEnabled,
+          hasApprovedBy: false,
+          forceApproval: false,
+        },
+        agentAutonomyDecision,
+        agentActionOverride,
+        externalTool: extTool
+          ? {
+              installationId: extTool.appId,
+              toolName: extTool.toolName,
+              schemaHash: extTool.pinnedHash ?? null,
+              defaultApproval: extTool.defaultApproval,
+              ...(extTool.requiresReconfirmation !== undefined
+                ? { requiresReconfirmation: extTool.requiresReconfirmation }
+                : {}),
+            }
+          : null,
+        runtimeState: runtimeStateRow ?? null,
+        grantStates: grantStatesMap,
+        reservationLedgerReady: false,
+        facts: input.facts ?? {},
+      });
+
+      const { owners, eligibleEditors } = await countEligibleApproversInTx(
+        ctx.tx,
+        ctx,
+        decision.requireFourEyes ? prohibitedFourEyesMemberIds : undefined,
+        registeredAction.permission,
+      );
+      const eligibleApproversCount =
+        decision.outcome === "block"
+          ? 0
+          : decision.requiredApproverRole === "owner_only"
+            ? owners
+            : owners + eligibleEditors;
+      const callerRole =
+        ctx.actor.kind === "user"
+          ? await workspaceRole(ctx.tx, ctx.organizationId, ctx.actor.id)
+          : null;
+      const effectiveRole =
+        callerRole === "owner" || callerRole === "editor"
+          ? callerRole
+          : "none";
+
+      return {
+        decision,
+        eligibleApproversCount,
+        effectiveRole,
+      };
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.policy.catalog",
+    description:
+      "Owners and editors granted approval access (browser/CLI only): list governable actions, installed external tools, managed agents, and live approver counts.",
+    permission: APPROVAL_READ,
+    mutation: false,
+    riskTier: "read",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: z.strictObject({}),
+    output: ApprovalPolicyCatalogResult,
+    authorize: liveApprover,
+    handler: async (_input, ctx) => {
+      const catalogActions = actions
+        .catalog()
+        .map((a) => ({
+          name: a.name,
+          plugin: a.plugin,
+          description: a.description,
+          mutation: a.mutation,
+          riskTier: a.riskTier,
+          externalSend: a.externalSend,
+          alwaysRequireAgentApproval: a.alwaysRequireAgentApproval,
+          governanceCategories: [...a.governanceCategories],
+          allowPolicyGrant: a.allowPolicyGrant,
+          editableApprovalFields: [...a.editableApprovalFields],
+          governanceExcluded: a.governanceExcluded,
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const externalToolsService = ports?.get(ExternalToolPort);
+      const rawTools = externalToolsService
+        ? await externalToolsService.listEnabledTools(
+            ctx.tx,
+            ctx.organizationId,
+          )
+        : [];
+      const installedExternalTools = rawTools.map((tool) => ({
+        appId: tool.appId,
+        appSlug: tool.appSlug,
+        appName: tool.appName,
+        toolName: tool.toolName,
+        canonicalName: tool.canonicalName,
+        description: tool.description,
+        source: tool.source,
+        riskTier: tool.riskTier,
+        defaultApproval: tool.defaultApproval,
+        pinnedHash: tool.pinnedHash ?? null,
+        ...(tool.requiresReconfirmation !== undefined
+          ? { requiresReconfirmation: tool.requiresReconfirmation }
+          : {}),
+      }));
+
+      const agentRows = await ctx.tx
+        .select()
+        .from(managedAgents)
+        .where(eq(managedAgents.organizationId, ctx.organizationId))
+        .orderBy(asc(managedAgents.agentId));
+      const managedAgentsList = agentRows.map((row) => ({
+        agentId: row.agentId,
+        name: row.name,
+        description: row.description,
+        kind: row.kind,
+        enabled: row.enabled,
+        ownerUserId: row.ownerUserId,
+        autonomyPolicy: AgentAutonomyPolicy.parse(row.autonomyPolicy),
+      }));
+
+      const approverCounts = await countEligibleApproversInTx(ctx.tx, ctx);
+
+      return {
+        actions: catalogActions,
+        installedExternalTools,
+        managedAgents: managedAgentsList,
+        approverCounts,
+      };
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.emergencyPause.set",
+    description:
+      "Owners only: enable or clear the workspace emergency pause on delegated and autonomous mutations.",
+    permission: APPROVAL_MANAGE,
+    mutation: true,
+    riskTier: "admin",
+    agentInvocable: false,
+    personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
+    input: SetEmergencyPauseInput,
+    output: EmergencyPauseState,
+    authorize: liveOwner,
+    handler: async (input, ctx) => {
+      const dbNow = await resolveDbNow(ctx.tx);
+      const pausedAt = input.paused ? dbNow : null;
+      const pausedBy = input.paused ? ctx.actor.id : null;
+      const [saved] = await ctx.tx
+        .insert(workspaceApprovalRuntimeState)
+        .values({
+          organizationId: ctx.organizationId,
+          emergencyPausedAt: pausedAt,
+          emergencyPausedBy: pausedBy,
+          updatedAt: dbNow,
+        })
+        .onConflictDoUpdate({
+          target: workspaceApprovalRuntimeState.organizationId,
+          set: {
+            emergencyPausedAt: pausedAt,
+            emergencyPausedBy: pausedBy,
+            updatedAt: dbNow,
+          },
+        })
+        .returning();
+      touchRecord(ctx, {
+        module: "approvals",
+        type: "runtime-state",
+        id: ctx.organizationId,
+      });
+      return {
+        paused: Boolean(saved?.emergencyPausedAt),
+        emergencyPausedAt: saved?.emergencyPausedAt?.toISOString() ?? null,
+        emergencyPausedBy: saved?.emergencyPausedBy ?? null,
+      };
     },
   });
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ConfigurationRevision } from "./configuration.ts";
 import { MailLane } from "./email.ts";
 import { defineEvent } from "./events.ts";
 import { definePort } from "./ports.ts";
@@ -58,8 +59,16 @@ export const PendingApprovalOutcome = z.strictObject({
 });
 export type PendingApprovalOutcome = z.infer<typeof PendingApprovalOutcome>;
 
-export const ApprovalStatus = z.enum(["pending", "approved", "rejected"]);
+export const ApprovalStatus = z.enum(["pending", "approved", "rejected", "expired"]);
 export type ApprovalStatus = z.infer<typeof ApprovalStatus>;
+
+export const ExecutionBasis = z.enum([
+  "direct_human",
+  "approval",
+  "policy_grant",
+  "veto_elapsed",
+]);
+export type ExecutionBasis = z.infer<typeof ExecutionBasis>;
 
 export const CheckpointState = z.enum([
   "awaiting_approval",
@@ -349,6 +358,7 @@ export const ApprovalRenderedPreview = z.strictObject({
   subject: z.string().max(998),
   body: z.string().max(110000),
   bodyFormat: z.enum(["text", "html"]).default("text"),
+  textBody: z.string().max(20000).nullable().optional(),
   mailLane: MailLane.optional(),
 });
 export type ApprovalRenderedPreview = z.infer<typeof ApprovalRenderedPreview>;
@@ -418,6 +428,7 @@ export const ListWorkspaceApprovals = z.strictObject({
   riskTier: ActionRiskTier.optional(),
   batchId: z.uuid().optional(),
   requesterKind: RequesterKind.optional(),
+  needsMe: z.boolean().optional(),
   after: z.string().min(1).max(200).optional(),
   limit: z.number().int().min(1).max(100).default(50),
 });
@@ -429,6 +440,7 @@ export const GetWorkspaceApproval = z.strictObject({
 export type GetWorkspaceApproval = z.infer<typeof GetWorkspaceApproval>;
 
 export const CountWorkspaceApprovals = z.strictObject({
+  needsMe: z.boolean().optional(),
   limit: z.number().int().min(1).max(100).default(99),
 });
 export type CountWorkspaceApprovals = z.infer<typeof CountWorkspaceApprovals>;
@@ -522,6 +534,18 @@ export type BatchRejectWorkspaceApprovalsResult = z.infer<
   typeof BatchRejectWorkspaceApprovalsResult
 >;
 
+export const SetEmergencyPauseInput = z.strictObject({
+  paused: z.boolean(),
+});
+export type SetEmergencyPauseInput = z.infer<typeof SetEmergencyPauseInput>;
+
+export const EmergencyPauseState = z.strictObject({
+  paused: z.boolean(),
+  emergencyPausedAt: z.iso.datetime().nullable(),
+  emergencyPausedBy: z.string().nullable(),
+});
+export type EmergencyPauseState = z.infer<typeof EmergencyPauseState>;
+
 export const PublishApprovalPolicy = z.strictObject({
   content: ApprovalPolicyConfigurationV2,
   expectedRevision: z.number().int().positive().nullable(),
@@ -531,8 +555,113 @@ export type PublishApprovalPolicy = z.infer<typeof PublishApprovalPolicy>;
 export const ApprovalPolicyState = z.strictObject({
   revision: z.number().int().positive().nullable(),
   content: ApprovalPolicyConfigurationV2,
+  emergencyPause: EmergencyPauseState.optional(),
 });
 export type ApprovalPolicyState = z.infer<typeof ApprovalPolicyState>;
+
+export const ListApprovalPolicyHistory = z.strictObject({
+  limit: z.number().int().min(1).max(100).default(25),
+  before: z.number().int().positive().optional(),
+});
+export type ListApprovalPolicyHistory = z.infer<typeof ListApprovalPolicyHistory>;
+
+export const ApprovalPolicyHistoryPage = z.object({
+  revisions: z.array(ConfigurationRevision),
+  nextBefore: z.number().int().positive().nullable(),
+});
+export type ApprovalPolicyHistoryPage = z.infer<typeof ApprovalPolicyHistoryPage>;
+
+export const RevertApprovalPolicy = z.strictObject({
+  targetRevision: z.number().int().positive(),
+  expectedRevision: z.number().int().positive().nullable(),
+});
+export type RevertApprovalPolicy = z.infer<typeof RevertApprovalPolicy>;
+
+export const SimulateApprovalPolicy = z.strictObject({
+  action: z.string().min(1).max(200),
+  requesterKind: RequesterKind,
+  agentId: z.string().min(1).max(200).optional(),
+  automationRuleId: z.string().min(1).max(200).optional(),
+  scheduleId: z.uuid().optional(),
+  personalTokenId: z.string().min(1).max(200).optional(),
+  externalTool: z
+    .strictObject({
+      appSlug: z.string().min(1).max(120),
+      toolName: z.string().min(1).max(120),
+    })
+    .optional(),
+  facts: z.record(z.string(), z.unknown()).optional(),
+});
+export type SimulateApprovalPolicy = z.infer<typeof SimulateApprovalPolicy>;
+
+export const SimulateApprovalPolicyResult = z.object({
+  decision: ApprovalPolicyDecisionTrace,
+  eligibleApproversCount: z.number().int().nonnegative(),
+  effectiveRole: z.enum(["owner", "editor", "none"]),
+});
+export type SimulateApprovalPolicyResult = z.infer<
+  typeof SimulateApprovalPolicyResult
+>;
+
+export const ApprovalPolicyCatalogAction = z.object({
+  name: z.string(),
+  plugin: z.string(),
+  description: z.string(),
+  mutation: z.boolean(),
+  riskTier: ActionRiskTier,
+  externalSend: z.boolean(),
+  alwaysRequireAgentApproval: z.boolean(),
+  governanceCategories: z.array(GovernanceCategory),
+  allowPolicyGrant: z.boolean(),
+  editableApprovalFields: z.array(z.string()),
+  governanceExcluded: z.boolean(),
+});
+export type ApprovalPolicyCatalogAction = z.infer<
+  typeof ApprovalPolicyCatalogAction
+>;
+
+export const ApprovalPolicyCatalogExternalTool = z.object({
+  appId: z.uuid(),
+  appSlug: z.string(),
+  appName: z.string(),
+  toolName: z.string(),
+  canonicalName: z.string(),
+  description: z.string(),
+  source: z.enum(["http", "mcp"]),
+  riskTier: ActionRiskTier,
+  defaultApproval: z.enum(["always_approve", "auto"]),
+  pinnedHash: z.string().nullable().optional(),
+  requiresReconfirmation: z.boolean().optional(),
+});
+export type ApprovalPolicyCatalogExternalTool = z.infer<
+  typeof ApprovalPolicyCatalogExternalTool
+>;
+
+export const ApprovalPolicyCatalogManagedAgent = z.object({
+  agentId: z.string(),
+  name: z.string().nullable(),
+  description: z.string().nullable(),
+  kind: z.enum(["module", "registered"]),
+  enabled: z.boolean(),
+  ownerUserId: z.string(),
+  autonomyPolicy: AgentAutonomyPolicy,
+});
+export type ApprovalPolicyCatalogManagedAgent = z.infer<
+  typeof ApprovalPolicyCatalogManagedAgent
+>;
+
+export const ApprovalPolicyCatalogResult = z.object({
+  actions: z.array(ApprovalPolicyCatalogAction),
+  installedExternalTools: z.array(ApprovalPolicyCatalogExternalTool),
+  managedAgents: z.array(ApprovalPolicyCatalogManagedAgent),
+  approverCounts: z.object({
+    owners: z.number().int().nonnegative(),
+    eligibleEditors: z.number().int().nonnegative(),
+  }),
+});
+export type ApprovalPolicyCatalogResult = z.infer<
+  typeof ApprovalPolicyCatalogResult
+>;
 
 export const RequestApprovalCheckpoint = z.strictObject({
   checkpoint: RunnerStepCheckpoint,

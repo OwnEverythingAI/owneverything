@@ -38,7 +38,7 @@ export const workspaceApprovals = pgTable(
     fingerprint: text("fingerprint").notNull(),
     editFingerprint: text("edit_fingerprint"),
     status: text("status", {
-      enum: ["pending", "approved", "rejected"],
+      enum: ["pending", "approved", "rejected", "expired"],
     })
       .notNull()
       .default("pending"),
@@ -85,6 +85,7 @@ export const workspaceApprovals = pgTable(
       ],
     }),
     originRefId: text("origin_ref_id"),
+    retryAttempts: integer("retry_attempts").notNull().default(0),
   },
   (t) => [
     primaryKey({ columns: [t.organizationId, t.id] }),

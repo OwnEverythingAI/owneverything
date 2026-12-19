@@ -1,6 +1,7 @@
 // Server-only entry. Browser code imports `@owneverything/host/web` instead.
 export {
   corePlugins,
+  createCorePlugins,
   defineServerHost,
   configureServerHost,
   type ServerHost,

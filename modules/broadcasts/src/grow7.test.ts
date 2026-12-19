@@ -1820,13 +1820,21 @@ test(
       ownerP,
     )) as {
       summary: { excerpt: string | null };
-      renderedPreview: { body: string } | null;
+      renderedPreview: {
+        body: string;
+        bodyFormat: string;
+        textBody?: string | null;
+      } | null;
     };
+    assert.equal(htmlApproval.renderedPreview?.bodyFormat, "html");
     assert.match(
       htmlApproval.renderedPreview?.body ?? "",
       /<strong>Rendered HTML Preview Body<\/strong>/,
     );
-    assert.match(htmlApproval.renderedPreview?.body ?? "", /Fallback markdown body/);
+    assert.equal(
+      htmlApproval.renderedPreview?.textBody,
+      "Plain text alt body",
+    );
     assert.match(
       htmlApproval.summary.excerpt ?? "",
       /<strong>Rendered HTML Preview Body<\/strong>/,

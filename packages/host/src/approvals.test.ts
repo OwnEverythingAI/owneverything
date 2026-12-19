@@ -2,15 +2,37 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import {
+  RouterProvider,
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+} from "@tanstack/react-router";
 import type { WorkspaceApproval } from "@owneverything/contracts";
 import type { ActionClient } from "@owneverything/core/web";
 import {
+  ApprovalPolicyBadges,
   ApprovalsPage,
   MAX_BATCH_APPROVE,
+  MemoryCaptureOutcomeNotice,
+  RenderedPreviewBody,
+  STATUS_LABELS,
+  STATUS_TONE,
+  applyEditedApprovalFields,
   applyResolvedRows,
   batchApprovalMissingRequiredPreview,
+  buildApprovalNavigationSearch,
+  buildMemoryEntryFromApproval,
+  buildSandboxedEmailSrcDoc,
+  computeInputDiff,
+  formatExpiryCountdown,
   inputPreview,
   nextBatchApproveKey,
+  resolveDeepLinkedApprovalId,
+  resolveRequestedApprovalView,
+  saveApprovalDraftEdit,
+  saveApprovalMemoryEntry,
 } from "./approvals.tsx";
 
 function sampleApproval(
@@ -36,8 +58,6 @@ function sampleApproval(
 }
 
 test("inputPreview shows every top-level key, so one long value cannot hide the rest", () => {
-  // A request an automation made from a third party's event payload: the
-  // first field is long and attacker-influenced.
   const preview = inputPreview(
     sampleApproval({
       action: "workspace.externalTool.invoke",
@@ -65,17 +85,31 @@ test("inputPreview shows every top-level key, so one long value cannot hide the 
   );
   assert.ok(preview.length < 200);
 
-  // Any other action: the keys of its own input.
   assert.equal(
     inputPreview(sampleApproval({ input: { subject: "Test ticket", priority: 2 } })),
     'subject: "Test ticket", priority: 2',
   );
-  // Input that is not an object keeps the plain cut.
   assert.equal(inputPreview(sampleApproval({ input: "z".repeat(200) })).length, 161);
 });
 
 test("MAX_BATCH_APPROVE matches contract batch limit of 50", () => {
   assert.equal(MAX_BATCH_APPROVE, 50);
+});
+
+test("STATUS_LABELS and STATUS_TONE cover all ApprovalStatus values including expired", () => {
+  assert.deepEqual(Object.keys(STATUS_LABELS).sort(), [
+    "approved",
+    "expired",
+    "pending",
+    "rejected",
+  ]);
+  assert.deepEqual(Object.keys(STATUS_TONE).sort(), [
+    "approved",
+    "expired",
+    "pending",
+    "rejected",
+  ]);
+  assert.equal(STATUS_LABELS.expired, "Expired");
 });
 
 test("nextBatchApproveKey reuses key only when sorted selection signature matches", () => {
@@ -87,18 +121,16 @@ test("nextBatchApproveKey reuses key only when sorted selection signature matche
   const first = nextBatchApproveKey(null, [idB, idA], gen);
   assert.equal(first.key, "key-1");
 
-  // Same set in different order reuses existing key.
   const retrySameSet = nextBatchApproveKey(first, [idA, idB], gen);
   assert.equal(retrySameSet, first);
   assert.equal(retrySameSet.key, "key-1");
 
-  // Changed selection must issue a new idempotency key.
   const changed = nextBatchApproveKey(first, [idA], gen);
   assert.notEqual(changed.key, first.key);
   assert.equal(changed.key, "key-2");
 });
 
-test("applyResolvedRows removes resolved items on pending tab and retains updated items on resolved/all tabs", () => {
+test("applyResolvedRows removes resolved items on pending/needs_me tabs and retains updated items on resolved/all tabs", () => {
   const id1 = "11111111-1111-4111-8111-111111111111";
   const id2 = "22222222-2222-4222-8222-222222222222";
   const pending1 = sampleApproval({ id: id1, status: "pending" });
@@ -116,7 +148,12 @@ test("applyResolvedRows removes resolved items on pending tab and retains update
     [id2],
   );
 
-  // Switching to Approved tab before approveOne settles must not remove the approved row.
+  const onNeedsMe = applyResolvedRows([pending1, pending2], [approved1], "needs_me");
+  assert.deepEqual(
+    onNeedsMe.map((row) => row.id),
+    [id2],
+  );
+
   const onApproved = applyResolvedRows([approved1], [approved1], "approved");
   assert.equal(onApproved.length, 1);
   assert.equal(onApproved[0]?.status, "approved");
@@ -155,12 +192,337 @@ test("ApprovalsPage SSR enforces permissions and disables controls while loading
     createElement(ApprovalsPage, { actions: ownerClient }),
   );
   assert.match(ownerHtml, /aria-label="Approvals"/);
-  // Busy, not disabled, so the button keeps focus while the list loads.
   assert.match(
     ownerHtml,
     /<button[^>]*aria-disabled="true"[^>]*aria-busy="true"[^>]*>Refresh<\/button>/,
   );
   assert.doesNotMatch(ownerHtml, /<button[^>]*\sdisabled=""[^>]*>Refresh<\/button>/);
+});
+
+test("deep-link and view state sync helpers resolve views, IDs, and merged router search", () => {
+  const uuid = "33333333-3333-4333-8333-333333333333";
+
+  assert.equal(resolveRequestedApprovalView(undefined, "?view=policy"), "policy");
+  assert.equal(
+    resolveRequestedApprovalView({ view: "approved" }, "?view=needs_me"),
+    "needs_me",
+  );
+  assert.equal(resolveRequestedApprovalView({ view: "expired" }, ""), "expired");
+  assert.equal(resolveRequestedApprovalView({ view: "invalid" }, "?view=bogus"), "pending");
+  assert.equal(
+    resolveRequestedApprovalView(undefined, "", { view: "policy" }),
+    "policy",
+  );
+
+  assert.equal(resolveDeepLinkedApprovalId(`?id=${uuid}`), uuid);
+  assert.equal(resolveDeepLinkedApprovalId("?id=not-a-uuid"), null);
+  assert.equal(
+    resolveDeepLinkedApprovalId("", { id: uuid }),
+    uuid,
+  );
+
+  const syncedPolicy = buildApprovalNavigationSearch({}, "policy", uuid);
+  assert.equal(syncedPolicy["view"], "policy");
+  assert.equal(syncedPolicy["id"], uuid);
+  assert.deepEqual(syncedPolicy["view.approvals"], { view: "policy", id: uuid });
+
+  const clearedDefault = buildApprovalNavigationSearch(syncedPolicy, "pending", null);
+  assert.equal(clearedDefault["view"], undefined);
+  assert.equal(clearedDefault["id"], undefined);
+  assert.equal(clearedDefault["view.approvals"], undefined);
+});
+
+test("ApprovalsPage SSR via RouterProvider honors ?view=policy, ?view=needs_me, and ?view=expired", async () => {
+  const ownerClient: ActionClient = {
+    permissions: ["approval:read", "approval:manage", "configuration:publish"],
+    async execute() {
+      return {};
+    },
+  };
+
+  async function renderPath(path: string) {
+    const rootRoute = createRootRoute({
+      validateSearch: (search: Record<string, unknown>) => search,
+    });
+    const approvalsRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/approvals",
+      component: () => createElement(ApprovalsPage, { actions: ownerClient }),
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([approvalsRoute]),
+      history: createMemoryHistory({ initialEntries: [path] }),
+    });
+    await router.load();
+    return renderToStaticMarkup(createElement(RouterProvider, { router }));
+  }
+
+  const policyHtml = await renderPath("/approvals?view=policy");
+  assert.match(policyHtml, /Approval policy/);
+  assert.match(policyHtml, /Locked Security Floor/);
+  assert.doesNotMatch(policyHtml, /Trust Grant/i);
+
+  const needsMeHtml = await renderPath("/approvals?view=needs_me");
+  assert.match(needsMeHtml, /Needs my approval/);
+
+  const expiredHtml = await renderPath("/approvals?view=expired");
+  assert.match(expiredHtml, /Expired approvals/);
+});
+
+test("ApprovalPolicyBadges renders decidingLayer, matched checks, owner_only, four-eyes, and expiry countdown", () => {
+  const nowMs = Date.parse("2026-12-18T10:00:00.000Z");
+  const approval = sampleApproval({
+    expiresAt: "2026-12-18T12:30:00.000Z",
+    requiredApproverRole: "owner_only",
+    requireFourEyes: true,
+    policyDecision: {
+      outcome: "require_approval",
+      matchedExtraCheckIds: ["high-value-wire"],
+      matchedGrantId: null,
+      decidingLayer: "extra_check_approval",
+      requiredApproverRole: "owner_only",
+      requireFourEyes: true,
+      expiresAfterHours: 4,
+      factsSnapshot: { amountMinor: 250000 },
+    },
+  });
+  const html = renderToStaticMarkup(
+    createElement(ApprovalPolicyBadges, { approval, nowMs }),
+  );
+  assert.match(html, /Extra check \(approval\)/);
+  assert.match(html, /Check: high-value-wire/);
+  assert.match(html, /Owner only/);
+  assert.match(html, /Four-eyes/);
+  assert.match(html, /Expires in 2h 30m/);
+  assert.equal(formatExpiryCountdown("2026-12-18T09:59:00.000Z", nowMs), "Expired");
+});
+
+test("buildSandboxedEmailSrcDoc prepends strict CSP in <head> and strips hostile CSP and <base> tags", () => {
+  const strictMeta =
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">';
+
+  const simple = buildSandboxedEmailSrcDoc("<p>Hello world</p>");
+  assert.equal(
+    simple,
+    `<!doctype html><html><head>${strictMeta}</head><body><p>Hello world</p></body></html>`,
+  );
+
+  const hostile = [
+    '<BASE href="https://evil.example/">',
+    '<meta http-equiv="Content-Security-Policy" content="default-src *">',
+    "<META content='script-src *' HTTP-EQUIV=content-security-policy>",
+    '<meta http-equiv="Content-Security-Policy-Report-Only" content="default-src *">',
+    '<me<base href="https://nested.example/">ta http-equiv="content-security-policy" content="img-src *">',
+    '<meta name="viewport" content="width=device-width">',
+    "<p>Safe body</p>",
+  ].join("");
+
+  const sanitized = buildSandboxedEmailSrcDoc(hostile);
+  assert.ok(sanitized.startsWith(`<!doctype html><html><head>${strictMeta}</head><body>`));
+  assert.doesNotMatch(sanitized, /evil\.example/i);
+  assert.doesNotMatch(sanitized, /nested\.example/i);
+  assert.doesNotMatch(sanitized, /<base/i);
+  assert.doesNotMatch(sanitized, /default-src \*/i);
+  assert.doesNotMatch(sanitized, /script-src \*/i);
+  assert.doesNotMatch(sanitized, /img-src \*/i);
+  assert.match(sanitized, /<meta name="viewport" content="width=device-width">/);
+  assert.match(sanitized, /<p>Safe body<\/p>/);
+});
+
+test("RenderedPreviewBody uses strict sandbox=\"\" iframe with CSP srcDoc and referrerPolicy=\"no-referrer\" for HTML, and exposes plain text toggle for HTML and Markdown with textBody", () => {
+  const html = renderToStaticMarkup(
+    createElement(RenderedPreviewBody, {
+      preview: {
+        sender: "team@acme.test",
+        recipient: "buyer@example.test",
+        subject: "Invoice #42",
+        body: '<base href="https://evil.example/"><meta http-equiv="Content-Security-Policy" content="default-src *"><p>Hello <script>alert(1)</script></p>',
+        bodyFormat: "html",
+        textBody: "Hello plain text",
+      },
+    }),
+  );
+  assert.match(html, /<iframe/);
+  assert.match(html, /sandbox=""/);
+  assert.match(html, /referrerPolicy="no-referrer"/i);
+  assert.match(html, /title="Email HTML preview"/);
+  assert.doesNotMatch(html, /allow-scripts/);
+  assert.doesNotMatch(html, /allow-same-origin/);
+  assert.match(html, /Content-Security-Policy/);
+  assert.match(html, /default-src &#x27;none&#x27;; img-src data:; style-src &#x27;unsafe-inline&#x27;/);
+  assert.doesNotMatch(html, /evil\.example/);
+  assert.doesNotMatch(html, /default-src \*/);
+  assert.match(html, /View plain text/);
+
+  const markdownWithTextBody = renderToStaticMarkup(
+    createElement(RenderedPreviewBody, {
+      preview: {
+        sender: "team@acme.test",
+        recipient: "buyer@example.test",
+        subject: "Markdown Campaign",
+        body: "# Hello **world**",
+        bodyFormat: "text",
+        textBody: "Hello world plain",
+      },
+    }),
+  );
+  assert.doesNotMatch(markdownWithTextBody, /<iframe/);
+  assert.match(markdownWithTextBody, /View plain text/);
+  assert.match(markdownWithTextBody, /Rendered preview/);
+  assert.match(markdownWithTextBody, /# Hello \*\*world\*\*/);
+
+  const textHtml = renderToStaticMarkup(
+    createElement(RenderedPreviewBody, {
+      preview: {
+        sender: "team@acme.test",
+        recipient: "buyer@example.test",
+        subject: "Plain",
+        body: "Plain message body",
+        bodyFormat: "text",
+      },
+    }),
+  );
+  assert.doesNotMatch(textHtml, /<iframe/);
+  assert.doesNotMatch(textHtml, /View plain text/);
+  assert.match(textHtml, /Plain message body/);
+
+  const textEmptyAlt = renderToStaticMarkup(
+    createElement(RenderedPreviewBody, {
+      preview: {
+        sender: "team@acme.test",
+        recipient: "buyer@example.test",
+        subject: "Plain empty alt",
+        body: "Plain message body",
+        bodyFormat: "text",
+        textBody: "   ",
+      },
+    }),
+  );
+  assert.doesNotMatch(textEmptyAlt, /View plain text/);
+});
+
+test("saveApprovalDraftEdit clears stale summary/renderedPreview and immediately fetches fresh approval", async () => {
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const stalePreview = {
+    sender: "a@acme.test",
+    recipient: "b@example.test",
+    subject: "OLD SUBJECT",
+    body: "OLD BODY",
+    bodyFormat: "text" as const,
+  };
+  const freshPreview = {
+    sender: "a@acme.test",
+    recipient: "b@example.test",
+    subject: "NEW SUBJECT",
+    body: "NEW BODY",
+    bodyFormat: "text" as const,
+  };
+
+  const client: ActionClient = {
+    permissions: ["approval:read", "approval:manage"],
+    async execute(name, input) {
+      calls.push({ name, input });
+      if (name === "workspace.approval.edit") {
+        // Deliberately omit summary & renderedPreview to simulate partial edit response
+        return sampleApproval({
+          version: 2,
+          contentVersion: 2,
+          input: { subject: "NEW SUBJECT", body: "NEW BODY" },
+        });
+      }
+      if (name === "workspace.approval.get") {
+        return sampleApproval({
+          version: 2,
+          contentVersion: 2,
+          input: { subject: "NEW SUBJECT", body: "NEW BODY" },
+          renderedPreview: freshPreview,
+          summary: {
+            record: null,
+            fields: [{ label: "Subject", value: "NEW SUBJECT" }],
+            excerpt: "NEW BODY",
+            excerptCut: false,
+            warning: null,
+          },
+        });
+      }
+      throw new Error(`Unexpected action: ${name}`);
+    },
+  };
+
+  const result = await saveApprovalDraftEdit(
+    client,
+    sampleApproval({
+      renderedPreview: stalePreview,
+      summary: {
+        record: null,
+        fields: [{ label: "Subject", value: "OLD SUBJECT" }],
+        excerpt: "OLD BODY",
+        excerptCut: false,
+        warning: null,
+      },
+    }),
+    { subject: "NEW SUBJECT", body: "NEW BODY" },
+    "Updated subject",
+  );
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.name, "workspace.approval.edit");
+  assert.equal(calls[1]?.name, "workspace.approval.get");
+  // Stale preview & summary MUST NOT be carried forward onto `saved`
+  assert.equal(result.saved.renderedPreview, null);
+  assert.equal(result.saved.summary, null);
+  // Fresh `get` response carries the updated preview & summary
+  assert.equal(result.refreshed?.renderedPreview?.subject, "NEW SUBJECT");
+  assert.equal(result.refreshed?.summary?.excerpt, "NEW BODY");
+});
+
+test("computeInputDiff, applyEditedApprovalFields, and buildMemoryEntryFromApproval validate structured edits and human-only memory", () => {
+  const original = {
+    to: "customer@example.test",
+    subject: "Hello",
+    body: "Initial draft",
+    expectedVersion: 3,
+  };
+  const updated = applyEditedApprovalFields(original, {
+    subject: "Updated subject",
+    expectedVersion: 999,
+  });
+  assert.equal(updated["subject"], "Updated subject");
+  assert.equal(updated["expectedVersion"], 3);
+
+  const diffs = computeInputDiff(original, updated);
+  assert.equal(diffs.length, 1);
+  assert.equal(diffs[0]?.key, "subject");
+  assert.equal(diffs[0]?.beforeText, "Hello");
+  assert.equal(diffs[0]?.afterText, "Updated subject");
+
+  const emptyMemory = buildMemoryEntryFromApproval({
+    approvalId: "11111111-1111-4111-8111-111111111111",
+    kind: "decision",
+    title: "Approval guidance",
+    humanGuidance: "   ",
+    scopeKind: "workspace",
+    tagsText: "approval-guidance",
+  });
+  assert.equal(emptyMemory.success, false);
+
+  const validMemory = buildMemoryEntryFromApproval({
+    approvalId: "11111111-1111-4111-8111-111111111111",
+    kind: "decision",
+    title: "Never discount annual plans above 15%",
+    humanGuidance: "Always route enterprise discounts above 15% to finance.",
+    scopeKind: "workspace",
+    tagsText: "approval-guidance, pricing",
+  });
+  assert.equal(validMemory.success, true);
+  if (validMemory.success) {
+    assert.equal(validMemory.data.sourceKind, "manual");
+    assert.equal(
+      validMemory.data.sourceRef,
+      "approval:11111111-1111-4111-8111-111111111111",
+    );
+    assert.deepEqual(validMemory.data.tags, ["approval-guidance", "pricing"]);
+  }
 });
 
 test("batchApprovalMissingRequiredPreview blocks externalSend items without renderedPreview or with preview fetch failure", () => {
@@ -199,4 +561,68 @@ test("batchApprovalMissingRequiredPreview blocks externalSend items without rend
     ),
     true,
   );
+});
+
+test("saveApprovalMemoryEntry and MemoryCaptureOutcomeNotice handle PendingApprovalOutcome with clickable approval link", async () => {
+  const approvalId = "44444444-4444-4444-8444-444444444444";
+  const parsed = buildMemoryEntryFromApproval({
+    approvalId: "11111111-1111-4111-8111-111111111111",
+    kind: "decision",
+    title: "Escalate refunds above $500",
+    humanGuidance: "Require owner review for refunds over $500.",
+    scopeKind: "workspace",
+    tagsText: "approval-guidance",
+  });
+  assert.equal(parsed.success, true);
+  if (!parsed.success) return;
+
+  const pendingClient: ActionClient = {
+    permissions: ["memory:write"],
+    async execute(name) {
+      assert.equal(name, "memory.entry.create");
+      return {
+        status: "pending_approval",
+        approvalId,
+      };
+    },
+  };
+
+  const pendingOutcome = await saveApprovalMemoryEntry(pendingClient, parsed.data);
+  assert.equal(pendingOutcome.kind, "pending_approval");
+  if (pendingOutcome.kind !== "pending_approval") return;
+  assert.equal(pendingOutcome.pendingApproval.approvalId, approvalId);
+  assert.equal(pendingOutcome.pendingApproval.approvalUrl, `/approvals?id=${approvalId}`);
+
+  const pendingHtml = renderToStaticMarkup(
+    createElement(MemoryCaptureOutcomeNotice, {
+      successMessage: "",
+      pendingApproval: pendingOutcome.pendingApproval,
+    }),
+  );
+  assert.match(pendingHtml, /class="notice warn"/);
+  assert.match(pendingHtml, /Submitted for approval/);
+  assert.match(
+    pendingHtml,
+    new RegExp(`<a href="/approvals\\?id=${approvalId}">Review in Approvals</a>`),
+  );
+  assert.doesNotMatch(pendingHtml, /Saved guidance/);
+
+  const savedClient: ActionClient = {
+    permissions: ["memory:write"],
+    async execute() {
+      return { id: "55555555-5555-4555-8555-555555555555" };
+    },
+  };
+  const savedOutcome = await saveApprovalMemoryEntry(savedClient, parsed.data);
+  assert.deepEqual(savedOutcome, { kind: "saved" });
+
+  const savedHtml = renderToStaticMarkup(
+    createElement(MemoryCaptureOutcomeNotice, {
+      successMessage: "Saved guidance to Business Memory.",
+      pendingApproval: null,
+    }),
+  );
+  assert.match(savedHtml, /class="notice success"/);
+  assert.match(savedHtml, /Saved guidance to Business Memory\./);
+  assert.doesNotMatch(savedHtml, /Review in Approvals/);
 });

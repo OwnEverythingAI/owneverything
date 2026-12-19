@@ -32,8 +32,10 @@ import {
 import {
   errorText,
   formatDateTime,
+  parsePendingApprovalOutcome,
   type ActionClient,
   type ModulePageProps,
+  type PendingApprovalOutcomeDescriptor,
   type WebModule,
 } from "@owneverything/core/web";
 import { manifest } from "./index.ts";
@@ -153,6 +155,8 @@ function LiveBroadcasts({
   );
   const [detailBusy, setDetailBusy] = useState(false);
   const [detailError, setDetailError] = useState("");
+  const [pendingApproval, setPendingApproval] =
+    useState<PendingApprovalOutcomeDescriptor | null>(null);
 
   const [senders, setSenders] = useState<SenderView[]>([]);
   const [nextSenderCursor, setNextSenderCursor] = useState<string | null>(null);
@@ -279,11 +283,13 @@ function LiveBroadcasts({
       setDeliveries([]);
       setNextDeliveryCursor(null);
       setDetailError("");
+      setPendingApproval(null);
       return;
     }
     let cancelled = false;
     setDetailBusy(true);
     setDetailError("");
+    setPendingApproval(null);
     void Promise.all([
       actions.execute("broadcasts.campaign.get", { id: activeCampaignId }),
       actions.execute("broadcasts.campaign.previewAudience", {
@@ -391,12 +397,18 @@ function LiveBroadcasts({
     if (!confirmed) return;
     setSaving(true);
     setDetailError("");
+    setPendingApproval(null);
     try {
-      await actions.execute(
+      const result = await actions.execute(
         "broadcasts.campaign.send",
         { id: campaign.id, expectedVersion: campaign.version },
         crypto.randomUUID(),
       );
+      const pending = parsePendingApprovalOutcome(result);
+      if (pending) {
+        setPendingApproval(pending);
+        return;
+      }
       refresh();
     } catch (cause) {
       setDetailError(errorText(cause));
@@ -409,12 +421,18 @@ function LiveBroadcasts({
     if (saving) return;
     setSaving(true);
     setDetailError("");
+    setPendingApproval(null);
     try {
-      await actions.execute(
+      const result = await actions.execute(
         "broadcasts.campaign.pause",
         { id: campaign.id, expectedVersion: campaign.version },
         crypto.randomUUID(),
       );
+      const pending = parsePendingApprovalOutcome(result);
+      if (pending) {
+        setPendingApproval(pending);
+        return;
+      }
       refresh();
     } catch (cause) {
       setDetailError(errorText(cause));
@@ -437,12 +455,18 @@ function LiveBroadcasts({
     if (!confirmed) return;
     setSaving(true);
     setDetailError("");
+    setPendingApproval(null);
     try {
-      await actions.execute(
+      const result = await actions.execute(
         "broadcasts.campaign.cancel",
         { id: campaign.id, expectedVersion: campaign.version },
         crypto.randomUUID(),
       );
+      const pending = parsePendingApprovalOutcome(result);
+      if (pending) {
+        setPendingApproval(pending);
+        return;
+      }
       refresh();
     } catch (cause) {
       setDetailError(errorText(cause));
@@ -945,6 +969,14 @@ function LiveBroadcasts({
             <p className="notice danger" role="alert">
               {detailError}
             </p>
+          )}
+          {pendingApproval && (
+            <div className="notice warn" role="status">
+              <span>
+                {pendingApproval.message}{" "}
+                <a href={pendingApproval.approvalUrl}>Review in Approvals</a>
+              </span>
+            </div>
           )}
           {detailBusy && !selected && (
             <p role="status" className="module-status">
@@ -1473,6 +1505,8 @@ function ScheduleCampaignForm({
       new Date(Date.now() + 60 * 60 * 1000).toISOString().slice(0, 16),
   );
   const [error, setError] = useState("");
+  const [pendingApproval, setPendingApproval] =
+    useState<PendingApprovalOutcomeDescriptor | null>(null);
   const [retryKey] = useState(() => crypto.randomUUID());
 
   async function submit(e: React.FormEvent) {
@@ -1485,8 +1519,9 @@ function ScheduleCampaignForm({
     }
     setBusy(true);
     setError("");
+    setPendingApproval(null);
     try {
-      await actions.execute(
+      const result = await actions.execute(
         "broadcasts.campaign.schedule",
         {
           id: campaign.id,
@@ -1495,6 +1530,11 @@ function ScheduleCampaignForm({
         },
         retryKey,
       );
+      const pending = parsePendingApprovalOutcome(result);
+      if (pending) {
+        setPendingApproval(pending);
+        return;
+      }
       onDone(true);
     } catch (cause) {
       setError(errorText(cause));
@@ -1522,6 +1562,14 @@ function ScheduleCampaignForm({
         <p className="notice danger" role="alert">
           {error}
         </p>
+      )}
+      {pendingApproval && (
+        <div className="notice warn" role="status">
+          <span>
+            {pendingApproval.message}{" "}
+            <a href={pendingApproval.approvalUrl}>Review in Approvals</a>
+          </span>
+        </div>
       )}
       <div className="dialog-actions">
         <button

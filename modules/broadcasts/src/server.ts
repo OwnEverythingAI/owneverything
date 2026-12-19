@@ -595,23 +595,23 @@ async function assertBroadcastSendPrerequisites(
   return fromEmail;
 }
 
-function buildBroadcastApprovalPreviewBody(campaign: CampaignRow): string {
-  const rawMarkdown = campaign.bodyMarkdown.trim();
-  const rawText = campaign.bodyText?.trim() ?? null;
+function buildBroadcastApprovalPreviewContent(campaign: CampaignRow): {
+  body: string;
+  bodyFormat: "text" | "html";
+  textBody: string | null;
+} {
   if (campaign.bodyHtml !== null) {
-    const parts = [
-      `HTML body:\n${campaign.bodyHtml}`,
-      `Markdown body:\n${campaign.bodyMarkdown}`,
-    ];
-    if (rawText !== null && rawText !== rawMarkdown) {
-      parts.push(`Plain-text alternative:\n${rawText}`);
-    }
-    return parts.join("\n\n");
+    return {
+      body: campaign.bodyHtml.slice(0, 110_000),
+      bodyFormat: "html",
+      textBody: (campaign.bodyText ?? campaign.bodyMarkdown).slice(0, 20_000),
+    };
   }
-  if (rawText !== null && rawText !== rawMarkdown) {
-    return `HTML (rendered from Markdown):\n${rawMarkdown}\n\nPlain-text alternative:\n${rawText}`;
-  }
-  return campaign.bodyMarkdown;
+  return {
+    body: campaign.bodyMarkdown.slice(0, 110_000),
+    bodyFormat: "text",
+    textBody: campaign.bodyText !== null ? campaign.bodyText.slice(0, 20_000) : null,
+  };
 }
 
 function buildCampaignApprovalSummary(
@@ -621,9 +621,7 @@ function buildCampaignApprovalSummary(
   warning: string | null,
 ): ApprovalSummary {
   const excerptSource =
-    campaign.bodyHtml !== null
-      ? buildBroadcastApprovalPreviewBody(campaign)
-      : campaign.bodyMarkdown;
+    campaign.bodyHtml !== null ? campaign.bodyHtml : campaign.bodyMarkdown;
   return {
     record: { module: "broadcasts", type: "campaign", id: campaign.id },
     fields: [
@@ -635,6 +633,79 @@ function buildCampaignApprovalSummary(
     excerpt: excerptSource.slice(0, 1500),
     excerptCut: excerptSource.length > 1500,
     warning: warning ? warning.slice(0, 300) : null,
+  };
+}
+
+async function loadCampaignPolicyFacts(
+  ctx: ActionContext & { prepared?: unknown },
+  campaignId: string,
+): Promise<Record<string, unknown>> {
+  const [campaign] = await ctx.tx
+    .select()
+    .from(broadcastCampaigns)
+    .where(
+      and(
+        eq(broadcastCampaigns.organizationId, ctx.organizationId),
+        eq(broadcastCampaigns.id, campaignId),
+      ),
+    )
+    .limit(1);
+  if (!campaign) return {};
+
+  const prepared = ctx.prepared as SegmentationSnapshotResult | null | undefined;
+  let recipientCount = 0;
+  if (campaign.audienceId) {
+    const audience = await resolveCampaignAudienceConfig(
+      ctx.tx,
+      ctx.organizationId,
+      campaign,
+    );
+    const candidates =
+      campaign.audienceSnapshotJson ?? prepared?.candidates ?? null;
+    if (!audience || !candidates) {
+      throw new ActionError(
+        "CONFLICT",
+        "Segmented audience snapshot could not be resolved for approval policy evaluation",
+      );
+    }
+    const resolved = await resolveSegmentedAudienceCandidatesInTx(
+      ctx.tx,
+      ctx.organizationId,
+      audience,
+      candidates,
+    );
+    recipientCount = resolved.eligible.length;
+  } else {
+    const audience = await resolveCampaignAudience(
+      ctx.tx,
+      ctx.organizationId,
+      campaign.audienceFilter ?? {},
+      { topicKey: campaign.topicKey },
+    );
+    recipientCount = audience.preview.sendableCount;
+  }
+
+  let senderId: string | null = campaign.broadcastSenderId ?? null;
+  if (!senderId) {
+    const settings = await broadcastsConfiguration(ctx.tx, ctx.organizationId);
+    const candidateFrom = campaign.fromEmail ?? settings.defaultFromEmail;
+    if (candidateFrom) {
+      const registeredSender = await findBroadcastSenderForCampaign(
+        ctx.tx,
+        ctx.organizationId,
+        {
+          broadcastSenderId: campaign.broadcastSenderId,
+          fromEmail: candidateFrom,
+        },
+      );
+      senderId = registeredSender?.id ?? null;
+    }
+  }
+
+  return {
+    recipientCount,
+    audienceId: campaign.audienceId ?? null,
+    senderId,
   };
 }
 
@@ -1501,6 +1572,7 @@ export function createBroadcastsServerPlugin(
         permission: "broadcasts:write",
         mutation: true,
         riskTier: "internal_write",
+        governanceCategories: ["compliance"],
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         input: RecordBroadcastConsent,
@@ -1576,6 +1648,7 @@ export function createBroadcastsServerPlugin(
         permission: "broadcasts:write",
         mutation: true,
         riskTier: "internal_write",
+        governanceCategories: ["compliance"],
         agentInvocable: true,
         input: RevokeBroadcastConsent,
         output: z.strictObject({ revokedCount: z.number().int().nonnegative() }),
@@ -2572,8 +2645,13 @@ export function createBroadcastsServerPlugin(
             db,
             organizationId,
             campaign,
-          ).catch(() => null);
-          if (!audience) return null;
+          );
+          if (!audience) {
+            throw new ActionError(
+              "CONFLICT",
+              "Segmented audience snapshot could not be resolved for approval policy evaluation",
+            );
+          }
           return prepareSegmentationSnapshot({
             execute,
             organizationId,
@@ -2615,8 +2693,13 @@ export function createBroadcastsServerPlugin(
           }
           await assertBroadcastSendPrerequisites(ctx, campaign, config);
         },
+        approvalPolicyFacts: async (input, ctx) =>
+          loadCampaignPolicyFacts(ctx, input.id),
         approvalSummary: async (input, ctx) => {
           const campaign = await loadCampaign(ctx, input.id);
+          const prepared = (
+            ctx as { prepared?: SegmentationSnapshotResult | null }
+          ).prepared;
           let sendableText = "0";
           if (campaign.audienceId) {
             const audience = await resolveCampaignAudienceConfig(
@@ -2629,12 +2712,14 @@ export function createBroadcastsServerPlugin(
               ctx.organizationId,
               campaign.audienceId,
             ).catch(() => null);
-            if (audience && campaign.audienceSnapshotJson) {
+            const candidates =
+              campaign.audienceSnapshotJson ?? prepared?.candidates ?? null;
+            if (audience && candidates) {
               const resolved = await resolveSegmentedAudienceCandidatesInTx(
                 ctx.tx,
                 ctx.organizationId,
                 audience,
-                campaign.audienceSnapshotJson,
+                candidates,
               );
               sendableText = String(resolved.eligible.length);
             } else {
@@ -2684,6 +2769,9 @@ export function createBroadcastsServerPlugin(
         },
         approvalPreview: async (input, ctx) => {
           const campaign = await loadCampaign(ctx, input.id);
+          const prepared = (
+            ctx as { prepared?: SegmentationSnapshotResult | null }
+          ).prepared;
           const settings = await broadcastsConfiguration(
             ctx.tx,
             ctx.organizationId,
@@ -2700,12 +2788,14 @@ export function createBroadcastsServerPlugin(
               ctx.organizationId,
               campaign.audienceId,
             ).catch(() => null);
-            if (audience && campaign.audienceSnapshotJson) {
+            const candidates =
+              campaign.audienceSnapshotJson ?? prepared?.candidates ?? null;
+            if (audience && candidates) {
               const resolved = await resolveSegmentedAudienceCandidatesInTx(
                 ctx.tx,
                 ctx.organizationId,
                 audience,
-                campaign.audienceSnapshotJson,
+                candidates,
               );
               recipientSummary = `${resolved.eligible.length} sendable recipients (${resolved.suppressedCount} suppressed) · scheduled ${input.scheduledAt}`;
             } else {
@@ -2728,8 +2818,7 @@ export function createBroadcastsServerPlugin(
             sender: fromEmail.slice(0, 320),
             recipient: recipientSummary.slice(0, 320),
             subject: campaign.subject.slice(0, 998),
-            body: buildBroadcastApprovalPreviewBody(campaign),
-            bodyFormat: "text" as const,
+            ...buildBroadcastApprovalPreviewContent(campaign),
             mailLane: "broadcast_bulk" as const,
           };
         },
@@ -2865,8 +2954,13 @@ export function createBroadcastsServerPlugin(
             db,
             organizationId,
             campaign,
-          ).catch(() => null);
-          if (!audience) return null;
+          );
+          if (!audience) {
+            throw new ActionError(
+              "CONFLICT",
+              "Segmented audience snapshot could not be resolved for approval policy evaluation",
+            );
+          }
           return prepareSegmentationSnapshot({
             execute,
             organizationId,
@@ -2920,8 +3014,13 @@ export function createBroadcastsServerPlugin(
           }
           await assertBroadcastSendPrerequisites(ctx, campaign, config);
         },
+        approvalPolicyFacts: async (input, ctx) =>
+          loadCampaignPolicyFacts(ctx, input.id),
         approvalSummary: async (input, ctx) => {
           const campaign = await loadCampaign(ctx, input.id);
+          const prepared = (
+            ctx as { prepared?: SegmentationSnapshotResult | null }
+          ).prepared;
           let recipientsSummary = "0 sendable";
           if (campaign.audienceId) {
             const audience = await resolveCampaignAudienceConfig(
@@ -2934,12 +3033,14 @@ export function createBroadcastsServerPlugin(
               ctx.organizationId,
               campaign.audienceId,
             ).catch(() => null);
-            if (audience && campaign.audienceSnapshotJson) {
+            const candidates =
+              campaign.audienceSnapshotJson ?? prepared?.candidates ?? null;
+            if (audience && candidates) {
               const resolved = await resolveSegmentedAudienceCandidatesInTx(
                 ctx.tx,
                 ctx.organizationId,
                 audience,
-                campaign.audienceSnapshotJson,
+                candidates,
               );
               recipientsSummary = `${resolved.eligible.length} sendable (${resolved.suppressedCount} suppressed, ${resolved.missingConsentCount} unconfirmed)`;
             } else {
@@ -2997,6 +3098,9 @@ export function createBroadcastsServerPlugin(
         },
         approvalPreview: async (input, ctx) => {
           const campaign = await loadCampaign(ctx, input.id);
+          const prepared = (
+            ctx as { prepared?: SegmentationSnapshotResult | null }
+          ).prepared;
           const settings = await broadcastsConfiguration(
             ctx.tx,
             ctx.organizationId,
@@ -3013,12 +3117,14 @@ export function createBroadcastsServerPlugin(
               ctx.organizationId,
               campaign.audienceId,
             ).catch(() => null);
-            if (audience && campaign.audienceSnapshotJson) {
+            const candidates =
+              campaign.audienceSnapshotJson ?? prepared?.candidates ?? null;
+            if (audience && candidates) {
               const resolved = await resolveSegmentedAudienceCandidatesInTx(
                 ctx.tx,
                 ctx.organizationId,
                 audience,
-                campaign.audienceSnapshotJson,
+                candidates,
               );
               recipientSummary = `${resolved.eligible.length} sendable recipients (${resolved.suppressedCount} suppressed)`;
             } else {
@@ -3041,8 +3147,7 @@ export function createBroadcastsServerPlugin(
             sender: fromEmail.slice(0, 320),
             recipient: recipientSummary.slice(0, 320),
             subject: campaign.subject.slice(0, 998),
-            body: buildBroadcastApprovalPreviewBody(campaign),
-            bodyFormat: "text" as const,
+            ...buildBroadcastApprovalPreviewContent(campaign),
             mailLane: "broadcast_bulk" as const,
           };
         },
@@ -3569,6 +3674,7 @@ export function createBroadcastsServerPlugin(
         permission: "broadcasts:send",
         mutation: true,
         riskTier: "external_effect",
+        governanceCategories: ["destructive"],
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         input: CancelBroadcastCampaign,
@@ -3828,6 +3934,7 @@ export function createBroadcastsServerPlugin(
         permission: "broadcasts:manage",
         mutation: true,
         riskTier: "internal_write",
+        governanceCategories: ["compliance"],
         agentInvocable: true,
         input: AddBroadcastSuppression,
         output: BroadcastSuppressionView,
@@ -3869,6 +3976,7 @@ export function createBroadcastsServerPlugin(
         permission: "broadcasts:manage",
         mutation: true,
         riskTier: "external_effect",
+        governanceCategories: ["compliance"],
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         input: RemoveBroadcastSuppression,

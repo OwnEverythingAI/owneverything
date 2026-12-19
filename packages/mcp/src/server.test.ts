@@ -92,7 +92,9 @@ test("tools/list scopes to permitted read actions and agent-invocable mutations 
   const session = await connect(principal);
   try {
     const { tools } = await session.client.listTools();
-    const reads = readOnlyActions(session.platform.actions);
+    const reads = readOnlyActions(session.platform.actions).filter(
+      (a) => a.agentInvocable,
+    );
     assert.deepEqual(
       tools.map((t) => t.name),
       [

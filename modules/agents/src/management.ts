@@ -457,6 +457,7 @@ export function installManagement(
     permission: "agents:manage",
     mutation: true,
     riskTier: "admin",
+    governanceCategories: ["spend"],
     input: ConfigureAgentBudget,
     output: AgentBudget,
     authorize: managementOwner,

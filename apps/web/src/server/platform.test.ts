@@ -199,6 +199,7 @@ test(
         "remote-plugins:external-tool-executions",
         "remote-plugins:remote-runs",
         "support:email-replies",
+        "workspace:approval-lifecycle",
         "workspace:email-reconcile",
         "workspace:notification-delivery",
         "workspace:suppression-mirror",
@@ -895,7 +896,7 @@ test(
     const { z } = await import("zod");
     const organizationId = randomUUID();
     let sweepRuns = 0;
-    const wakeAt = new Date(Date.now() + 80);
+    let wakeAt = new Date(Date.now() + 5_000);
     const customSchedulePlugin: ServerPlugin = {
       manifest: {
         name: "customsched",
@@ -939,10 +940,12 @@ test(
     try {
       await platform.migrate();
       platform.events.start({ mode: "event-driven" });
+      wakeAt = new Date(Date.now() + 250);
       platform.jobs.start(organizationId, { mode: "event-driven" });
 
-      await waitForCondition(async () => sweepRuns >= 1, 2000);
-      await sleep(300);
+      await waitForCondition(async () => sweepRuns >= 1, 3000);
+      await waitForCondition(async () => sweepRuns >= 2, 3000);
+      await sleep(150);
       assert.equal(
         sweepRuns,
         2,

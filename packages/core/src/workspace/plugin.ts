@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -19,6 +20,7 @@ import type { Db, DbExecutor } from "../db/index.ts";
 import { companies } from "../db/records.ts";
 import { memberships, user } from "../auth/schema.ts";
 import type { ServerPlugin } from "../plugins/server.ts";
+import type { RolePermissions } from "../auth/index.ts";
 import { workspaceManifest } from "./manifest.ts";
 import { requireWorkspaceMember } from "./members.ts";
 import { registerAgentCredentialActions } from "./credentials.ts";
@@ -56,7 +58,8 @@ import {
 } from "./apps.ts";
 import { workspaceApps } from "./app-schema.ts";
 import { registerCustomModuleActions } from "./custom-modules.ts";
-import { registerApprovalActions } from "./approvals.ts";
+import { workspaceApprovals } from "./approval-schema.ts";
+import { APPROVAL_MANAGE, registerApprovalActions } from "./approvals.ts";
 import { registerConnectionActions } from "./connections.ts";
 import { registerEmailConnectionActions } from "../email/connections.ts";
 import { registerExternalAppActions } from "./external-apps.ts";
@@ -237,9 +240,12 @@ async function resolveTransactionalEmailTransport(
  * `workspace.*` instead of re-implementing directory queries. It also owns
  * unified in-app notifications (ADR 0054) and the audit surface (ADR 0060).
  */
-export const workspacePlugin: ServerPlugin = {
-  manifest: workspaceManifest,
-  install({ actions, bus, configurations, schedules, ports, execute, workers, prompts }) {
+export function createWorkspacePlugin(options?: {
+  readonly rolePermissions?: RolePermissions;
+}): ServerPlugin {
+  return {
+    manifest: workspaceManifest,
+    install({ actions, bus, configurations, schedules, ports, execute, workers, prompts }) {
     actions.register("workspace", {
       name: "workspace.company.list",
       description:
@@ -340,7 +346,13 @@ export const workspacePlugin: ServerPlugin = {
     registerAuditActions({ actions, bus, configurations, schedules });
     registerAppCatalogActions(actions, bus);
     registerCustomModuleActions(actions, bus, prompts);
-    registerApprovalActions(actions, bus, ports, configurations);
+    registerApprovalActions(
+      actions,
+      bus,
+      ports,
+      configurations,
+      options?.rolePermissions,
+    );
     registerConnectionActions(actions, bus);
     registerEmailConnectionActions(actions, bus, ports);
     registerExternalAppActions(actions, bus, ports);
@@ -779,5 +791,65 @@ export const workspacePlugin: ServerPlugin = {
         return reconciled > 0;
       },
     });
+    workers?.register(workspaceManifest.name, {
+      id: "approval-lifecycle",
+      description:
+        "Expire overdue pending approval requests on schedule with zero idle polling.",
+      idleIntervalMs: 5000,
+      busyIntervalMs: 250,
+      wakeActions: [
+        "workspace.approval.expireSweep",
+        "workspace.approval.requested",
+      ],
+      async nextWakeAt({ db, organizationId }) {
+        const [earliest] = await db
+          .select({
+            nextAt: sql<Date | string | null>`min(${workspaceApprovals.expiresAt})`,
+          })
+          .from(workspaceApprovals)
+          .where(
+            and(
+              eq(workspaceApprovals.organizationId, organizationId),
+              eq(workspaceApprovals.status, "pending"),
+              isNotNull(workspaceApprovals.expiresAt),
+            ),
+          );
+        const value = earliest?.nextAt;
+        if (!value) return null;
+        const date = value instanceof Date ? value : new Date(value);
+        return Number.isNaN(date.getTime())
+          ? null
+          : new Date(date.getTime() + 5);
+      },
+      async runOnce({ db, runtime, organizationId }) {
+        const [due] = await db
+          .select({ id: workspaceApprovals.id })
+          .from(workspaceApprovals)
+          .where(
+            and(
+              eq(workspaceApprovals.organizationId, organizationId),
+              eq(workspaceApprovals.status, "pending"),
+              isNotNull(workspaceApprovals.expiresAt),
+              sql`${workspaceApprovals.expiresAt} <= clock_timestamp()`,
+            ),
+          )
+          .limit(1);
+        if (!due) return false;
+        const result = (await runtime.execute(
+          "workspace.approval.expireSweep",
+          { limit: 100 },
+          {
+            organizationId,
+            actor: { kind: "service", id: "workspace:approval-lifecycle" },
+            permissions: [APPROVAL_MANAGE],
+          },
+          `approval-expire-sweep:${organizationId}:${randomUUID()}`,
+        )) as { expiredCount: number };
+        return result.expiredCount > 0;
+      },
+    });
   },
-};
+  };
+}
+
+export const workspacePlugin: ServerPlugin = createWorkspacePlugin();
