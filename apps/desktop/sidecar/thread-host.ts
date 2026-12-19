@@ -72,6 +72,51 @@ const CAPABILITY_PROFILE_RANK: Record<CapabilityProfile, number> = {
 };
 
 export const DEFAULT_STREAM_FLUSH_MS = 180;
+export const DEFAULT_INTERRUPT_TIMEOUT_MS = 6_000;
+
+const AUTHORITY_STRICTNESS_RANK: Record<TierDecision, number> = {
+  allow: 0,
+  confirm: 1,
+  deny: 2,
+};
+
+function intersectWorkspaceAuthority(
+  a: WorkspaceAuthority,
+  b: WorkspaceAuthority,
+): WorkspaceAuthority {
+  const stricter = (d1: TierDecision, d2: TierDecision): TierDecision =>
+    AUTHORITY_STRICTNESS_RANK[d1] >= AUTHORITY_STRICTNESS_RANK[d2] ? d1 : d2;
+  return {
+    read: stricter(a.read, b.read),
+    internal_write: stricter(a.internal_write, b.internal_write),
+    external_effect: stricter(a.external_effect, b.external_effect),
+    destructive: stricter(a.destructive, b.destructive),
+    admin: stricter(a.admin, b.admin),
+  };
+}
+
+const PERMANENT_QUEUED_REJECTION_CODES = new Set<string>([
+  "INVALID_ATTACHMENT",
+  "ATTACHMENT_TOO_LARGE",
+  "ESCALATION_CONFIRMATION_REQUIRED",
+  "UNSUPPORTED_PROFILE",
+  "POLICY_DENIED",
+  "INVALID_PATH_SEGMENT",
+  "FORBIDDEN",
+  "NOT_A_GIT_REPO",
+  "WORKTREE_NOT_OWNED",
+  "WORKTREE_REMOVED",
+]);
+
+function isPermanentQueuedDispatchRejection(err: unknown): boolean {
+  if (err instanceof PolicyError) {
+    return true;
+  }
+  if (err instanceof SidecarRpcError) {
+    return PERMANENT_QUEUED_REJECTION_CODES.has(err.code);
+  }
+  return false;
+}
 
 export const DEFAULT_WORKSPACE_AUTHORITY: WorkspaceAuthority = {
   read: "allow",
@@ -453,6 +498,7 @@ export interface ThreadHostOptions {
   readonly drivers?: ReadonlyMap<string, ProviderDriver> | readonly ProviderDriver[];
   readonly defaultProviderId?: string;
   readonly streamFlushMs?: number;
+  readonly interruptTimeoutMs?: number;
   readonly grantedFolders?: readonly string[];
   readonly resolvedPath?: string;
   readonly providerOverrides?: Readonly<Record<string, string>>;
@@ -523,6 +569,7 @@ export class ThreadHost {
   readonly #drivers = new Map<string, ProviderDriver>();
   readonly #defaultProviderId: string;
   readonly #streamFlushMs: number;
+  readonly #interruptTimeoutMs: number;
   readonly #clampCallerPolicy: boolean;
   readonly #hooks: ThreadHostHooks;
   readonly #connectionRegistry?: WorkspaceConnectionRegistry | undefined;
@@ -541,6 +588,7 @@ export class ThreadHost {
   readonly #threadConnections = new Map<string, string>();
 
   #unsubscribeRevocation: (() => void) | null = null;
+  #unsubscribeGatewayWaiting: (() => void) | null = null;
   #grantedFolders: string[];
   #resolvedPath: string;
   #providerOverrides: Record<string, string>;
@@ -552,6 +600,8 @@ export class ThreadHost {
     this.#appDataDir = path.resolve(options.appDataDir);
     this.#scratchBaseDir = path.join(this.#appDataDir, "scratch");
     this.#streamFlushMs = options.streamFlushMs ?? DEFAULT_STREAM_FLUSH_MS;
+    this.#interruptTimeoutMs =
+      options.interruptTimeoutMs ?? DEFAULT_INTERRUPT_TIMEOUT_MS;
     this.#clampCallerPolicy = options.clampCallerPolicy ?? false;
     this.#hooks = options.hooks ?? {};
     this.#connectionRegistry = options.connectionRegistry;
@@ -584,6 +634,23 @@ export class ThreadHost {
         },
       );
     }
+    if (this.#gateway) {
+      this.#unsubscribeGatewayWaiting = this.#gateway.onTurnWaitingChanged(
+        (ev) => {
+          this.setGatewayTurnWaiting(ev.turnId, ev.waiting);
+        },
+      );
+    }
+  }
+
+  setGatewayTurnWaiting(turnId: string, waiting: boolean): void {
+    const activeEntry = this.#activeTurns.get(turnId);
+    if (!activeEntry) return;
+    const activeSession = this.#sessionsByThread.get(activeEntry.threadId);
+    if (!activeSession || activeSession.session.id !== activeEntry.sessionId) {
+      return;
+    }
+    activeSession.handle.setExternalInteractionWaiting?.(turnId, waiting);
   }
 
   get activeTurnsCount(): number {
@@ -1331,19 +1398,21 @@ export class ThreadHost {
       return exec.status;
     }
     if (exec.status === "intent_logged") {
-      await this.#store.updateToolExecution({
+      const res = await this.#store.updateToolExecutionWithEvent({
         id: exec.id,
         status: "denied",
         errorMessage: "Process restarted before confirmation",
       });
+      this.#emitThreadEvent(res.event);
       return "denied";
     }
     if (exec.status === "confirmed") {
-      await this.#store.updateToolExecution({
+      const res = await this.#store.updateToolExecutionWithEvent({
         id: exec.id,
         status: "unknown_outcome",
         errorMessage: "Process restarted between confirmation and dispatch",
       });
+      this.#emitThreadEvent(res.event);
       return "unknown_outcome";
     }
     if (exec.status === "dispatched") {
@@ -1384,12 +1453,13 @@ export class ThreadHost {
         }
       }
 
-      await this.#store.updateToolExecution({
+      const res = await this.#store.updateToolExecutionWithEvent({
         id: exec.id,
         status: finalStatus,
         ...(receipt !== undefined ? { receipt } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
       });
+      this.#emitThreadEvent(res.event);
       return finalStatus;
     }
     return "unknown_outcome";
@@ -1474,10 +1544,34 @@ export class ThreadHost {
       if (reconciledExecIds.has(exec.id)) continue;
       reconciledExecIds.add(exec.id);
       affectedThreadIds.add(exec.threadId);
+      let outcome:
+        | "succeeded"
+        | "failed"
+        | "denied"
+        | "pending_approval"
+        | "unknown_outcome" = "unknown_outcome";
       try {
-        await this.#reconcileSingleToolExecution(exec, options);
+        outcome = await this.#reconcileSingleToolExecution(exec, options);
       } catch {
-        // Per-item isolation
+        outcome = "unknown_outcome";
+      }
+      if (outcome === "unknown_outcome") {
+        try {
+          const prop = await this.#store.propagateUnknownOutcomeToTurnIfTerminal({
+            threadId: exec.threadId,
+            turnId: exec.turnId,
+            errorMessage:
+              "Turn ended with an unverified external tool execution after restart",
+          });
+          if (prop.event) {
+            this.#emitThreadEvent(prop.event);
+          }
+          if (prop.thread) {
+            this.#notifyWorkspaceThreadSummary(prop.thread);
+          }
+        } catch {
+          // Per-item isolation
+        }
       }
     }
 
@@ -1604,6 +1698,8 @@ export class ThreadHost {
   async getMessageBlob(params: {
     readonly threadId: string;
     readonly messageId: string;
+    readonly offset?: number;
+    readonly maxBytes?: number;
   }): Promise<ThreadGetMessageBlobResult> {
     return this.#enqueueThread(params.threadId, async () => {
       const thread = await this.#store.getThread(params.threadId);
@@ -1617,7 +1713,10 @@ export class ThreadHost {
         params.threadId,
         thread.workspaceConnectionId,
       );
-      return this.#store.getMessageBlob(params.threadId, params.messageId);
+      return this.#store.getMessageBlob(params.threadId, params.messageId, {
+        ...(params.offset !== undefined ? { offset: params.offset } : {}),
+        ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
+      });
     });
   }
 
@@ -1626,9 +1725,9 @@ export class ThreadHost {
     readonly subscriptionId?: string;
   }): Promise<WorkspaceSubscribeResult> {
     const wsId = params.workspaceConnectionId;
+    const initialConn = this.#connectionRegistry?.getConnection(wsId) ?? null;
     if (this.#connectionRegistry) {
-      const conn = this.#connectionRegistry.getConnection(wsId);
-      if (!conn || conn.status === "revoked") {
+      if (!initialConn || initialConn.status === "revoked") {
         throw new SidecarRpcError(
           "WORKSPACE_REVOKED",
           `Workspace connection '${wsId}' is not available`,
@@ -1645,6 +1744,43 @@ export class ThreadHost {
     const epoch = (this.#workspaceEpochs.get(wsId) ?? 0) + 1;
     this.#workspaceEpochs.set(wsId, epoch);
     const threads = await this.listThreads({ workspaceConnectionId: wsId });
+
+    // Revalidate connection principal & liveness after async listThreads
+    const activeSubs = this.#workspaceSubscriptions.get(wsId);
+    if (this.#connectionRegistry) {
+      const latestConn = this.#connectionRegistry.getConnection(wsId);
+      if (!latestConn || latestConn.status === "revoked") {
+        activeSubs?.delete(subscriptionId);
+        if (activeSubs?.size === 0) {
+          this.#workspaceSubscriptions.delete(wsId);
+        }
+        throw new SidecarRpcError(
+          "WORKSPACE_REVOKED",
+          `Workspace connection '${wsId}' was revoked during subscribe`,
+        );
+      }
+      if (
+        initialConn &&
+        (latestConn.memberId !== initialConn.memberId ||
+          latestConn.installationId !== initialConn.installationId ||
+          latestConn.generation !== initialConn.generation)
+      ) {
+        activeSubs?.delete(subscriptionId);
+        if (activeSubs?.size === 0) {
+          this.#workspaceSubscriptions.delete(wsId);
+        }
+        throw new SidecarRpcError(
+          "PRINCIPAL_MISMATCH",
+          `Workspace connection '${wsId}' principal changed during subscribe`,
+        );
+      }
+    }
+    if (this.#closed || !activeSubs?.has(subscriptionId)) {
+      throw new SidecarRpcError(
+        "WORKSPACE_REVOKED",
+        `Workspace subscription '${subscriptionId}' was cancelled`,
+      );
+    }
     return { subscriptionId, epoch, threads };
   }
 
@@ -3537,6 +3673,25 @@ export class ThreadHost {
           snapshot.lastSeq,
           params.eventLimit,
         );
+        try {
+          await this.#assertThreadPrincipalAccess(
+            params.threadId,
+            snapshot.thread.workspaceConnectionId,
+          );
+          if (
+            this.#closed ||
+            !this.#subscriptions.get(params.threadId)?.has(subscriptionId)
+          ) {
+            throw new SidecarRpcError(
+              "WORKSPACE_REVOKED",
+              `Thread subscription '${subscriptionId}' was revoked`,
+            );
+          }
+        } catch (err) {
+          subs.delete(subscriptionId);
+          if (subs.size === 0) this.#subscriptions.delete(params.threadId);
+          throw err;
+        }
         return {
           subscriptionId,
           epoch,
@@ -3554,6 +3709,25 @@ export class ThreadHost {
         afterSeq,
         params.eventLimit,
       );
+      try {
+        await this.#assertThreadPrincipalAccess(
+          params.threadId,
+          snapshot.thread.workspaceConnectionId,
+        );
+        if (
+          this.#closed ||
+          !this.#subscriptions.get(params.threadId)?.has(subscriptionId)
+        ) {
+          throw new SidecarRpcError(
+            "WORKSPACE_REVOKED",
+            `Thread subscription '${subscriptionId}' was revoked`,
+          );
+        }
+      } catch (err) {
+        subs.delete(subscriptionId);
+        if (subs.size === 0) this.#subscriptions.delete(params.threadId);
+        throw err;
+      }
       const gapDetected =
         afterSeq > snapshot.lastSeq ||
         (res.minSeq > 0 && afterSeq > 0 && afterSeq < res.minSeq - 1);
@@ -3632,16 +3806,43 @@ export class ThreadHost {
       thread.workspaceConnectionId,
     );
 
-    const requestedProfile =
-      params.capabilityProfile ?? params.executionPolicy?.capabilityProfile;
-    if (
-      requestedProfile !== undefined &&
-      requestedProfile !== thread.executionPolicy.capabilityProfile
-    ) {
-      throw new SidecarRpcError(
-        "ESCALATION_CONFIRMATION_REQUIRED",
-        "Use thread.updateEnvironment with confirmEscalation to change capabilityProfile",
-      );
+    let rawPolicy: ExecutionPolicy;
+    if (params.mode === "drain_queued" && params.executionPolicy) {
+      const queuedProfile = params.executionPolicy.capabilityProfile;
+      if (
+        CAPABILITY_PROFILE_RANK[thread.executionPolicy.capabilityProfile] <
+        CAPABILITY_PROFILE_RANK[queuedProfile]
+      ) {
+        throw new SidecarRpcError(
+          "POLICY_DENIED",
+          `Queued follow-up requires capabilityProfile '${queuedProfile}' which exceeds thread's current profile '${thread.executionPolicy.capabilityProfile}'`,
+        );
+      }
+      rawPolicy = {
+        capabilityProfile: queuedProfile,
+        workspaceAuthority: intersectWorkspaceAuthority(
+          thread.executionPolicy.workspaceAuthority,
+          params.executionPolicy.workspaceAuthority,
+        ),
+      };
+    } else {
+      const requestedProfile =
+        params.capabilityProfile ?? params.executionPolicy?.capabilityProfile;
+      if (
+        requestedProfile !== undefined &&
+        requestedProfile !== thread.executionPolicy.capabilityProfile
+      ) {
+        throw new SidecarRpcError(
+          "ESCALATION_CONFIRMATION_REQUIRED",
+          "Use thread.updateEnvironment with confirmEscalation to change capabilityProfile",
+        );
+      }
+      rawPolicy = params.executionPolicy
+        ? {
+            ...params.executionPolicy,
+            capabilityProfile: thread.executionPolicy.capabilityProfile,
+          }
+        : thread.executionPolicy;
     }
 
     const validatedAttachments = this.#validateSubmittedAttachments(
@@ -3649,17 +3850,8 @@ export class ThreadHost {
       params.attachments,
     );
 
-    const rawPolicy: ExecutionPolicy = params.executionPolicy
-      ? {
-          ...params.executionPolicy,
-          capabilityProfile: thread.executionPolicy.capabilityProfile,
-        }
-      : thread.executionPolicy;
     const effectivePolicy: ExecutionPolicy = this.#clampCallerPolicy
-      ? clampExecutionPolicy(
-          rawPolicy,
-          thread.executionPolicy.capabilityProfile,
-        )
+      ? clampExecutionPolicy(rawPolicy, rawPolicy.capabilityProfile)
       : rawPolicy;
 
     if (
@@ -3668,7 +3860,8 @@ export class ThreadHost {
         thread.environmentKind,
       )
     ) {
-      throw new Error(
+      throw new SidecarRpcError(
+        "UNSUPPORTED_PROFILE",
         `Invalid capabilityProfile '${effectivePolicy.capabilityProfile}' for environmentKind '${thread.environmentKind}'`,
       );
     }
@@ -3760,11 +3953,13 @@ export class ThreadHost {
       providerSessionId: null,
       principalKind,
       triggerKind,
-      ...(params.providerId !== undefined ? { providerId: params.providerId } : {}),
+      providerId,
       ...(effectiveModel !== undefined ? { model: effectiveModel } : {}),
       ...(params.modelOverride !== undefined
         ? { modelOverride: params.modelOverride }
         : {}),
+      ...(params.effort !== undefined ? { effort: params.effort } : {}),
+      executionPolicy: effectivePolicy,
       ...(params.queuedInputId ? { queuedInputId: params.queuedInputId } : {}),
       ...(params.clientRequestId
         ? { clientRequestId: params.clientRequestId }
@@ -3920,6 +4115,23 @@ export class ThreadHost {
       });
 
       if (!activeSession || abortController.signal.aborted || this.#closed) {
+        if (
+          !abortController.signal.aborted &&
+          !this.#closed &&
+          this.#activeTurns.has(turnId)
+        ) {
+          await this.#enqueueThread(thread.id, () =>
+            this.#terminalizeTurn({
+              threadId: thread.id,
+              turnId,
+              status: "failed",
+              errorCode: "PROTOCOL_ERROR",
+              errorMessage: "Failed to acquire active provider session",
+              dispatchNextQueued: false,
+            }),
+          ).catch(() => {});
+        }
+        this.#markTurnInactive(turnId);
         return;
       }
 
@@ -4443,12 +4655,13 @@ export class ThreadHost {
 
     // Step 3: Post-abort / post-revocation session commit fence inside #enqueueThread.
     const committed = await this.#enqueueThread(params.thread.id, async () => {
-      let fenceFailed =
+      const abortedOrClosed =
         params.abortController.signal.aborted ||
         this.#closed ||
         !this.#activeTurns.has(params.turnId);
+      let fenceError: SidecarRpcError | null = null;
 
-      if (!fenceFailed) {
+      if (!abortedOrClosed) {
         try {
           const latestSnap = await this.#store.getThreadSnapshot(params.thread.id);
           const latestTurn = latestSnap.turns.find((t) => t.id === params.turnId);
@@ -4456,7 +4669,10 @@ export class ThreadHost {
             !latestTurn ||
             (latestTurn.status !== "accepted" && latestTurn.status !== "running")
           ) {
-            fenceFailed = true;
+            fenceError = new SidecarRpcError(
+              "CONFLICT",
+              `Turn '${params.turnId}' is no longer active during session commit`,
+            );
           } else {
             await this.#assertThreadPrincipalAccess(
               params.thread.id,
@@ -4476,9 +4692,12 @@ export class ThreadHost {
                 params.thread.environmentKind ||
               currentCwd !== desiredCwd
             ) {
-              fenceFailed = true;
+              fenceError = new SidecarRpcError(
+                "CONFLICT",
+                "Thread environment or workspace changed during driver startup",
+              );
             }
-            if (!fenceFailed && this.#connectionRegistry) {
+            if (!fenceError && this.#connectionRegistry) {
               const liveConn = this.#connectionRegistry.getConnection(
                 latestSnap.thread.workspaceConnectionId,
               );
@@ -4488,16 +4707,26 @@ export class ThreadHost {
                 liveConn.memberId !== params.memberId ||
                 liveConn.generation !== params.connectionGeneration
               ) {
-                fenceFailed = true;
+                fenceError = new SidecarRpcError(
+                  "UNAUTHENTICATED",
+                  "Workspace connection invalidated during driver startup",
+                );
               }
             }
           }
-        } catch {
-          fenceFailed = true;
+        } catch (err) {
+          if (err instanceof SidecarRpcError || err instanceof PolicyError) {
+            fenceError = new SidecarRpcError(err.code, err.message);
+          } else {
+            fenceError = new SidecarRpcError(
+              "PROTOCOL_ERROR",
+              err instanceof Error ? err.message : String(err),
+            );
+          }
         }
       }
 
-      if (fenceFailed) {
+      if (abortedOrClosed || fenceError) {
         if (started.gatewaySessionId && this.#gateway) {
           this.#gateway.revokeSession(started.gatewaySessionId);
         }
@@ -4519,6 +4748,9 @@ export class ThreadHost {
             updatedAt: new Date().toISOString(),
           })
           .catch(() => {});
+        if (fenceError && !abortedOrClosed) {
+          throw fenceError;
+        }
         return null;
       }
 
@@ -4707,14 +4939,16 @@ export class ThreadHost {
     readonly finalText?: string | undefined;
     readonly dispatchNextQueued?: boolean;
   }): Promise<boolean> {
-    const snapshot = await this.#store.getThreadSnapshot(params.threadId);
-    const turn = snapshot.turns.find((t) => t.id === params.turnId);
+    const initialSnapshot = await this.#store.getThreadSnapshot(params.threadId);
+    const initialTurn = initialSnapshot.turns.find(
+      (t) => t.id === params.turnId,
+    );
     if (
-      !turn ||
-      turn.status === "completed" ||
-      turn.status === "interrupted" ||
-      turn.status === "failed" ||
-      turn.status === "unknown_outcome"
+      !initialTurn ||
+      initialTurn.status === "completed" ||
+      initialTurn.status === "interrupted" ||
+      initialTurn.status === "failed" ||
+      initialTurn.status === "unknown_outcome"
     ) {
       this.#markTurnInactive(params.turnId);
       const staleBuf = this.#streamBuffers.get(params.turnId);
@@ -4727,14 +4961,20 @@ export class ThreadHost {
 
     const activeSess = this.#sessionsByThread.get(params.threadId);
     if (activeSess?.gatewaySessionId && this.#gateway) {
-      this.#gateway.fenceTurn(activeSess.gatewaySessionId, params.turnId);
+      await this.#gateway.fenceTurnAndAwait(
+        activeSess.gatewaySessionId,
+        params.turnId,
+      );
       if (params.status === "interrupted") {
         this.#gateway.revokeSession(activeSess.gatewaySessionId);
         activeSess.gatewaySessionId = null;
       }
-    } else if (params.status === "interrupted") {
-      this.#gateway?.cancelPendingForTurn(params.turnId);
+    } else if (this.#gateway) {
+      await this.#gateway.cancelPendingForTurnAndAwait(params.turnId);
     }
+
+    // Re-read snapshot AFTER gateway fencing so settled dispatches / denied confirmations are observed.
+    const snapshot = await this.#store.getThreadSnapshot(params.threadId);
 
     if (params.status === "completed" && params.finalText) {
       const existingBuf = this.#streamBuffers.get(params.turnId);
@@ -4764,7 +5004,10 @@ export class ThreadHost {
     if (
       snapshot.toolExecutions.some(
         (te) =>
-          te.turnId === params.turnId && te.status === "unknown_outcome",
+          te.turnId === params.turnId &&
+          (te.status === "unknown_outcome" ||
+            te.status === "dispatched" ||
+            te.status === "confirmed"),
       )
     ) {
       effectiveStatus = "unknown_outcome";
@@ -5178,7 +5421,12 @@ export class ThreadHost {
         threadId,
         text: head.text,
         attachments: head.attachments,
+        ...(head.providerId ? { providerId: head.providerId } : {}),
         ...(head.modelOverride ? { model: head.modelOverride } : {}),
+        ...(head.effort !== undefined ? { effort: head.effort } : {}),
+        ...(head.executionPolicy
+          ? { executionPolicy: head.executionPolicy }
+          : {}),
         principalKind: "human",
         triggerKind: "queued_follow_up",
         queuedInputId: head.id,
@@ -5191,6 +5439,14 @@ export class ThreadHost {
       }
       const errorCode =
         err instanceof SidecarRpcError ? err.code : "QUEUED_DISPATCH_FAILED";
+      if (!isPermanentQueuedDispatchRejection(err)) {
+        // Keep durable queued input intact on transient/connection/driver/store errors.
+        this.#hooks.onDiagnostic?.(
+          `Queued follow-up ${head.id} deferred on thread ${threadId} due to transient error (${errorCode}): ${errorMessage}`,
+        );
+        await this.#notifyWorkspaceThreadById(threadId);
+        return;
+      }
       const cancelled = await this.#store
         .cancelQueuedInput({ threadId, inputId: head.id })
         .catch(() => null);
@@ -5213,8 +5469,29 @@ export class ThreadHost {
       }
       await this.#notifyWorkspaceThreadById(threadId);
       this.#hooks.onDiagnostic?.(
-        `Queued follow-up dispatch failed on thread ${threadId}: ${errorMessage}`,
+        `Queued follow-up dispatch rejected on thread ${threadId}: ${errorMessage}`,
       );
+    }
+  }
+
+  async #runWithDeadline<T>(
+    op: () => Promise<T>,
+    timeoutMs: number,
+  ): Promise<{ readonly timedOut: boolean }> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timedOut = await Promise.race([
+        op()
+          .then(() => false)
+          .catch(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      return { timedOut };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -5260,16 +5537,25 @@ export class ThreadHost {
       });
 
       if (activeEntry?.onInterrupt) {
-        try {
-          await activeEntry.onInterrupt();
-        } catch {
-          // best-effort cleanup for projected runner child processes
-        }
+        await this.#runWithDeadline(
+          () => Promise.resolve(activeEntry.onInterrupt!()),
+          this.#interruptTimeoutMs,
+        );
       }
 
       const session = this.#sessionsByThread.get(threadId);
       if (session) {
-        await session.handle.interrupt().catch(() => {});
+        const { timedOut } = await this.#runWithDeadline(
+          () => session.handle.interrupt(),
+          this.#interruptTimeoutMs,
+        );
+        if (timedOut) {
+          this.#sessionsByThread.delete(threadId);
+          void this.#closeActiveSession(session, "manual").catch(() => {});
+          this.#hooks.onDiagnostic?.(
+            `Driver interrupt timed out after ${this.#interruptTimeoutMs}ms on thread ${threadId}; closed wedged session`,
+          );
+        }
       }
 
       const postTurnThread = await this.#store
@@ -5286,7 +5572,9 @@ export class ThreadHost {
     readonly threadId: string;
     readonly text: string;
     readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId?: string;
     readonly modelOverride?: string | null;
+    readonly effort?: string | null;
     readonly capabilityProfile?: CapabilityProfile;
     readonly executionPolicy?: ExecutionPolicy;
     readonly clientRequestId?: string;
@@ -5301,9 +5589,13 @@ export class ThreadHost {
         ...(params.attachments !== undefined
           ? { attachments: params.attachments }
           : {}),
+        ...(params.providerId !== undefined
+          ? { providerId: params.providerId }
+          : {}),
         ...(params.modelOverride !== undefined
           ? { modelOverride: params.modelOverride }
           : {}),
+        ...(params.effort !== undefined ? { effort: params.effort } : {}),
         ...(params.capabilityProfile !== undefined
           ? { capabilityProfile: params.capabilityProfile }
           : {}),
@@ -5495,6 +5787,8 @@ export class ThreadHost {
     this.#closed = true;
     this.#unsubscribeRevocation?.();
     this.#unsubscribeRevocation = null;
+    this.#unsubscribeGatewayWaiting?.();
+    this.#unsubscribeGatewayWaiting = null;
     for (const active of this.#activeTurns.values()) {
       active.abortController.abort();
     }

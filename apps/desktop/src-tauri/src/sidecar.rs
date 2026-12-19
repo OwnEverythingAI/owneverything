@@ -1328,28 +1328,45 @@ impl SidecarInner {
         {
             return;
         }
-        {
+        let revoked_pending: Vec<(PendingRpc, &'static str)> = {
             let mut pending = self.pending.lock().await;
-            for entry in pending.values_mut() {
-                if entry.generation != generation {
-                    continue;
-                }
-                let should_clear = match entry.pending_sub.as_ref() {
-                    Some(PendingSubscription::Thread { thread_id, .. }) => {
-                        thread_ids.iter().any(|tid| tid == thread_id)
+            let matched_ids: Vec<(String, &'static str)> = pending
+                .iter()
+                .filter_map(|(id, entry)| {
+                    if entry.generation != generation {
+                        return None;
                     }
-                    Some(PendingSubscription::Workspace {
-                        workspace_connection_id,
-                        ..
-                    }) => workspace_ids
-                        .iter()
-                        .any(|ws_id| ws_id == workspace_connection_id),
-                    None => false,
-                };
-                if should_clear {
-                    entry.pending_sub = None;
-                }
-            }
+                    match entry.pending_sub.as_ref() {
+                        Some(PendingSubscription::Thread { thread_id, .. })
+                            if thread_ids.iter().any(|tid| tid == thread_id) =>
+                        {
+                            Some((id.clone(), "PRINCIPAL_MISMATCH"))
+                        }
+                        Some(PendingSubscription::Workspace {
+                            workspace_connection_id,
+                            ..
+                        }) if workspace_ids
+                            .iter()
+                            .any(|ws_id| ws_id == workspace_connection_id) =>
+                        {
+                            Some((id.clone(), "WORKSPACE_REVOKED"))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            matched_ids
+                .into_iter()
+                .filter_map(|(id, code)| pending.remove(&id).map(|entry| (entry, code)))
+                .collect()
+        };
+        for (entry, code) in revoked_pending {
+            drop(entry.pending_sub);
+            let rpc_err = SidecarRpcError {
+                code: Some(code.to_string()),
+                message: "Subscription revoked before authorization".to_string(),
+            };
+            let _ = entry.tx.send(Err(rpc_err.to_string()));
         }
         if !thread_ids.is_empty() {
             let mut map = self.channels.lock().await;
@@ -3956,6 +3973,152 @@ rl.on("line", (line) => {
         assert_eq!(w2_list.len(), 1);
         assert_eq!(w2_list[0]["subscriptionId"], "ws-new");
         assert_eq!(w2_list[0]["thread"]["id"], "t-ws");
+
+        sup.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoking_pending_subscription_rejects_rpc_and_ignores_later_ok_response() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("revoke-pending-sub");
+        let script = base.join("revoke-pending-sidecar.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }) + "\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    return;
+  }
+  if (msg.method === "thread.subscribe") {
+    // Emit revocation BEFORE ok:true response to verify pending RPC is immediately rejected
+    process.stdout.write(JSON.stringify({
+      type: "event",
+      event: "thread_subscription_revoked",
+      payload: { threadIds: [msg.params.threadId] }
+    }) + "\n");
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        type: "response",
+        id: msg.id,
+        ok: true,
+        result: { subscriptionId: msg.params.subscriptionId, snapshot: { secret: "leaked" } }
+      }) + "\n");
+      process.stdout.write(JSON.stringify({
+        type: "event",
+        event: "stream_delta",
+        payload: { threadId: msg.params.threadId, delta: "leaked-after-pending-revoke" }
+      }) + "\n");
+    }, 25);
+    return;
+  }
+  if (msg.method === "workspace.subscribe") {
+    process.stdout.write(JSON.stringify({
+      type: "event",
+      event: "thread_subscription_revoked",
+      payload: { workspaceConnectionId: msg.params.workspaceConnectionId }
+    }) + "\n");
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        type: "response",
+        id: msg.id,
+        ok: true,
+        result: { subscriptionId: msg.params.subscriptionId, threads: [{ id: "leaked-ws-thread" }] }
+      }) + "\n");
+      process.stdout.write(JSON.stringify({
+        type: "event",
+        event: "workspace_thread_updated",
+        payload: { workspaceConnectionId: msg.params.workspaceConnectionId, thread: { id: "leaked-ws-thread" } }
+      }) + "\n");
+    }, 25);
+    return;
+  }
+  if (msg.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let sup = SidecarSupervisor::new(script, Arc::new(|_, _| {}));
+
+        let t_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let t_cb = Arc::clone(&t_msgs);
+        let t_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                t_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let thread_err = sup
+            .send_thread_rpc(
+                "thread.subscribe",
+                serde_json::json!({ "threadId": "t-pending-rev" }),
+                Some(t_ch),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            thread_err.contains("PRINCIPAL_MISMATCH"),
+            "expected PRINCIPAL_MISMATCH error, got: {thread_err}"
+        );
+
+        let w_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let w_cb = Arc::clone(&w_msgs);
+        let w_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                w_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let ws_err = sup
+            .send_thread_rpc(
+                "workspace.subscribe",
+                serde_json::json!({ "workspaceConnectionId": "ws-pending-rev" }),
+                Some(w_ch),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            ws_err.contains("WORKSPACE_REVOKED"),
+            "expected WORKSPACE_REVOKED error, got: {ws_err}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(sup.inner.pending.lock().await.is_empty());
+        assert!(sup.inner.channels.lock().await.is_empty());
+        assert!(sup.inner.workspace_channels.lock().await.is_empty());
+        assert!(
+            t_msgs.lock().unwrap().is_empty(),
+            "revoked pending thread channel must receive zero frames: {:?}",
+            *t_msgs.lock().unwrap()
+        );
+        assert!(
+            w_msgs.lock().unwrap().is_empty(),
+            "revoked pending workspace channel must receive zero frames: {:?}",
+            *w_msgs.lock().unwrap()
+        );
 
         sup.shutdown().await;
         let _ = fs::remove_dir_all(&base);

@@ -729,3 +729,990 @@ describe("Stage 1 Challenger Regressions", () => {
     }
   });
 });
+
+async function waitUntilAstra(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await predicate())) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for condition after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+describe("Astra PR #50 P1/P2 Sidecar Regressions", () => {
+  it("P1 #1: held MCP mutation + interrupt settles unknown_outcome with 0 follow-up dispatches, restart equivalence, and boot propagation onto terminal turn", async () => {
+    const appDataDir = makeTempDir("oe-astra-p1-1-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const blobsDir = path.join(appDataDir, "blobs");
+
+    let holdCall = true;
+    let releaseCall: (() => void) | null = null;
+    const sockets = new Set<Socket>();
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array));
+      }
+      const body = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: [{ id: "mem-p1-1", name: "Alice", role: "owner" }],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        const rpc = JSON.parse(body) as { id: unknown; method: string };
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                _meta: { "owneverything/catalogVersion": "v1" },
+                tools: [
+                  {
+                    name: "crm_deal_update",
+                    description: "Update deal",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "crm.deal.update",
+                        riskTier: "internal_write",
+                        mutation: true,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          if (holdCall) {
+            await new Promise<void>((resolve) => {
+              releaseCall = resolve;
+            });
+            // Destroy socket to simulate abort/rejection after interrupt
+            res.destroy();
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { content: [{ type: "text", text: '{"ok":true}' }] },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    let turnDispatches = 0;
+    const store1 = await ThreadStore.open({ dbPath, blobsDir });
+    const registry1 = new WorkspaceConnectionRegistry({ store: store1 });
+    const gateway1 = new SemanticMcpGateway({ registry: registry1, store: store1 });
+    const driver1: ProviderDriver = {
+      capabilities: {
+        id: "fake",
+        displayName: "Fake",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: true,
+      },
+      probe: async () => ({
+        available: true,
+        version: "1.0.0",
+        binaryPath: "fake",
+        errorCode: null,
+        error: null,
+      }),
+      startOrResumeSession: async (params) => ({
+        sessionId: params.sessionId,
+        remoteSessionId: null,
+        providerVersion: "1.0.0",
+        sendTurn: async (input) => {
+          turnDispatches += 1;
+          void fetch(input.gatewayUrl ?? params.gatewayUrl!, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${input.gatewayToken ?? params.gatewayToken}`,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: "p1-1-call",
+              method: "tools/call",
+              params: {
+                name: "crm_deal_update",
+                arguments: { id: "d1", retryKey: "rk-p1-1" },
+              },
+            }),
+          }).catch(() => {});
+          return { accepted: true as const };
+        },
+        interrupt: async () => {},
+        resolveInteraction: async () => {},
+        close: async () => {},
+      }),
+    };
+    const host1 = new ThreadHost({
+      store: store1,
+      appDataDir,
+      gateway: gateway1,
+      connectionRegistry: registry1,
+      drivers: [driver1],
+      defaultProviderId: "fake",
+    });
+
+    let threadId = "";
+    let bootThreadId = "";
+    let snapBeforeRestart: Awaited<ReturnType<ThreadHost["getThreadSnapshot"]>>;
+    try {
+      await gateway1.start();
+      await registry1.connectPaired({
+        id: "ws-p1-1",
+        name: "P1-1",
+        baseUrl,
+        token: "oe_user_p1_1",
+        installationId: "inst-p1-1",
+        memberId: "mem-p1-1",
+      });
+
+      const created = await host1.createThread({
+        workspaceConnectionId: "ws-p1-1",
+        providerId: "fake",
+      });
+      threadId = created.thread.id;
+
+      await host1.sendTurn({ threadId, text: "Run held mutation" });
+      await waitUntilAstra(() => releaseCall !== null);
+
+      await host1.enqueueFollowUp({
+        threadId,
+        text: "Follow-up must not dispatch",
+      });
+
+      const intr = await host1.interrupt(threadId);
+      assert.equal(intr.interrupted, true);
+      (releaseCall as (() => void) | null)?.();
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(turnDispatches, 1, "Follow-up must never be dispatched");
+      snapBeforeRestart = await host1.getThreadSnapshot(threadId);
+      assert.equal(snapBeforeRestart.turns[0]!.status, "unknown_outcome");
+      assert.equal(snapBeforeRestart.thread.status, "unknown_outcome");
+      assert.equal(snapBeforeRestart.queuedInputs.length, 1);
+      assert.equal(snapBeforeRestart.queuedInputs[0]!.status, "queued");
+      assert.equal(snapBeforeRestart.toolExecutions[0]!.status, "unknown_outcome");
+
+      // Seed a second thread with an already-completed parent turn + orphaned dispatched tool_execution
+      const created2 = await host1.createThread({
+        workspaceConnectionId: "ws-p1-1",
+        providerId: "fake",
+      });
+      bootThreadId = created2.thread.id;
+      const accepted = await store1.acceptTurn({
+        threadId: bootThreadId,
+        turnId: "turn-done-parent",
+        userMessageId: "msg-done-u",
+        text: "Completed turn with lingering dispatched tool",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store1.updateTurnStatus({
+        turnId: accepted.turn.id,
+        threadId: bootThreadId,
+        status: "completed",
+        eventKind: "turn_completed",
+        eventPayload: { turnId: accepted.turn.id },
+      });
+      await store1.logToolIntent({
+        id: "te-orphan-done",
+        threadId: bootThreadId,
+        turnId: accepted.turn.id,
+        workspaceConnectionId: "ws-p1-1",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "internal_write",
+        retryKey: "rk-orphan-done",
+        inputSummary: {},
+        status: "dispatched",
+      });
+    } finally {
+      await host1.close();
+      await gateway1.close();
+      await store1.close();
+    }
+
+    // Restart: reopen SQLite store + ThreadHost, run reconcileOnBoot(), verify equivalence & propagation
+    const store2 = await ThreadStore.open({ dbPath, blobsDir });
+    const registry2 = new WorkspaceConnectionRegistry({ store: store2 });
+    const events2: import("./types.ts").ThreadEvent[] = [];
+    const host2 = new ThreadHost({
+      store: store2,
+      appDataDir,
+      connectionRegistry: registry2,
+      drivers: [new FakeDriver()],
+      hooks: { onThreadEvent: (e) => events2.push(e) },
+    });
+    try {
+      await registry2.connectPaired({
+        id: "ws-p1-1",
+        name: "P1-1",
+        baseUrl,
+        token: "oe_user_p1_1",
+        installationId: "inst-p1-1",
+        memberId: "mem-p1-1",
+      });
+      await host2.reconcileOnBoot({
+        verifyDispatchedTool: async () => ({
+          status: "unknown_outcome",
+          errorMessage: "Receipt absent after restart",
+        }),
+      });
+
+      const snapAfterRestart = await host2.getThreadSnapshot(threadId);
+      assert.equal(snapAfterRestart.thread.status, snapBeforeRestart!.thread.status);
+      assert.equal(snapAfterRestart.turns[0]!.status, "unknown_outcome");
+      assert.equal(snapAfterRestart.queuedInputs.length, 1);
+      assert.equal(snapAfterRestart.queuedInputs[0]!.status, "queued");
+      assert.equal(snapAfterRestart.toolExecutions[0]!.status, "unknown_outcome");
+
+      const bootSnap = await host2.getThreadSnapshot(bootThreadId);
+      assert.equal(bootSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(bootSnap.thread.status, "unknown_outcome");
+      assert.ok(
+        events2.some(
+          (e) =>
+            e.threadId === bootThreadId &&
+            e.kind === "turn_unknown_outcome" &&
+            e.payload.reconciledOnBoot === true,
+        ),
+      );
+    } finally {
+      await host2.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store2.close();
+    }
+  });
+
+  it("P1 #3 & P2 #9: preserves restrictive queued executionPolicy/provider/effort across restart + transient offline failure and enforces internal_write='deny' on drain", async () => {
+    const appDataDir = makeTempDir("oe-astra-p1-3-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const blobsDir = path.join(appDataDir, "blobs");
+
+    const upstream = await startUpstreamStub();
+    const restrictedDriver: ProviderDriver = {
+      capabilities: {
+        id: "restricted-drv",
+        displayName: "Restricted Driver",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: true,
+      },
+      probe: async () => ({
+        available: true,
+        version: "1.0.0",
+        binaryPath: "restricted",
+        errorCode: null,
+        error: null,
+      }),
+      startOrResumeSession: async (params, emit) => ({
+        sessionId: params.sessionId,
+        remoteSessionId: null,
+        providerVersion: "1.0.0",
+        sendTurn: async (input) => {
+          seenDriverStarts.push({
+            providerId: "restricted-drv",
+            effort: input.effort ?? null,
+          });
+          emit({ type: "turn_started", turnId: input.turnId });
+          const res = await fetch(input.gatewayUrl ?? params.gatewayUrl!, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${input.gatewayToken ?? params.gatewayToken}`,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: "restrict-1",
+              method: "tools/call",
+              params: {
+                name: "crm_deal_update",
+                arguments: { id: "d-deny", retryKey: "rk-p1-3-deny" },
+              },
+            }),
+          });
+          const json = (await res.json()) as {
+            result?: { isError?: boolean; content?: Array<{ text?: string }> };
+          };
+          gatewayCallErrorText = json.result?.content?.[0]?.text ?? "";
+          emit({
+            type: "assistant_delta",
+            turnId: input.turnId,
+            delta: gatewayCallErrorText,
+          });
+          emit({
+            type: "turn_completed",
+            turnId: input.turnId,
+            finalText: gatewayCallErrorText,
+          });
+          return { accepted: true as const };
+        },
+        interrupt: async () => {},
+        resolveInteraction: async () => {},
+        close: async () => {},
+      }),
+    };
+
+    const callsBefore = upstream.upstreamToolCalls.length;
+    const seenDriverStarts: Array<{ providerId: string; effort: string | null }> = [];
+    let gatewayCallErrorText = "";
+
+    const store1 = await ThreadStore.open({ dbPath, blobsDir });
+    const registry1 = new WorkspaceConnectionRegistry({ store: store1 });
+    const gateway1 = new SemanticMcpGateway({ registry: registry1, store: store1 });
+    const host1 = new ThreadHost({
+      store: store1,
+      appDataDir,
+      gateway: gateway1,
+      connectionRegistry: registry1,
+      drivers: [new FakeDriver({ id: "fake", chunkDelayMs: 60 }), restrictedDriver],
+      defaultProviderId: "fake",
+    });
+
+    let threadId = "";
+    try {
+      await gateway1.start();
+      await registry1.connectPaired({
+        id: "ws-p1-3",
+        name: "P1-3",
+        baseUrl: upstream.baseUrl,
+        token: "oe_user_p1_3",
+        installationId: "inst-p1-3",
+        memberId: "mem-p1-3",
+      });
+
+      const created = await host1.createThread({
+        workspaceConnectionId: "ws-p1-3",
+        providerId: "fake",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      threadId = created.thread.id;
+
+      await host1.sendTurn({
+        threadId,
+        text: "[chunks:Wait1|Wait2][delay:80]",
+      });
+      await host1.enqueueFollowUp({
+        threadId,
+        text: "Run restricted tool after restart",
+        providerId: "restricted-drv",
+        effort: "low",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "deny",
+            external_effect: "deny",
+            destructive: "deny",
+            admin: "deny",
+          },
+        },
+      });
+      await host1.close();
+      await gateway1.close();
+      await store1.close();
+    } catch (err) {
+      await host1.close().catch(() => {});
+      await gateway1.close().catch(() => {});
+      await store1.close().catch(() => {});
+      await upstream.close();
+      throw err;
+    }
+
+    // Boot 2: test P2 #9 transient offline failure preserving queued row, then reconnect & drain with P1 #3 policy enforcement
+    const store2 = await ThreadStore.open({ dbPath, blobsDir });
+    const registry2 = new WorkspaceConnectionRegistry({ store: store2 });
+    const gateway2 = new SemanticMcpGateway({ registry: registry2, store: store2 });
+
+    const host2 = new ThreadHost({
+      store: store2,
+      appDataDir,
+      gateway: gateway2,
+      connectionRegistry: registry2,
+      drivers: [new FakeDriver({ chunkDelayMs: 5 }), restrictedDriver],
+      defaultProviderId: "fake",
+    });
+
+    try {
+      await gateway2.start();
+      await registry2.hydrateFromStore();
+      // Reconcile while offline -> stranded turn becomes interrupted, drain hits transient offline error, queued item MUST stay 'queued'
+      await host2.reconcileOnBoot();
+      // Trigger an interrupt while offline so #dispatchNextQueuedInput hits transient offline error
+      const snapWhileOffline = await host2.getThreadSnapshot(threadId);
+      assert.equal(snapWhileOffline.queuedInputs.length, 1);
+      assert.equal(snapWhileOffline.queuedInputs[0]!.status, "queued");
+
+      // Connect workspace, run a quick turn whose completion drains the persisted queued follow-up
+      await registry2.connectPaired({
+        id: "ws-p1-3",
+        name: "P1-3",
+        baseUrl: upstream.baseUrl,
+        token: "oe_user_p1_3",
+        installationId: "inst-p1-3",
+        memberId: "mem-p1-3",
+      });
+      await host2.sendTurn({ threadId, text: "[chunks:KickDrain][delay:5]" });
+      await waitUntilAstra(() => seenDriverStarts.length === 1);
+      await waitUntilAstra(async () => {
+        const s = await host2.getThreadSnapshot(threadId);
+        return s.turns.length === 3 && s.turns[2]!.status === "completed";
+      });
+
+      assert.deepEqual(seenDriverStarts, [
+        { providerId: "restricted-drv", effort: "low" },
+      ]);
+      assert.match(gatewayCallErrorText, /DENIED:.*internal_write/i);
+      assert.equal(
+        upstream.upstreamToolCalls.length,
+        callsBefore,
+        "Restricted internal_write='deny' must block upstream MCP dispatch",
+      );
+    } finally {
+      await host2.close();
+      await gateway2.close();
+      await upstream.close();
+      await store2.close();
+    }
+  });
+
+  it("P1 #5: real SemanticMcpGateway desktop_confirmation pauses GeminiAcpDriver 120ms watchdog and completes cleanly after approval", async () => {
+    const { GeminiAcpDriver } = await import("./providers/gemini-acp-driver.ts");
+    const appDataDir = makeTempDir("oe-astra-p1-5-");
+    const binDir = path.join(appDataDir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const mockAgyPath = path.join(binDir, "agy");
+    fs.writeFileSync(
+      mockAgyPath,
+      `#!${process.execPath}
+const readline = require("node:readline");
+if (process.argv.includes("--version")) {
+  process.stdout.write("1.6.0\\n");
+  process.exit(0);
+}
+if (!process.argv.includes("acp")) {
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    const mcpUrl = msg.params?.mcpServers?.[0]?.url || "";
+    const headers = msg.params?.mcpServers?.[0]?.headers || [];
+    const authHeader = (headers.find((h) => h.name === "Authorization") || {}).value || "";
+    globalThis.__gw = { mcpUrl, authHeader };
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-gw-1" } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    const gw = globalThis.__gw;
+    const res = await fetch(gw.mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: gw.authHeader },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "acp-mcp-1",
+        method: "tools/call",
+        params: { name: "crm_deal_update", arguments: { id: "d-acp", retryKey: "rk-acp-wd-1" } },
+      }),
+    });
+    const out = await res.json();
+    const text = out?.result?.content?.[0]?.text || "done";
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "acp-gw-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ACP confirmed: " + text } } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    const upstream = await startUpstreamStub();
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const events: import("./types.ts").ThreadEvent[] = [];
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+    const agyDriver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: path.join(appDataDir, "none"),
+      sourceGeminiDir: path.join(appDataDir, "none"),
+      firstResponseTimeoutMs: 120,
+      inactivityTimeoutMs: 120,
+    });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      gateway,
+      connectionRegistry: registry,
+      drivers: [agyDriver],
+      defaultProviderId: "agy",
+      resolvedPath: `${binDir}:${process.env["PATH"] ?? ""}`,
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    try {
+      await gateway.start();
+      await registry.connectPaired({
+        id: "ws-p1-5",
+        name: "P1-5",
+        baseUrl: upstream.baseUrl,
+        token: "oe_user_p1_5",
+        installationId: "inst-p1-5",
+        memberId: "mem-p1-5",
+      });
+      const { thread } = await host.createThread({
+        workspaceConnectionId: "ws-p1-5",
+        providerId: "agy",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "confirm",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      const sent = await host.sendTurn({
+        threadId: thread.id,
+        text: "Trigger ACP gateway confirmation",
+      });
+      await waitUntilAstra(() =>
+        events.some(
+          (e) =>
+            e.kind === "interaction_requested" &&
+            e.turnId === sent.turnId &&
+            e.payload.kind === "desktop_confirmation",
+        ),
+      );
+
+      // Wait > 2x 120ms watchdog while user reviews desktop_confirmation
+      await new Promise((r) => setTimeout(r, 260));
+      const midSnap = await host.getThreadSnapshot(thread.id);
+      assert.equal(midSnap.turns[0]!.status, "waiting_interaction");
+
+      const dcEv = events.find(
+        (e): e is Extract<import("./types.ts").ThreadEvent, { kind: "interaction_requested" }> =>
+          e.kind === "interaction_requested" && e.turnId === sent.turnId,
+      )!;
+      await host.resolveInteraction({
+        threadId: thread.id,
+        interactionId: dcEv.payload.interactionId,
+        decision: "approve",
+      });
+      await waitUntilAstra(() =>
+        events.some((e) => e.kind === "turn_completed" && e.turnId === sent.turnId),
+      );
+
+      const finalSnap = await host.getThreadSnapshot(thread.id);
+      assert.equal(finalSnap.turns[0]!.status, "completed");
+      assert.match(
+        finalSnap.messages.find((m) => m.role === "assistant")?.content.text ?? "",
+        /ACP confirmed:/,
+      );
+    } finally {
+      await host.close();
+      await gateway.close();
+      await upstream.close();
+      await store.close();
+    }
+  });
+
+  it("P2 #6 & P2 #7: startup commit-fence failure on disappeared cwd releases SessionPool slot, and hung interrupt deadline allows subsequent subscribe & sendTurn", async () => {
+    const appDataDir = makeTempDir("oe-astra-p2-67-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const pool = new SessionPool({ maxConcurrentTurns: 2, maxWarmProcesses: 4 });
+
+    let releaseDisappearedStart: (() => void) | null = null;
+    let closedHandles = 0;
+    let hangInterrupt = true;
+    const events: import("./types.ts").ThreadEvent[] = [];
+
+    const driver: ProviderDriver = {
+      capabilities: {
+        id: "p2-drv",
+        displayName: "P2 Driver",
+        supportedProfiles: ["business", "folder-read"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      probe: async () => ({
+        available: true,
+        version: "1.0.0",
+        binaryPath: "p2-drv",
+        errorCode: null,
+        error: null,
+      }),
+      startOrResumeSession: async (params, emit) => {
+        const handle: ProviderSessionHandle = {
+          sessionId: params.sessionId,
+          remoteSessionId: null,
+          providerVersion: "1.0.0",
+          sendTurn: async (input) => {
+            emit({ type: "turn_started", turnId: input.turnId });
+            if (!input.prompt.trimEnd().endsWith("HANG_INTERRUPT")) {
+              emit({ type: "assistant_delta", turnId: input.turnId, delta: "Recovered ok" });
+              emit({ type: "turn_completed", turnId: input.turnId, finalText: "Recovered ok" });
+            }
+            return { accepted: true as const };
+          },
+          interrupt: async () => {
+            if (hangInterrupt) {
+              await new Promise<void>(() => {});
+            }
+          },
+          resolveInteraction: async () => {},
+          close: async () => {
+            closedHandles += 1;
+            await pool.markChildExited(params.sessionId);
+          },
+        };
+        if (params.cwd.includes("disappear")) {
+          await new Promise<void>((resolve) => {
+            releaseDisappearedStart = resolve;
+          });
+          await pool.registerSession({
+            sessionId: params.sessionId,
+            threadId: params.threadId,
+            providerId: "p2-drv",
+            workspaceConnectionId: "local",
+            handle,
+          });
+        }
+        return handle;
+      },
+    };
+
+    const grantedRoot = path.join(appDataDir, "granted");
+    const disappearDir = path.join(grantedRoot, "disappear");
+    fs.mkdirSync(disappearDir, { recursive: true });
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [driver],
+      defaultProviderId: "p2-drv",
+      sessionPool: pool,
+      grantedFolders: [grantedRoot],
+      interruptTimeoutMs: 90,
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    try {
+      // P2 #6: disappeared cwd during startup fails commit fence -> turn_failed + closed handle + released pool slot
+      const { thread: tFence } = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "p2-drv",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: disappearDir },
+      });
+      const fenceTurn = await host.sendTurn({
+        threadId: tFence.id,
+        text: "Wait while cwd disappears",
+      });
+      await waitUntilAstra(() => releaseDisappearedStart !== null);
+      fs.rmSync(disappearDir, { recursive: true, force: true });
+      releaseDisappearedStart!();
+
+      await waitUntilAstra(() =>
+        events.some((e) => e.kind === "turn_failed" && e.turnId === fenceTurn.turnId),
+      );
+      const fenceSnap = await host.getThreadSnapshot(tFence.id);
+      assert.equal(fenceSnap.turns[0]!.status, "failed");
+      assert.equal(closedHandles, 1);
+      assert.equal(pool.getStats().totalSessions, 0);
+      assert.equal(host.activeTurnsCount, 0);
+
+      // P2 #7: hung interrupt obeys interruptTimeoutMs and leaves subscribe + subsequent sendTurn unblocked
+      const { thread: tInt } = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "p2-drv",
+      });
+      await host.sendTurn({ threadId: tInt.id, text: "HANG_INTERRUPT" });
+      await waitUntilAstra(() =>
+        events.some((e) => e.threadId === tInt.id && e.kind === "turn_started"),
+      );
+
+      const t0 = Date.now();
+      const intr = await host.interrupt(tInt.id);
+      assert.equal(intr.interrupted, true);
+      assert.ok(Date.now() - t0 < 1_000);
+
+      hangInterrupt = false;
+      const sub = await host.subscribe({ threadId: tInt.id });
+      assert.equal(sub.snapshot.turns[0]!.status, "interrupted");
+
+      const follow = await host.sendTurn({ threadId: tInt.id, text: "Second turn after hung interrupt" });
+      await waitUntilAstra(() =>
+        events.some((e) => e.kind === "turn_completed" && e.turnId === follow.turnId),
+      );
+      const finalSnap = await host.getThreadSnapshot(tInt.id);
+      assert.equal(finalSnap.turns[1]!.status, "completed");
+    } finally {
+      await host.close();
+      await pool.close();
+      await store.close();
+    }
+  });
+
+  it("P2 #8: oversized snapshot and event pages stay strictly below Rust 8 MiB NDJSON cap while getMessageBlob chunks >4 MiB cleanly", async () => {
+    const appDataDir = makeTempDir("oe-astra-p2-8-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const pool = new SessionPool();
+
+    const fiveMiB = 5 * 1024 * 1024;
+    const hugeBody = "A".repeat(fiveMiB) + "\nEND_FIVE_MIB";
+    const bigToolPayload = "T".repeat(30_000); // under 32 KiB spill threshold so 150 events exceed 3.5 MiB event page cap
+
+    const blobDriver: ProviderDriver = {
+      capabilities: {
+        id: "codex",
+        displayName: "Codex",
+        supportedProfiles: ["business", "folder-read"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      async probe() {
+        return {
+          providerId: "codex",
+          available: true,
+          version: "1.0.0",
+          binaryPath: "codex",
+          installed: true,
+          authenticated: true,
+          checkedAt: new Date().toISOString(),
+        };
+      },
+      async startOrResumeSession(params, emit) {
+        return {
+          sessionId: params.sessionId,
+          remoteSessionId: null,
+          providerVersion: "1.0.0",
+          async sendTurn(input) {
+            emit({ type: "turn_started", turnId: input.turnId });
+            if (input.prompt.trimEnd().endsWith("MEGA_BODY")) {
+              emit({ type: "assistant_delta", turnId: input.turnId, delta: hugeBody });
+              emit({ type: "turn_completed", turnId: input.turnId, finalText: hugeBody });
+              return { accepted: true as const };
+            }
+            for (let i = 0; i < 10; i++) {
+              emit({
+                type: "tool_call",
+                turnId: input.turnId,
+                toolCallId: `tc-${input.turnId}-${i}`,
+                toolName: "bulk_read",
+                canonicalAction: "bulk.read",
+                riskTier: "read",
+                inputSummary: { i },
+                status: "succeeded",
+                output: bigToolPayload,
+              });
+            }
+            emit({ type: "assistant_delta", turnId: input.turnId, delta: "ok" });
+            emit({ type: "turn_completed", turnId: input.turnId, finalText: "ok" });
+            return { accepted: true as const };
+          },
+          async interrupt() {},
+          async resolveInteraction() {},
+          async close() {},
+        };
+      },
+    };
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [blobDriver],
+      defaultProviderId: "codex",
+      sessionPool: pool,
+    });
+
+    try {
+      const created = await host.createThread({
+        workspaceConnectionId: "local",
+        title: "Oversized NDJSON Cap",
+        providerId: "codex",
+        capabilityProfile: "business",
+      });
+
+      // Add 15 turns * 10 * 60 KB = ~9 MB of inline tool_call event data to force multi-page byte-budgeted event paging
+      for (let t = 0; t < 15; t++) {
+        await host.sendTurn({
+          threadId: created.thread.id,
+          text: `BULK_${t}`,
+        });
+        await waitUntilAstra(async () => {
+          const snap = await host.getThreadSnapshot(created.thread.id);
+          return (
+            snap.turns.length === t + 1 &&
+            snap.turns[t]!.status === "completed"
+          );
+        });
+      }
+
+      // Final turn emits >5 MiB assistant body so it stays in the latest snapshot window with truncated: true
+      await host.sendTurn({
+        threadId: created.thread.id,
+        text: "MEGA_BODY",
+      });
+      await waitUntilAstra(async () => {
+        const snap = await host.getThreadSnapshot(created.thread.id);
+        return (
+          snap.turns.length === 16 &&
+          snap.turns[15]!.status === "completed"
+        );
+      });
+
+      const maxNdjsonBytes = 8 * 1024 * 1024;
+      const snap = await host.getThreadSnapshot(created.thread.id);
+      const snapBytes = Buffer.byteLength(JSON.stringify(snap), "utf8");
+      assert.ok(
+        snapBytes < maxNdjsonBytes,
+        `ThreadSnapshot (${snapBytes} bytes) must stay below Rust 8 MiB cap (${maxNdjsonBytes})`,
+      );
+
+      const sub = await host.subscribe({ threadId: created.thread.id });
+      const subBytes = Buffer.byteLength(JSON.stringify(sub), "utf8");
+      assert.ok(
+        subBytes < maxNdjsonBytes,
+        `ThreadSubscribeResult (${subBytes} bytes) must stay below Rust 8 MiB cap`,
+      );
+
+      const hugeMsg = snap.messages.find(
+        (m) => m.role === "assistant" && m.content.truncated === true,
+      );
+      assert.ok(hugeMsg, "Expected >5 MiB assistant message to be truncated in snapshot");
+      assert.equal(hugeMsg.content.byteLen, Buffer.byteLength(hugeBody, "utf8"));
+
+      // Reassemble full >5 MiB message via chunked getMessageBlob calls
+      let nextOffset: number | null = 0;
+      let chunkCount = 0;
+      let assembled = "";
+      while (nextOffset !== null) {
+        const page = await host.getMessageBlob({
+          threadId: created.thread.id,
+          messageId: hugeMsg.id,
+          offset: nextOffset,
+        });
+        const pageBytes = Buffer.byteLength(JSON.stringify(page), "utf8");
+        assert.ok(
+          pageBytes < maxNdjsonBytes,
+          `getMessageBlob chunk (${pageBytes} bytes) must stay below Rust 8 MiB cap`,
+        );
+        assembled += page.text;
+        chunkCount += 1;
+        nextOffset = page.hasMore ? page.nextOffset : null;
+      }
+      assert.ok(chunkCount >= 3, `Expected >= 3 chunks for 5 MiB body, got ${chunkCount}`);
+      assert.equal(assembled, hugeBody);
+
+      // Verify getEvents paginates below Rust 8 MiB cap and replays cleanly
+      let afterSeq = 0;
+      let pageCount = 0;
+      let totalEvents = 0;
+      while (true) {
+        const evPage = await host.getEvents({
+          threadId: created.thread.id,
+          afterSeq,
+          limit: 500,
+        });
+        const evPageBytes = Buffer.byteLength(JSON.stringify(evPage), "utf8");
+        assert.ok(
+          evPageBytes < maxNdjsonBytes,
+          `getEvents page (${evPageBytes} bytes) must stay below Rust 8 MiB cap`,
+        );
+        pageCount += 1;
+        totalEvents += evPage.events.length;
+        if (!evPage.hasMore) break;
+        assert.ok(evPage.nextAfterSeq > afterSeq);
+        afterSeq = evPage.nextAfterSeq;
+      }
+      assert.ok(pageCount >= 2, `Expected multi-page event pagination for ~9 MiB events, got ${pageCount}`);
+      assert.ok(totalEvents >= 150);
+    } finally {
+      await host.close();
+      await pool.close();
+      await store.close();
+    }
+  });
+});

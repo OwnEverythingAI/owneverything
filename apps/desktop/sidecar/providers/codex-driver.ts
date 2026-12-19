@@ -1326,6 +1326,7 @@ export class CodexDriver implements ProviderDriver {
       let rl: readline.Interface | null = null;
 
       const remoteToLocalTurnId = new Map<string, string>();
+      const externalWaitingTurns = new Set<string>();
       const pendingFileChangePathsByItemId = new Map<string, string[]>();
       const pendingRpc = new Map<
         number,
@@ -2311,7 +2312,13 @@ export class CodexDriver implements ProviderDriver {
 
       const armTurnWatchdog = (turn: NonNullable<typeof activeTurn>): void => {
         clearTurnWatchdog(turn);
-        if (turn.terminated || pendingInteractions.size > 0 || closed || childExited) {
+        if (
+          turn.terminated ||
+          pendingInteractions.size > 0 ||
+          externalWaitingTurns.has(turn.localTurnId) ||
+          closed ||
+          childExited
+        ) {
           return;
         }
         const timeoutMs = turn.receivedFirstResponse
@@ -2323,7 +2330,13 @@ export class CodexDriver implements ProviderDriver {
           : `first response (${timeoutMs}ms)`;
         turn.watchdogTimer = setTimeout(() => {
           turn.watchdogTimer = null;
-          if (turn.terminated || pendingInteractions.size > 0 || closed || childExited) {
+          if (
+            turn.terminated ||
+            pendingInteractions.size > 0 ||
+            externalWaitingTurns.has(turn.localTurnId) ||
+            closed ||
+            childExited
+          ) {
             return;
           }
           turn.terminated = true;
@@ -2575,6 +2588,7 @@ export class CodexDriver implements ProviderDriver {
           const current = activeTurn;
           if (!current || current.terminated || !remoteThreadId) return;
           clearTurnWatchdog(current);
+          externalWaitingTurns.delete(current.localTurnId);
 
           const settled = new Promise<void>((resolve) => {
             if (current.terminated) {
@@ -2584,20 +2598,22 @@ export class CodexDriver implements ProviderDriver {
             current.resolveWaiter = resolve;
           });
 
+          let graceTimer: ReturnType<typeof setTimeout> | undefined;
+          const deadlinePromise = new Promise<boolean>((resolve) => {
+            graceTimer = setTimeout(() => resolve(true), this.#interruptGraceMs);
+            graceTimer.unref?.();
+          });
+
           if (current.remoteTurnId) {
-            await sendRequest("turn/interrupt", {
+            void sendRequest("turn/interrupt", {
               threadId: remoteThreadId,
               turnId: current.remoteTurnId,
             }).catch(() => {});
           }
 
-          let graceTimer: ReturnType<typeof setTimeout> | undefined;
           const timedOut = await Promise.race([
             settled.then(() => false),
-            new Promise<boolean>((resolve) => {
-              graceTimer = setTimeout(() => resolve(true), this.#interruptGraceMs);
-              graceTimer.unref?.();
-            }),
+            deadlinePromise,
           ]);
           if (graceTimer) clearTimeout(graceTimer);
 
@@ -2612,6 +2628,25 @@ export class CodexDriver implements ProviderDriver {
               activeTurn = null;
             }
             await terminateProcess();
+          }
+        },
+
+        setExternalInteractionWaiting: (turnId: string, waiting: boolean) => {
+          if (waiting) {
+            externalWaitingTurns.add(turnId);
+            if (activeTurn && activeTurn.localTurnId === turnId) {
+              clearTurnWatchdog(activeTurn);
+            }
+          } else {
+            externalWaitingTurns.delete(turnId);
+            if (
+              activeTurn &&
+              activeTurn.localTurnId === turnId &&
+              !activeTurn.terminated &&
+              pendingInteractions.size === 0
+            ) {
+              armTurnWatchdog(activeTurn);
+            }
           }
         },
 

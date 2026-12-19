@@ -411,6 +411,8 @@ export type SidecarCommand =
       readonly params: {
         readonly threadId: string;
         readonly messageId: string;
+        readonly offset?: number;
+        readonly maxBytes?: number;
       };
     }
   | {
@@ -576,7 +578,10 @@ export type SidecarCommand =
         readonly threadId: string;
         readonly text: string;
         readonly attachments?: readonly ThreadAttachment[];
+        readonly providerId?: string;
         readonly modelOverride?: string | null;
+        readonly effort?: string | null;
+        readonly executionPolicy?: ExecutionPolicy;
         readonly clientRequestId?: string;
       };
     }

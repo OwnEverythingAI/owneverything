@@ -2328,4 +2328,217 @@ describe("SemanticMcpGateway", () => {
       await store.close();
     }
   });
+
+  it("emits atomic tool_execution events on denied confirmations and aborts/settles held dispatches on fenceTurnAndAwait", async () => {
+    const appDataDir = makeTempDir("oe-gw-p1-fence-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    let releaseHeldUpstream: (() => void) | null = null;
+    const sockets = new Set<Socket>();
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array));
+      }
+      const body = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: [{ id: "u-1", role: "owner" }] }));
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        const rpc = JSON.parse(body) as { id: unknown; method: string };
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                _meta: { "owneverything/catalogVersion": "v1" },
+                tools: [
+                  {
+                    name: "crm_deal_update",
+                    description: "Update deal",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "crm.deal.update",
+                        riskTier: "external_effect",
+                        mutation: true,
+                        destructive: false,
+                        external: true,
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          await new Promise<void>((resolve) => {
+            releaseHeldUpstream = resolve;
+          });
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { content: [{ type: "text", text: '{"ok":true}' }] },
+              }),
+            );
+          }
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const emitted: ThreadEvent[] = [];
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: { onThreadEvent: (e) => emitted.push(e) },
+    });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        baseUrl,
+      );
+
+      // 1. Denied confirmation emits atomic tool_execution event with status='denied'
+      const confirmSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          ...DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            ...DEFAULT_WORKSPACE_AUTHORITY,
+            external_effect: "confirm",
+          },
+        } as never,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      const callPromise = fetch(confirmSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${confirmSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "deny-ev-1",
+          method: "tools/call",
+          params: {
+            name: "crm_deal_update",
+            arguments: { id: "d-deny", retryKey: "rk-deny-ev-1" },
+          },
+        }),
+      });
+      for (let i = 0; i < 40; i++) {
+        if (emitted.some((e) => e.kind === "interaction_requested")) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const reqEv = emitted.find(
+        (e): e is Extract<ThreadEvent, { kind: "interaction_requested" }> =>
+          e.kind === "interaction_requested",
+      )!;
+      await gateway.resolveConfirmation({
+        interactionId: reqEv.payload.interactionId,
+        decision: "reject",
+        note: "not now",
+      });
+      await callPromise;
+      assert.ok(
+        emitted.some(
+          (e) =>
+            e.kind === "tool_execution" &&
+            e.payload.toolExecution.retryKey === "rk-deny-ev-1" &&
+            e.payload.toolExecution.status === "denied",
+        ),
+      );
+
+      // 2. fenceTurnAndAwait aborts in-flight dispatched HTTP call and settles unknown_outcome
+      const allowSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: {
+            ...DEFAULT_WORKSPACE_AUTHORITY,
+            external_effect: "allow",
+          },
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      const heldCallPromise = fetch(allowSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${allowSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "held-1",
+          method: "tools/call",
+          params: {
+            name: "crm_deal_update",
+            arguments: { id: "d-held", retryKey: "rk-held-1" },
+          },
+        }),
+      });
+      for (let i = 0; i < 60 && !releaseHeldUpstream; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.ok(releaseHeldUpstream);
+      await gateway.fenceTurnAndAwait(allowSession.sessionId, turnId, 1_500);
+      const releaseFn = releaseHeldUpstream as (() => void) | null;
+      releaseFn?.();
+      await heldCallPromise.catch(() => {});
+
+      const snap = await store.getThreadSnapshot(threadId);
+      const heldExec = snap.toolExecutions.find(
+        (te) => te.retryKey === "rk-held-1",
+      );
+      assert.equal(heldExec?.status, "unknown_outcome");
+      assert.ok(
+        emitted.some(
+          (e) =>
+            e.kind === "tool_execution" &&
+            e.payload.toolExecution.retryKey === "rk-held-1" &&
+            e.payload.toolExecution.status === "unknown_outcome",
+        ),
+      );
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
 });

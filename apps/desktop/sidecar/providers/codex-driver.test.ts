@@ -1506,5 +1506,75 @@ rl.on("line", (line) => {
     } finally {
       await wdHandle.close();
     }
+
+    // 4. Single overall interruptGraceMs deadline even when turn/interrupt RPC itself hangs
+    writeMockCodexBinary(
+      binDir,
+      `
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "t-int-hang" }, sandbox: { type: "readOnly", networkAccess: false } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "rt-int-hang" } } }) + "\\n");
+  } else if (msg.method === "turn/interrupt") {
+    // Intentionally hang turn/interrupt RPC forever!
+  }
+});
+`,
+      { versionOutput: "codex-cli 0.177.3" },
+    );
+    const fastInterruptDriver = new CodexDriver({
+      sourceCodexHome: path.join(base, "none"),
+      requestTimeoutMs: 5_000,
+      interruptGraceMs: 120,
+    });
+    const intEvents: DriverSessionEvent[] = [];
+    const intHandle = await fastInterruptDriver.startOrResumeSession(
+      {
+        sessionId: "ps-codex-int-hang",
+        threadId: "th-codex-int-hang",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => intEvents.push(e),
+    );
+    try {
+      await intHandle.sendTurn({
+        turnId: "turn-int-hang",
+        prompt: "Hang interrupt",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      const t0 = Date.now();
+      await intHandle.interrupt();
+      const elapsed = Date.now() - t0;
+      assert.ok(
+        elapsed < 2_500,
+        `interrupt() took ${elapsed}ms; must obey single overall interruptGraceMs deadline rather than requestTimeoutMs`,
+      );
+      assert.ok(
+        intEvents.some(
+          (e) =>
+            e.type === "turn_interrupted" && e.reason === "interrupt_timeout",
+        ),
+      );
+    } finally {
+      await intHandle.close();
+    }
   });
 });

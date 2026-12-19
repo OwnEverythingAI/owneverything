@@ -49,6 +49,8 @@ export const MAX_EVENT_PAGE_LIMIT = 500;
 export const DEFAULT_MESSAGE_PAGE_LIMIT = 200;
 export const MAX_MESSAGE_PAGE_LIMIT = 500;
 export const MAX_SNAPSHOT_MESSAGES_BYTES = 3 * 1024 * 1024;
+export const MAX_SNAPSHOT_SERIALIZED_BYTES = 4 * 1024 * 1024;
+export const MAX_EVENTS_PAGE_BYTES = Math.floor(3.5 * 1024 * 1024);
 
 const ATTENTION_EVENT_SQL_LIST = ATTENTION_EVENT_KINDS.map((k) => `'${k}'`).join(",");
 
@@ -478,6 +480,14 @@ const MIGRATIONS: ReadonlyArray<{
         WHERE client_request_id IS NOT NULL;
     `,
   },
+  {
+    version: 7,
+    sql: `
+      ALTER TABLE queued_inputs ADD COLUMN execution_policy_json TEXT;
+      ALTER TABLE queued_inputs ADD COLUMN provider_id TEXT;
+      ALTER TABLE queued_inputs ADD COLUMN effort TEXT;
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -892,6 +902,13 @@ function mapInteraction(row: Record<string, unknown>): ThreadInteraction {
 }
 
 function mapQueuedInput(row: Record<string, unknown>): QueuedInput {
+  const parsedPolicy =
+    row["execution_policy_json"] != null
+      ? safeJsonParse<ExecutionPolicy | null>(
+          String(row["execution_policy_json"]),
+          null,
+        )
+      : null;
   return {
     id: String(row["id"]),
     threadId: String(row["thread_id"]),
@@ -903,6 +920,10 @@ function mapQueuedInput(row: Record<string, unknown>): QueuedInput {
     ),
     modelOverride:
       row["model_override"] != null ? String(row["model_override"]) : null,
+    providerId:
+      row["provider_id"] != null ? String(row["provider_id"]) : null,
+    effort: row["effort"] != null ? String(row["effort"]) : null,
+    executionPolicy: parsedPolicy,
     status: String(row["status"]) as QueuedInputStatus,
     createdAt: String(row["created_at"]),
     updatedAt: String(row["updated_at"]),
@@ -1692,21 +1713,118 @@ class SqliteWorkerEngine {
           );
         }
 
-        const snapshot: ThreadSnapshot = {
+        const turns = turnRows.map(mapTurn);
+        const interactions = interactionRows.map(mapInteraction);
+        const queuedInputs = queuedRows.map(mapQueuedInput);
+        const records = recordRows.map(mapThreadRecord);
+        const toolExecutions = toolRows.map(mapToolExecution);
+        const toolCalls = reduceToolCallEvents(filteredToolCallRows);
+        const providerSessions = sessionRows.map(mapProviderSession);
+
+        const protectedTurnIds = new Set<string>();
+        if (turns.length > 0) {
+          protectedTurnIds.add(turns[turns.length - 1]!.id);
+        }
+        if (thread.activeTurnId) {
+          protectedTurnIds.add(thread.activeTurnId);
+        }
+        for (const t of turns) {
+          if (
+            t.status === "accepted" ||
+            t.status === "running" ||
+            t.status === "waiting_interaction"
+          ) {
+            protectedTurnIds.add(t.id);
+          }
+        }
+
+        const viewState = mapViewState(threadId, viewStateRow);
+        const msgs = [...messages];
+        const turnsArr = [...turns];
+        const inters = [...interactions];
+        const recs = [...records];
+        const execs = [...toolExecutions];
+        const tCalls = [...toolCalls];
+        const sessions = [...providerSessions];
+        let boundedHasMoreMessages = hasMoreMessages;
+
+        const buildSnapshot = (): ThreadSnapshot => ({
           thread,
-          viewState: mapViewState(threadId, viewStateRow),
-          messages,
-          turns: turnRows.map(mapTurn),
-          interactions: interactionRows.map(mapInteraction),
-          queuedInputs: queuedRows.map(mapQueuedInput),
-          records: recordRows.map(mapThreadRecord),
-          toolExecutions: toolRows.map(mapToolExecution),
-          toolCalls: reduceToolCallEvents(filteredToolCallRows),
-          providerSessions: sessionRows.map(mapProviderSession),
+          viewState,
+          messages: msgs,
+          turns: turnsArr,
+          interactions: inters,
+          queuedInputs,
+          records: recs,
+          toolExecutions: execs,
+          toolCalls: tCalls,
+          providerSessions: sessions,
           lastSeq: thread.lastSeq,
-          hasMoreMessages,
-          oldestMessageSeq,
-        };
+          hasMoreMessages: boundedHasMoreMessages,
+          oldestMessageSeq: msgs.length > 0 ? msgs[0]!.seq : null,
+        });
+
+        let snapshot = buildSnapshot();
+        while (
+          Buffer.byteLength(JSON.stringify(snapshot), "utf8") >
+          MAX_SNAPSHOT_SERIALIZED_BYTES
+        ) {
+          let trimmed = false;
+
+          const tcIdx = tCalls.findIndex(
+            (tc) => !tc.turnId || !protectedTurnIds.has(tc.turnId),
+          );
+          if (tcIdx !== -1) {
+            tCalls.splice(tcIdx, 1);
+            trimmed = true;
+          } else {
+            const teIdx = execs.findIndex(
+              (te) => !protectedTurnIds.has(te.turnId),
+            );
+            if (teIdx !== -1) {
+              execs.splice(teIdx, 1);
+              trimmed = true;
+            } else {
+              const intIdx = inters.findIndex(
+                (i) =>
+                  i.status !== "pending" &&
+                  (!i.turnId || !protectedTurnIds.has(i.turnId)),
+              );
+              if (intIdx !== -1) {
+                inters.splice(intIdx, 1);
+                trimmed = true;
+              } else {
+                const turnIdx = turnsArr.findIndex(
+                  (t) => !protectedTurnIds.has(t.id),
+                );
+                if (turnIdx !== -1) {
+                  turnsArr.splice(turnIdx, 1);
+                  trimmed = true;
+                } else if (msgs.length > 1) {
+                  const removableMsgIdx = msgs.findIndex(
+                    (m) => !m.turnId || !protectedTurnIds.has(m.turnId),
+                  );
+                  if (removableMsgIdx !== -1) {
+                    msgs.splice(removableMsgIdx, 1);
+                  } else {
+                    msgs.shift();
+                  }
+                  boundedHasMoreMessages = true;
+                  trimmed = true;
+                } else if (sessions.length > 1) {
+                  sessions.shift();
+                  trimmed = true;
+                } else if (recs.length > 0) {
+                  recs.shift();
+                  trimmed = true;
+                }
+              }
+            }
+          }
+
+          if (!trimmed) break;
+          snapshot = buildSnapshot();
+        }
         return snapshot;
       }
 
@@ -1938,6 +2056,8 @@ class SqliteWorkerEngine {
           providerId?: string;
           model?: string | null;
           modelOverride?: string | null;
+          effort?: string | null;
+          executionPolicy?: ExecutionPolicy;
           clientRequestId?: string;
           mode?: "normal" | "drain_queued";
         };
@@ -2094,8 +2214,8 @@ class SqliteWorkerEngine {
             this.#db
               .prepare(
                 `INSERT INTO queued_inputs
-                 (id, thread_id, position, text, attachments_json, model_override, status, client_request_id, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+                 (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, client_request_id, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
               )
               .run(
                 qiId,
@@ -2104,6 +2224,9 @@ class SqliteWorkerEngine {
                 p.text,
                 JSON.stringify(p.attachments ?? []),
                 p.modelOverride ?? p.model ?? null,
+                p.providerId ?? null,
+                p.effort ?? null,
+                p.executionPolicy ? JSON.stringify(p.executionPolicy) : null,
                 clientRequestId,
                 ts,
                 ts,
@@ -2758,9 +2881,22 @@ class SqliteWorkerEngine {
             "SELECT * FROM thread_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
           )
           .all(threadId, afterSeq, limit + 1) as Array<Record<string, unknown>>;
-        const hasMore = rows.length > limit;
-        const slicedRows = hasMore ? rows.slice(0, limit) : rows;
-        const events = slicedRows.map(mapThreadEvent);
+        const hasMoreByLimit = rows.length > limit;
+        const candidateRows = hasMoreByLimit ? rows.slice(0, limit) : rows;
+        const events: ThreadEvent[] = [];
+        let totalBytes = 0;
+        let hitByteCap = false;
+        for (let i = 0; i < candidateRows.length; i++) {
+          const ev = mapThreadEvent(candidateRows[i]!);
+          const evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+          if (i > 0 && totalBytes + evBytes > MAX_EVENTS_PAGE_BYTES) {
+            hitByteCap = true;
+            break;
+          }
+          totalBytes += evBytes;
+          events.push(ev);
+        }
+        const hasMore = hasMoreByLimit || hitByteCap;
         const nextAfterSeq =
           events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
         const minRow = this.#db
@@ -2903,6 +3039,9 @@ class SqliteWorkerEngine {
           text: string;
           attachments?: ThreadAttachment[];
           modelOverride?: string | null;
+          providerId?: string | null;
+          effort?: string | null;
+          executionPolicy?: ExecutionPolicy | null;
           clientRequestId?: string;
         };
         const ts = nowIso();
@@ -2916,8 +3055,8 @@ class SqliteWorkerEngine {
           this.#db
             .prepare(
               `INSERT INTO queued_inputs
-               (id, thread_id, position, text, attachments_json, model_override, status, client_request_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+               (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, client_request_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
             )
             .run(
               p.id,
@@ -2926,6 +3065,9 @@ class SqliteWorkerEngine {
               p.text,
               JSON.stringify(p.attachments ?? []),
               p.modelOverride ?? null,
+              p.providerId ?? null,
+              p.effort ?? null,
+              p.executionPolicy ? JSON.stringify(p.executionPolicy) : null,
               p.clientRequestId ?? null,
               ts,
               ts,
@@ -3200,7 +3342,76 @@ class SqliteWorkerEngine {
           const row = this.#db
             .prepare("SELECT * FROM tool_executions WHERE id = ?")
             .get(p.id) as Record<string, unknown>;
-          return mapToolExecution(row);
+          const toolExecution = mapToolExecution(row);
+          const event = this.#appendEventInTx({
+            threadId: toolExecution.threadId,
+            turnId: toolExecution.turnId,
+            kind: "tool_execution",
+            payload: { toolExecution },
+            createdAt: ts,
+          });
+          return { toolExecution, event };
+        });
+      }
+
+      case "propagate_unknown_outcome_to_turn": {
+        const p = params as {
+          threadId: string;
+          turnId: string;
+          errorMessage?: string | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const turnRow = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ? AND thread_id = ?")
+            .get(p.turnId, p.threadId) as Record<string, unknown> | undefined;
+          if (!turnRow) {
+            return { updated: false, event: null, thread: null };
+          }
+          const currentStatus = String(turnRow["status"]);
+          if (
+            currentStatus !== "completed" &&
+            currentStatus !== "interrupted" &&
+            currentStatus !== "failed"
+          ) {
+            return { updated: false, event: null, thread: null };
+          }
+          const errMsg =
+            p.errorMessage ??
+            "Turn ended with an unverified external tool execution after restart";
+          this.#db
+            .prepare(
+              "UPDATE turns SET status = 'unknown_outcome', error_message = COALESCE(error_message, ?) WHERE id = ?",
+            )
+            .run(errMsg, p.turnId);
+          this.#db
+            .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
+            .run(ts, p.threadId);
+          const updatedTurnRow = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ?")
+            .get(p.turnId) as Record<string, unknown>;
+          const turn = mapTurn(updatedTurnRow);
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            turnId: p.turnId,
+            providerSessionId: turn.providerSessionId,
+            kind: "turn_unknown_outcome",
+            payload: {
+              turnId: p.turnId,
+              errorMessage: errMsg,
+              reconciledOnBoot: true,
+              turn,
+            },
+            createdAt: ts,
+          });
+          const threadRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown>;
+          return {
+            updated: true,
+            event,
+            thread: this.#buildThreadSummary(threadRow),
+          };
         });
       }
 

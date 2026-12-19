@@ -285,26 +285,87 @@ export class ThreadStore {
   async getMessageBlob(
     threadId: string,
     messageId: string,
+    options?: { readonly offset?: number; readonly maxBytes?: number },
   ): Promise<ThreadGetMessageBlobResult> {
     const msg = await this.getMessage(threadId, messageId);
     if (!msg) {
       throw new Error(`Message not found: ${messageId}`);
     }
-    const text =
+    const fullText =
       msg.blobPath !== null
         ? await this.readBlob(msg.blobPath)
         : (msg.content.text ?? "");
     const rawReasoningBlobPath = msg.content["reasoningBlobPath"];
-    const reasoning =
+    const fullReasoning =
       typeof rawReasoningBlobPath === "string" && rawReasoningBlobPath.length > 0
         ? await this.readBlob(rawReasoningBlobPath)
         : msg.content.reasoning;
-    const byteLen = Buffer.byteLength(text, "utf8");
+
+    const fullBuf = Buffer.from(fullText, "utf8");
+    const totalByteLen = fullBuf.byteLength;
+    const DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024;
+    const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+    const offset =
+      options?.offset !== undefined && Number.isFinite(options.offset)
+        ? Math.max(0, Math.floor(options.offset))
+        : 0;
+    const maxBytes =
+      options?.maxBytes !== undefined && Number.isFinite(options.maxBytes)
+        ? Math.max(1, Math.min(MAX_CHUNK_BYTES, Math.floor(options.maxBytes)))
+        : DEFAULT_CHUNK_BYTES;
+
+    let text = "";
+    let byteLen = 0;
+    let nextOffset: number | null = null;
+    let hasMore = false;
+
+    if (offset < totalByteLen) {
+      let end = Math.min(totalByteLen, offset + maxBytes);
+      if (end < totalByteLen) {
+        let adjusted = end;
+        while (adjusted > offset && (fullBuf[adjusted]! & 0xc0) === 0x80) {
+          adjusted -= 1;
+        }
+        if (adjusted === offset) {
+          // Ensure forward progress on multi-byte codepoints when maxBytes is very small
+          let forward = offset + 1;
+          while (forward < totalByteLen && (fullBuf[forward]! & 0xc0) === 0x80) {
+            forward += 1;
+          }
+          end = forward;
+        } else {
+          end = adjusted;
+        }
+      }
+      text = fullBuf.subarray(offset, end).toString("utf8");
+      byteLen = end - offset;
+      hasMore = end < totalByteLen;
+      nextOffset = hasMore ? end : null;
+    }
+
+    let reasoning: string | undefined;
+    if (offset === 0 && fullReasoning !== undefined) {
+      const rBuf = Buffer.from(fullReasoning, "utf8");
+      const rBudget = Math.max(0, MAX_CHUNK_BYTES - byteLen);
+      if (rBuf.byteLength <= rBudget) {
+        reasoning = fullReasoning;
+      } else if (rBudget > 0) {
+        let rEnd = rBudget;
+        while (rEnd > 0 && (rBuf[rEnd]! & 0xc0) === 0x80) {
+          rEnd -= 1;
+        }
+        reasoning = rBuf.subarray(0, rEnd).toString("utf8");
+      }
+    }
+
     return {
       messageId: msg.id,
       text,
       ...(reasoning !== undefined ? { reasoning } : {}),
       byteLen,
+      totalByteLen,
+      nextOffset,
+      hasMore,
     };
   }
 
@@ -346,6 +407,8 @@ export class ThreadStore {
     readonly providerId?: string;
     readonly model?: string | null;
     readonly modelOverride?: string | null;
+    readonly effort?: string | null;
+    readonly executionPolicy?: ExecutionPolicy;
     readonly clientRequestId?: string;
     readonly mode?: "normal" | "drain_queued";
   }): Promise<
@@ -496,6 +559,9 @@ export class ThreadStore {
     readonly text: string;
     readonly attachments?: readonly ThreadAttachment[];
     readonly modelOverride?: string | null;
+    readonly providerId?: string | null;
+    readonly effort?: string | null;
+    readonly executionPolicy?: ExecutionPolicy | null;
     readonly clientRequestId?: string;
   }): Promise<{ queuedInput: QueuedInput; event: ThreadEvent }> {
     return this.#call("enqueue_input", params);
@@ -548,13 +614,35 @@ export class ThreadStore {
     return this.#call("log_tool_intent", params);
   }
 
-  updateToolExecution(params: {
+  updateToolExecutionWithEvent(params: {
+    readonly id: string;
+    readonly status: ToolExecutionStatus;
+    readonly receipt?: Record<string, unknown> | null;
+    readonly errorMessage?: string | null;
+  }): Promise<{ readonly toolExecution: ToolExecution; readonly event: ThreadEvent }> {
+    return this.#call("update_tool_execution", params);
+  }
+
+  async updateToolExecution(params: {
     readonly id: string;
     readonly status: ToolExecutionStatus;
     readonly receipt?: Record<string, unknown> | null;
     readonly errorMessage?: string | null;
   }): Promise<ToolExecution> {
-    return this.#call("update_tool_execution", params);
+    const res = await this.updateToolExecutionWithEvent(params);
+    return res.toolExecution;
+  }
+
+  propagateUnknownOutcomeToTurnIfTerminal(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly errorMessage?: string | null;
+  }): Promise<{
+    readonly updated: boolean;
+    readonly event: ThreadEvent | null;
+    readonly thread: ThreadSummary | null;
+  }> {
+    return this.#call("propagate_unknown_outcome_to_turn", params);
   }
 
   spillBlob(text: string): Promise<{

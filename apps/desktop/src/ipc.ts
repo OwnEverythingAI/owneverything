@@ -455,6 +455,8 @@ export const desktopIpc = {
   getMessageBlob(params: {
     readonly threadId: string;
     readonly messageId: string;
+    readonly offset?: number;
+    readonly maxBytes?: number;
   }): Promise<ThreadGetMessageBlobResult> {
     return desktopThreadRpc<ThreadGetMessageBlobResult>(
       "thread.getMessageBlob",

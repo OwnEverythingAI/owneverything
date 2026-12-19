@@ -906,6 +906,7 @@ export class GeminiAcpDriver implements ProviderDriver {
         resolveWaiter?: (() => void) | undefined;
       } | null = null;
 
+      const externalWaitingTurns = new Set<string>();
       const pendingInteractions = new Map<
         string,
         {
@@ -1337,7 +1338,13 @@ export class GeminiAcpDriver implements ProviderDriver {
 
       const armTurnWatchdog = (turn: NonNullable<typeof activeTurn>): void => {
         clearTurnWatchdog(turn);
-        if (turn.terminated || pendingInteractions.size > 0 || closed || childExited) {
+        if (
+          turn.terminated ||
+          pendingInteractions.size > 0 ||
+          externalWaitingTurns.has(turn.localTurnId) ||
+          closed ||
+          childExited
+        ) {
           return;
         }
         const timeoutMs = turn.receivedFirstResponse
@@ -1349,7 +1356,13 @@ export class GeminiAcpDriver implements ProviderDriver {
           : `first response (${timeoutMs}ms)`;
         turn.watchdogTimer = setTimeout(() => {
           turn.watchdogTimer = null;
-          if (turn.terminated || pendingInteractions.size > 0 || closed || childExited) {
+          if (
+            turn.terminated ||
+            pendingInteractions.size > 0 ||
+            externalWaitingTurns.has(turn.localTurnId) ||
+            closed ||
+            childExited
+          ) {
             return;
           }
           turn.terminated = true;
@@ -1684,6 +1697,7 @@ export class GeminiAcpDriver implements ProviderDriver {
           const current = activeTurn;
           if (!current || current.terminated || !remoteSessionId) return;
           clearTurnWatchdog(current);
+          externalWaitingTurns.delete(current.localTurnId);
 
           const settled = new Promise<void>((resolve) => {
             if (current.terminated) {
@@ -1693,17 +1707,19 @@ export class GeminiAcpDriver implements ProviderDriver {
             current.resolveWaiter = resolve;
           });
 
-          await connection
+          let graceTimer: ReturnType<typeof setTimeout> | undefined;
+          const deadlinePromise = new Promise<boolean>((resolve) => {
+            graceTimer = setTimeout(() => resolve(true), this.#interruptGraceMs);
+            graceTimer.unref?.();
+          });
+
+          void connection
             .cancel({ sessionId: remoteSessionId })
             .catch(() => {});
 
-          let graceTimer: ReturnType<typeof setTimeout> | undefined;
           const timedOut = await Promise.race([
             settled.then(() => false),
-            new Promise<boolean>((resolve) => {
-              graceTimer = setTimeout(() => resolve(true), this.#interruptGraceMs);
-              graceTimer.unref?.();
-            }),
+            deadlinePromise,
           ]);
           if (graceTimer) clearTimeout(graceTimer);
 
@@ -1718,6 +1734,25 @@ export class GeminiAcpDriver implements ProviderDriver {
               activeTurn = null;
             }
             await terminateProcess();
+          }
+        },
+
+        setExternalInteractionWaiting: (turnId: string, waiting: boolean) => {
+          if (waiting) {
+            externalWaitingTurns.add(turnId);
+            if (activeTurn && activeTurn.localTurnId === turnId) {
+              clearTurnWatchdog(activeTurn);
+            }
+          } else {
+            externalWaitingTurns.delete(turnId);
+            if (
+              activeTurn &&
+              activeTurn.localTurnId === turnId &&
+              !activeTurn.terminated &&
+              pendingInteractions.size === 0
+            ) {
+              armTurnWatchdog(activeTurn);
+            }
           }
         },
 

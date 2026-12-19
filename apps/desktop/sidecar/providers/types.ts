@@ -148,6 +148,7 @@ export interface ProviderSessionHandle {
     interactionId: string,
     resolution: DriverInteractionResolution,
   ): Promise<void>;
+  setExternalInteractionWaiting?(turnId: string, waiting: boolean): void;
   close(): Promise<void>;
 }
 

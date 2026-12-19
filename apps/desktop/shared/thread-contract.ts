@@ -274,6 +274,9 @@ export interface QueuedInput {
   readonly text: string;
   readonly attachments: readonly ThreadAttachment[];
   readonly modelOverride: string | null;
+  readonly providerId?: string | null;
+  readonly effort?: string | null;
+  readonly executionPolicy?: ExecutionPolicy | null;
   readonly status: QueuedInputStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -800,6 +803,9 @@ export interface ThreadGetMessageBlobResult {
   readonly text: string;
   readonly reasoning?: string;
   readonly byteLen: number;
+  readonly totalByteLen: number;
+  readonly nextOffset: number | null;
+  readonly hasMore: boolean;
 }
 
 export interface WorkspaceSubscribeResult {
@@ -827,7 +833,10 @@ export interface ThreadRpcContractMap {
       readonly threadId: string;
       readonly text: string;
       readonly attachments?: readonly ThreadAttachment[];
+      readonly providerId?: string;
       readonly modelOverride?: string | null;
+      readonly effort?: string | null;
+      readonly executionPolicy?: ExecutionPolicy;
       readonly clientRequestId?: string;
     };
     readonly result: SendTurnResult;
@@ -876,6 +885,8 @@ export interface ThreadRpcContractMap {
     readonly params: {
       readonly threadId: string;
       readonly messageId: string;
+      readonly offset?: number;
+      readonly maxBytes?: number;
     };
     readonly result: ThreadGetMessageBlobResult;
   };

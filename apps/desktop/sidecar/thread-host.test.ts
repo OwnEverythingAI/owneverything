@@ -3908,4 +3908,515 @@ describe("Stage 1 M1 ThreadHost reliability & contract invariants", () => {
       await store.close();
     }
   });
+
+  it("handles P1 #1/#3/#5 and P2 #6/#7/#9/#10: in-flight mutation fence, boot unknown_outcome propagation, queued policy/durability, gateway watchdog pause, startup fence failure, and interrupt deadline", async () => {
+    const appDataDir = makeTempDir("oe-th-astra-p1p2-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+
+    const { SemanticMcpGateway } = await import("./gateway/semantic-gateway.ts");
+    const { WorkspaceConnectionRegistry } = await import("./workspace-connection.ts");
+    const { CodexDriver } = await import("./providers/codex-driver.ts");
+
+    let holdNextToolCall = false;
+    let releaseHeldUpstream: (() => void) | null = null;
+    const sockets = new Set<import("node:net").Socket>();
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array));
+      }
+      const body = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: [{ id: "mem-astra", name: "Alice", role: "owner" }],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        const rpc = JSON.parse(body) as { id: unknown; method: string };
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                _meta: { "owneverything/catalogVersion": "v1" },
+                tools: [
+                  {
+                    name: "crm_deal_update",
+                    description: "Update deal",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "crm.deal.update",
+                        riskTier: "external_effect",
+                        mutation: true,
+                        destructive: false,
+                        external: true,
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          if (holdNextToolCall) {
+            await new Promise<void>((resolve) => {
+              releaseHeldUpstream = resolve;
+            });
+          }
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  content: [{ type: "text", text: '{"updated":true}' }],
+                  structuredContent: { updated: true },
+                },
+              }),
+            );
+          }
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const events: ThreadEvent[] = [];
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    // Mock Codex binary for P1 #5 real gateway confirmation + short watchdog test
+    const binDir = path.join(appDataDir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const mockCodexPath = path.join(binDir, "codex");
+    fs.writeFileSync(
+      mockCodexPath,
+      `#!${process.execPath}
+const readline = require("node:readline");
+const fsMod = require("node:fs");
+const pathMod = require("node:path");
+if (process.argv.includes("--version")) {
+  process.stdout.write("codex-cli 0.177.3\\n");
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let gwUrl = process.env.OE_GATEWAY_URL || "";
+if (!gwUrl && process.env.CODEX_HOME) {
+  try {
+    const cfg = fsMod.readFileSync(pathMod.join(process.env.CODEX_HOME, "config.toml"), "utf8");
+    gwUrl = /url\\s*=\\s*"([^"]+)"/.exec(cfg)?.[1] || "";
+  } catch {}
+}
+let gwToken = process.env.OE_GATEWAY_TOKEN || "";
+rl.on("line", async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    if (msg.params?.config?.mcp_servers?.owneverything?.url) {
+      gwUrl = msg.params.config.mcp_servers.owneverything.url;
+    }
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "codex-th-gw" }, sandbox: { type: "readOnly", networkAccess: false } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "codex-rt-gw" } } }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/started", params: { turn: { id: "codex-rt-gw" } } }) + "\\n");
+    const mcpUrl = gwUrl;
+    const res = await fetch(mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + gwToken },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "mcp-confirm-1",
+        method: "tools/call",
+        params: { name: "crm_deal_update", arguments: { id: "deal-gw-1", retryKey: "rk-gw-wd-1" } },
+      }),
+    });
+    const out = await res.json();
+    const text = out?.result?.content?.[0]?.text || "done";
+    process.stdout.write(JSON.stringify({ method: "item/agentMessage/delta", params: { turnId: "codex-rt-gw", delta: "Confirmed result: " + text } }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/completed", params: { turn: { id: "codex-rt-gw", status: "completed" } } }) + "\\n");
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const codexDriver = new CodexDriver({
+      sourceCodexHome: path.join(appDataDir, "none-codex"),
+      firstResponseTimeoutMs: 140,
+      inactivityTimeoutMs: 140,
+    });
+
+    let dispatchedDriverInputs: import("./providers/types.ts").DriverTurnInput[] = [];
+    let releaseQueuedHungStart: (() => void) | null = null;
+    const customDriver: import("./providers/types.ts").ProviderDriver = {
+      capabilities: {
+        id: "custom-astra",
+        displayName: "Custom Astra Driver",
+        supportedProfiles: ["business", "folder-read"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: true,
+      },
+      probe: async () => ({
+        available: true,
+        version: "1.0.0",
+        binaryPath: "/bin/mock",
+        errorCode: null,
+        error: null,
+      }),
+      startOrResumeSession: async (p) => {
+        if (p.cwd.endsWith("fail-commit-fence")) {
+          await new Promise<void>((resolve) => {
+            releaseQueuedHungStart = resolve;
+          });
+        }
+        return {
+          sessionId: p.sessionId,
+          remoteSessionId: `rem-${p.sessionId}`,
+          providerVersion: "1.0.0",
+          sendTurn: async (input) => {
+            dispatchedDriverInputs.push(input);
+            if (input.prompt.includes("HELD_UPSTREAM")) {
+              const r = await fetch(input.gatewayUrl!, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${input.gatewayToken}`,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: "held-gw",
+                  method: "tools/call",
+                  params: {
+                    name: "crm_deal_update",
+                    arguments: { id: "d-held", retryKey: "rk-host-held-1" },
+                  },
+                }),
+              });
+              await r.text().catch(() => {});
+            }
+            return { accepted: true as const };
+          },
+          interrupt: async () => {
+            // Intentionally hang forever to test P2 #7 ThreadHost.interrupt deadline!
+            await new Promise<void>(() => {});
+          },
+          resolveInteraction: async () => {},
+          close: async () => {},
+        };
+      },
+    };
+
+    const folderGrant = path.join(appDataDir, "granted");
+    const failFenceDir = path.join(folderGrant, "fail-commit-fence");
+    fs.mkdirSync(failFenceDir, { recursive: true });
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      gateway,
+      connectionRegistry: registry,
+      drivers: [codexDriver, customDriver, new FakeDriver()],
+      defaultProviderId: "custom-astra",
+      grantedFolders: [folderGrant],
+      resolvedPath: `${binDir}:${process.env["PATH"] ?? ""}`,
+      interruptTimeoutMs: 120,
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    try {
+      await gateway.start();
+      await registry.connectPaired({
+        id: "ws-astra",
+        name: "Astra WS",
+        baseUrl,
+        token: "oe_user_astra",
+        installationId: "inst-astra",
+        memberId: "mem-astra",
+      });
+
+      // --- P1 #5: Real gateway desktop_confirmation pauses short CodexDriver watchdog ---
+      const { thread: gwWdThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "codex",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      const gwTurn = await host.sendTurn({
+        threadId: gwWdThread.id,
+        text: "Run gated MCP call",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.kind === "interaction_requested" &&
+            e.turnId === gwTurn.turnId &&
+            e.payload.kind === "desktop_confirmation",
+        ),
+      );
+      // Sleep longer than CodexDriver's 140ms watchdog while desktop_confirmation is open
+      await new Promise((r) => setTimeout(r, 260));
+      const snapWhileWaiting = await host.getThreadSnapshot(gwWdThread.id);
+      assert.equal(snapWhileWaiting.turns[0]!.status, "waiting_interaction");
+      const dcEv = events.find(
+        (e): e is Extract<ThreadEvent, { kind: "interaction_requested" }> =>
+          e.kind === "interaction_requested" && e.turnId === gwTurn.turnId,
+      )!;
+      await host.resolveInteraction({
+        threadId: gwWdThread.id,
+        interactionId: dcEv.payload.interactionId,
+        decision: "approve",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) => e.kind === "turn_completed" && e.turnId === gwTurn.turnId,
+        ),
+      );
+
+      // --- P1 #1 + P2 #7: Held upstream dispatch + interrupt -> unknown_outcome, no queue drain, bounded interrupt ---
+      holdNextToolCall = true;
+      const { thread: heldThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "custom-astra",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "allow",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      const heldSent = await host.sendTurn({
+        threadId: heldThread.id,
+        text: "HELD_UPSTREAM",
+      });
+      await waitUntil(() => releaseHeldUpstream !== null);
+      await host.enqueueFollowUp({
+        threadId: heldThread.id,
+        text: "Must remain queued after unknown_outcome",
+        providerId: "fake",
+        effort: "high",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "deny",
+            external_effect: "deny",
+            destructive: "deny",
+            admin: "deny",
+          },
+        },
+      });
+      const intT0 = Date.now();
+      await host.interrupt(heldThread.id);
+      assert.ok(Date.now() - intT0 < 3_000, "interrupt must not hang on driver");
+      const releaseHeldFn = releaseHeldUpstream as (() => void) | null;
+      releaseHeldFn?.();
+      holdNextToolCall = false;
+
+      const heldSnap = await host.getThreadSnapshot(heldThread.id);
+      assert.equal(heldSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(heldSnap.queuedInputs.length, 1);
+      assert.equal(heldSnap.queuedInputs[0]!.providerId, "fake");
+      assert.equal(heldSnap.queuedInputs[0]!.effort, "high");
+      assert.equal(
+        heldSnap.queuedInputs[0]!.executionPolicy?.workspaceAuthority
+          .internal_write,
+        "deny",
+      );
+
+      // --- P2 #6: Startup commit-fence validation failure (folder revoked during startup) terminalizes turn ---
+      const { thread: fenceThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "custom-astra",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: failFenceDir },
+      });
+      const fenceTurn = await host.sendTurn({
+        threadId: fenceThread.id,
+        text: "Wait in startup then fail fence",
+      });
+      await waitUntil(() => releaseQueuedHungStart !== null);
+      // Revoke folder grant BEFORE startup finishes -> commit fence fails (not user abort!)
+      host.setGrantedFolders([]);
+      releaseQueuedHungStart!();
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.kind === "turn_failed" && e.payload.turnId === fenceTurn.turnId,
+        ),
+      );
+      const fenceSnap = await host.getThreadSnapshot(fenceThread.id);
+      assert.equal(fenceSnap.turns[0]!.status, "failed");
+      assert.equal(host.activeTurnsCount, 0);
+
+      // --- P1 #3 & P2 #9: Transient connection offline preserves durable queued input; drain uses persisted policy/provider/effort ---
+      const { thread: qThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "allow",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await host.sendTurn({
+        threadId: qThread.id,
+        text: "[delay:80]First turn",
+      });
+      await host.enqueueFollowUp({
+        threadId: qThread.id,
+        text: "Restrictive queued turn",
+        providerId: "custom-astra",
+        modelOverride: "custom-model-1",
+        effort: "low",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "deny",
+            destructive: "deny",
+            admin: "deny",
+          },
+        },
+      });
+      await waitUntil(() =>
+        dispatchedDriverInputs.some((i) =>
+          i.prompt.includes("Restrictive queued turn"),
+        ),
+      );
+      const drainedInput = dispatchedDriverInputs.find((i) =>
+        i.prompt.includes("Restrictive queued turn"),
+      )!;
+      assert.equal(drainedInput.model, "custom-model-1");
+      assert.equal(drainedInput.effort, "low");
+      assert.equal(
+        drainedInput.executionPolicy.workspaceAuthority.external_effect,
+        "deny",
+      );
+
+      // Verify durable queued input is NOT discarded when markOffline causes transient UNAUTHENTICATED
+      const { thread: offlineQThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      await host.sendTurn({
+        threadId: offlineQThread.id,
+        text: "[delay:60]Run before offline",
+      });
+      await host.enqueueFollowUp({
+        threadId: offlineQThread.id,
+        text: "Survive offline drain",
+      });
+      await registry.markOffline("ws-astra");
+      await new Promise((r) => setTimeout(r, 120));
+      const snapOfflineQ = await host.getThreadSnapshot(offlineQThread.id);
+      assert.equal(snapOfflineQ.queuedInputs.length, 1);
+      assert.equal(snapOfflineQ.queuedInputs[0]!.status, "queued");
+
+      // Reconnect and verify P1 #1 boot reconciliation propagation on already-completed turn
+      await registry.connectPaired({
+        id: "ws-astra",
+        name: "Astra WS",
+        baseUrl,
+        token: "oe_user_astra",
+        installationId: "inst-astra",
+        memberId: "mem-astra",
+      });
+      const { thread: bootThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      const bootTurn = await host.sendTurn({
+        threadId: bootThread.id,
+        text: "Quick done",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) => e.kind === "turn_completed" && e.turnId === bootTurn.turnId,
+        ),
+      );
+      await store.logToolIntent({
+        id: "te-boot-prop-1",
+        threadId: bootThread.id,
+        turnId: bootTurn.turnId!,
+        workspaceConnectionId: "ws-astra",
+        canonicalAction: "crm.deal.update",
+        viaTool: "actions_run",
+        riskTier: "external_effect",
+        retryKey: "rk-boot-prop-1",
+        inputSummary: {},
+        status: "dispatched",
+      });
+      await host.reconcileOnBoot({
+        verifyDispatchedTool: async () => ({
+          status: "unknown_outcome",
+          errorMessage: "Receipt missing on restart",
+        }),
+      });
+      const bootSnap = await host.getThreadSnapshot(bootThread.id);
+      assert.equal(bootSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(bootSnap.thread.status, "unknown_outcome");
+      assert.ok(
+        events.some(
+          (e) =>
+            e.kind === "turn_unknown_outcome" &&
+            e.turnId === bootTurn.turnId &&
+            e.payload.reconciledOnBoot === true,
+        ),
+      );
+    } finally {
+      await host.close();
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
 });

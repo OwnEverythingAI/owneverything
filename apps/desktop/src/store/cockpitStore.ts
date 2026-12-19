@@ -3452,13 +3452,51 @@ export function createCockpitStore(
       return runOperation(
         `thread:blob:${messageId}`,
         async () => {
-          const res = await transport.threadRpc<ThreadGetMessageBlobResult>(
+          const firstRes = await transport.threadRpc<ThreadGetMessageBlobResult>(
             "thread.getMessageBlob",
             { threadId, messageId },
           );
           if (isThreadRevokedSince(threadId, revToken)) {
-            return res;
+            return firstRes;
           }
+          let fullText = firstRes.text ?? "";
+          let fullReasoning = firstRes.reasoning;
+          let totalByteLen = firstRes.totalByteLen ?? firstRes.byteLen;
+          let hasMore = Boolean(firstRes.hasMore);
+          let nextOffset = firstRes.nextOffset ?? null;
+
+          while (hasMore && nextOffset !== null && nextOffset !== undefined) {
+            if (isThreadRevokedSince(threadId, revToken)) {
+              return firstRes;
+            }
+            const chunk = await transport.threadRpc<ThreadGetMessageBlobResult>(
+              "thread.getMessageBlob",
+              { threadId, messageId, offset: nextOffset },
+            );
+            if (isThreadRevokedSince(threadId, revToken)) {
+              return firstRes;
+            }
+            if (chunk.text) {
+              fullText += chunk.text;
+            }
+            if (chunk.reasoning !== undefined) {
+              fullReasoning = `${fullReasoning ?? ""}${chunk.reasoning}`;
+            }
+            if (chunk.totalByteLen !== undefined) {
+              totalByteLen = chunk.totalByteLen;
+            }
+            hasMore = Boolean(chunk.hasMore);
+            const prevOffset = nextOffset;
+            nextOffset = chunk.nextOffset ?? null;
+            if (nextOffset !== null && nextOffset <= prevOffset) {
+              break;
+            }
+          }
+
+          if (isThreadRevokedSince(threadId, revToken)) {
+            return firstRes;
+          }
+
           setState((prev) => {
             const list = prev.messagesByThread[threadId] ?? [];
             const nextList = list.map((m) =>
@@ -3467,12 +3505,12 @@ export function createCockpitStore(
                     ...m,
                     content: {
                       ...m.content,
-                      text: res.text,
+                      text: fullText,
                       truncated: false,
-                      byteLen: res.byteLen,
-                      ...(res.reasoning !== undefined
+                      byteLen: totalByteLen,
+                      ...(fullReasoning !== undefined
                         ? {
-                            reasoning: res.reasoning,
+                            reasoning: fullReasoning,
                             reasoningTruncated: false,
                           }
                         : {}),
@@ -3488,7 +3526,15 @@ export function createCockpitStore(
               },
             };
           });
-          return res;
+          return {
+            ...firstRes,
+            text: fullText,
+            ...(fullReasoning !== undefined ? { reasoning: fullReasoning } : {}),
+            byteLen: totalByteLen,
+            totalByteLen,
+            nextOffset: null,
+            hasMore: false,
+          };
         },
         { threadId },
       );
@@ -3565,6 +3611,16 @@ export function createCockpitStore(
               ) {
                 return;
               }
+              if (
+                ev.type === "subscription_reset" &&
+                ev.reason === "principal_revoked"
+              ) {
+                buffering = false;
+                buffered.length = 0;
+                disposeLocalChannel();
+                handleWorkspaceStreamEvent(workspaceConnectionId, ev);
+                return;
+              }
               if (buffering) {
                 buffered.push(ev);
                 return;
@@ -3634,8 +3690,7 @@ export function createCockpitStore(
             };
           });
 
-          buffering = false;
-          for (const ev of buffered) {
+          while (buffered.length > 0) {
             if (
               subEpochByWorkspace.get(workspaceConnectionId) !== epoch ||
               isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)
@@ -3643,8 +3698,19 @@ export function createCockpitStore(
               disposeLocalChannel();
               break;
             }
-            handleWorkspaceStreamEvent(workspaceConnectionId, ev);
+            const batch = buffered.splice(0, buffered.length);
+            for (const ev of batch) {
+              if (
+                subEpochByWorkspace.get(workspaceConnectionId) !== epoch ||
+                isWorkspaceRevokedSince(workspaceConnectionId, wsRevToken)
+              ) {
+                disposeLocalChannel();
+                break;
+              }
+              handleWorkspaceStreamEvent(workspaceConnectionId, ev);
+            }
           }
+          buffering = false;
 
           return res;
         },
@@ -3778,6 +3844,17 @@ export function createCockpitStore(
               ) {
                 return;
               }
+              const unwrapped = unwrapStreamEvent(ev);
+              if (
+                unwrapped.kind === "subscription_reset" &&
+                unwrapped.reason === "principal_revoked"
+              ) {
+                buffering = false;
+                bufferedEvents.length = 0;
+                disposeLocalChannel();
+                handleStreamEvent(ev, threadId);
+                return;
+              }
               if (buffering) {
                 bufferedEvents.push(ev);
                 return;
@@ -3865,101 +3942,117 @@ export function createCockpitStore(
             return res;
           }
 
-          // Drain buffered live events above snapshot/paginated lastSeq.
-          const bufferedThreadEvents: ThreadEvent[] = [];
+          // Drain buffered live events in a loop until empty (including any events arriving during async gap backfill)
+          // before synchronously disabling buffering.
           const bufferedDeltas: StreamDeltaPayload[] = [];
           let bufferedReset: { reason: string } | null = null;
 
-          for (const rawEv of bufferedEvents) {
-            const unwrapped = unwrapStreamEvent(rawEv);
-            if (unwrapped.kind === "subscription_reset") {
-              bufferedReset = { reason: unwrapped.reason ?? "channel_gap" };
-              if (unwrapped.reason === "principal_revoked") break;
-            } else if (unwrapped.kind === "thread_event") {
-              const tev = unwrapped.payload as ThreadEvent | undefined;
-              if (tev && tev.threadId === threadId) {
-                bufferedThreadEvents.push(tev);
-              }
-            } else if (unwrapped.kind === "stream_delta") {
-              const delta = unwrapped.payload as StreamDeltaPayload | undefined;
-              if (delta && delta.threadId === threadId) {
-                bufferedDeltas.push(delta);
-              }
-            }
-          }
-
-          if (bufferedReset?.reason === "principal_revoked") {
-            buffering = false;
-            disposeLocalChannel();
-            handleStreamEvent(
-              {
-                type: "subscription_reset",
-                threadId,
-                reason: "principal_revoked",
-              },
-              threadId,
-            );
-            return res;
-          }
-
-          const seqAfterInit =
-            state.lastSeqByThread[threadId] ?? res.snapshot.lastSeq;
-          const sortedBufferedEvents = bufferedThreadEvents
-            .filter((e) => e.seq > seqAfterInit)
-            .sort((a, b) => a.seq - b.seq);
-
-          if (
-            sortedBufferedEvents.length > 0 &&
-            sortedBufferedEvents[0]!.seq > seqAfterInit + 1
-          ) {
-            let gapCursor = seqAfterInit;
-            let gapMore = true;
-            while (
-              gapMore &&
-              subEpochByThread.get(threadId) === epoch &&
-              !isThreadRevokedSince(threadId, revToken)
+          while (bufferedEvents.length > 0) {
+            if (
+              subEpochByThread.get(threadId) !== epoch ||
+              isThreadRevokedSince(threadId, revToken)
             ) {
-              const gapPage = await transport.threadRpc<ThreadGetEventsResult>(
-                "thread.getEvents",
+              disposeLocalChannel();
+              return res;
+            }
+
+            const batch = bufferedEvents.splice(0, bufferedEvents.length);
+            const batchThreadEvents: ThreadEvent[] = [];
+
+            for (const rawEv of batch) {
+              const unwrapped = unwrapStreamEvent(rawEv);
+              if (unwrapped.kind === "subscription_reset") {
+                bufferedReset = { reason: unwrapped.reason ?? "channel_gap" };
+                if (unwrapped.reason === "principal_revoked") break;
+              } else if (unwrapped.kind === "thread_event") {
+                const tev = unwrapped.payload as ThreadEvent | undefined;
+                if (tev && tev.threadId === threadId) {
+                  batchThreadEvents.push(tev);
+                }
+              } else if (unwrapped.kind === "stream_delta") {
+                const delta = unwrapped.payload as StreamDeltaPayload | undefined;
+                if (delta && delta.threadId === threadId) {
+                  bufferedDeltas.push(delta);
+                }
+              }
+            }
+
+            if (bufferedReset?.reason === "principal_revoked") {
+              buffering = false;
+              bufferedEvents.length = 0;
+              disposeLocalChannel();
+              handleStreamEvent(
                 {
+                  type: "subscription_reset",
                   threadId,
-                  afterSeq: gapCursor,
-                  limit: 200,
+                  reason: "principal_revoked",
                 },
+                threadId,
               );
-              if (
-                subEpochByThread.get(threadId) !== epoch ||
-                isThreadRevokedSince(threadId, revToken)
+              return res;
+            }
+
+            const seqAfterInit =
+              state.lastSeqByThread[threadId] ?? res.snapshot.lastSeq;
+            const sortedBufferedEvents = batchThreadEvents
+              .filter((e) => e.seq > seqAfterInit)
+              .sort((a, b) => a.seq - b.seq);
+
+            if (
+              sortedBufferedEvents.length > 0 &&
+              sortedBufferedEvents[0]!.seq > seqAfterInit + 1
+            ) {
+              let gapCursor = seqAfterInit;
+              let gapMore = true;
+              while (
+                gapMore &&
+                subEpochByThread.get(threadId) === epoch &&
+                !isThreadRevokedSince(threadId, revToken)
               ) {
-                disposeLocalChannel();
-                return res;
-              }
-              if (gapPage.events.length > 0) {
-                appliedEvents.push(...gapPage.events);
-                setState((prev) =>
-                  applyEventsToState(prev, threadId, gapPage.events),
+                const gapPage = await transport.threadRpc<ThreadGetEventsResult>(
+                  "thread.getEvents",
+                  {
+                    threadId,
+                    afterSeq: gapCursor,
+                    limit: 200,
+                  },
                 );
+                if (
+                  subEpochByThread.get(threadId) !== epoch ||
+                  isThreadRevokedSince(threadId, revToken)
+                ) {
+                  disposeLocalChannel();
+                  return res;
+                }
+                if (gapPage.events.length > 0) {
+                  appliedEvents.push(...gapPage.events);
+                  setState((prev) =>
+                    applyEventsToState(prev, threadId, gapPage.events),
+                  );
+                }
+                gapMore = gapPage.hasMore;
+                if (gapPage.nextAfterSeq <= gapCursor) break;
+                gapCursor = gapPage.nextAfterSeq;
               }
-              gapMore = gapPage.hasMore;
-              if (gapPage.nextAfterSeq <= gapCursor) break;
-              gapCursor = gapPage.nextAfterSeq;
+            }
+
+            if (
+              subEpochByThread.get(threadId) !== epoch ||
+              isThreadRevokedSince(threadId, revToken)
+            ) {
+              disposeLocalChannel();
+              return res;
+            }
+
+            if (sortedBufferedEvents.length > 0) {
+              appliedEvents.push(...sortedBufferedEvents);
+              setState((prev) =>
+                applyEventsToState(prev, threadId, sortedBufferedEvents),
+              );
             }
           }
 
-          if (
-            subEpochByThread.get(threadId) !== epoch ||
-            isThreadRevokedSince(threadId, revToken)
-          ) {
-            disposeLocalChannel();
-            return res;
-          }
-
-          if (sortedBufferedEvents.length > 0) {
-            appliedEvents.push(...sortedBufferedEvents);
-            setState((prev) =>
-              applyEventsToState(prev, threadId, sortedBufferedEvents),
-            );
-          }
+          buffering = false;
 
           const activeTurnIdAfterDrain = state.threadsById[threadId]?.activeTurnId;
           for (const delta of bufferedDeltas) {
@@ -3970,8 +4063,6 @@ export function createCockpitStore(
               bufferStreamDelta(delta);
             }
           }
-
-          buffering = false;
 
           setState((prev) => ({
             ...prev,

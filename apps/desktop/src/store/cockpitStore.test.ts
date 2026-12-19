@@ -4762,6 +4762,20 @@ async function startMockGatewayUpstream(options: {
         },
       },
     },
+    {
+      name: "crm_email_send",
+      description: "Send external email",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "crm.email.send",
+          riskTier: "external_effect",
+          mutation: true,
+          destructive: false,
+          external: true,
+        },
+      },
+    },
   ];
 
   const server: Server = http.createServer(async (req, res) => {
@@ -4865,6 +4879,16 @@ async function createSidecarHarness(options: {
     readonly threadId: string;
     readonly result: ThreadSubscribeResult;
     readonly pushThreadEvent: (ev: ThreadEvent) => void;
+  }) => Promise<void> | void;
+  readonly beforeGetEventsResolve?: (params: {
+    readonly threadId: string;
+    readonly afterSeq: number;
+    readonly result: Awaited<ReturnType<ThreadHost["getEvents"]>>;
+    readonly pushThreadEvent: (ev: ThreadEvent) => void;
+    readonly pushSubscriptionReset: (
+      threadId: string,
+      reason: "channel_gap" | "principal_revoked" | "sidecar_restarted",
+    ) => void;
   }) => Promise<void> | void;
 } = {}) {
   const appDataDir = makeTempDirForStage1("oe-m4-harness-");
@@ -5107,17 +5131,43 @@ async function createSidecarHarness(options: {
             return {
               snapshot: await host.getThreadSnapshot(String(params["threadId"])),
             };
-          case "thread.getEvents":
-            return host.getEvents(
+          case "thread.getEvents": {
+            const tid = String(params["threadId"]);
+            const afterSeq = Number(params["afterSeq"] ?? 0);
+            const res = await host.getEvents(
               params as { threadId: string; afterSeq: number; limit?: number },
             );
+            if (options.beforeGetEventsResolve) {
+              await options.beforeGetEventsResolve({
+                threadId: tid,
+                afterSeq,
+                result: res,
+                pushThreadEvent: pushThreadEventToChannels,
+                pushSubscriptionReset: (targetTid, reason) => {
+                  const subs = threadChannels.get(targetTid);
+                  if (!subs) return;
+                  for (const sub of Array.from(subs)) {
+                    if (!sub.disposed) {
+                      sub.onEvent({
+                        type: "subscription_reset",
+                        threadId: targetTid,
+                        subscriptionId: sub.subscriptionId,
+                        reason,
+                      });
+                    }
+                  }
+                },
+              });
+            }
+            return res;
+          }
           case "thread.getMessages":
             return host.getMessages(
               params as { threadId: string; beforeSeq: number; limit?: number },
             );
           case "thread.getMessageBlob":
             return host.getMessageBlob(
-              params as { threadId: string; messageId: string },
+              params as Parameters<ThreadHost["getMessageBlob"]>[0],
             );
           case "thread.subscribe": {
             const tid = String(params["threadId"]);
@@ -6574,6 +6624,490 @@ describe("Stage 1 Gate 2 regressions", () => {
     } finally {
       storeA._disposeTimers();
       await harness.close();
+    }
+  });
+});
+
+describe("Astra PR #50 P1/P2 Frontend Regressions", () => {
+  it("P1 #2: preserves live terminal thread_event arriving during delayed thread.getEvents backfill AND locks out immediately on principal_revoked during backfill", async () => {
+    let mode: "none" | "terminal_during_backfill" | "revoke_during_backfill" =
+      "none";
+    let targetTid = "";
+    let injectedTerminalSeq = 0;
+    let lockoutObservedWhilePending = false;
+    let storeRef: ReturnType<typeof createCockpitStore> | null = null;
+
+    const harness = await createSidecarHarness({
+      beforeSubscribeResolve: async ({ threadId, pushThreadEvent }) => {
+        if (mode === "none" || threadId !== targetTid) return;
+        // Inject seq+1 in SQLite (unpushed -> gap) and push seq+2 onto channel before subscribe resolves
+        await harness.store.appendThreadEvent({
+          threadId,
+          kind: "record_attached",
+          payload: {
+            workspaceId: harness.wsId,
+            module: "crm",
+            entity: "deal",
+            recordId: "deal_p1_2_gap",
+            label: "Gap Deal",
+            record: {
+              threadId,
+              workspaceId: harness.wsId,
+              module: "crm",
+              entity: "deal",
+              recordId: "deal_p1_2_gap",
+              label: "Gap Deal",
+              createdAt: new Date().toISOString(),
+            },
+          },
+        });
+        const ev2 = await harness.store.appendThreadEvent({
+          threadId,
+          kind: "record_attached",
+          payload: {
+            workspaceId: harness.wsId,
+            module: "crm",
+            entity: "deal",
+            recordId: "deal_p1_2_live",
+            label: "Live Gap Trigger Deal",
+            record: {
+              threadId,
+              workspaceId: harness.wsId,
+              module: "crm",
+              entity: "deal",
+              recordId: "deal_p1_2_live",
+              label: "Live Gap Trigger Deal",
+              createdAt: new Date().toISOString(),
+            },
+          },
+        });
+        pushThreadEvent(ev2);
+      },
+      beforeGetEventsResolve: async ({
+        threadId,
+        pushThreadEvent,
+        pushSubscriptionReset,
+      }) => {
+        if (threadId !== targetTid) return;
+        if (mode === "terminal_during_backfill") {
+          mode = "none";
+          // Delay backfill resolution and emit a terminal turn_completed event ONLY on the live channel
+          // after getEvents snapshot has already been fetched.
+          await new Promise((r) => setTimeout(r, 25));
+          const turnId = `turn-p1-2-${Date.now()}`;
+          const userMsgId = `msg-u-p1-2-${Date.now()}`;
+          const asstMsgId = `msg-a-p1-2-${Date.now()}`;
+          await harness.store.acceptTurn({
+            threadId,
+            turnId,
+            userMessageId: userMsgId,
+            text: "Backfill race prompt",
+            attachments: [],
+            providerSessionId: null,
+            principalKind: "owner",
+            triggerKind: "user",
+          });
+          const asstMsg = await harness.store.upsertMessage({
+            id: asstMsgId,
+            threadId,
+            turnId,
+            role: "assistant",
+            content: {
+              text: "Terminal answer during backfill",
+              blocks: [
+                {
+                  id: "blk-1",
+                  kind: "answer",
+                  text: "Terminal answer during backfill",
+                },
+              ],
+            },
+            finalized: true,
+          });
+          const updated = await harness.store.updateTurnStatus({
+            turnId,
+            threadId,
+            status: "completed",
+            finishedAt: new Date().toISOString(),
+            assistantMessageId: asstMsgId,
+            eventKind: "turn_completed",
+            eventPayload: {
+              turnId,
+              message: asstMsg,
+            },
+          });
+          assert.ok(updated.event);
+          injectedTerminalSeq = updated.event.seq;
+          pushThreadEvent(updated.event);
+          await new Promise((r) => setTimeout(r, 20));
+        } else if (mode === "revoke_during_backfill") {
+          mode = "none";
+          await new Promise((r) => setTimeout(r, 20));
+          pushSubscriptionReset(threadId, "principal_revoked");
+          await new Promise((r) => setTimeout(r, 20));
+          const snapWhilePending = storeRef?.getSnapshot();
+          lockoutObservedWhilePending = Boolean(
+            snapWhilePending?.principalMismatchByThread[threadId],
+          );
+        }
+      },
+    });
+
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+    storeRef = storeA;
+
+    try {
+      await storeA.initialize();
+
+      // (a) Terminal event during delayed gap backfill is buffered & applied cleanly (not dropped)
+      const tA = await storeA.createThread({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake",
+        title: "P1 #2 Terminal Backfill",
+      });
+      const tOther = await storeA.createThread({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake",
+        title: "Switch Away",
+      });
+      await storeA.selectThread(tOther.id);
+      targetTid = tA.id;
+      mode = "terminal_during_backfill";
+      await storeA.selectThread(tA.id);
+
+      await waitUntilStage1(() => {
+        const s = storeA.getSnapshot();
+        return (
+          (s.lastSeqByThread[tA.id] ?? 0) >= injectedTerminalSeq &&
+          injectedTerminalSeq > 0
+        );
+      });
+      const snapA = storeA.getSnapshot();
+      assert.equal(snapA.recordsByThread[tA.id]?.length, 2);
+      assert.ok(
+        snapA.messagesByThread[tA.id]?.some(
+          (m) => m.content.text === "Terminal answer during backfill",
+        ),
+        "Terminal turn_completed emitted during pending getEvents must not be dropped",
+      );
+      assert.ok(
+        snapA.turnsByThread[tA.id]?.some((t) => t.status === "completed"),
+      );
+
+      // (b) principal_revoked during delayed gap backfill locks out immediately & late getEvents cannot repopulate
+      const tB = await storeA.createThread({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake",
+        title: "P1 #2 Revoke Backfill",
+      });
+      await storeA.sendTurn({ threadId: tB.id, text: "Before revoke" });
+      await waitUntilStage1(
+        () => storeA.getSnapshot().turnsByThread[tB.id]?.[0]?.status === "completed",
+      );
+      await storeA.selectThread(tOther.id);
+      targetTid = tB.id;
+      mode = "revoke_during_backfill";
+      await storeA.selectThread(tB.id);
+
+      assert.equal(
+        lockoutObservedWhilePending,
+        true,
+        "principal_revoked during pending getEvents must lock out immediately",
+      );
+      const afterSnap = storeA.getSnapshot();
+      assert.ok(
+        afterSnap.principalMismatchByThread[tB.id],
+        "principalMismatchByThread must stay set after late getEvents resolves",
+      );
+      assert.equal(afterSnap.messagesByThread[tB.id], undefined);
+      assert.equal(afterSnap.turnsByThread[tB.id], undefined);
+      assert.equal(afterSnap.recordsByThread[tB.id], undefined);
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("P2 #8: cockpitStore.loadFullMessage concatenates chunked >4 MiB getMessageBlob responses cleanly", async () => {
+    const fiveMiB = 5 * 1024 * 1024;
+    const hugeBody = "M".repeat(fiveMiB) + "\nEND_STORE_5MIB";
+    const bigBlobDriver: ProviderDriver = {
+      capabilities: {
+        id: "fake",
+        displayName: "Fake",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      async probe() {
+        return {
+          providerId: "fake",
+          available: true,
+          version: "1.0.0",
+          binaryPath: "fake",
+          installed: true,
+          authenticated: true,
+          checkedAt: new Date().toISOString(),
+        };
+      },
+      async startOrResumeSession(params, emit) {
+        return {
+          sessionId: params.sessionId,
+          remoteSessionId: null,
+          providerVersion: "1.0.0",
+          async sendTurn(input) {
+            emit({ type: "turn_started", turnId: input.turnId });
+            emit({ type: "assistant_delta", turnId: input.turnId, delta: hugeBody });
+            emit({
+              type: "turn_completed",
+              turnId: input.turnId,
+              finalText: hugeBody,
+            });
+            return { accepted: true as const };
+          },
+          async interrupt() {},
+          async resolveInteraction() {},
+          async close() {},
+        };
+      },
+    };
+
+    const harness = await createSidecarHarness({
+      drivers: [bigBlobDriver],
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 30,
+    });
+
+    try {
+      await storeA.initialize();
+      const created = await storeA.createThread({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake",
+        title: "P2 #8 5MiB Blob",
+      });
+      await storeA.sendTurn({ threadId: created.id, text: "Emit 5MiB" });
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[created.id]?.[0]?.status ===
+          "completed",
+      );
+
+      const snapMsg = storeA
+        .getSnapshot()
+        .messagesByThread[created.id]?.find((m) => m.role === "assistant");
+      assert.ok(snapMsg);
+      assert.equal(snapMsg.content.truncated, true);
+
+      const beforeBlobCalls = harness.rpcLog.filter(
+        (r) => r.method === "thread.getMessageBlob",
+      ).length;
+      const loaded = await storeA.loadFullMessage(created.id, snapMsg.id);
+      const blobCalls =
+        harness.rpcLog.filter((r) => r.method === "thread.getMessageBlob")
+          .length - beforeBlobCalls;
+
+      assert.ok(
+        blobCalls >= 3,
+        `Expected >= 3 chunked getMessageBlob RPCs for 5 MiB body, got ${blobCalls}`,
+      );
+      assert.equal(loaded.text, hugeBody);
+
+      const hydrated = storeA
+        .getSnapshot()
+        .messagesByThread[created.id]?.find((m) => m.id === snapMsg.id);
+      assert.equal(hydrated?.content.truncated, false);
+      assert.equal(hydrated?.content.text, hugeBody);
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("P2 #10: denied and expired tool_execution outcomes match across live, replay, and fresh SQLite ThreadSnapshot", async () => {
+    const upstream = await startMockGatewayUpstream({
+      onToolCall: async (_toolName, _args, res, id) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "Should not run" }] },
+          }),
+        );
+      },
+    });
+
+    const gwConfirmDriver = new FakeDriver({
+      id: "fake",
+      chunkDelayMs: 5,
+      toolInvoker: async (ctx) => {
+        assert.ok(ctx.gatewayUrl && ctx.gatewayToken);
+        const res = await new Promise<{ status: number; body: string }>(
+          (resolve, reject) => {
+            const req = http.request(
+              ctx.gatewayUrl!,
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${ctx.gatewayToken}`,
+                },
+              },
+              (resp) => {
+                const chunks: Buffer[] = [];
+                resp.on("data", (c) =>
+                  chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)),
+                );
+                resp.on("end", () =>
+                  resolve({
+                    status: resp.statusCode ?? 0,
+                    body: Buffer.concat(chunks).toString("utf8"),
+                  }),
+                );
+              },
+            );
+            req.on("error", reject);
+            req.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: ctx.toolCallId,
+                method: "tools/call",
+                params: {
+                  name: ctx.toolName,
+                  arguments: {
+                    retryKey: ctx.retryKey,
+                    input: ctx.input,
+                  },
+                  _meta: { toolCallId: ctx.toolCallId },
+                },
+              }),
+            );
+          },
+        );
+        const parsed = JSON.parse(res.body) as {
+          result?: { isError?: boolean; content?: Array<{ text?: string }> };
+        };
+        if (parsed.result?.isError) {
+          return {
+            status: "denied",
+            riskTier: "external_effect",
+            error: parsed.result.content?.[0]?.text ?? "Denied by user",
+          };
+        }
+        return {
+          status: "succeeded",
+          riskTier: "external_effect",
+          output: parsed.result?.content?.[0]?.text ?? "ok",
+        };
+      },
+    });
+
+    const harness = await createSidecarHarness({
+      drivers: [gwConfirmDriver],
+      workspaceId: "ws_p2_10",
+      workspaceBaseUrl: upstream.baseUrl,
+      workspaceToken: upstream.token,
+      withGateway: true,
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      const created = await storeA.createThread({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake",
+        title: "P2 #10 Denied & Expired Tool Execution",
+      });
+      const initialSnap = await harness.host.getThreadSnapshot(created.id);
+
+      // 1. Denied confirmation via user reject
+      await storeA.sendTurn({
+        threadId: created.id,
+        text: "[tool:crm.email.send]",
+      });
+      await waitUntilStage1(() =>
+        Boolean(
+          storeA
+            .getSnapshot()
+            .interactionsByThread[created.id]?.some(
+              (i) => i.kind === "desktop_confirmation" && i.status === "pending",
+            ),
+        ),
+      );
+      const pending1 = storeA
+        .getSnapshot()
+        .interactionsByThread[created.id]!.find((i) => i.status === "pending")!;
+      await storeA.resolveInteraction({
+        threadId: created.id,
+        interactionId: pending1.id,
+        decision: "reject",
+        note: "No external email",
+      });
+      await waitUntilStage1(
+        () =>
+          storeA.getSnapshot().turnsByThread[created.id]?.[0]?.status ===
+          "completed",
+      );
+
+      const eqDenied = await replayAndVerifyEquivalence({
+        harness,
+        storeA,
+        threadId: created.id,
+        initialSnapshot: initialSnap,
+        isVisibleActiveThread: true,
+      });
+      assert.equal(eqDenied.viewC.toolExecutions.length, 1);
+      assert.equal(eqDenied.viewC.toolExecutions[0]?.status, "denied");
+      assert.equal(eqDenied.viewC.interactions[0]?.status, "resolved");
+      assert.equal(eqDenied.viewC.interactions[0]?.resolution?.decision, "reject");
+
+      // 2. Expired confirmation via interruptTurn while confirmation is pending
+      await storeA.sendTurn({
+        threadId: created.id,
+        text: "[tool:crm.email.send]",
+      });
+      await waitUntilStage1(() =>
+        Boolean(
+          storeA
+            .getSnapshot()
+            .interactionsByThread[created.id]?.some(
+              (i) => i.kind === "desktop_confirmation" && i.status === "pending",
+            ),
+        ),
+      );
+      await storeA.interruptTurn(created.id);
+      await waitUntilStage1(() => {
+        const s = storeA.getSnapshot();
+        return (
+          s.turnsByThread[created.id]?.[1]?.status === "interrupted" &&
+          (s.toolExecutionsByThread[created.id]?.length ?? 0) === 2 &&
+          s.toolExecutionsByThread[created.id]?.[1]?.status === "denied"
+        );
+      });
+
+      const eqExpired = await replayAndVerifyEquivalence({
+        harness,
+        storeA,
+        threadId: created.id,
+        initialSnapshot: initialSnap,
+        isVisibleActiveThread: true,
+      });
+      assert.equal(eqExpired.viewC.toolExecutions.length, 2);
+      assert.equal(eqExpired.viewC.toolExecutions[1]?.status, "denied");
+      assert.equal(eqExpired.viewC.interactions[1]?.status, "expired");
+    } finally {
+      storeA._disposeTimers();
+      await harness.close();
+      await upstream.close();
     }
   });
 });

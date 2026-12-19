@@ -949,6 +949,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
       resolveWaiter?: (() => void) | undefined;
     } | null = null;
 
+    const externalWaitingTurns = new Set<string>();
     const pendingInteractions = new Map<
       string,
       {
@@ -968,7 +969,12 @@ export class ClaudeCodeDriver implements ProviderDriver {
 
     const armTurnWatchdog = (turn: NonNullable<typeof activeTurn>): void => {
       clearTurnWatchdog(turn);
-      if (turn.terminated || pendingInteractions.size > 0 || closed) {
+      if (
+        turn.terminated ||
+        pendingInteractions.size > 0 ||
+        externalWaitingTurns.has(turn.turnId) ||
+        closed
+      ) {
         return;
       }
       const timeoutMs = turn.receivedFirstResponse
@@ -980,7 +986,12 @@ export class ClaudeCodeDriver implements ProviderDriver {
         : `first response (${timeoutMs}ms)`;
       turn.watchdogTimer = setTimeout(() => {
         turn.watchdogTimer = null;
-        if (turn.terminated || pendingInteractions.size > 0 || closed) {
+        if (
+          turn.terminated ||
+          pendingInteractions.size > 0 ||
+          externalWaitingTurns.has(turn.turnId) ||
+          closed
+        ) {
           return;
         }
         turn.terminated = true;
@@ -1768,6 +1779,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
         const current = activeTurn;
         if (!current || current.terminated) return;
         clearTurnWatchdog(current);
+        externalWaitingTurns.delete(current.turnId);
 
         for (const [id, waiter] of pendingInteractions.entries()) {
           pendingInteractions.delete(id);
@@ -1782,18 +1794,20 @@ export class ClaudeCodeDriver implements ProviderDriver {
           current.resolveWaiter = resolve;
         });
 
-        await activeQuery?.interrupt().catch(() => {});
-
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        const deadlinePromise = new Promise<boolean>((resolve) => {
+          graceTimer = setTimeout(
+            () => resolve(true),
+            this.#interruptGraceMs,
+          );
+          graceTimer.unref?.();
+        });
+
+        void activeQuery?.interrupt().catch(() => {});
+
         const timedOut = await Promise.race([
           settled.then(() => false),
-          new Promise<boolean>((resolve) => {
-            graceTimer = setTimeout(
-              () => resolve(true),
-              this.#interruptGraceMs,
-            );
-            graceTimer.unref?.();
-          }),
+          deadlinePromise,
         ]);
         if (graceTimer) clearTimeout(graceTimer);
 
@@ -1811,6 +1825,25 @@ export class ClaudeCodeDriver implements ProviderDriver {
             turnId: current.turnId,
             reason: "interrupt_timeout",
           });
+        }
+      },
+
+      setExternalInteractionWaiting: (turnId: string, waiting: boolean) => {
+        if (waiting) {
+          externalWaitingTurns.add(turnId);
+          if (activeTurn && activeTurn.turnId === turnId) {
+            clearTurnWatchdog(activeTurn);
+          }
+        } else {
+          externalWaitingTurns.delete(turnId);
+          if (
+            activeTurn &&
+            activeTurn.turnId === turnId &&
+            !activeTurn.terminated &&
+            pendingInteractions.size === 0
+          ) {
+            armTurnWatchdog(activeTurn);
+          }
         }
       },
 

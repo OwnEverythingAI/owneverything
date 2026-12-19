@@ -40,13 +40,14 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 6);
+      assert.equal(info.migrations.length, 7);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
       assert.equal(info.migrations[3]!.version, 4);
       assert.equal(info.migrations[4]!.version, 5);
       assert.equal(info.migrations[5]!.version, 6);
+      assert.equal(info.migrations[6]!.version, 7);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -1115,6 +1116,114 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(page1.events.length, 2);
       assert.equal(page1.hasMore, true);
       assert.equal(page1.nextAfterSeq, page1.events[1]!.seq);
+
+      // P2 #8: UTF-8 safe chunked getMessageBlob
+      const emojiText = "😀👍".repeat(250);
+      await store.upsertMessage({
+        id: "msg-utf8-chunk",
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        role: "assistant",
+        content: { text: emojiText, reasoning: "short reasoning" },
+        finalized: true,
+      });
+      const chunks: string[] = [];
+      let offset = 0;
+      while (true) {
+        const chunk = await store.getMessageBlob("th-m1", "msg-utf8-chunk", {
+          offset,
+          maxBytes: 700,
+        });
+        chunks.push(chunk.text);
+        if (offset === 0) {
+          assert.equal(chunk.reasoning, "short reasoning");
+        }
+        assert.equal(chunk.totalByteLen, Buffer.byteLength(emojiText, "utf8"));
+        if (!chunk.hasMore || chunk.nextOffset === null) {
+          assert.equal(chunk.hasMore, false);
+          assert.equal(chunk.nextOffset, null);
+          break;
+        }
+        offset = chunk.nextOffset;
+      }
+      assert.equal(chunks.join(""), emojiText);
+
+      // P2 #8: listThreadEventsAfter & getThreadSnapshot byte caps (< 4 MiB)
+      const largeStr = "E".repeat(1.6 * 1024 * 1024);
+      await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_summary",
+        payload: {
+          turnId: "turn-m1-2",
+          messageId: "m-ev-1",
+          text: largeStr,
+        },
+      });
+      await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_summary",
+        payload: {
+          turnId: "turn-m1-2",
+          messageId: "m-ev-2",
+          text: largeStr,
+        },
+      });
+      await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_summary",
+        payload: {
+          turnId: "turn-m1-2",
+          messageId: "m-ev-3",
+          text: largeStr,
+        },
+      });
+      const largeEvPage = await store.listThreadEventsAfter(
+        "th-m1",
+        page1.nextAfterSeq,
+        50,
+      );
+      assert.equal(largeEvPage.hasMore, true);
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(largeEvPage), "utf8") <= 3.6 * 1024 * 1024,
+      );
+
+      // P2 #10: Atomic tool_executions + thread_events across ALL statuses including denied
+      await store.logToolIntent({
+        id: "te-atomic-1",
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        workspaceConnectionId: "local",
+        canonicalAction: "crm.deal.delete",
+        viaTool: "actions_run_destructive",
+        riskTier: "destructive",
+        retryKey: "rk-atomic-1",
+        inputSummary: { id: "d1" },
+      });
+      const deniedRes = await store.updateToolExecutionWithEvent({
+        id: "te-atomic-1",
+        status: "denied",
+        errorMessage: "Declined by user",
+      });
+      assert.equal(deniedRes.toolExecution.status, "denied");
+      assert.equal(deniedRes.event.kind, "tool_execution");
+      assert.equal(deniedRes.event.payload.toolExecution.status, "denied");
+
+      // P1 #1: propagateUnknownOutcomeToTurnIfTerminal on already-completed turn
+      await store.updateTurnStatus({
+        turnId: "turn-m1-2",
+        threadId: "th-m1",
+        status: "completed",
+      });
+      const prop = await store.propagateUnknownOutcomeToTurnIfTerminal({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+      });
+      assert.equal(prop.updated, true);
+      assert.equal(prop.event?.kind, "turn_unknown_outcome");
+      assert.equal(prop.thread?.status, "unknown_outcome");
     } finally {
       await store.close();
     }
