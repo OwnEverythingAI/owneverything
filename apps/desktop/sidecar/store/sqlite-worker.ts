@@ -1250,9 +1250,10 @@ class SqliteWorkerEngine {
             .prepare("PRAGMA table_info('queued_inputs')")
             .all() as Array<{ name: string }>;
           const existingCols = new Set(qiCols.map((c) => String(c.name)));
+          const addedProviderSpec = !existingCols.has("provider_specified");
           const addedModelSpec = !existingCols.has("model_specified");
           const addedEffortSpec = !existingCols.has("effort_specified");
-          if (!existingCols.has("provider_specified")) {
+          if (addedProviderSpec) {
             this.#db.exec(
               "ALTER TABLE queued_inputs ADD COLUMN provider_specified INTEGER NOT NULL DEFAULT 0",
             );
@@ -1265,6 +1266,11 @@ class SqliteWorkerEngine {
           if (addedEffortSpec) {
             this.#db.exec(
               "ALTER TABLE queued_inputs ADD COLUMN effort_specified INTEGER NOT NULL DEFAULT 0",
+            );
+          }
+          if (addedProviderSpec) {
+            this.#db.exec(
+              "UPDATE queued_inputs SET provider_specified = CASE WHEN provider_id IS NOT NULL THEN 1 ELSE 0 END",
             );
           }
           if (addedModelSpec) {

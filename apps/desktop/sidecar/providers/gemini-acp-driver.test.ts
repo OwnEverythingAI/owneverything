@@ -2504,5 +2504,196 @@ rl.on("line", (line) => {
         ),
       (err: Error & { code?: string }) => err.code === "PROTOCOL_ERROR",
     );
+
+    // 7. Remote acknowledging setSessionConfigOption or session/set_model while retaining previous model rejects with PROTOCOL_ERROR
+    const rejectModelConfigBinDir = path.join(base, "reject-model-config-bin");
+    fs.mkdirSync(rejectModelConfigBinDir, { recursive: true });
+    writeMockAgyBinary(
+      rejectModelConfigBinDir,
+      `
+const configOptions = [
+  {
+    id: "opt-model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "gemini-2.5-pro",
+    options: [
+      { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+      { value: "gemini-2.5-flash", name: "Gemini 2.5 Flash" }
+    ]
+  }
+];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.6.0" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "acp-rej-cfg-1", configOptions }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    // Acknowledge RPC but retain currentValue: "gemini-2.5-pro"
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "s3-rej-cfg-start",
+            threadId: "th-s3-rej-cfg",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: rejectModelConfigBinDir,
+            model: "gemini-2.5-flash",
+          },
+          () => {},
+        ),
+      (err: Error & { code?: string }) =>
+        err.code === "PROTOCOL_ERROR" &&
+        err.message.includes("rejected model selection"),
+    );
+
+    const rejCfgHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-rej-cfg-mid",
+        threadId: "th-s3-rej-cfg",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: rejectModelConfigBinDir,
+        model: "gemini-2.5-pro",
+      },
+      () => {},
+    );
+    try {
+      await assert.rejects(
+        () =>
+          rejCfgHandle.applySelection!({
+            model: "gemini-2.5-flash",
+            effort: null,
+          }),
+        (err: Error & { code?: string }) =>
+          err.code === "PROTOCOL_ERROR" &&
+          err.message.includes("rejected model selection"),
+      );
+    } finally {
+      await rejCfgHandle.close();
+    }
+
+    const rejectLegacyModelBinDir = path.join(base, "reject-legacy-model-bin");
+    fs.mkdirSync(rejectLegacyModelBinDir, { recursive: true });
+    writeMockAgyBinary(
+      rejectLegacyModelBinDir,
+      `
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.6.0" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "acp-rej-leg-1",
+        models: {
+          currentModelId: "gemini-2.5-pro",
+          availableModels: [
+            { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+            { modelId: "gemini-2.5-flash", name: "Gemini 2.5 Flash" }
+          ]
+        }
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_model") {
+    // Acknowledge RPC but retain currentModelId: "gemini-2.5-pro"
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { modelId: "gemini-2.5-pro" }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "s3-rej-leg-start",
+            threadId: "th-s3-rej-leg",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: rejectLegacyModelBinDir,
+            model: "gemini-2.5-flash",
+          },
+          () => {},
+        ),
+      (err: Error & { code?: string }) =>
+        err.code === "PROTOCOL_ERROR" &&
+        err.message.includes("rejected model selection"),
+    );
+
+    const rejLegHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-rej-leg-mid",
+        threadId: "th-s3-rej-leg",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: rejectLegacyModelBinDir,
+        model: "gemini-2.5-pro",
+      },
+      () => {},
+    );
+    try {
+      await assert.rejects(
+        () =>
+          rejLegHandle.applySelection!({
+            model: "gemini-2.5-flash",
+            effort: null,
+          }),
+        (err: Error & { code?: string }) =>
+          err.code === "PROTOCOL_ERROR" &&
+          err.message.includes("rejected model selection"),
+      );
+    } finally {
+      await rejLegHandle.close();
+    }
   });
 });

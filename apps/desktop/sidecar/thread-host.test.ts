@@ -5187,13 +5187,13 @@ rl.on("line", async (line) => {
         "Expected thread_updated events for queued follow-up metadata updates to carry triggerKind='queued_follow_up'",
       );
 
-      // Prepare thread for pre-v11 migrated queued_inputs drain test
+      // Prepare thread for pre-v11 migrated queued_inputs drain test (codex, o3, high)
       const createdLegacy = await host1.createAndSend({
         clientRequestId: "cr-qp-legacy",
         workspaceConnectionId: "ws-qp",
         text: "[delay:10]Legacy base turn",
         providerId: "codex",
-        model: "gpt-5.4",
+        model: "o3",
         effort: "high",
       });
       legacyThreadId = createdLegacy.thread.id;
@@ -5215,7 +5215,7 @@ rl.on("line", async (line) => {
     raw.exec("ALTER TABLE queued_inputs DROP COLUMN effort_specified;");
     raw.exec("DELETE FROM schema_migrations WHERE version = 11;");
     const now = new Date().toISOString();
-    // Row 1: pre-v11 omitted { threadId, text } -> non-null provider_id, NULL model_override, NULL effort
+    // Row 1: pre-v11 same provider ('codex') with NULL model_override/effort -> inherits ('o3', 'high')
     raw
       .prepare(
         `INSERT INTO queued_inputs
@@ -5223,10 +5223,10 @@ rl.on("line", async (line) => {
          VALUES (?, ?, ?, ?, '[]', NULL, 'codex', NULL, NULL, 'queued', ?, ?)`,
       )
       .run(
-        "qi-v10-omitted",
+        "qi-v10-same-provider",
         legacyThreadId,
         1,
-        "[delay:10]Drained v10 omitted",
+        "[delay:10]Drained v10 same provider omitted model/effort",
         now,
         now,
       );
@@ -5242,6 +5242,21 @@ rl.on("line", async (line) => {
         legacyThreadId,
         2,
         "[delay:10]Drained v10 model override",
+        now,
+        now,
+      );
+    // Row 3: pre-v11 different provider ('claude') with NULL model_override/effort -> switches to claude driver
+    raw
+      .prepare(
+        `INSERT INTO queued_inputs
+         (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '[]', NULL, 'claude', NULL, NULL, 'queued', ?, ?)`,
+      )
+      .run(
+        "qi-v10-switch-claude",
+        legacyThreadId,
+        3,
+        "[delay:10]Drained v10 switch to claude",
         now,
         now,
       );
@@ -5269,10 +5284,6 @@ rl.on("line", async (line) => {
     });
 
     try {
-      // Sending a new turn while queued_inputs already exist won't drain them until an active turn finishes;
-      // trigger drain cleanly by starting & completing a turn or interrupting:
-      // Actually sendTurn while no active turn runs immediately? Let's verify:
-      // Starting a normal turn runs immediately, then on completion drains qi-v10-omitted -> then qi-v10-model!
       const triggerTurn = await host2.sendTurn({
         threadId: legacyThreadId,
         text: "[delay:15]Trigger drain after v11 migration",
@@ -5284,22 +5295,41 @@ rl.on("line", async (line) => {
           events2.filter(
             (e) =>
               e.threadId === legacyThreadId && e.kind === "turn_completed",
-          ).length >= 3,
+          ).length >= 4,
         8_000,
       );
 
       const legacySnap = await store2.getThreadSnapshot(legacyThreadId);
-      assert.equal(legacySnap.turns.length, 4);
-      // Turn 2 (index 2): qi-v10-omitted -> inherits (codex, gpt-5.4, high) instead of resetting
+      assert.equal(legacySnap.turns.length, 5);
+      // Turn 2 (index 2): qi-v10-same-provider -> inherits (codex, o3, high) instead of resetting
       assert.equal(legacySnap.turns[2]!.triggerKind, "queued_follow_up");
       assert.equal(legacySnap.turns[2]!.providerId, "codex");
-      assert.equal(legacySnap.turns[2]!.model, "gpt-5.4");
+      assert.equal(legacySnap.turns[2]!.model, "o3");
       assert.equal(legacySnap.turns[2]!.effort, "high");
       // Turn 3 (index 3): qi-v10-model -> preserves gpt-5.3-codex while inheriting effort="high"
       assert.equal(legacySnap.turns[3]!.triggerKind, "queued_follow_up");
       assert.equal(legacySnap.turns[3]!.providerId, "codex");
       assert.equal(legacySnap.turns[3]!.model, "gpt-5.3-codex");
       assert.equal(legacySnap.turns[3]!.effort, "high");
+      // Turn 4 (index 4): qi-v10-switch-claude -> switches to actual claude driver and clears model/effort
+      assert.equal(legacySnap.turns[4]!.triggerKind, "queued_follow_up");
+      assert.equal(legacySnap.turns[4]!.providerId, "claude");
+      assert.equal(legacySnap.turns[4]!.model, null);
+      assert.equal(legacySnap.turns[4]!.effort, null);
+
+      const sendSameProvider = sendRecordings.find(
+        (s) => s.turnId === legacySnap.turns[2]!.id,
+      )!;
+      assert.equal(sendSameProvider.providerId, "codex");
+      assert.equal(sendSameProvider.model, "o3");
+      assert.equal(sendSameProvider.effort, "high");
+
+      const sendSwitchedClaude = sendRecordings.find(
+        (s) => s.turnId === legacySnap.turns[4]!.id,
+      )!;
+      assert.equal(sendSwitchedClaude.providerId, "claude");
+      assert.equal(sendSwitchedClaude.model, null);
+      assert.equal(sendSwitchedClaude.effort, null);
     } finally {
       await host2.close();
       server.closeAllConnections?.();

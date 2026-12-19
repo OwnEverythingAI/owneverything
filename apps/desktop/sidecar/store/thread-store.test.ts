@@ -2251,7 +2251,7 @@ describe("ThreadStore + SQLite worker", () => {
     raw.exec("ALTER TABLE queued_inputs DROP COLUMN effort_specified;");
     raw.exec("DELETE FROM schema_migrations WHERE version = 11;");
     const now = new Date().toISOString();
-    // Row 1: pre-v11 omitted { threadId, text } -> non-null provider_id, NULL model_override, NULL effort
+    // Row 1: pre-v11 same-provider omitted model/effort -> non-null provider_id, NULL model_override, NULL effort
     raw
       .prepare(
         `INSERT INTO queued_inputs
@@ -2267,14 +2267,22 @@ describe("ThreadStore + SQLite worker", () => {
          VALUES (?, ?, ?, ?, '[]', 'gpt-5.3-codex', 'codex', NULL, NULL, 'queued', ?, ?)`,
       )
       .run("qi-legacy-model", "th-v11", 2, "Legacy model", now, now);
-    // Row 3: pre-v11 partial effort override -> NULL model_override, non-null effort
+    // Row 3: pre-v11 partial effort override -> NULL model_override, non-null effort, NULL provider_id
     raw
       .prepare(
         `INSERT INTO queued_inputs
          (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, '[]', NULL, 'codex', 'low', NULL, 'queued', ?, ?)`,
+         VALUES (?, ?, ?, ?, '[]', NULL, NULL, 'low', NULL, 'queued', ?, ?)`,
       )
       .run("qi-legacy-effort", "th-v11", 3, "Legacy effort", now, now);
+    // Row 4: pre-v11 explicit provider switch -> different provider_id ('claude'), NULL model_override, NULL effort
+    raw
+      .prepare(
+        `INSERT INTO queued_inputs
+         (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '[]', NULL, 'claude', NULL, NULL, 'queued', ?, ?)`,
+      )
+      .run("qi-legacy-claude", "th-v11", 4, "Legacy switch to claude", now, now);
     raw.close();
 
     const store2 = await ThreadStore.open({ dbPath });
@@ -2285,12 +2293,13 @@ describe("ThreadStore + SQLite worker", () => {
 
       const snap = await store2.getThreadSnapshot("th-v11");
       const qOmitted = snap.queuedInputs.find((q) => q.id === "qi-legacy-omitted")!;
-      assert.equal(qOmitted.providerSpecified, false);
+      assert.equal(qOmitted.providerSpecified, true);
+      assert.equal(qOmitted.providerId, "codex");
       assert.equal(qOmitted.modelSpecified, false);
       assert.equal(qOmitted.effortSpecified, false);
 
       const qModel = snap.queuedInputs.find((q) => q.id === "qi-legacy-model")!;
-      assert.equal(qModel.providerSpecified, false);
+      assert.equal(qModel.providerSpecified, true);
       assert.equal(qModel.modelSpecified, true);
       assert.equal(qModel.modelOverride, "gpt-5.3-codex");
       assert.equal(qModel.effortSpecified, false);
@@ -2300,6 +2309,12 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(qEffort.modelSpecified, false);
       assert.equal(qEffort.effortSpecified, true);
       assert.equal(qEffort.effort, "low");
+
+      const qClaude = snap.queuedInputs.find((q) => q.id === "qi-legacy-claude")!;
+      assert.equal(qClaude.providerSpecified, true);
+      assert.equal(qClaude.providerId, "claude");
+      assert.equal(qClaude.modelSpecified, false);
+      assert.equal(qClaude.effortSpecified, false);
 
       // Direct acceptOrEnqueueTurn defaults specified flags from property presence unless overridden
       const tActive = await store2.acceptOrEnqueueTurn({

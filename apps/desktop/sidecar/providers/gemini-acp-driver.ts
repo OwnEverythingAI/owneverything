@@ -2146,6 +2146,15 @@ export class GeminiAcpDriver implements ProviderDriver {
                   { configOptions: updatedRec["configOptions"] },
                   this.#kind,
                 );
+                if (
+                  acpCatalog.currentModel !== null &&
+                  acpCatalog.currentModel !== targetModel
+                ) {
+                  throw makeDriverError(
+                    "PROTOCOL_ERROR",
+                    `${this.#kind} ACP rejected model selection '${targetModel}' (retained '${acpCatalog.currentModel}')`,
+                  );
+                }
                 appliedModel = acpCatalog.currentModel ?? targetModel;
                 appliedEffort = acpCatalog.currentEffort ?? null;
               } else {
@@ -2153,6 +2162,13 @@ export class GeminiAcpDriver implements ProviderDriver {
                 appliedEffort = null;
               }
             } catch (optErr) {
+              if (
+                optErr &&
+                typeof optErr === "object" &&
+                (optErr as { code?: unknown }).code === "PROTOCOL_ERROR"
+              ) {
+                throw optErr;
+              }
               throw makeDriverError(
                 "PROTOCOL_ERROR",
                 `${this.#kind} ACP setSessionConfigOption failed for model '${targetModel}': ${
@@ -2172,13 +2188,47 @@ export class GeminiAcpDriver implements ProviderDriver {
                   { configOptions: updatedRec["configOptions"] },
                   this.#kind,
                 );
+                if (
+                  acpCatalog.currentModel !== null &&
+                  acpCatalog.currentModel !== targetModel
+                ) {
+                  throw makeDriverError(
+                    "PROTOCOL_ERROR",
+                    `${this.#kind} ACP rejected model selection '${targetModel}' (retained '${acpCatalog.currentModel}')`,
+                  );
+                }
                 appliedModel = acpCatalog.currentModel ?? targetModel;
                 appliedEffort = acpCatalog.currentEffort ?? null;
               } else {
+                const modelsRec = asRecord(updatedRec["models"]);
+                const reportedModelId =
+                  typeof updatedRec["modelId"] === "string" &&
+                  updatedRec["modelId"].trim()
+                    ? updatedRec["modelId"]
+                    : typeof updatedRec["currentModelId"] === "string" &&
+                        updatedRec["currentModelId"].trim()
+                      ? updatedRec["currentModelId"]
+                      : typeof modelsRec["currentModelId"] === "string" &&
+                          modelsRec["currentModelId"].trim()
+                        ? modelsRec["currentModelId"]
+                        : null;
+                if (reportedModelId !== null && reportedModelId !== targetModel) {
+                  throw makeDriverError(
+                    "PROTOCOL_ERROR",
+                    `${this.#kind} ACP rejected model selection '${targetModel}' (retained '${reportedModelId}')`,
+                  );
+                }
                 appliedModel = targetModel;
                 appliedEffort = null;
               }
             } catch (setErr) {
+              if (
+                setErr &&
+                typeof setErr === "object" &&
+                (setErr as { code?: unknown }).code === "PROTOCOL_ERROR"
+              ) {
+                throw setErr;
+              }
               throw makeDriverError(
                 "PROTOCOL_ERROR",
                 `${this.#kind} ACP session/set_model failed for model '${targetModel}': ${
