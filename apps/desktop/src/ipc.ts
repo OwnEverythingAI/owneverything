@@ -55,6 +55,7 @@ import type {
   TrayActionPayload,
   WorktreeInspection,
   WorkspaceRouteTarget,
+  WorkspaceApprovalDecision,
   WorkspaceStreamEvent,
   WorkspaceSubscribeResult,
   WorkspaceSummary,
@@ -878,7 +879,7 @@ export const desktopIpc = {
   resolveApproval(params: {
     readonly workspaceId: string;
     readonly approvalId: string;
-    readonly decision: "approve" | "reject";
+    readonly decision: WorkspaceApprovalDecision;
     readonly expectedVersion?: number;
     readonly note?: string;
   }): Promise<WorkspaceApproval> {

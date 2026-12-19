@@ -9,6 +9,7 @@ export const BroadcastCampaignStatus = z.enum([
   "sending",
   "paused",
   "paused_circuit_breaker",
+  "paused_policy_revoked",
   "sent",
   "cancelled",
 ]);
@@ -818,7 +819,11 @@ export const broadcastsEvents = [
     "broadcasts.campaign.paused",
     z.strictObject({
       campaignId: z.uuid(),
-      status: z.enum(["paused", "paused_circuit_breaker"]),
+      status: z.enum([
+        "paused",
+        "paused_circuit_breaker",
+        "paused_policy_revoked",
+      ]),
       version: z.number().int().positive(),
     }),
   ),

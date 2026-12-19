@@ -10,6 +10,7 @@ import {
   clampLocalApprovalMode,
   hasCodePanelCapability,
   isHiddenLegacyEmptyThread,
+  isPendingApprovalStatus,
   resolveEffectiveLocalApprovalMode,
   type ActiveTurnsPayload,
   type ApprovalWithWorkspace,
@@ -78,6 +79,7 @@ import {
   type ToolExecution,
   type TrayActionPayload,
   type WorktreeInspection,
+  type WorkspaceApprovalDecision,
   type WorkspaceConnection,
   type WorkspaceEnabledAppsEvent,
   type WorkspaceRouteTarget,
@@ -179,13 +181,13 @@ export function getTotalAttentionCount(
   const pendingApprovalKeys = new Set<string>();
   for (const list of Object.values(state.approvalsByWorkspaceId)) {
     for (const item of list) {
-      if (item.approval.status === "pending") {
+      if (isPendingApprovalStatus(item.approval.status)) {
         pendingApprovalKeys.add(`${item.workspaceId}:${item.approval.id}`);
       }
     }
   }
   for (const item of state.approvals) {
-    if (item.approval.status === "pending") {
+    if (isPendingApprovalStatus(item.approval.status)) {
       pendingApprovalKeys.add(`${item.workspaceId}:${item.approval.id}`);
     }
   }
@@ -400,7 +402,7 @@ export interface CockpitTransport {
   resolveApproval(params: {
     readonly workspaceId: string;
     readonly approvalId: string;
-    readonly decision: "approve" | "reject";
+    readonly decision: WorkspaceApprovalDecision;
     readonly expectedVersion?: number;
     readonly note?: string;
   }): Promise<unknown>;
@@ -6873,11 +6875,26 @@ export function createCockpitStore(
               );
             }
 
+            const isPendingVeto =
+              payload["approvalStatus"] === "pending_veto" ||
+              (typeof payload["vetoExpiresAt"] === "string" &&
+                payload["vetoExpiresAt"].trim().length > 0) ||
+              (typeof payload["autoRunsAt"] === "string" &&
+                payload["autoRunsAt"].trim().length > 0);
+            const effectiveDecision: WorkspaceApprovalDecision =
+              isPendingVeto
+                ? params.decision === "reject"
+                  ? "veto"
+                  : params.decision === "approve"
+                    ? "run_now"
+                    : params.decision
+                : params.decision;
+
             try {
               await transport.resolveApproval({
                 workspaceId,
                 approvalId,
-                decision: params.decision,
+                decision: effectiveDecision,
                 expectedVersion,
                 ...(params.note ? { note: params.note } : {}),
               });
@@ -6887,11 +6904,21 @@ export function createCockpitStore(
                 payload["requireFourEyes"] === true ||
                 payload["requiredApproverRole"] === "owner_only" ||
                 payload["humanConfirmationRequired"] === true;
+              const { errorCode } = extractErrorInfo(err);
               if (
+                (effectiveDecision === "veto" ||
+                  effectiveDecision === "run_now") &&
+                errorCode === "UNSUPPORTED_ACTION"
+              ) {
+                actions.showToast(
+                  "Workspace server does not support this approval action yet",
+                );
+              } else if (
                 isHumanOnlyApprovalError(err) ||
-                (params.decision === "approve" &&
+                ((effectiveDecision === "approve" ||
+                  effectiveDecision === "run_now") &&
                   payloadRequiresHuman &&
-                  extractErrorInfo(err).errorCode === "FORBIDDEN")
+                  errorCode === "FORBIDDEN")
               ) {
                 actions.showToast(
                   "Direct human confirmation required — opening in Workspace App",
@@ -6922,7 +6949,17 @@ export function createCockpitStore(
                       ...ix,
                       status: "resolved" as const,
                       resolution: {
-                        decision: params.decision,
+                        decision:
+                          effectiveDecision === "veto"
+                            ? "veto"
+                            : effectiveDecision === "run_now"
+                              ? "approve"
+                              : params.decision,
+                        ...(effectiveDecision === "veto"
+                          ? { resolution: "vetoed" }
+                          : effectiveDecision === "run_now"
+                            ? { resolution: "approved" }
+                            : {}),
                         ...(params.note ? { note: params.note } : {}),
                       },
                       resolvedAt: new Date().toISOString(),
@@ -7636,7 +7673,7 @@ export function createCockpitStore(
 
     async resolveWorkspaceApproval(
       item: ApprovalWithWorkspace,
-      decision: "approve" | "reject",
+      decision: WorkspaceApprovalDecision,
     ): Promise<void> {
       await runOperation(`approval:${item.approval.id}`, async () => {
         try {
@@ -7647,11 +7684,19 @@ export function createCockpitStore(
             expectedVersion: item.approval.version,
           });
         } catch (err) {
+          const { errorCode } = extractErrorInfo(err);
           if (
+            (decision === "veto" || decision === "run_now") &&
+            errorCode === "UNSUPPORTED_ACTION"
+          ) {
+            actions.showToast(
+              "Workspace server does not support this approval action yet",
+            );
+          } else if (
             isHumanOnlyApprovalError(err) ||
-            (decision === "approve" &&
+            ((decision === "approve" || decision === "run_now") &&
               requiresDirectHumanConfirmation(item.approval) &&
-              extractErrorInfo(err).errorCode === "FORBIDDEN")
+              errorCode === "FORBIDDEN")
           ) {
             actions.showToast(
               "Direct human confirmation required — opening in Workspace App",

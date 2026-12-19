@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { and, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   AgentRunTriggererPort,
   BuiltinAgentRunnerPort,
   CliAgentRunnerPort,
   ExternalToolPort,
+  ScheduleLineagePort,
+  ScheduleStandingPort,
   WebhookAgentRunnerPort,
 } from "@owneverything/contracts";
 import {
@@ -211,6 +213,97 @@ export function createAgentsServerPlugin(
           if (!row?.createdBy) return null;
           const role = await workspaceRole(tx, organizationId, row.createdBy);
           return role ? row.createdBy : null;
+        },
+      });
+      ports.provide(manifest.name, ScheduleLineagePort, {
+        async lookupRunLineage(db, { organizationId, runId, scheduleId }) {
+          const tx = db as DbExecutor;
+          let row:
+            | {
+                agentId: string;
+                scheduleId: string | null;
+                scheduleRunId: string | null;
+                scheduleDefinitionHash: string | null;
+                scheduleTriggerKind: "cron" | "manual" | "resumed" | null;
+                createdBy: string;
+              }
+            | undefined;
+          if (runId && z.uuid().safeParse(runId).success) {
+            [row] = await tx
+              .select({
+                agentId: runs.agentId,
+                scheduleId: runs.scheduleId,
+                scheduleRunId: runs.scheduleRunId,
+                scheduleDefinitionHash: runs.scheduleDefinitionHash,
+                scheduleTriggerKind: runs.scheduleTriggerKind,
+                createdBy: runs.createdBy,
+              })
+              .from(runs)
+              .where(
+                and(
+                  eq(runs.organizationId, organizationId),
+                  eq(runs.id, runId),
+                  isNotNull(runs.scheduleId),
+                  isNotNull(runs.scheduleDefinitionHash),
+                ),
+              )
+              .limit(1);
+          } else if (scheduleId && z.uuid().safeParse(scheduleId).success) {
+            [row] = await tx
+              .select({
+                agentId: runs.agentId,
+                scheduleId: runs.scheduleId,
+                scheduleRunId: runs.scheduleRunId,
+                scheduleDefinitionHash: runs.scheduleDefinitionHash,
+                scheduleTriggerKind: runs.scheduleTriggerKind,
+                createdBy: runs.createdBy,
+              })
+              .from(runs)
+              .where(
+                and(
+                  eq(runs.organizationId, organizationId),
+                  eq(runs.scheduleId, scheduleId),
+                  isNotNull(runs.scheduleDefinitionHash),
+                ),
+              )
+              .orderBy(desc(runs.createdAt), desc(runs.id))
+              .limit(1);
+          }
+          if (
+            !row ||
+            !row.scheduleId ||
+            !row.scheduleDefinitionHash ||
+            !row.scheduleTriggerKind
+          ) {
+            return null;
+          }
+          let responsibleMemberId: string | null = null;
+          const scheduleStanding = ports.get(ScheduleStandingPort);
+          if (scheduleStanding) {
+            const standing = await scheduleStanding.standing(tx, {
+              organizationId,
+              scheduleId: row.scheduleId,
+              allowOneShotDisabled: true,
+            });
+            if (standing.ok) {
+              responsibleMemberId = standing.responsibleMemberId;
+            }
+          }
+          if (!responsibleMemberId && row.createdBy) {
+            const role = await workspaceRole(tx, organizationId, row.createdBy);
+            if (role) {
+              responsibleMemberId = row.createdBy;
+            }
+          }
+          if (!responsibleMemberId) return null;
+          return {
+            scheduleId: row.scheduleId,
+            scheduleRunId: row.scheduleRunId ?? null,
+            scheduleDefinitionHash: row.scheduleDefinitionHash,
+            triggerKind: row.scheduleTriggerKind,
+            responsibleMemberId,
+            agentId: row.agentId,
+          };
         },
       });
 

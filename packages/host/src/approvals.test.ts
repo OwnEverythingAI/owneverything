@@ -19,20 +19,26 @@ import {
   RenderedPreviewBody,
   STATUS_LABELS,
   STATUS_TONE,
+  VetoWindowNotice,
   applyEditedApprovalFields,
   applyResolvedRows,
   batchApprovalMissingRequiredPreview,
   buildApprovalNavigationSearch,
   buildMemoryEntryFromApproval,
   buildSandboxedEmailSrcDoc,
+  buildTrustGrantPrefillFromApproval,
+  canCreateTrustGrantFromApproval,
   computeInputDiff,
   formatExpiryCountdown,
+  formatVetoCountdown,
   inputPreview,
   nextBatchApproveKey,
   resolveDeepLinkedApprovalId,
   resolveRequestedApprovalView,
+  runNowWorkspaceApproval,
   saveApprovalDraftEdit,
   saveApprovalMemoryEntry,
+  vetoWorkspaceApproval,
 } from "./approvals.tsx";
 
 function sampleApproval(
@@ -96,20 +102,26 @@ test("MAX_BATCH_APPROVE matches contract batch limit of 50", () => {
   assert.equal(MAX_BATCH_APPROVE, 50);
 });
 
-test("STATUS_LABELS and STATUS_TONE cover all ApprovalStatus values including expired", () => {
+test("STATUS_LABELS and STATUS_TONE cover all ApprovalStatus values including pending_veto, vetoed, and expired", () => {
   assert.deepEqual(Object.keys(STATUS_LABELS).sort(), [
     "approved",
     "expired",
     "pending",
+    "pending_veto",
     "rejected",
+    "vetoed",
   ]);
   assert.deepEqual(Object.keys(STATUS_TONE).sort(), [
     "approved",
     "expired",
     "pending",
+    "pending_veto",
     "rejected",
+    "vetoed",
   ]);
   assert.equal(STATUS_LABELS.expired, "Expired");
+  assert.equal(STATUS_LABELS.pending_veto, "Auto-runs soon");
+  assert.equal(STATUS_LABELS.vetoed, "Vetoed");
 });
 
 test("nextBatchApproveKey reuses key only when sorted selection signature matches", () => {
@@ -151,6 +163,12 @@ test("applyResolvedRows removes resolved items on pending/needs_me tabs and reta
   const onNeedsMe = applyResolvedRows([pending1, pending2], [approved1], "needs_me");
   assert.deepEqual(
     onNeedsMe.map((row) => row.id),
+    [id2],
+  );
+
+  const onPendingVeto = applyResolvedRows([pending1, pending2], [approved1], "pending_veto");
+  assert.deepEqual(
+    onPendingVeto.map((row) => row.id),
     [id2],
   );
 
@@ -260,13 +278,20 @@ test("ApprovalsPage SSR via RouterProvider honors ?view=policy, ?view=needs_me, 
   const policyHtml = await renderPath("/approvals?view=policy");
   assert.match(policyHtml, /Approval policy/);
   assert.match(policyHtml, /Locked Security Floor/);
-  assert.doesNotMatch(policyHtml, /Trust Grant/i);
+  assert.match(policyHtml, /Bounded Trust Grants/);
+  assert.doesNotMatch(policyHtml, /value="ongoing"/);
 
   const needsMeHtml = await renderPath("/approvals?view=needs_me");
   assert.match(needsMeHtml, /Needs my approval/);
 
   const expiredHtml = await renderPath("/approvals?view=expired");
   assert.match(expiredHtml, /Expired approvals/);
+
+  const vetoWindowHtml = await renderPath("/approvals?view=pending_veto");
+  assert.match(vetoWindowHtml, /Veto window approvals/);
+
+  const vetoedHtml = await renderPath("/approvals?view=vetoed");
+  assert.match(vetoedHtml, /Vetoed/);
 });
 
 test("ApprovalPolicyBadges renders decidingLayer, matched checks, owner_only, four-eyes, and expiry countdown", () => {
@@ -625,4 +650,282 @@ test("saveApprovalMemoryEntry and MemoryCaptureOutcomeNotice handle PendingAppro
   assert.match(savedHtml, /class="notice success"/);
   assert.match(savedHtml, /Saved guidance to Business Memory\./);
   assert.doesNotMatch(savedHtml, /Review in Approvals/);
+});
+
+test("pending_veto countdown, VetoWindowNotice, vetoWorkspaceApproval, and runNowWorkspaceApproval work cleanly", async () => {
+  const nowMs = Date.parse("2026-12-19T01:00:00.000Z");
+  const vetoExpiresAt = "2026-12-19T01:15:00.000Z";
+  assert.equal(formatVetoCountdown(vetoExpiresAt, nowMs), "Auto-runs in 15m");
+  assert.equal(
+    formatVetoCountdown("2026-12-19T00:59:00.000Z", nowMs),
+    "Auto-running soon",
+  );
+
+  const vetoNoticeHtml = renderToStaticMarkup(
+    createElement(VetoWindowNotice, {
+      approval: { status: "pending_veto", vetoExpiresAt },
+      nowMs,
+    }),
+  );
+  assert.match(vetoNoticeHtml, /Auto-runs at/);
+  assert.match(vetoNoticeHtml, /unless cancelled/);
+  assert.match(vetoNoticeHtml, /Auto-runs in 15m/);
+
+  const badgeHtml = renderToStaticMarkup(
+    createElement(ApprovalPolicyBadges, {
+      approval: sampleApproval({
+        status: "pending_veto",
+        vetoExpiresAt,
+      }),
+      nowMs,
+    }),
+  );
+  assert.match(badgeHtml, /Auto-runs in 15m/);
+
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const client: ActionClient = {
+    permissions: ["approval:read", "approval:manage"],
+    async execute(name, input) {
+      calls.push({ name, input });
+      return sampleApproval({
+        version: 2,
+        status: name === "workspace.approval.veto" ? "vetoed" : "approved",
+      });
+    },
+  };
+
+  const vetoed = await vetoWorkspaceApproval(
+    client,
+    sampleApproval({ status: "pending_veto", version: 1 }),
+    "Stop send",
+    "veto-key-1",
+  );
+  assert.equal(vetoed.status, "vetoed");
+  assert.deepEqual(calls[0], {
+    name: "workspace.approval.veto",
+    input: {
+      id: "11111111-1111-4111-8111-111111111111",
+      expectedVersion: 1,
+      note: "Stop send",
+    },
+  });
+
+  const executed = await runNowWorkspaceApproval(
+    client,
+    sampleApproval({ status: "pending_veto", version: 2 }),
+    "Run immediately",
+    "run-now-key-1",
+  );
+  assert.equal(executed.status, "approved");
+  assert.deepEqual(calls[1], {
+    name: "workspace.approval.runNow",
+    input: {
+      id: "11111111-1111-4111-8111-111111111111",
+      expectedVersion: 2,
+      note: "Run immediately",
+    },
+  });
+});
+
+test("canCreateTrustGrantFromApproval and buildTrustGrantPrefillFromApproval enforce pinned lineage, budget cap, and scope", () => {
+  const grantable = new Set(["broadcasts.campaign.schedule"]);
+  const audienceHash = "audhash_1234567890abcdef";
+  const scheduleId = "22222222-2222-4222-8222-222222222222";
+  const schedDefHash = "schedhash_1234567890abcdef";
+  const autoDefHash = "autohash_1234567890abcdef";
+
+  assert.equal(
+    canCreateTrustGrantFromApproval(
+      sampleApproval({ status: "pending", action: "broadcasts.campaign.schedule" }),
+      grantable,
+    ),
+    false,
+  );
+  assert.equal(
+    canCreateTrustGrantFromApproval(
+      sampleApproval({ status: "approved", action: "support.ticket.create" }),
+      grantable,
+    ),
+    false,
+  );
+  // Missing audienceDefinitionHash / senderId on broadcasts.campaign.schedule refuses prefill
+  assert.equal(
+    canCreateTrustGrantFromApproval(
+      sampleApproval({ status: "approved", action: "broadcasts.campaign.schedule" }),
+      grantable,
+    ),
+    false,
+  );
+  assert.equal(
+    buildTrustGrantPrefillFromApproval(
+      sampleApproval({ status: "approved", action: "broadcasts.campaign.schedule" }),
+    ),
+    null,
+  );
+
+  // Unpinned schedule approval (missing requesterScheduleDefinitionHash) refuses prefill instead of falling back to agent grant
+  const unpinnedScheduledAgent = sampleApproval({
+    status: "approved",
+    action: "broadcasts.campaign.schedule",
+    requesterKind: "agent",
+    agentId: "agent:newsletter",
+    originKind: "schedule",
+    originRefId: scheduleId,
+    policyDecision: {
+      outcome: "require_approval",
+      matchedExtraCheckIds: [],
+      matchedGrantId: null,
+      decidingLayer: "workspace_guardrail",
+      requiredApproverRole: "any_approver",
+      requireFourEyes: false,
+      requesterScheduleId: scheduleId,
+      requesterScheduleDefinitionHash: null,
+      factsSnapshot: {
+        audienceDefinitionHash: audienceHash,
+        senderId: "sender-newsletter",
+        recipientCount: 42,
+      },
+    },
+  });
+  assert.equal(buildTrustGrantPrefillFromApproval(unpinnedScheduledAgent), null);
+  assert.equal(
+    canCreateTrustGrantFromApproval(unpinnedScheduledAgent, grantable),
+    false,
+  );
+
+  // Unpinned automation approval (missing requesterAutomationDefinitionHash) refuses prefill
+  const unpinnedAutomation = sampleApproval({
+    status: "approved",
+    action: "broadcasts.campaign.schedule",
+    requesterKind: "automation",
+    agentId: "automation:rule-weekly",
+    policyDecision: {
+      outcome: "require_approval",
+      matchedExtraCheckIds: [],
+      matchedGrantId: null,
+      decidingLayer: "workspace_guardrail",
+      requiredApproverRole: "any_approver",
+      requireFourEyes: false,
+      factsSnapshot: {
+        audienceDefinitionHash: audienceHash,
+        senderId: "sender-newsletter",
+        recipientCount: 25,
+      },
+    },
+  });
+  assert.equal(buildTrustGrantPrefillFromApproval(unpinnedAutomation), null);
+  assert.equal(
+    canCreateTrustGrantFromApproval(unpinnedAutomation, grantable),
+    false,
+  );
+
+  // Pinned schedule-backed agent approval extracts schedule lineage + recipient cap
+  const pinnedScheduledAgent = sampleApproval({
+    status: "approved",
+    action: "broadcasts.campaign.schedule",
+    requesterKind: "agent",
+    agentId: "agent:newsletter",
+    originKind: "schedule",
+    originRefId: scheduleId,
+    policyDecision: {
+      outcome: "require_approval",
+      matchedExtraCheckIds: [],
+      matchedGrantId: null,
+      decidingLayer: "workspace_guardrail",
+      requiredApproverRole: "any_approver",
+      requireFourEyes: false,
+      requesterScheduleId: scheduleId,
+      requesterScheduleDefinitionHash: schedDefHash,
+      requesterTriggerKind: "cron",
+      factsSnapshot: {
+        audienceDefinitionHash: audienceHash,
+        senderId: "sender-newsletter",
+        recipientCount: 42,
+      },
+    },
+  });
+  assert.equal(
+    canCreateTrustGrantFromApproval(pinnedScheduledAgent, grantable),
+    true,
+  );
+  const scheduledPrefill = buildTrustGrantPrefillFromApproval(pinnedScheduledAgent);
+  assert.ok(scheduledPrefill);
+  assert.deepEqual(scheduledPrefill.actor, {
+    kind: "agent",
+    agentId: "agent:newsletter",
+    scheduleId,
+    scheduleDefinitionHash: schedDefHash,
+    triggerKind: "cron",
+  });
+  assert.deepEqual(scheduledPrefill.budget, { maxRecipientsPerExecution: 42 });
+  assert.deepEqual(scheduledPrefill.pinnedScope, {
+    audienceDefinitionHash: audienceHash,
+    senderIds: ["sender-newsletter"],
+    allowedRecipientScope: "pinned_audience",
+  });
+
+  // Pinned automation approval populates definitionHash
+  const pinnedAutomation = sampleApproval({
+    status: "approved",
+    action: "broadcasts.campaign.schedule",
+    requesterKind: "automation",
+    agentId: "automation:rule-weekly",
+    policyDecision: {
+      outcome: "require_approval",
+      matchedExtraCheckIds: [],
+      matchedGrantId: null,
+      decidingLayer: "workspace_guardrail",
+      requiredApproverRole: "any_approver",
+      requireFourEyes: false,
+      requesterAutomationDefinitionHash: autoDefHash,
+      factsSnapshot: {
+        audienceDefinitionHash: audienceHash,
+        senderId: "sender-newsletter",
+        recipientCount: 15,
+      },
+    },
+  });
+  const autoPrefill = buildTrustGrantPrefillFromApproval(pinnedAutomation);
+  assert.ok(autoPrefill);
+  assert.deepEqual(autoPrefill.actor, {
+    kind: "automation_rule",
+    ruleId: "rule-weekly",
+    definitionHash: autoDefHash,
+  });
+  assert.deepEqual(autoPrefill.budget, { maxRecipientsPerExecution: 15 });
+
+  // Personal AI approval extracts tokenId, recipientCount, and pinned audience scope
+  const approvedBroadcast = sampleApproval({
+    status: "approved",
+    action: "broadcasts.campaign.schedule",
+    requesterKind: "personal_ai",
+    agentId: "personal-ai:tok_abc123",
+    policyDecision: {
+      outcome: "require_approval",
+      matchedExtraCheckIds: [],
+      matchedGrantId: null,
+      decidingLayer: "workspace_guardrail",
+      requiredApproverRole: "any_approver",
+      requireFourEyes: false,
+      factsSnapshot: {
+        audienceDefinitionHash: audienceHash,
+        senderId: "sender-newsletter",
+        recipientCount: 100,
+      },
+    },
+  });
+
+  const prefill = buildTrustGrantPrefillFromApproval(approvedBroadcast);
+  assert.ok(prefill);
+  assert.equal(prefill.action, "broadcasts.campaign.schedule");
+  assert.deepEqual(prefill.actor, {
+    kind: "personal_ai",
+    tokenId: "tok_abc123",
+  });
+  assert.deepEqual(prefill.budget, { maxRecipientsPerExecution: 100 });
+  assert.deepEqual(prefill.pinnedScope, {
+    audienceDefinitionHash: audienceHash,
+    senderIds: ["sender-newsletter"],
+    allowedRecipientScope: "pinned_audience",
+  });
 });

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   EmailDispatchCheckInput,
@@ -567,13 +567,18 @@ export function createWorkspacePlugin(options?: {
     // queues; the worker loop below makes the provider call. Without a
     // `notifications.delivery` adapter nothing is queued.
     registerNotificationDeliveryActions(actions, bus, ports);
-    bus.subscribe<{ approvalId: string }>(
+    bus.subscribe<{ approvalId: string; vetoExpiresAt?: string | null }>(
       "workspace.approval.requested",
       async (event) => {
-        if (!ports.get(NotificationDeliveryPort)) return;
+        const kind = event.payload.vetoExpiresAt
+          ? "approval-veto-window"
+          : "approval-requested";
+        if (!ports.get(NotificationDeliveryPort) && kind !== "approval-veto-window") {
+          return;
+        }
         await execute(
           "workspace.notificationDelivery.enqueue",
-          { kind: "approval-requested", subjectId: event.payload.approvalId },
+          { kind, subjectId: event.payload.approvalId },
           notificationDeliveryPrincipal(event.organizationId),
           // One key per event: a redelivered event replays its recorded result.
           `notification-delivery:${event.id}`,
@@ -794,7 +799,7 @@ export function createWorkspacePlugin(options?: {
     workers?.register(workspaceManifest.name, {
       id: "approval-lifecycle",
       description:
-        "Expire overdue pending approval requests on schedule with zero idle polling.",
+        "Expire overdue pending approval requests and execute or escalate due veto-window approvals with zero idle polling.",
       idleIntervalMs: 5000,
       busyIntervalMs: 250,
       wakeActions: [
@@ -802,7 +807,7 @@ export function createWorkspacePlugin(options?: {
         "workspace.approval.requested",
       ],
       async nextWakeAt({ db, organizationId }) {
-        const [earliest] = await db
+        const [earliestPending] = await db
           .select({
             nextAt: sql<Date | string | null>`min(${workspaceApprovals.expiresAt})`,
           })
@@ -814,12 +819,27 @@ export function createWorkspacePlugin(options?: {
               isNotNull(workspaceApprovals.expiresAt),
             ),
           );
-        const value = earliest?.nextAt;
-        if (!value) return null;
-        const date = value instanceof Date ? value : new Date(value);
-        return Number.isNaN(date.getTime())
-          ? null
-          : new Date(date.getTime() + 5);
+        const [earliestVeto] = await db
+          .select({
+            nextAt: sql<Date | string | null>`min(${workspaceApprovals.vetoExpiresAt})`,
+          })
+          .from(workspaceApprovals)
+          .where(
+            and(
+              eq(workspaceApprovals.organizationId, organizationId),
+              eq(workspaceApprovals.status, "pending_veto"),
+              isNotNull(workspaceApprovals.vetoExpiresAt),
+            ),
+          );
+        const candidates = [earliestPending?.nextAt, earliestVeto?.nextAt]
+          .map((value) => {
+            if (!value) return null;
+            const date = value instanceof Date ? value : new Date(value);
+            return Number.isNaN(date.getTime()) ? null : date.getTime() + 5;
+          })
+          .filter((ms): ms is number => ms !== null);
+        if (candidates.length === 0) return null;
+        return new Date(Math.min(...candidates));
       },
       async runOnce({ db, runtime, organizationId }) {
         const [due] = await db
@@ -828,9 +848,18 @@ export function createWorkspacePlugin(options?: {
           .where(
             and(
               eq(workspaceApprovals.organizationId, organizationId),
-              eq(workspaceApprovals.status, "pending"),
-              isNotNull(workspaceApprovals.expiresAt),
-              sql`${workspaceApprovals.expiresAt} <= clock_timestamp()`,
+              or(
+                and(
+                  eq(workspaceApprovals.status, "pending"),
+                  isNotNull(workspaceApprovals.expiresAt),
+                  sql`${workspaceApprovals.expiresAt} <= clock_timestamp()`,
+                ),
+                and(
+                  eq(workspaceApprovals.status, "pending_veto"),
+                  isNotNull(workspaceApprovals.vetoExpiresAt),
+                  sql`${workspaceApprovals.vetoExpiresAt} <= clock_timestamp()`,
+                ),
+              ),
             ),
           )
           .limit(1);
@@ -844,8 +873,17 @@ export function createWorkspacePlugin(options?: {
             permissions: [APPROVAL_MANAGE],
           },
           `approval-expire-sweep:${organizationId}:${randomUUID()}`,
-        )) as { expiredCount: number };
-        return result.expiredCount > 0;
+        )) as {
+          expiredCount: number;
+          vetoExecutedCount?: number;
+          vetoEscalatedCount?: number;
+        };
+        return (
+          result.expiredCount +
+            (result.vetoExecutedCount ?? 0) +
+            (result.vetoEscalatedCount ?? 0) >
+          0
+        );
       },
     });
   },

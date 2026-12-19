@@ -231,6 +231,12 @@ export interface WorkspaceSyncState {
   readonly lastError: string | null;
 }
 
+export type WorkspaceApprovalDecision =
+  | "approve"
+  | "reject"
+  | "veto"
+  | "run_now";
+
 export interface ApprovalNotificationEvent {
   readonly workspaceId: string;
   readonly workspaceName: string;
@@ -239,6 +245,9 @@ export interface ApprovalNotificationEvent {
   readonly riskTier: string;
   readonly stepTitle?: string;
   readonly threadId?: string;
+  readonly status?: string;
+  readonly vetoExpiresAt?: string | null;
+  readonly autoRunsAt?: string | null;
 }
 
 export interface ThreadNotificationEvent {
@@ -828,7 +837,7 @@ export type SidecarCommand =
       readonly params: {
         readonly workspaceId: string;
         readonly approvalId: string;
-        readonly decision: "approve" | "reject";
+        readonly decision: WorkspaceApprovalDecision;
         readonly expectedVersion?: number;
         readonly note?: string;
       };

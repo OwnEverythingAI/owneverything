@@ -113,3 +113,85 @@ test("handleAction enforces Origin for cookies, allows Origin-less Bearer oe_use
   assert.equal(executedAction, "crm.company.list");
   assert.equal(seenHeaders!.get("cookie"), null);
 });
+
+test("handleAction forwards pairedScheduleLease when both schedule headers are non-empty and ignores partial/empty headers", async () => {
+  const config: AuthConfig = {
+    mode: "local",
+    baseURL: "http://127.0.0.1:3000",
+    secret: "test-secret-not-for-production-".repeat(2),
+    organizationId: "org-1",
+  };
+
+  let capturedOptions: unknown = Symbol("unset");
+  const mockWorkspace = {
+    config,
+    platform: {
+      runtime: {
+        execute: async (
+          _action: string,
+          _input: unknown,
+          _principal: unknown,
+          _idempotencyKey?: string,
+          options?: unknown,
+        ) => {
+          capturedOptions = options;
+          return { ok: true };
+        },
+      },
+    },
+    principal: async () => ({
+      organizationId: "org-1",
+      actor: { kind: "user" as const, id: "user-1" },
+      permissions: ["crm:read"],
+    }),
+  } as unknown as Workspace;
+
+  const postWithHeaders = (extraHeaders: Record<string, string>) =>
+    handleAction(
+      new Request("http://127.0.0.1:3000/api/actions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer oe_user_validToken1234567890",
+          ...extraHeaders,
+        },
+        body: JSON.stringify({ action: "crm.company.list", input: {} }),
+      }),
+      mockWorkspace,
+    );
+
+  // 1. Both headers present -> trimmed pairedScheduleLease passed
+  const withBoth = await postWithHeaders({
+    "x-owneverything-schedule-run-id": "  sched-run-123  ",
+    "x-owneverything-schedule-lease": "  lease-tok-456  ",
+  });
+  assert.equal(withBoth.status, 200);
+  assert.deepEqual(capturedOptions, {
+    pairedScheduleLease: {
+      scheduleRunId: "sched-run-123",
+      leaseToken: "lease-tok-456",
+    },
+  });
+
+  // 2. Partial header (only run id) -> omitted
+  const onlyRunId = await postWithHeaders({
+    "x-owneverything-schedule-run-id": "sched-run-123",
+  });
+  assert.equal(onlyRunId.status, 200);
+  assert.equal(capturedOptions, undefined);
+
+  // 3. Partial header (only lease) -> omitted
+  const onlyLease = await postWithHeaders({
+    "x-owneverything-schedule-lease": "lease-tok-456",
+  });
+  assert.equal(onlyLease.status, 200);
+  assert.equal(capturedOptions, undefined);
+
+  // 4. Whitespace-only headers -> omitted
+  const blankHeaders = await postWithHeaders({
+    "x-owneverything-schedule-run-id": "   ",
+    "x-owneverything-schedule-lease": "\t",
+  });
+  assert.equal(blankHeaders.status, 200);
+  assert.equal(capturedOptions, undefined);
+});

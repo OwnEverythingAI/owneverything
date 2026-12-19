@@ -181,7 +181,10 @@ export function slackApprovalDelivery(
       const channel = Destination.safeParse(request.address);
       if (!channel.success)
         return { status: "rejected", code: "invalid_destination" };
-      const message = slackApprovalCard(request.approval, { inboxUrl });
+      const message = slackApprovalCard(request.approval, {
+        inboxUrl,
+        kind: request.kind,
+      });
       const timeout = AbortSignal.timeout(timeoutMs);
       let response: Response;
       try {

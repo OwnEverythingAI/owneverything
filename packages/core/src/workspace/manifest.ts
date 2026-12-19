@@ -1,5 +1,6 @@
 import {
   EmailDispatchPort,
+  ExecutionAuthorizationPort,
   PLUGIN_API_VERSION,
   SuppressionReplayPort,
   type PluginManifest,
@@ -151,6 +152,8 @@ export const workspaceManifest: PluginManifest = {
     "workspace.approval.count",
     "workspace.approval.approve",
     "workspace.approval.reject",
+    "workspace.approval.veto",
+    "workspace.approval.runNow",
     "workspace.approval.edit",
     "workspace.approval.batchApprove",
     "workspace.approval.batchReject",
@@ -162,6 +165,10 @@ export const workspaceManifest: PluginManifest = {
     "workspace.approval.policy.simulate",
     "workspace.approval.policy.catalog",
     "workspace.approval.emergencyPause.set",
+    "workspace.approval.grant.pause",
+    "workspace.approval.grant.resume",
+    "workspace.approval.grant.states",
+    "workspace.approval.personalTokens.list",
     "workspace.approval.requestCheckpoint",
     "workspace.approval.claimResume",
     "workspace.suppression.get",
@@ -196,5 +203,9 @@ export const workspaceManifest: PluginManifest = {
     "workspace.suppression.reconcile",
     "workspace.suppressionMirror.enqueue",
   ],
-  provides: [EmailDispatchPort.key, SuppressionReplayPort.key],
+  provides: [
+    EmailDispatchPort.key,
+    ExecutionAuthorizationPort.key,
+    SuppressionReplayPort.key,
+  ],
 };

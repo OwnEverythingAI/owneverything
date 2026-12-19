@@ -738,6 +738,17 @@ test(
         "embedded event-driven platform must issue 0 DB queries while idle",
       );
 
+      const assertIdleZeroQueries = async (idleMs = 500, message?: string) => {
+        await waitForCondition(async () => {
+          queries.reset();
+          await sleep(150);
+          return queries.getCount() === 0;
+        }, 2000);
+        queries.reset();
+        await sleep(idleMs);
+        assert.equal(queries.getCount(), 0, message);
+      };
+
       // 1. CRM enrichment wakes without polling and returns to 0 queries.
       const company = CompanyRecord.parse(
         await asOwner("crm.company.create", {
@@ -756,10 +767,7 @@ test(
         })) as Array<{ status: string }>;
         return CrmEnrichmentJob.array().parse(jobs)[0]?.status === "completed";
       });
-      await sleep(100);
-      queries.reset();
-      await sleep(500);
-      assert.equal(queries.getCount(), 0);
+      await assertIdleZeroQueries(500);
 
       // 2. workspace.externalTool.invoke wakes remote-plugins:external-tool-executions via wakeActions.
       const invoked = InvokeExternalToolResult.parse(
@@ -779,10 +787,7 @@ test(
         return status.status === "succeeded";
       });
       assert.ok(externalToolCalls.includes("create_item"));
-      await sleep(100);
-      queries.reset();
-      await sleep(500);
-      assert.equal(queries.getCount(), 0);
+      await assertIdleZeroQueries(500);
 
       // 3. workspace.approval.approve wakes target worker loop for the approved action.
       const pending = PendingApprovalOutcome.parse(
@@ -820,10 +825,7 @@ test(
         return exec?.status === "succeeded";
       });
       assert.ok(externalToolCalls.includes("send_item"));
-      await sleep(100);
-      queries.reset();
-      await sleep(500);
-      assert.equal(queries.getCount(), 0);
+      await assertIdleZeroQueries(500);
 
       // 4. agents.run.trigger wakes agents:agent-runs immediately.
       const triggered = AgentRun.parse(
@@ -838,10 +840,7 @@ test(
         );
         return run.status === "completed";
       });
-      await sleep(100);
-      queries.reset();
-      await sleep(500);
-      assert.equal(queries.getCount(), 0);
+      await assertIdleZeroQueries(500);
 
       // 5. calendar.event.create wakes calendar.reminder.deliver for an active reminder window
       //    and does NOT spin while remaining inside [start - offset, end).
@@ -875,12 +874,8 @@ test(
         );
         return page.rows.some((r) => r.title.includes("Wake reminder event"));
       });
-      await sleep(150);
-      queries.reset();
-      await sleep(600);
-      assert.equal(
-        queries.getCount(),
-        0,
+      await assertIdleZeroQueries(
+        600,
         "calendar reminder must not spin inside [start - offset, end) after delivery",
       );
     } finally {

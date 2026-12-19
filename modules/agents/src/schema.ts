@@ -197,6 +197,12 @@ export const runs = pgTable(
     }).notNull(),
     triggerRef: text("trigger_ref"),
     triggerEventId: text("trigger_event_id"),
+    scheduleId: uuid("schedule_id"),
+    scheduleRunId: uuid("schedule_run_id"),
+    scheduleDefinitionHash: text("schedule_definition_hash"),
+    scheduleTriggerKind: text("schedule_trigger_kind", {
+      enum: ["cron", "manual", "resumed"],
+    }),
     status: text("status", {
       enum: [
         "queued",

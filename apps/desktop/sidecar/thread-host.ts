@@ -59,9 +59,11 @@ import type {
   ThreadSummary,
   ToolExecution,
   TurnStatus,
+  WorkspaceApprovalDecision,
   WorkspaceConnection,
   WorkspaceSubscribeResult,
 } from "./types.ts";
+import { isActiveApprovalStatus } from "./workspace-client.ts";
 import type { WorkspaceConnectionRegistry } from "./workspace-connection.ts";
 import {
   createGrantedWorktree,
@@ -4409,6 +4411,9 @@ export class ThreadHost {
     readonly riskTier: RiskTier | string;
     readonly inputSummary: Record<string, unknown>;
     readonly expectedVersion?: number | undefined;
+    readonly approvalStatus?: string | undefined;
+    readonly vetoExpiresAt?: string | null | undefined;
+    readonly autoRunsAt?: string | null | undefined;
   }): Promise<{ readonly interaction: ThreadInteraction }> {
     return this.#enqueueThread(params.threadId, async () => {
       const snap = await this.#store.getTurnLifecycleState(params.threadId, {
@@ -4442,6 +4447,15 @@ export class ThreadHost {
           ...(params.expectedVersion !== undefined
             ? { expectedVersion: params.expectedVersion }
             : {}),
+          ...(params.approvalStatus !== undefined
+            ? { approvalStatus: params.approvalStatus }
+            : {}),
+          ...(params.vetoExpiresAt !== undefined
+            ? { vetoExpiresAt: params.vetoExpiresAt }
+            : {}),
+          ...(params.autoRunsAt !== undefined
+            ? { autoRunsAt: params.autoRunsAt }
+            : {}),
         },
         transitionTurnToWaiting: false,
       });
@@ -4461,13 +4475,20 @@ export class ThreadHost {
     );
     if (pending.length === 0) return;
 
-    if (params.approval.status !== "pending") {
+    const approvalStatus = String(params.approval.status);
+    if (!isActiveApprovalStatus(approvalStatus)) {
+      const resolutionField =
+        typeof (params.approval as { resolution?: unknown }).resolution ===
+        "string"
+          ? ((params.approval as { resolution?: string }).resolution ?? undefined)
+          : undefined;
       for (const inter of pending) {
         await this.#enqueueThread(inter.threadId, async () => {
           try {
             if (
-              params.approval.status === "approved" ||
-              params.approval.status === "rejected"
+              approvalStatus === "approved" ||
+              approvalStatus === "rejected" ||
+              approvalStatus === "vetoed"
             ) {
               const res = await this.#store.resolveInteraction({
                 id: inter.id,
@@ -4475,7 +4496,14 @@ export class ThreadHost {
                 status: "resolved",
                 resolution: {
                   decision:
-                    params.approval.status === "approved" ? "approve" : "reject",
+                    approvalStatus === "approved"
+                      ? "approve"
+                      : approvalStatus === "vetoed"
+                        ? "veto"
+                        : "reject",
+                  ...(resolutionField
+                    ? { resolution: resolutionField }
+                    : { resolution: approvalStatus }),
                   source: "workspace_approval_refreshed",
                 },
               });
@@ -4486,7 +4514,7 @@ export class ThreadHost {
                 threadId: inter.threadId,
                 status: "expired",
                 resolution: {
-                  reason: `workspace_approval_${String(params.approval.status)}`,
+                  reason: `workspace_approval_${approvalStatus}`,
                   source: "workspace_approval_refreshed",
                 },
               });
@@ -4513,9 +4541,19 @@ export class ThreadHost {
       !Array.isArray(params.approval.input)
         ? (params.approval.input as Record<string, unknown>)
         : {};
+    const nextVetoExpiresAt = params.approval.vetoExpiresAt ?? null;
 
     for (const inter of pending) {
-      if (inter.payload["expectedVersion"] === params.approval.version) {
+      const prevStatus =
+        typeof inter.payload["approvalStatus"] === "string"
+          ? inter.payload["approvalStatus"]
+          : "pending";
+      const prevVetoExpiresAt = inter.payload["vetoExpiresAt"] ?? null;
+      if (
+        inter.payload["expectedVersion"] === params.approval.version &&
+        prevStatus === approvalStatus &&
+        prevVetoExpiresAt === nextVetoExpiresAt
+      ) {
         continue;
       }
       await this.#enqueueThread(inter.threadId, async () => {
@@ -4562,6 +4600,10 @@ export class ThreadHost {
             inputSummary: approvalInputSummary,
             sourceTurnId,
             expectedVersion: params.approval.version,
+            approvalStatus,
+            ...(nextVetoExpiresAt !== null
+              ? { vetoExpiresAt: nextVetoExpiresAt }
+              : {}),
           },
           transitionTurnToWaiting: false,
         });
@@ -5055,13 +5097,21 @@ export class ThreadHost {
   async syncResolvedWorkspaceApproval(params: {
     readonly workspaceId: string;
     readonly approvalId: string;
-    readonly decision: "approve" | "reject";
+    readonly decision: WorkspaceApprovalDecision;
     readonly note?: string;
   }): Promise<{ readonly resolvedIds: readonly string[] }> {
     const pending = await this.#store.listPendingApprovalInteractions(
       params.workspaceId,
       params.approvalId,
     );
+    const normalizedDecision =
+      params.decision === "run_now" ? "approve" : params.decision;
+    const resolutionTag =
+      params.decision === "veto"
+        ? "vetoed"
+        : params.decision === "reject"
+          ? "rejected"
+          : "approved";
     const resolvedIds: string[] = [];
     for (const inter of pending) {
       await this.#enqueueThread(inter.threadId, async () => {
@@ -5071,7 +5121,8 @@ export class ThreadHost {
             threadId: inter.threadId,
             status: "resolved",
             resolution: {
-              decision: params.decision,
+              decision: normalizedDecision,
+              resolution: resolutionTag,
               source: "desktop_resolve_approval",
               ...(params.note !== undefined ? { note: params.note } : {}),
             },

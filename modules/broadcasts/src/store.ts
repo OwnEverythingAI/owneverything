@@ -389,6 +389,7 @@ export async function resolveCampaignAudienceConfig(
   db: DbExecutor,
   organizationId: string,
   campaign: Pick<CampaignRow, "audienceId" | "frozenAudienceJson">,
+  lock?: "update" | "share",
 ): Promise<FrozenBroadcastAudience | null> {
   if (campaign.frozenAudienceJson) {
     return campaign.frozenAudienceJson;
@@ -396,7 +397,12 @@ export async function resolveCampaignAudienceConfig(
   if (!campaign.audienceId) {
     return null;
   }
-  const audience = await loadAudience(db, organizationId, campaign.audienceId);
+  const audience = await loadAudience(
+    db,
+    organizationId,
+    campaign.audienceId,
+    lock,
+  );
   return buildFrozenAudienceSnapshot(audience);
 }
 
@@ -404,8 +410,9 @@ export async function loadAudience(
   db: DbExecutor,
   organizationId: string,
   audienceId: string,
+  lock?: "update" | "share",
 ): Promise<AudienceRow> {
-  const [row] = await db
+  const baseQuery = db
     .select()
     .from(broadcastAudiences)
     .where(
@@ -415,6 +422,7 @@ export async function loadAudience(
       ),
     )
     .limit(1);
+  const [row] = lock ? await baseQuery.for(lock) : await baseQuery;
   if (!row) {
     throw new ActionError("NOT_FOUND", "Broadcast audience not found");
   }
@@ -1309,15 +1317,11 @@ export async function resolveSegmentedAudienceCandidatesInTx(
   return { eligible, suppressedCount, missingConsentCount };
 }
 
-export async function snapshotCampaignDeliveriesInTx(
+export async function resolveCampaignDeliveryRecipientsInTx(
   tx: DbExecutor,
   organizationId: string,
   campaign: CampaignRow,
-  actor: { kind: string; id: string },
-  now: Date,
-): Promise<{ recipientCount: number; queuedCount: number }> {
-  let recipients: ResolvedAudienceRecipient[] = [];
-
+): Promise<ResolvedAudienceRecipient[]> {
   if (campaign.audienceId) {
     const audience =
       campaign.frozenAudienceJson ??
@@ -1329,16 +1333,28 @@ export async function snapshotCampaignDeliveriesInTx(
       audience,
       snapshot,
     );
-    recipients = resolved.eligible;
-  } else {
-    const audience = await resolveCampaignAudience(
-      tx,
-      organizationId,
-      campaign.audienceFilter ?? {},
-      { topicKey: campaign.topicKey },
-    );
-    recipients = audience.recipients;
+    return resolved.eligible;
   }
+  const audience = await resolveCampaignAudience(
+    tx,
+    organizationId,
+    campaign.audienceFilter ?? {},
+    { topicKey: campaign.topicKey },
+  );
+  return audience.recipients;
+}
+
+export async function snapshotCampaignDeliveriesInTx(
+  tx: DbExecutor,
+  organizationId: string,
+  campaign: CampaignRow,
+  actor: { kind: string; id: string },
+  now: Date,
+  preResolvedRecipients?: readonly ResolvedAudienceRecipient[],
+): Promise<{ recipientCount: number; queuedCount: number }> {
+  const recipients = preResolvedRecipients
+    ? [...preResolvedRecipients]
+    : await resolveCampaignDeliveryRecipientsInTx(tx, organizationId, campaign);
 
   if (recipients.length > 0) {
     const chunkSize = 500;

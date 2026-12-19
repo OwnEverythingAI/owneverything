@@ -45,7 +45,7 @@ function makeFakeActionRuntimeDb(options: {
     }),
     async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
       const fakeTx = {
-        execute: async () => [],
+        execute: async () => [{ now: new Date() }],
         select: () => ({
           from: () => ({
             where: () => {
@@ -58,12 +58,17 @@ function makeFakeActionRuntimeDb(options: {
                 orderBy: () => ({
                   limit: async () => [],
                 }),
+                for: async () => rows,
+                limit: async () => rows,
               });
             },
           }),
         }),
         insert: () => ({
-          values: async () => [],
+          values: () =>
+            Object.assign(Promise.resolve([]), {
+              onConflictDoNothing: async () => [],
+            }),
         }),
       };
       const out = await fn(fakeTx);

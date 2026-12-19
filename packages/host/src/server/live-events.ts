@@ -60,6 +60,10 @@ const UPDATED_VERBS = new Set([
   "resolve",
   "approve",
   "reject",
+  "veto",
+  "runNow",
+  "pause",
+  "resume",
   "triage",
   "assign",
   "complete",
@@ -137,6 +141,7 @@ const NOOP_EMPTY_TOUCHED_ACTIONS = new Set([
   "remote-plugins.app.worker.claimDelivery",
   "remote-plugins.app.worker.enqueueEvent",
   "workspace.notificationDelivery.claim",
+  "workspace.approval.expireSweep",
 ]);
 
 /**

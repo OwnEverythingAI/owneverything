@@ -4,15 +4,18 @@ import {
   MAX_ATTACHMENTS_PER_TURN,
   MAX_ATTACHMENT_BYTES,
   inferAttachmentMimeType,
+  requiresDirectHumanConfirmation,
   type StreamingDeltaState,
 } from "../store/cockpitStore.ts";
 import {
   LOCAL_APPROVAL_MODE_RANK,
   clampLocalApprovalMode,
+  formatVetoCountdown,
   getCapabilityBadgeLabel,
   hasCodePanelCapability,
   hasFolderGrant,
   resolveEffectiveLocalApprovalMode,
+  type ApprovalWithWorkspace,
   type CapabilityProfile,
   type ComposeDraftState,
   type DriverCapabilities,
@@ -510,6 +513,29 @@ function InteractionCard({
   ) => Promise<void>;
 }) {
   const [answerText, setAnswerText] = useState("");
+  const payload = interaction.payload ?? {};
+  const vetoExpiresAtStr =
+    typeof payload["vetoExpiresAt"] === "string" &&
+    payload["vetoExpiresAt"].trim()
+      ? payload["vetoExpiresAt"].trim()
+      : typeof payload["autoRunsAt"] === "string" &&
+          payload["autoRunsAt"].trim()
+        ? payload["autoRunsAt"].trim()
+        : null;
+  const isPendingVetoLink =
+    interaction.status === "pending" &&
+    interaction.kind === "workspace_approval_link" &&
+    (payload["approvalStatus"] === "pending_veto" || vetoExpiresAtStr !== null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!isPendingVetoLink || !vetoExpiresAtStr) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
+    return () => clearInterval(timer);
+  }, [isPendingVetoLink, vetoExpiresAtStr]);
 
   if (interaction.status !== "pending") {
     const decision =
@@ -517,29 +543,50 @@ function InteractionCard({
       typeof interaction.resolution["decision"] === "string"
         ? interaction.resolution["decision"]
         : interaction.status;
+    const resolutionTag =
+      interaction.resolution &&
+      typeof interaction.resolution["resolution"] === "string"
+        ? interaction.resolution["resolution"]
+        : null;
     const scope =
       interaction.resolution &&
       typeof interaction.resolution["scope"] === "string"
         ? ` (${interaction.resolution["scope"]})`
         : "";
     const isPositive = decision === "approve" || decision === "answer";
+    const statusLabel =
+      interaction.status === "expired"
+        ? "Expired"
+        : resolutionTag === "veto_elapsed"
+          ? "Auto-executed (veto elapsed)"
+          : resolutionTag === "vetoed" || decision === "veto"
+            ? "Vetoed"
+            : `${decision}${scope}`;
     return (
       <div className="done">
         {isPositive && <CockpitIcon name="check" size={14} />}
         <span>
-          <b>{interaction.title}</b> ·{" "}
-          {interaction.status === "expired"
-            ? "Expired"
-            : `${decision}${scope}`}
+          <b>{interaction.title}</b> · {statusLabel}
         </span>
       </div>
     );
   }
 
-  const payload = interaction.payload ?? {};
+  const vetoCountdown = isPendingVetoLink
+    ? formatVetoCountdown(vetoExpiresAtStr, nowMs)
+    : null;
+  const humanOnlyApproval =
+    interaction.kind === "workspace_approval_link" &&
+    requiresDirectHumanConfirmation(
+      payload as unknown as ApprovalWithWorkspace["approval"],
+    );
   const label =
     interaction.kind === "workspace_approval_link"
-      ? "Needs your approval"
+      ? isPendingVetoLink
+        ? vetoCountdown
+          ? `Auto-runs soon · ${vetoCountdown}`
+          : "Auto-runs soon"
+        : "Needs your approval"
       : interaction.kind === "desktop_confirmation"
         ? "Confirm before executing"
         : interaction.kind === "provider_permission"
@@ -593,6 +640,12 @@ function InteractionCard({
   }
   if (reasonVal) {
     kvRows.push(["Reason", reasonVal]);
+  }
+  if (isPendingVetoLink && vetoExpiresAtStr) {
+    kvRows.push([
+      "Auto-runs",
+      vetoCountdown ? `${vetoCountdown} (${vetoExpiresAtStr})` : vetoExpiresAtStr,
+    ]);
   }
   if (typeof payload["riskTier"] === "string") {
     kvRows.push(["Risk tier", payload["riskTier"]]);
@@ -758,6 +811,30 @@ function InteractionCard({
               Cancel
             </button>
           </>
+        ) : isPendingVetoLink ? (
+          <>
+            <button
+              type="button"
+              className="btn p"
+              disabled={busy}
+              onClick={() => void onResolve(interaction.id, "approve")}
+            >
+              Run now
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => void onResolve(interaction.id, "reject")}
+            >
+              Cancel / Veto
+            </button>
+            <span className="hint">
+              {humanOnlyApproval
+                ? "Direct human confirmation is required in the workspace app to run now."
+                : "Auto-executes when the veto window expires unless vetoed."}
+            </span>
+          </>
         ) : (
           <>
             <button
@@ -776,7 +853,11 @@ function InteractionCard({
             >
               Reject
             </button>
-            <span className="hint">Only you can approve this.</span>
+            <span className="hint">
+              {humanOnlyApproval
+                ? "Direct human confirmation is required in the workspace app."
+                : "Only you can approve this."}
+            </span>
           </>
         )}
       </div>

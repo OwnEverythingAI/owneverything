@@ -24,6 +24,7 @@ import {
   RegisteredAgentId,
   ReportPairedAgentRun,
   ResumeAgentInput,
+  SCHEDULE_LINEAGE_CTX_SYMBOL,
   SaveAgentProfile,
   TriggerAgentRun,
   WebhookAgentRunnerPort,
@@ -35,6 +36,7 @@ import {
   type AgentRunRequest,
   type AgentRunner,
   type AgentTriggerRule,
+  type ScheduleLineageContext,
 } from "@owneverything/contracts";
 import {
   ActionError,
@@ -82,6 +84,13 @@ import {
   summarizeBudgetLedger,
   workspaceMonthSpend,
 } from "./management.ts";
+
+const TrustedScheduleLineage = z.strictObject({
+  scheduleId: z.uuid(),
+  scheduleRunId: z.uuid(),
+  scheduleDefinitionHash: z.string().min(16).max(200),
+  triggerKind: z.enum(["cron", "manual", "resumed"]),
+});
 
 export interface RunInstallOptions {
   encryptionKey?: string;
@@ -1112,6 +1121,25 @@ export function installRunActions(
         }
       }
       const executionTarget = i.executionTarget ?? profile.executionTarget;
+      const rawScheduleLineage = (
+        c as unknown as Partial<Record<typeof SCHEDULE_LINEAGE_CTX_SYMBOL, ScheduleLineageContext>>
+      )[SCHEDULE_LINEAGE_CTX_SYMBOL];
+      let scheduleLineage: z.infer<typeof TrustedScheduleLineage> | null = null;
+      if (rawScheduleLineage !== undefined) {
+        const parsedLineage =
+          TrustedScheduleLineage.safeParse(rawScheduleLineage);
+        if (
+          !parsedLineage.success ||
+          c.actor.kind !== "user" ||
+          c.actor.automation?.id !== parsedLineage.data.scheduleId
+        ) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Invalid server-side schedule lineage",
+          );
+        }
+        scheduleLineage = parsedLineage.data;
+      }
       const nowIso = new Date().toISOString();
       const [created] = await c.tx
         .insert(runs)
@@ -1124,6 +1152,11 @@ export function installRunActions(
           triggerKind: i.triggerKind,
           triggerRef: i.triggerRef ?? null,
           triggerEventId: null,
+          scheduleId: scheduleLineage?.scheduleId ?? null,
+          scheduleRunId: scheduleLineage?.scheduleRunId ?? null,
+          scheduleDefinitionHash:
+            scheduleLineage?.scheduleDefinitionHash ?? null,
+          scheduleTriggerKind: scheduleLineage?.triggerKind ?? null,
           status: "queued",
           attempt: 1,
           promptContext: i.promptContext,

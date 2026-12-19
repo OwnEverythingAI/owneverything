@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   ApprovalPolicyConfiguration,
   ApprovalPolicyConfigurationV2,
@@ -22,6 +23,147 @@ const policyCache = new Map<string, ApprovalPolicyConfigurationV2>();
 
 export function clearApprovalPolicyCacheForTests(): void {
   policyCache.clear();
+}
+
+function canonicalizeJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalizeJson(entry)).join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries
+      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeJson(v)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Deterministic content hash of a Trust Grant's semantic authorization fields.
+ * Excludes cosmetic metadata such as `name` so renaming does not invalidate
+ * live authorizations, while any change to scope, actor, mode, veto window,
+ * expiry, budget, or enabled flag produces a distinct hash.
+ */
+export function computeGrantContentHash(grant: TrustGrantRule): string {
+  return createHash("sha256")
+    .update(
+      canonicalizeJson({
+        id: grant.id,
+        enabled: grant.enabled,
+        actor: grant.actor,
+        action: grant.action,
+        mode: grant.mode,
+        vetoWindowMinutes: grant.vetoWindowMinutes ?? null,
+        duration: grant.duration,
+        expiresAt: grant.expiresAt,
+        budget: grant.budget,
+        pinnedScope: grant.pinnedScope,
+      }),
+    )
+    .digest("hex");
+}
+
+export function validateTrustGrantRule(
+  grant: TrustGrantRule,
+  options?: { nowMs?: number },
+): string | null {
+  const budget = grant.budget;
+  const hasCap =
+    budget.maxExecutionsPerWindow !== undefined ||
+    budget.maxRecipientsPerExecution !== undefined ||
+    budget.maxRecipientsPerWindow !== undefined ||
+    budget.maxAmountMinorPerWindow !== undefined;
+  if (!hasCap) {
+    return `Trust grant "${grant.id}" must specify at least one execution, recipient, or amount budget cap`;
+  }
+
+  for (const [label, value] of [
+    ["maxExecutionsPerWindow", budget.maxExecutionsPerWindow],
+    ["windowHours", budget.windowHours],
+    ["maxRecipientsPerExecution", budget.maxRecipientsPerExecution],
+    ["maxRecipientsPerWindow", budget.maxRecipientsPerWindow],
+    ["maxAmountMinorPerWindow", budget.maxAmountMinorPerWindow],
+  ] as const) {
+    if (
+      value !== undefined &&
+      (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0)
+    ) {
+      return `Trust grant "${grant.id}" has invalid budget bound "${label}"`;
+    }
+  }
+
+  if (grant.expiresAt === null) {
+    return `Trust grant "${grant.id}" must specify a bounded expiresAt timestamp`;
+  }
+  const expiresMs = Date.parse(grant.expiresAt);
+  if (!Number.isFinite(expiresMs)) {
+    return `Trust grant "${grant.id}" has invalid expiresAt timestamp`;
+  }
+  if (options?.nowMs !== undefined) {
+    if (expiresMs <= options.nowMs) {
+      return `Trust grant "${grant.id}" expiresAt must be in the future`;
+    }
+    const maxDurationMs =
+      (grant.duration === "30d" ? 30 : 90) * 86_400_000 + 300_000;
+    if (expiresMs > options.nowMs + maxDurationMs) {
+      return `Trust grant "${grant.id}" expiresAt exceeds ${grant.duration} duration ceiling`;
+    }
+  }
+
+  if (grant.actor.kind === "agent" && grant.actor.scheduleId) {
+    if (
+      typeof grant.actor.scheduleDefinitionHash !== "string" ||
+      grant.actor.scheduleDefinitionHash.trim().length === 0
+    ) {
+      return `Trust grant "${grant.id}" for scheduled agent must pin scheduleDefinitionHash`;
+    }
+  }
+
+  if (grant.actor.kind === "automation_rule") {
+    if (
+      typeof grant.actor.definitionHash !== "string" ||
+      grant.actor.definitionHash.trim().length === 0
+    ) {
+      return `Trust grant "${grant.id}" for automation_rule must pin definitionHash`;
+    }
+  }
+
+  if (grant.actor.kind === "schedule") {
+    if (
+      typeof grant.actor.scheduleDefinitionHash !== "string" ||
+      grant.actor.scheduleDefinitionHash.trim().length === 0
+    ) {
+      return `Trust grant "${grant.id}" for schedule must pin scheduleDefinitionHash`;
+    }
+  }
+
+  if (grant.action === "broadcasts.campaign.schedule") {
+    if (
+      budget.maxRecipientsPerExecution === undefined ||
+      budget.maxRecipientsPerExecution < 1
+    ) {
+      return `Trust grant "${grant.id}" for broadcasts.campaign.schedule requires budget.maxRecipientsPerExecution >= 1`;
+    }
+    if (grant.pinnedScope.allowedRecipientScope !== "pinned_audience") {
+      return `Trust grant "${grant.id}" for broadcasts.campaign.schedule requires pinnedScope.allowedRecipientScope = "pinned_audience"`;
+    }
+    if (
+      typeof grant.pinnedScope.audienceDefinitionHash !== "string" ||
+      grant.pinnedScope.audienceDefinitionHash.trim().length === 0
+    ) {
+      return `Trust grant "${grant.id}" for broadcasts.campaign.schedule requires pinnedScope.audienceDefinitionHash`;
+    }
+    if (
+      !Array.isArray(grant.pinnedScope.senderIds) ||
+      grant.pinnedScope.senderIds.length === 0
+    ) {
+      return `Trust grant "${grant.id}" for broadcasts.campaign.schedule requires non-empty pinnedScope.senderIds`;
+    }
+  }
+
+  return null;
 }
 
 export function migrateApprovalPolicyV1ToV2(
@@ -134,6 +276,7 @@ export interface PolicyEvalInput {
     readonly agentId?: string | null;
     readonly personalTokenId?: string | null;
     readonly automationRuleId?: string | null;
+    readonly automationDefinitionHash?: string | null;
     readonly scheduleId?: string | null;
     readonly scheduleDefinitionHash?: string | null;
     readonly triggerKind?: "cron" | "manual" | "resumed" | null;
@@ -160,6 +303,7 @@ export interface PolicyEvalInput {
       readonly pausedAt?: Date | null;
       readonly pauseReason?: string | null;
       readonly autoPausedByBreaker?: boolean;
+      readonly revokedAt?: Date | null;
       readonly revocationGeneration?: number;
     }
   >;
@@ -311,16 +455,16 @@ function matchesTrustGrantScope(
 ): boolean {
   if (!grant.enabled) return false;
   if (grant.action !== input.action.name) return false;
-
-  if (grant.expiresAt !== null) {
-    const expiresMs = Date.parse(grant.expiresAt);
-    if (!Number.isFinite(expiresMs) || expiresMs <= input.now.getTime()) {
-      return false;
-    }
+  if (validateTrustGrantRule(grant, { nowMs: input.now.getTime() }) !== null) {
+    return false;
   }
 
   const state = input.grantStates?.get(grant.id);
-  if (state?.pausedAt != null || state?.autoPausedByBreaker === true) {
+  if (
+    state?.pausedAt != null ||
+    state?.autoPausedByBreaker === true ||
+    state?.revokedAt != null
+  ) {
     return false;
   }
 
@@ -336,7 +480,9 @@ function matchesTrustGrantScope(
     if (
       input.actor.requesterKind !== "automation" ||
       input.actor.automationRuleId !== actor.ruleId ||
-      Boolean(input.actor.scheduleId)
+      Boolean(input.actor.scheduleId) ||
+      !actor.definitionHash ||
+      input.actor.automationDefinitionHash !== actor.definitionHash
     ) {
       return false;
     }
@@ -379,7 +525,10 @@ function matchesTrustGrantScope(
   ) {
     return false;
   }
-  if (scope.senderIds && scope.senderIds.length > 0) {
+  if (scope.senderIds !== undefined) {
+    if (scope.senderIds.length === 0) {
+      return false;
+    }
     const senderId = facts["senderId"];
     if (typeof senderId !== "string" || !scope.senderIds.includes(senderId)) {
       return false;
@@ -387,13 +536,15 @@ function matchesTrustGrantScope(
   }
   if (
     scope.allowedRecipientScope === "workspace_members" &&
-    facts["recipientScope"] !== "workspace_members"
+    (facts["recipientScope"] !== "workspace_members" ||
+      facts["externalSend"] === true)
   ) {
     return false;
   }
   if (
     scope.allowedRecipientScope === "pinned_audience" &&
-    typeof facts["audienceDefinitionHash"] !== "string"
+    (typeof facts["audienceDefinitionHash"] !== "string" ||
+      facts["audienceDefinitionHash"].length === 0)
   ) {
     return false;
   }
@@ -420,7 +571,36 @@ function isTrustGrantWithinBudget(
     if (
       typeof recipientCount !== "number" ||
       !Number.isFinite(recipientCount) ||
+      recipientCount < 0 ||
       recipientCount > grant.budget.maxRecipientsPerExecution
+    ) {
+      return false;
+    }
+  }
+
+  if (
+    grant.budget.maxRecipientsPerWindow !== undefined &&
+    typeof facts["recipientCount"] === "number" &&
+    Number.isFinite(facts["recipientCount"]) &&
+    (facts["recipientCount"] < 0 ||
+      facts["recipientCount"] > grant.budget.maxRecipientsPerWindow)
+  ) {
+    return false;
+  }
+
+  if (grant.budget.maxAmountMinorPerWindow !== undefined) {
+    if (
+      grant.budget.currency !== undefined &&
+      typeof facts["currency"] === "string" &&
+      facts["currency"].toUpperCase() !== grant.budget.currency.toUpperCase()
+    ) {
+      return false;
+    }
+    if (
+      typeof facts["amountMinor"] === "number" &&
+      Number.isFinite(facts["amountMinor"]) &&
+      (facts["amountMinor"] < 0 ||
+        facts["amountMinor"] > grant.budget.maxAmountMinorPerWindow)
     ) {
       return false;
     }
@@ -433,6 +613,30 @@ function isTrustGrantWithinBudget(
  * Pure, deterministic 6-layer policy evaluator (ADR 0095).
  */
 export function evaluateApprovalPolicy(
+  input: PolicyEvalInput,
+): ApprovalPolicyDecisionTrace {
+  const trace = evaluateApprovalPolicyInner(input);
+  return {
+    ...trace,
+    ...(input.actor.scheduleId !== undefined
+      ? { requesterScheduleId: input.actor.scheduleId }
+      : {}),
+    ...(input.actor.scheduleDefinitionHash !== undefined
+      ? { requesterScheduleDefinitionHash: input.actor.scheduleDefinitionHash }
+      : {}),
+    ...(input.actor.triggerKind !== undefined
+      ? { requesterTriggerKind: input.actor.triggerKind }
+      : {}),
+    ...(input.actor.automationDefinitionHash !== undefined
+      ? {
+          requesterAutomationDefinitionHash:
+            input.actor.automationDefinitionHash,
+        }
+      : {}),
+  };
+}
+
+function evaluateApprovalPolicyInner(
   input: PolicyEvalInput,
 ): ApprovalPolicyDecisionTrace {
   const factsSnapshot: Record<string, unknown> = { ...(input.facts ?? {}) };

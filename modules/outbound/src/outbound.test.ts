@@ -3155,3 +3155,103 @@ test(
     }
   },
 );
+
+test(
+  "workspace.approval.resolved blocks pending outbound deliveries on vetoed and expired resolutions",
+  { skip },
+  async () => {
+    const platform = testPlatform!.platform;
+    const org = `outbound-res-${randomUUID()}`;
+    await platform.db.execute(
+      `insert into workspace_apps (organization_id, app_id, enabled) values ('${org}', 'outbound', true), ('${org}', 'crm', true) on conflict do nothing`,
+    );
+    const owner = (await createMember(platform, org, "owner")).principal;
+
+    const seqId = randomUUID();
+    const stepId = randomUUID();
+    const mailboxId = randomUUID();
+    const emailSenderId = randomUUID();
+    await platform.db.execute(
+      `insert into email_senders (organization_id, id, sender_key, module, from_address, domain, mail_lane, provider_kind, transport, status, version, created_at, updated_at)
+       values ('${org}', '${emailSenderId}', 'outbound:res-test', 'outbound', 'rep@res.acme.test', 'res.acme.test', 'outbound_1to1', 'agentmail', 'email.outbound', 'active', 1, now(), now())`,
+    );
+    await platform.db.insert(outboundMailboxes).values({
+      organizationId: org,
+      id: mailboxId,
+      emailSenderId,
+      label: "Resolution Test Box",
+      providerKind: "agentmail",
+      fromAddress: "rep@res.acme.test",
+      domainNormalized: "res.acme.test",
+      enabled: true,
+    });
+    await platform.db.execute(
+      `insert into outbound_sequences (organization_id, id, name, status, sender_mailbox_ids, approval_mode, version, created_by, created_at, updated_at)
+       values ('${org}', '${seqId}', 'Resolution Seq', 'active', ARRAY['${mailboxId}']::uuid[], 'per_recipient', 1, '${owner.actor.id}', now(), now())`,
+    );
+    await platform.db.execute(
+      `insert into outbound_sequence_steps (organization_id, id, sequence_id, step_order, delay_days, delay_hours, subject_template, body_template, reply_in_thread, version, created_at, updated_at)
+       values ('${org}', '${stepId}', '${seqId}', 1, 0, 0, 'Hi', 'Body', false, 1, now(), now())`,
+    );
+
+    for (const resolution of ["vetoed", "expired"] as const) {
+      const enrollmentId = randomUUID();
+      const deliveryId = randomUUID();
+      const approvalId = randomUUID();
+      const contactId = randomUUID();
+      const email = `${resolution}-${randomUUID().slice(0, 6)}@buyer.test`;
+
+      await platform.db.execute(
+        `insert into outbound_enrollments (organization_id, id, sequence_id, crm_contact_id, recipient_email, recipient_normalized, recipient_domain, current_step_order, status, version, created_at, updated_at)
+         values ('${org}', '${enrollmentId}', '${seqId}', '${contactId}', '${email}', '${email}', 'buyer.test', 1, 'active', 1, now(), now())`,
+      );
+      await platform.db.insert(outboundDeliveries).values({
+        organizationId: org,
+        id: deliveryId,
+        sequenceId: seqId,
+        enrollmentId,
+        stepOrder: 1,
+        mailboxId,
+        emailSenderId,
+        idempotencyKey: `res-${resolution}-${deliveryId}`,
+        approvalId,
+        fromAddress: "rep@res.acme.test",
+        recipientNormalized: email,
+        renderedSubject: "Hi",
+        renderedBody: "Body",
+        status: "pending_approval",
+      });
+
+      await platform.events.publish({
+        id: randomUUID(),
+        type: "workspace.approval.resolved",
+        aggregateId: approvalId,
+        organizationId: org,
+        occurredAt: new Date().toISOString(),
+        actor: owner.actor,
+        payload: {
+          approvalId,
+          agentId: "agent:outbound",
+          runId: null,
+          action: "outbound.step.send",
+          status: "rejected",
+          resolution,
+          resolvedBy: resolution === "expired" ? "system:ttl" : owner.actor.id,
+        },
+      });
+      await drainEvents(platform);
+
+      const [updated] = await platform.db
+        .select()
+        .from(outboundDeliveries)
+        .where(
+          and(
+            eq(outboundDeliveries.organizationId, org),
+            eq(outboundDeliveries.id, deliveryId),
+          ),
+        );
+      assert.equal(updated?.status, "blocked");
+      assert.equal(updated?.blockReason, "approval_rejected");
+    }
+  },
+);

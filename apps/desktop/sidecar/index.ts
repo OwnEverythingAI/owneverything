@@ -1,7 +1,4 @@
-import type {
-  WorkspaceApproval,
-  WorkspaceApprovalPage,
-} from "@owneverything/contracts";
+import type { WorkspaceApproval } from "@owneverything/contracts";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import readline from "node:readline";
@@ -26,7 +23,13 @@ import type { ByokProviderId } from "./providers/types.ts";
 import { type CliCommandOverrideMap, PairedRunner } from "./runner.ts";
 import { ThreadStore } from "./store/thread-store.ts";
 import { ThreadHost, SidecarRpcError, sanitizeNotificationText } from "./thread-host.ts";
-import { WorkspaceActionError } from "./workspace-client.ts";
+import {
+  WorkspaceActionError,
+  fetchWorkspaceApprovalsMerged,
+  isActiveApprovalStatus,
+  isUnsupportedActionError,
+  normalizeWorkspaceApproval,
+} from "./workspace-client.ts";
 import {
   type ApprovalWithWorkspace,
   DESKTOP_CLI_PRESETS,
@@ -35,6 +38,7 @@ import {
   type PairedWorkspaceConfig,
   type SidecarCommand,
   type SidecarOutboundMessage,
+  type WorkspaceApprovalDecision,
   type WorkspaceConnection,
 } from "./types.ts";
 import {
@@ -502,14 +506,15 @@ async function main(): Promise<void> {
                   );
                   return;
                 }
-                const approval = await client
-                  .callAction<WorkspaceApproval>("workspace.approval.get", {
+                const rawApproval = await client
+                  .callAction<unknown>("workspace.approval.get", {
                     id: ev.approvalId,
                   })
                   .catch(() => null);
+                const approval = normalizeWorkspaceApproval(rawApproval);
                 if (
                   !approval ||
-                  approval.status !== "pending" ||
+                  !isActiveApprovalStatus(approval.status) ||
                   typeof approval.version !== "number" ||
                   !Number.isInteger(approval.version)
                 ) {
@@ -535,6 +540,10 @@ async function main(): Promise<void> {
                   riskTier: approval.riskTier,
                   inputSummary: approvalInputSummary,
                   expectedVersion: approval.version,
+                  approvalStatus: approval.status,
+                  ...(approval.vetoExpiresAt !== undefined
+                    ? { vetoExpiresAt: approval.vetoExpiresAt }
+                    : {}),
                 });
               },
               onDiagnostic(message) {
@@ -1805,11 +1814,8 @@ async function main(): Promise<void> {
             if (!conn || conn.status !== "connected" || !client || !localValid) {
               result = [];
             } else {
-              const page = await client.callAction<WorkspaceApprovalPage>(
-                "workspace.approval.list",
-                { status: "pending", limit: 50 },
-              );
-              result = page.rows.map((approval) => ({
+              const approvals = await fetchWorkspaceApprovalsMerged(client, 50);
+              result = approvals.map((approval) => ({
                 workspaceId: conn.id,
                 workspaceName: conn.name || "Local Mode",
                 approval,
@@ -1833,11 +1839,8 @@ async function main(): Promise<void> {
                 const client = connectionRegistry.getClient(conn.id);
                 if (!client) continue;
                 try {
-                  const page = await client.callAction<WorkspaceApprovalPage>(
-                    "workspace.approval.list",
-                    { status: "pending", limit: 50 },
-                  );
-                  for (const approval of page.rows) {
+                  const approvals = await fetchWorkspaceApprovalsMerged(client, 50);
+                  for (const approval of approvals) {
                     extraApprovals.push({
                       workspaceId: conn.id,
                       workspaceName: conn.name || "Local Mode",
@@ -1860,6 +1863,18 @@ async function main(): Promise<void> {
         }
         case "resolve_approval": {
           const c = cmd as Extract<SidecarCommand, { method: "resolve_approval" }>;
+          const decision = c.params?.decision as WorkspaceApprovalDecision;
+          if (
+            decision !== "approve" &&
+            decision !== "reject" &&
+            decision !== "veto" &&
+            decision !== "run_now"
+          ) {
+            throw new SidecarRpcError(
+              "INVALID_ARGUMENT",
+              "Approval decision must be 'approve', 'reject', 'veto', or 'run_now'",
+            );
+          }
           if (
             typeof c.params.expectedVersion !== "number" ||
             !Number.isInteger(c.params.expectedVersion) ||
@@ -1883,18 +1898,35 @@ async function main(): Promise<void> {
                 );
               }
               const action =
-                c.params.decision === "approve"
+                decision === "approve"
                   ? "workspace.approval.approve"
-                  : "workspace.approval.reject";
-              result = await client.callAction(
-                action,
-                {
-                  id: c.params.approvalId,
-                  expectedVersion,
-                  ...(c.params.note ? { note: c.params.note } : {}),
-                },
-                `desktop-approval:${c.params.approvalId}:${c.params.decision}`,
-              );
+                  : decision === "reject"
+                    ? "workspace.approval.reject"
+                    : decision === "veto"
+                      ? "workspace.approval.veto"
+                      : "workspace.approval.runNow";
+              try {
+                result = await client.callAction(
+                  action,
+                  {
+                    id: c.params.approvalId,
+                    expectedVersion,
+                    ...(c.params.note ? { note: c.params.note } : {}),
+                  },
+                  `desktop-approval:${c.params.approvalId}:${decision}`,
+                );
+              } catch (actionErr) {
+                if (
+                  (decision === "veto" || decision === "run_now") &&
+                  isUnsupportedActionError(actionErr)
+                ) {
+                  throw new SidecarRpcError(
+                    "UNSUPPORTED_ACTION",
+                    `Workspace server does not support ${action}; open in the workspace app to manage this approval.`,
+                  );
+                }
+                throw actionErr;
+              }
               emit({
                 type: "event",
                 event: "invalidation",
@@ -1912,6 +1944,7 @@ async function main(): Promise<void> {
             } else {
               result = await runner.resolveApproval({
                 ...c.params,
+                decision,
                 expectedVersion,
               });
             }
@@ -1929,13 +1962,14 @@ async function main(): Promise<void> {
               const client = connectionRegistry?.getClient(
                 c.params.workspaceId,
               );
-              const latest = client
+              const latestRaw = client
                 ? await client
                     .callAction<WorkspaceApproval>("workspace.approval.get", {
                       id: c.params.approvalId,
                     })
                     .catch(() => null)
                 : null;
+              const latest = normalizeWorkspaceApproval(latestRaw);
               if (latest) {
                 await threadHost
                   .refreshWorkspaceApprovalLink({
@@ -1950,7 +1984,7 @@ async function main(): Promise<void> {
           await threadHost?.syncResolvedWorkspaceApproval({
             workspaceId: c.params.workspaceId,
             approvalId: c.params.approvalId,
-            decision: c.params.decision,
+            decision,
             ...(c.params.note !== undefined ? { note: c.params.note } : {}),
           });
           emit({ type: "response", id: cmdId, ok: true, result });

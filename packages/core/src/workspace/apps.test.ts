@@ -1,7 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { z } from "zod";
 import {
   APP_CATALOG,
@@ -597,7 +597,8 @@ test(
       const appEvents = await db
         .select()
         .from(outbox)
-        .where(eq(outbox.organizationId, org));
+        .where(eq(outbox.organizationId, org))
+        .orderBy(asc(outbox.occurredAt), asc(outbox.nextAttemptAt));
       assert.deepEqual(
         appEvents.map((e) => [e.type, e.payload]),
         [

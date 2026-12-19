@@ -1,5 +1,9 @@
 import { z } from "zod";
-import type { WorkspaceApproval } from "@owneverything/contracts";
+import type {
+  ApprovalStatus,
+  NotificationDeliveryKind,
+  WorkspaceApproval,
+} from "@owneverything/contracts";
 
 /**
  * The contract between an approval card posted to Slack and
@@ -12,6 +16,8 @@ import type { WorkspaceApproval } from "@owneverything/contracts";
 export const SLACK_APPROVAL_ACTIONS = {
   approve: "oe_approval_approve",
   reject: "oe_approval_reject",
+  veto: "oe_approval_veto",
+  runNow: "oe_approval_run_now",
   /** A link button to the Approvals Inbox, where input can be edited before approving. */
   open: "oe_approval_open",
 } as const;
@@ -71,13 +77,39 @@ type CardApproval = Pick<
   "id" | "version" | "action" | "riskTier" | "agentId" | "reason"
 >;
 
+type PendingCardApproval = CardApproval & {
+  status?: ApprovalStatus | undefined;
+  vetoExpiresAt?: string | null | undefined;
+};
+
 export interface SlackMessage {
   /** Plain-text fallback for notifications and screen readers. */
   text: string;
   blocks: unknown[];
 }
 
-function summaryBlocks(approval: CardApproval, heading: string): unknown[] {
+function formatSlackAutoRunTime(vetoExpiresAt: string | null | undefined): string {
+  if (!vetoExpiresAt) return "the scheduled veto deadline";
+  const parsed = new Date(vetoExpiresAt);
+  if (Number.isNaN(parsed.getTime())) return vetoExpiresAt;
+  return `${parsed.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+function inboxItemUrl(inboxUrl: string, approvalId: string): string {
+  try {
+    const url = new URL(inboxUrl);
+    url.searchParams.set("id", approvalId);
+    return url.toString();
+  } catch {
+    return `${inboxUrl}?id=${encodeURIComponent(approvalId)}`;
+  }
+}
+
+function summaryBlocks(
+  approval: CardApproval,
+  heading: string,
+  extraContext?: string,
+): unknown[] {
   const reason = approval.reason?.trim();
   return [
     {
@@ -93,7 +125,7 @@ function summaryBlocks(approval: CardApproval, heading: string): unknown[] {
         {
           type: "mrkdwn",
           text: clip(
-            `Requested by ${code(approval.agentId)}${reason ? ` · ${escapeSlackText(reason)}` : ""}`,
+            `Requested by ${code(approval.agentId)}${extraContext ? ` · ${escapeSlackText(extraContext)}` : ""}${reason ? ` · ${escapeSlackText(reason)}` : ""}`,
             2000,
           ),
         },
@@ -103,15 +135,61 @@ function summaryBlocks(approval: CardApproval, heading: string): unknown[] {
 }
 
 /**
- * A pending approval as a Slack message. It names the action, its risk tier,
- * who asked and why. It never includes the action's input, which may hold
- * private text; reviewers read that in the Approvals Inbox.
+ * A pending or veto-window approval as a Slack message. It names the action,
+ * its risk tier, who asked and why. It never includes the action's input, which
+ * may hold private text; reviewers read that in the Approvals Inbox.
  */
 export function slackApprovalCard(
-  approval: CardApproval,
-  options: { inboxUrl: string },
+  approval: PendingCardApproval,
+  options: { inboxUrl: string; kind?: NotificationDeliveryKind },
 ): SlackMessage {
   const value = encodeApprovalCardValue(approval);
+  const isVetoWindow =
+    approval.status === "pending_veto" ||
+    options.kind === "approval-veto-window";
+
+  if (isVetoWindow) {
+    const autoRunsAt = formatSlackAutoRunTime(approval.vetoExpiresAt);
+    const reviewUrl = inboxItemUrl(options.inboxUrl, approval.id);
+    return {
+      text: `Auto-runs at ${autoRunsAt} unless cancelled: ${approval.action}`,
+      blocks: [
+        ...summaryBlocks(
+          approval,
+          `Auto-runs at ${escapeSlackText(autoRunsAt)}`,
+          "Veto window open unless cancelled",
+        ),
+        {
+          type: "actions",
+          block_id: SLACK_APPROVAL_BLOCK_ID,
+          elements: [
+            {
+              type: "button",
+              action_id: SLACK_APPROVAL_ACTIONS.veto,
+              style: "danger",
+              text: { type: "plain_text", text: "Cancel / Veto" },
+              value,
+            },
+            {
+              type: "button",
+              action_id: SLACK_APPROVAL_ACTIONS.runNow,
+              style: "primary",
+              text: { type: "plain_text", text: "Run Now" },
+              value,
+            },
+            {
+              type: "button",
+              action_id: SLACK_APPROVAL_ACTIONS.open,
+              text: { type: "plain_text", text: "Review in Inbox" },
+              url: reviewUrl,
+              value,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
   return {
     text: `Approval requested: ${approval.action}`,
     blocks: [
@@ -150,9 +228,22 @@ export function slackApprovalCard(
 /** What replaces a card once its approval is resolved: the outcome and no buttons. */
 export function slackResolvedApprovalCard(
   approval: CardApproval & Pick<WorkspaceApproval, "status">,
-  options: { resolverName: string | null; inboxUrl: string },
+  options: {
+    resolverName: string | null;
+    inboxUrl: string;
+    resolutionAction?: "approve" | "reject" | "veto" | "run_now";
+  },
 ): SlackMessage {
-  const outcome = approval.status === "approved" ? "Approved" : "Rejected";
+  const outcome =
+    approval.status === "vetoed"
+      ? "Vetoed"
+      : approval.status === "expired"
+        ? "Expired"
+        : approval.status === "rejected"
+          ? "Rejected"
+          : options.resolutionAction === "run_now"
+            ? "Executed immediately"
+            : "Approved";
   const by = options.resolverName ? ` by ${options.resolverName}` : "";
   return {
     text: `${outcome}${by}: ${approval.action}`,

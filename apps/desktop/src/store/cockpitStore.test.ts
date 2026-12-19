@@ -7542,6 +7542,325 @@ describe("Astra PR #50 P1/P2 Frontend Regressions", () => {
       await harness.close();
     }
   });
+
+  it("Wave 2 Track D: keeps pending_veto active with countdown & Cancel/Veto, maps vetoed/expired to history, routes veto, and tolerates version skew", async () => {
+    const futureVetoAt = new Date(Date.now() + 90_000).toISOString();
+    const resolveCalls: Array<{
+      workspaceId: string;
+      approvalId: string;
+      decision: string;
+      expectedVersion?: number;
+    }> = [];
+    let simulateUnsupportedVeto = false;
+
+    const makeApprovalItem = (
+      id: string,
+      status: string,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      workspaceId: "ws_veto",
+      workspaceName: "Veto Studio",
+      approval: {
+        id,
+        agentId: "agent-1",
+        runId: null,
+        action: `action.${id}`,
+        riskTier: "external_effect" as const,
+        input: {},
+        reason: `Reason for ${id}`,
+        status: status as never,
+        version: 1,
+        requestedAt: "2026-12-19T00:00:00.000Z",
+        resolvedBy: null,
+        resolvedAt: null,
+        resolutionNote: null,
+        executionReceiptKey: null,
+        ...extra,
+      },
+    });
+
+    const pendingItem = makeApprovalItem("appr-pend", "pending");
+    const pendingVetoItem = makeApprovalItem("appr-veto-win", "pending_veto", {
+      vetoExpiresAt: futureVetoAt,
+    });
+    const pendingVetoHumanItem = makeApprovalItem("appr-veto-human", "pending_veto", {
+      vetoExpiresAt: futureVetoAt,
+      externalSend: true,
+      deliveryEscalationRequired: true,
+    });
+    const vetoedItem = makeApprovalItem("appr-vetoed", "vetoed");
+    const expiredItem = makeApprovalItem("appr-expired", "expired");
+    const vetoElapsedItem = makeApprovalItem("appr-auto", "approved", {
+      resolution: "veto_elapsed",
+    });
+    const unknownSkewItem = makeApprovalItem("appr-future", "future_status_v9", {
+      futureField: "ignored-safely",
+    });
+
+    // 1. Attention count counts pending + pending_veto only (never vetoed/expired/approved/unknown)
+    const attentionCount = getTotalAttentionCount({
+      threadsById: {},
+      interactionsByThread: {},
+      approvalsByWorkspaceId: {
+        ws_veto: [
+          pendingItem,
+          pendingVetoItem,
+          pendingVetoHumanItem,
+          vetoedItem,
+          expiredItem,
+          vetoElapsedItem,
+          unknownSkewItem,
+        ],
+      },
+      approvals: [],
+    });
+    assert.equal(attentionCount, 3);
+
+    // 2. ApprovalsInlineView Waiting tab renders pending_veto with countdown + Cancel / Veto (and Open in App notice when human-only)
+    const waitingHtml = renderToStaticMarkup(
+      createElement(ApprovalsInlineView, {
+        workspaceName: "Veto Studio",
+        approvals: [
+          pendingItem,
+          pendingVetoItem,
+          pendingVetoHumanItem,
+          vetoedItem,
+          expiredItem,
+          vetoElapsedItem,
+          unknownSkewItem,
+        ],
+        subNavIndex: 0,
+        operationsByKey: {},
+        onResolve: () => {},
+        onOpenInApp: () => {},
+        onOpenPolicy: () => {},
+        onRefresh: () => {},
+      }),
+    );
+    assert.match(waitingHtml, /action\.appr-pend/);
+    assert.match(waitingHtml, /action\.appr-veto-win/);
+    assert.match(waitingHtml, /action\.appr-veto-human/);
+    assert.match(waitingHtml, /Veto window active/);
+    assert.match(waitingHtml, /Runs in /);
+    assert.match(waitingHtml, /Cancel \/ Veto/);
+    assert.match(waitingHtml, /Run now/);
+    assert.match(waitingHtml, /Direct human confirmation is required in the workspace app to run now/);
+    assert.equal(waitingHtml.includes("action.appr-vetoed"), false);
+    assert.equal(waitingHtml.includes("action.appr-expired"), false);
+    assert.equal(waitingHtml.includes("action.appr-auto"), false);
+
+    // 3. ApprovalsInlineView History tab renders vetoed, expired, veto_elapsed, and unknown status without collapsing pending_veto
+    const historyHtml = renderToStaticMarkup(
+      createElement(ApprovalsInlineView, {
+        workspaceName: "Veto Studio",
+        approvals: [
+          pendingItem,
+          pendingVetoItem,
+          vetoedItem,
+          expiredItem,
+          vetoElapsedItem,
+          unknownSkewItem,
+        ],
+        subNavIndex: 1,
+        operationsByKey: {},
+        onResolve: () => {},
+        onOpenInApp: () => {},
+        onOpenPolicy: () => {},
+        onRefresh: () => {},
+      }),
+    );
+    assert.equal(historyHtml.includes("action.appr-pend"), false);
+    assert.equal(historyHtml.includes("action.appr-veto-win"), false);
+    assert.match(historyHtml, /action\.appr-vetoed[\s\S]*Vetoed/);
+    assert.match(historyHtml, /action\.appr-expired[\s\S]*Expired/);
+    assert.match(historyHtml, /action\.appr-auto[\s\S]*Auto-executed \(veto elapsed\)/);
+    assert.match(historyHtml, /action\.appr-future[\s\S]*future_status_v9/);
+
+    // 4. cockpitStore routes veto/run_now and tolerates UNSUPPORTED_ACTION on older cloud backends
+    const openedInApp: Array<{ workspaceId: string; route: unknown }> = [];
+    const store = createCockpitStore(
+      makeMockTransport(async () => ({}), {
+        resolveApproval: async (params) => {
+          resolveCalls.push(params);
+          if (simulateUnsupportedVeto) {
+            throw Object.assign(
+              new Error("Workspace server does not support workspace.approval.veto"),
+              { code: "UNSUPPORTED_ACTION" },
+            );
+          }
+          return { id: params.approvalId, status: "vetoed", version: 2 };
+        },
+        setInlineWorkspaceView: async () => {},
+        openWorkspaceWindow: async (wsId, route) => {
+          openedInApp.push({ workspaceId: wsId, route });
+        },
+      }),
+    );
+
+    try {
+      await store.resolveWorkspaceApproval(pendingVetoItem, "veto");
+      assert.deepEqual(resolveCalls[0], {
+        workspaceId: "ws_veto",
+        approvalId: "appr-veto-win",
+        decision: "veto",
+        expectedVersion: 1,
+      });
+
+      simulateUnsupportedVeto = true;
+      await assert.rejects(
+        () => store.resolveWorkspaceApproval(pendingVetoItem, "veto"),
+        /does not support/,
+      );
+      assert.match(
+        store.getSnapshot().toast ?? "",
+        /does not support this approval action/i,
+      );
+
+      // 5. resolveInteraction on a pending_veto workspace_approval_link maps reject->veto, approve->run_now, and surfaces UNSUPPORTED_ACTION toast
+      const vetoLinkThread = makeThread({
+        id: "th_veto_link",
+        workspaceConnectionId: "ws_veto",
+      });
+      simulateUnsupportedVeto = false;
+      const storeLink = createCockpitStore(
+        makeMockTransport(
+          async (method) => {
+            if (method === "connection.list") {
+              return {
+                connections: [
+                  {
+                    id: "ws_veto",
+                    kind: "paired",
+                    name: "Veto Studio",
+                    baseUrl: "https://veto.example.com",
+                    installationId: "inst_veto",
+                    memberId: "mem_veto",
+                    memberRole: "owner",
+                    generation: 1,
+                    status: "connected",
+                  },
+                ],
+              };
+            }
+            if (method === "workspace.list") {
+              return [
+                {
+                  id: "ws_veto",
+                  name: "Veto Studio",
+                  baseUrl: "https://veto.example.com",
+                  hasToken: true,
+                  connected: true,
+                  lastSyncAt: null,
+                  lastError: null,
+                },
+              ];
+            }
+            if (method === "thread.list") return { threads: [vetoLinkThread] };
+            if (method === "thread.subscribe") {
+              const snap = makeSnapshot(vetoLinkThread, 1);
+              return makeSubscribeResult({
+                ...snap,
+                interactions: [
+                  {
+                    id: "ix_veto_1",
+                    threadId: "th_veto_link",
+                    turnId: null,
+                    kind: "workspace_approval_link",
+                    title: "Approval required: crm.deal.update",
+                    payload: {
+                      workspaceId: "ws_veto",
+                      approvalId: "appr-link-veto",
+                      canonicalAction: "crm.deal.update",
+                      expectedVersion: 2,
+                      approvalStatus: "pending_veto",
+                      vetoExpiresAt: futureVetoAt,
+                    },
+                    status: "pending",
+                    resolution: null,
+                    createdAt: "2026-12-19T00:00:00.000Z",
+                    resolvedAt: null,
+                  },
+                  {
+                    id: "ix_veto_2",
+                    threadId: "th_veto_link",
+                    turnId: null,
+                    kind: "workspace_approval_link",
+                    title: "Approval required: crm.note.create",
+                    payload: {
+                      workspaceId: "ws_veto",
+                      approvalId: "appr-link-runnow",
+                      canonicalAction: "crm.note.create",
+                      expectedVersion: 3,
+                      vetoExpiresAt: futureVetoAt,
+                    },
+                    status: "pending",
+                    resolution: null,
+                    createdAt: "2026-12-19T00:00:00.000Z",
+                    resolvedAt: null,
+                  },
+                ],
+              });
+            }
+            return {};
+          },
+          {
+            resolveApproval: async (params) => {
+              resolveCalls.push(params);
+              if (simulateUnsupportedVeto) {
+                throw Object.assign(
+                  new Error("Workspace server does not support workspace.approval.runNow"),
+                  { code: "UNSUPPORTED_ACTION" },
+                );
+              }
+              return { id: params.approvalId, status: "vetoed", version: 3 };
+            },
+          },
+        ),
+      );
+      try {
+        await storeLink.initialize();
+        await storeLink.selectThread("th_veto_link");
+
+        const beforeIdx = resolveCalls.length;
+        await storeLink.resolveInteraction({
+          threadId: "th_veto_link",
+          interactionId: "ix_veto_1",
+          decision: "reject",
+        });
+        assert.deepEqual(resolveCalls[beforeIdx], {
+          workspaceId: "ws_veto",
+          approvalId: "appr-link-veto",
+          decision: "veto",
+          expectedVersion: 2,
+        });
+        const resolvedIx = storeLink
+          .getSnapshot()
+          .interactionsByThread["th_veto_link"]?.find((i) => i.id === "ix_veto_1");
+        assert.equal(resolvedIx?.resolution?.["decision"], "veto");
+        assert.equal(resolvedIx?.resolution?.["resolution"], "vetoed");
+
+        simulateUnsupportedVeto = true;
+        await assert.rejects(
+          () =>
+            storeLink.resolveInteraction({
+              threadId: "th_veto_link",
+              interactionId: "ix_veto_2",
+              decision: "approve",
+            }),
+          /does not support/,
+        );
+        assert.equal(resolveCalls[beforeIdx + 1]?.decision, "run_now");
+        assert.match(
+          storeLink.getSnapshot().toast ?? "",
+          /does not support this approval action/i,
+        );
+      } finally {
+        storeLink._disposeTimers();
+      }
+    } finally {
+      store._disposeTimers();
+    }
+  });
 });
 
 describe("Stage 2 Integration & Live / Replay / Snapshot Equivalence", () => {

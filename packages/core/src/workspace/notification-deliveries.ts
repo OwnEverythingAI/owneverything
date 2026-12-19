@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, isNotNull, lt, lte, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, lt, lte, or } from "drizzle-orm";
 import { z } from "zod";
 import {
   ActionRiskTier,
@@ -24,7 +24,12 @@ import type { Db } from "../db/index.ts";
 import type { EventBus } from "../events/bus.ts";
 import type { PortRegistry } from "../plugins/ports.ts";
 import { workspaceApprovals } from "./approval-schema.ts";
-import { APPROVAL_READ, liveApprover } from "./approvals.ts";
+import {
+  APPROVAL_READ,
+  liveApprover,
+  releaseGrantReservationInTx,
+  resolveDbNow,
+} from "./approvals.ts";
 import { workspaceConnections } from "./connection-schema.ts";
 import { readConnectionSecrets, refreshConnectionToken } from "./connections.ts";
 import { linkedExternalAccounts, resolveLinkedMember } from "./linked-members.ts";
@@ -71,6 +76,8 @@ export const NotificationDeliveryPayload = z.strictObject({
     riskTier: ActionRiskTier,
     agentId: z.string(),
     reason: z.string().nullable(),
+    status: z.enum(["pending", "pending_veto"]).optional(),
+    vetoExpiresAt: z.iso.datetime().nullable().optional(),
   }),
 });
 
@@ -293,6 +300,107 @@ export function registerNotificationDeliveryActions(
     return row ?? null;
   }
 
+  async function escalatePendingVetoDeliveryFailureInTx(
+    ctx: ActionContext,
+    approvalId: string,
+    expectedVersion?: number,
+  ): Promise<boolean> {
+    const [approval] = await ctx.tx
+      .select()
+      .from(workspaceApprovals)
+      .where(
+        and(
+          eq(workspaceApprovals.organizationId, ctx.organizationId),
+          eq(workspaceApprovals.id, approvalId),
+        ),
+      )
+      .for("update");
+    if (
+      !approval ||
+      approval.status !== "pending_veto" ||
+      (expectedVersion !== undefined && approval.version !== expectedVersion)
+    ) {
+      return false;
+    }
+    const dbNow = await resolveDbNow(ctx.tx);
+    if (approval.reservationId) {
+      await releaseGrantReservationInTx(
+        ctx.tx,
+        ctx.organizationId,
+        approval.reservationId,
+        dbNow,
+      );
+    }
+    const [updated] = await ctx.tx
+      .update(workspaceApprovals)
+      .set({
+        status: "pending",
+        vetoExpiresAt: null,
+        reservationId: null,
+        deliveryEscalationRequired: true,
+        version: approval.version + 1,
+      })
+      .where(
+        and(
+          eq(workspaceApprovals.organizationId, ctx.organizationId),
+          eq(workspaceApprovals.id, approval.id),
+          eq(workspaceApprovals.status, "pending_veto"),
+        ),
+      )
+      .returning();
+    if (!updated) return false;
+    await bus.publish(
+      {
+        id: randomUUID(),
+        type: "workspace.approval.requested",
+        aggregateId: updated.id,
+        organizationId: ctx.organizationId,
+        actor: ctx.actor,
+        occurredAt: dbNow.toISOString(),
+        payload: {
+          approvalId: updated.id,
+          agentId: updated.agentId,
+          runId: updated.runId,
+          action: updated.action,
+          riskTier: updated.riskTier,
+          requesterKind: updated.requesterKind,
+          requesterId: updated.requesterId,
+          batchId: updated.batchId ?? null,
+          contentVersion: updated.contentVersion ?? 1,
+          vetoExpiresAt: null,
+        },
+      },
+      { tx: ctx.tx },
+    );
+    return true;
+  }
+
+  async function maybeEscalateUnconfirmedVetoDeliveriesInTx(
+    ctx: ActionContext,
+    subjectId: string,
+    subjectVersion: number,
+  ): Promise<boolean> {
+    const activeOrConfirmed = await ctx.tx
+      .select({ id: d.id })
+      .from(d)
+      .where(
+        and(
+          eq(d.organizationId, ctx.organizationId),
+          eq(d.kind, "approval-veto-window"),
+          eq(d.subjectId, subjectId),
+          eq(d.subjectVersion, subjectVersion),
+          inArray(d.status, ["queued", "sending", "sent"]),
+        ),
+      )
+      .limit(1);
+    if (activeOrConfirmed.length > 0) return false;
+    return escalatePendingVetoDeliveryFailureInTx(
+      ctx,
+      subjectId,
+      subjectVersion,
+    );
+  }
+
   /**
    * Whether one delivery should still go out, and with what. Null when the
    * approval was resolved or changed, the adapter or sending connection is
@@ -339,12 +447,12 @@ export function registerNotificationDeliveryActions(
           eq(workspaceApprovals.id, row.subjectId),
         ),
       );
-    if (
-      !approval ||
-      approval.status !== "pending" ||
-      approval.version !== row.subjectVersion
-    )
-      return null;
+    if (!approval || approval.version !== row.subjectVersion) return null;
+    const statusMatches =
+      (row.kind === "approval-requested" && approval.status === "pending") ||
+      (row.kind === "approval-veto-window" &&
+        approval.status === "pending_veto");
+    if (!statusMatches) return null;
     return {
       kind: row.kind,
       provider: row.provider,
@@ -358,6 +466,8 @@ export function registerNotificationDeliveryActions(
         riskTier: approval.riskTier,
         agentId: approval.agentId,
         reason: approval.reason,
+        status: approval.status as "pending" | "pending_veto",
+        vetoExpiresAt: approval.vetoExpiresAt?.toISOString() ?? null,
       },
     };
   }
@@ -373,8 +483,6 @@ export function registerNotificationDeliveryActions(
     output: EnqueueNotificationDeliveriesResult,
     authorize: worker,
     handler: async (input, ctx) => {
-      const adapter = ports.get(NotificationDeliveryPort);
-      if (!adapter) return { queued: 0 };
       const [approval] = await ctx.tx
         .select({
           status: workspaceApprovals.status,
@@ -387,11 +495,45 @@ export function registerNotificationDeliveryActions(
             eq(workspaceApprovals.id, input.subjectId),
           ),
         );
-      if (!approval || approval.status !== "pending") return { queued: 0 };
+      const isVetoWindow = input.kind === "approval-veto-window";
+      const expectedApprovalStatus = isVetoWindow ? "pending_veto" : "pending";
+      if (!approval || approval.status !== expectedApprovalStatus) {
+        return { queued: 0 };
+      }
+
+      const adapter = ports.get(NotificationDeliveryPort);
+      if (!adapter) {
+        if (isVetoWindow) {
+          await escalatePendingVetoDeliveryFailureInTx(
+            ctx,
+            input.subjectId,
+            approval.version,
+          );
+        }
+        return { queued: 0 };
+      }
       const connection = await sendingConnection(ctx, ports, adapter.provider);
-      if (!connection) return { queued: 0 };
+      if (!connection) {
+        if (isVetoWindow) {
+          await escalatePendingVetoDeliveryFailureInTx(
+            ctx,
+            input.subjectId,
+            approval.version,
+          );
+        }
+        return { queued: 0 };
+      }
       const destinations = await approvalDestinations(ctx, adapter, connection);
-      if (!destinations.length) return { queued: 0 };
+      if (!destinations.length) {
+        if (isVetoWindow) {
+          await escalatePendingVetoDeliveryFailureInTx(
+            ctx,
+            input.subjectId,
+            approval.version,
+          );
+        }
+        return { queued: 0 };
+      }
       const inserted = await ctx.tx
         .insert(d)
         .values(
@@ -492,6 +634,13 @@ export function registerNotificationDeliveryActions(
           error:
             "The worker stopped before recording a result. The alert may have been posted; it is not sent again.",
         });
+        if (row.kind === "approval-veto-window") {
+          await maybeEscalateUnconfirmedVetoDeliveriesInTx(
+            ctx,
+            row.subjectId,
+            row.subjectVersion,
+          );
+        }
       }
       const queued = await ctx.tx
         .select({ id: d.id })
@@ -516,6 +665,13 @@ export function registerNotificationDeliveryActions(
             error:
               "Not sent: the request was resolved or changed, or the destination no longer applies.",
           });
+          if (row.kind === "approval-veto-window") {
+            await maybeEscalateUnconfirmedVetoDeliveriesInTx(
+              ctx,
+              row.subjectId,
+              row.subjectVersion,
+            );
+          }
           continue;
         }
         const leaseToken = randomUUID();
@@ -655,6 +811,20 @@ export function registerNotificationDeliveryActions(
           error: `Outcome uncertain${suffix}. The alert may have been posted; it is not sent again.`,
         });
       }
+      if (
+        row.kind === "approval-veto-window" &&
+        input.outcome !== "sent" &&
+        !(
+          input.outcome === "rate_limited" &&
+          row.attempts + 1 < MAX_RATE_LIMITED_ATTEMPTS
+        )
+      ) {
+        await maybeEscalateUnconfirmedVetoDeliveriesInTx(
+          ctx,
+          row.subjectId,
+          row.subjectVersion,
+        );
+      }
       return { recorded: true };
     },
   });
@@ -757,7 +927,20 @@ export async function runNotificationDeliveryOnce(
       credentials,
       address: payload.address,
       kind: payload.kind,
-      approval: payload.approval,
+      approval: {
+        id: payload.approval.id,
+        version: payload.approval.version,
+        action: payload.approval.action,
+        riskTier: payload.approval.riskTier,
+        agentId: payload.approval.agentId,
+        reason: payload.approval.reason,
+        ...(payload.approval.status !== undefined
+          ? { status: payload.approval.status }
+          : {}),
+        ...(payload.approval.vetoExpiresAt !== undefined
+          ? { vetoExpiresAt: payload.approval.vetoExpiresAt }
+          : {}),
+      },
       ...(options.signal ? { signal: options.signal } : {}),
     });
   } catch (error) {

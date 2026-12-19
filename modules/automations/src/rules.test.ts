@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { eq } from "drizzle-orm";
@@ -1323,7 +1323,7 @@ test(
         };
 
         const ruleId = randomUUID();
-        await runtime.execute(
+        const pub1 = (await runtime.execute(
           "automations.configuration.publish",
           {
             expectedRevision: null,
@@ -1343,11 +1343,12 @@ test(
           },
           ownerPrincipal,
           randomUUID(),
-        );
+        )) as { revision: number };
 
         const standingSvc = ports.get(AutomationApprovalPort);
         assert.ok(standingSvc);
 
+        let initialHash: string | undefined;
         await connection.db.transaction(async (tx) => {
           const omitted = await standingSvc.standing(tx, {
             organizationId: orgId,
@@ -1374,6 +1375,44 @@ test(
           if (simulated.ok) {
             assert.equal(simulated.responsibleMemberId, ownerId);
             assert.ok(simulated.permissions.includes("demo:write"));
+            assert.match(simulated.definitionHash ?? "", /^[a-f0-9]{64}$/);
+            initialHash = simulated.definitionHash;
+          }
+        });
+
+        // Updating the rule changes AutomationApprovalPort.standing definitionHash.
+        await runtime.execute(
+          "automations.configuration.publish",
+          {
+            expectedRevision: pub1.revision,
+            content: {
+              automations: [
+                {
+                  id: ruleId,
+                  name: "Standing rule updated",
+                  enabled: true,
+                  event: happened.type,
+                  conditions: [],
+                  action: "demo.note.create",
+                  input: [{ property: "title", value: "changed" }],
+                },
+              ],
+            },
+          },
+          ownerPrincipal,
+          randomUUID(),
+        );
+        await connection.db.transaction(async (tx) => {
+          const afterEdit = await standingSvc.standing(tx, {
+            organizationId: orgId,
+            automationId: ruleId,
+            retryKey: null,
+            allowMissingRetryKey: true,
+          });
+          assert.equal(afterEdit.ok, true);
+          if (afterEdit.ok) {
+            assert.match(afterEdit.definitionHash ?? "", /^[a-f0-9]{64}$/);
+            assert.notEqual(afterEdit.definitionHash, initialHash);
           }
         });
       } finally {

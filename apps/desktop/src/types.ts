@@ -136,6 +136,82 @@ export interface ApprovalWithWorkspace {
   readonly approval: WorkspaceApproval;
 }
 
+export type WorkspaceApprovalDecision =
+  | "approve"
+  | "reject"
+  | "veto"
+  | "run_now";
+
+export function isPendingApprovalStatus(status: unknown): boolean {
+  return status === "pending" || status === "pending_veto";
+}
+
+export function isPendingVetoStatus(status: unknown): boolean {
+  return status === "pending_veto";
+}
+
+export function isTerminalApprovalStatus(status: unknown): boolean {
+  return (
+    status === "approved" ||
+    status === "rejected" ||
+    status === "vetoed" ||
+    status === "expired" ||
+    status === "cancelled"
+  );
+}
+
+export function formatApprovalStatusLabel(
+  status: unknown,
+  resolution?: unknown,
+): string {
+  if (resolution === "veto_elapsed") {
+    return "Auto-executed (veto elapsed)";
+  }
+  switch (status) {
+    case "pending":
+      return "Pending";
+    case "pending_veto":
+      return "Pending veto";
+    case "approved":
+      return "Approved";
+    case "rejected":
+      return "Rejected";
+    case "vetoed":
+      return "Vetoed";
+    case "expired":
+      return "Expired";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return typeof status === "string" && status.trim()
+        ? status.trim()
+        : "Unknown";
+  }
+}
+
+export function formatVetoCountdown(
+  vetoExpiresAt: string | null | undefined,
+  nowMs = Date.now(),
+): string | null {
+  if (!vetoExpiresAt || typeof vetoExpiresAt !== "string") return null;
+  const targetMs = Date.parse(vetoExpiresAt);
+  if (!Number.isFinite(targetMs)) return null;
+  const remainingMs = targetMs - nowMs;
+  if (remainingMs <= 0) return "Executing soon";
+  const totalSeconds = Math.ceil(remainingMs / 1000);
+  if (totalSeconds < 60) {
+    return `Runs in ${totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) {
+    return seconds > 0 ? `Runs in ${minutes}m ${seconds}s` : `Runs in ${minutes}m`;
+  }
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return remMinutes > 0 ? `Runs in ${hours}h ${remMinutes}m` : `Runs in ${hours}h`;
+}
+
 export interface ScheduledJobWithWorkspace {
   readonly workspaceId: string;
   readonly workspaceName: string;

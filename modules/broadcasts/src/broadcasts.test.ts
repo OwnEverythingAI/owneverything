@@ -68,6 +68,7 @@ import {
 } from "./schema.ts";
 import {
   campaignsForAgents,
+  computeCampaignAudienceDefinitionHash,
   createBroadcastsServerPlugin,
   deliveriesForAgents,
   runBroadcastsDeliveryOnce,
@@ -4651,6 +4652,11 @@ test(
       recipientCount: 2,
       audienceId: null,
       senderId: sender.id,
+      targetRecordRef: {
+        module: "broadcasts",
+        type: "campaign",
+        id: htmlWithText.id,
+      },
     });
 
     // When bodyText is null and bodyHtml is set, textBody falls back to bodyMarkdown
@@ -4669,12 +4675,13 @@ test(
         randomUUID(),
       ),
     );
+    const htmlSchedScheduledAt = new Date(Date.now() + 3600_000).toISOString();
     const pendingHtmlSched = PendingApprovalOutcome.parse(
       await platform.runtime.execute(
         "broadcasts.campaign.schedule",
         {
           id: htmlWithMarkdownFallback.id,
-          scheduledAt: new Date(Date.now() + 3600_000).toISOString(),
+          scheduledAt: htmlSchedScheduledAt,
         },
         personalAiP,
         randomUUID(),
@@ -4701,7 +4708,20 @@ test(
     assert.deepEqual(htmlSchedApproval.policyDecision?.factsSnapshot, {
       recipientCount: 2,
       audienceId: null,
+      audienceDefinitionHash: computeCampaignAudienceDefinitionHash({
+        audienceId: null,
+        topicKey: "*",
+        audienceFilter: { companyIds: [compId] },
+      }),
       senderId: sender.id,
+      scheduledForAt: htmlSchedScheduledAt,
+      externalSend: true,
+      allowedRecipientScope: "pinned_audience",
+      targetRecordRef: {
+        module: "broadcasts",
+        type: "campaign",
+        id: htmlWithMarkdownFallback.id,
+      },
     });
 
     // 2. Segmented audience uses ctx.prepared from prepareOutsideTx and gates via Extra Check minRecipients
@@ -4787,12 +4807,13 @@ test(
     );
 
     // Human owner scheduling segmented campaign (prepared via prepareOutsideTx) gets intercepted by minRecipients: 2
+    const segSchedScheduledAt = new Date(Date.now() + 7200_000).toISOString();
     const pendingSegSched = PendingApprovalOutcome.parse(
       await platform.runtime.execute(
         "broadcasts.campaign.schedule",
         {
           id: segmentedCamp.id,
-          scheduledAt: new Date(Date.now() + 7200_000).toISOString(),
+          scheduledAt: segSchedScheduledAt,
         },
         ownerP,
         randomUUID(),
@@ -4806,7 +4827,29 @@ test(
     assert.deepEqual(segSchedApproval.policyDecision?.factsSnapshot, {
       recipientCount: 2,
       audienceId: audience.id,
+      audienceDefinitionHash: computeCampaignAudienceDefinitionHash({
+        audienceId: audience.id,
+        topicKey: "town_news",
+        audienceConfig: {
+          id: audience.id,
+          topicKey: "town_news",
+          crmListId: null,
+          crmFilterJson: null,
+          geoFilterJson: { cities: ["Westport"] },
+          tagFilterJson: null,
+          captureFormSlugs: [],
+          requireDoubleOptIn: true,
+        },
+      }),
       senderId: sender.id,
+      scheduledForAt: segSchedScheduledAt,
+      externalSend: true,
+      allowedRecipientScope: "pinned_audience",
+      targetRecordRef: {
+        module: "broadcasts",
+        type: "campaign",
+        id: segmentedCamp.id,
+      },
     });
 
     // And after prepareAudience stores audienceSnapshotJson, send falls back cleanly to audienceSnapshotJson
@@ -4833,6 +4876,11 @@ test(
       recipientCount: 2,
       audienceId: audience.id,
       senderId: sender.id,
+      targetRecordRef: {
+        module: "broadcasts",
+        type: "campaign",
+        id: segmentedCamp.id,
+      },
     });
 
     // 3. senderId resolves identically to assertBroadcastSendPrerequisites when broadcastSenderId is null
@@ -4893,6 +4941,11 @@ test(
       recipientCount: 2,
       audienceId: null,
       senderId: promoSender.id,
+      targetRecordRef: {
+        module: "broadcasts",
+        type: "campaign",
+        id: byFromEmailCamp.id,
+      },
     });
 
     // 3b. broadcastSenderId and fromEmail are both null, resolved via settings.defaultFromEmail
@@ -4911,12 +4964,13 @@ test(
     );
     assert.equal(byDefaultFromCamp.broadcastSenderId, null);
     assert.equal(byDefaultFromCamp.fromEmail, null);
+    const defaultFromScheduledAt = new Date(Date.now() + 10_800_000).toISOString();
     const pendingDefaultFrom = PendingApprovalOutcome.parse(
       await platform.runtime.execute(
         "broadcasts.campaign.schedule",
         {
           id: byDefaultFromCamp.id,
-          scheduledAt: new Date(Date.now() + 10_800_000).toISOString(),
+          scheduledAt: defaultFromScheduledAt,
         },
         ownerP,
         randomUUID(),
@@ -4930,7 +4984,20 @@ test(
     assert.deepEqual(defaultFromApproval.policyDecision?.factsSnapshot, {
       recipientCount: 2,
       audienceId: null,
+      audienceDefinitionHash: computeCampaignAudienceDefinitionHash({
+        audienceId: null,
+        topicKey: "*",
+        audienceFilter: { companyIds: [compId] },
+      }),
       senderId: sender.id,
+      scheduledForAt: defaultFromScheduledAt,
+      externalSend: true,
+      allowedRecipientScope: "pinned_audience",
+      targetRecordRef: {
+        module: "broadcasts",
+        type: "campaign",
+        id: byDefaultFromCamp.id,
+      },
     });
   },
 );
@@ -5374,5 +5441,1997 @@ test(
       ),
     );
     assert.equal(updated.status, "draft");
+  },
+);
+
+test(
+  "broadcasts trust grant opt-in, audienceDefinitionHash pinning, paused_policy_revoked recovery, and circuit breaker grant auto-pause",
+  { skip },
+  async () => {
+    const org = `bcast-tg-${randomUUID()}`;
+    const ownerId = `tg-owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+    await setWorkspaceAppEnabled(connection.db, org, "crm", true);
+
+    const compId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: compId,
+      name: "Trust Grant Broadcast Co",
+    });
+    await connection.db.insert(contacts).values([
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "TG One",
+        email: "tg1@launch.test",
+        companyId: compId,
+        attributes: { town: "Westport" },
+      },
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "TG Two",
+        email: "tg2@launch.test",
+        companyId: compId,
+        attributes: { town: "Westport" },
+      },
+    ]);
+
+    const sentEmails: string[] = [];
+    const grantId = "tg-broadcast-schedule";
+    const vetoGrantId = "tg-broadcast-veto";
+
+    const personalAiTokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: personalAiTokenId,
+      userId: ownerId,
+      name: "TG Broadcast AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+
+    const emailPort: EmailOutbound = {
+      provider: "resend",
+      async send({ message }) {
+        sentEmails.push(message.to);
+        return {
+          status: "sent",
+          providerMessageId: `<tg-${randomUUID()}@resend.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      publicUrl: "https://tg.example.test",
+      withCrmSearch: true,
+    });
+
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId: personalAiTokenId,
+          name: "TG Broadcast AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    // 1. broadcasts.campaign.schedule opts into allowPolicyGrant: true, send/resume do not.
+    assert.equal(
+      platform.actions.get("broadcasts.campaign.schedule").allowPolicyGrant,
+      true,
+    );
+    assert.equal(
+      platform.actions.get("broadcasts.campaign.send").allowPolicyGrant,
+      false,
+    );
+    assert.equal(
+      platform.actions.get("broadcasts.campaign.resume").allowPolicyGrant,
+      false,
+    );
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "news@mail.tg.test" },
+        secrets: {
+          emailApiKey: "mail-key-tg",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const sender = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-tg",
+          label: "TG Sender",
+          providerKind: "resend",
+          fromAddress: "news@mail.tg.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_tg_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: sender.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    for (const email of ["tg1@launch.test", "tg2@launch.test"]) {
+      await platform.runtime.execute(
+        "broadcasts.consent.record",
+        {
+          email,
+          topicKey: "town_news",
+          proofKind: "api_double_opt_in",
+          consentSource: "api:test",
+        },
+        ownerP,
+        randomUUID(),
+      );
+    }
+
+    const audience = (await platform.runtime.execute(
+      "broadcasts.audience.create",
+      {
+        name: "TG Westport",
+        slug: "tg-westport",
+        topicKey: "town_news",
+        geoFilter: { cities: ["Westport"] },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { id: string; version: number };
+
+    const camp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "TG Pinned Audience Camp",
+          subject: "Weekly Dispatch",
+          bodyMarkdown: "Pinned audience newsletter",
+          audienceId: audience.id,
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    // 2. Publish real Trust Grant pinning audienceDefinitionHash; modifying audience invalidates it.
+    const scheduleDef = platform.actions.get("broadcasts.campaign.schedule");
+    const scheduledAt = new Date(Date.now() + 60_000).toISOString();
+    const facts1 = await connection.db.transaction(async (tx) =>
+      scheduleDef.approvalPolicyFacts!(
+        { id: camp.id, scheduledAt },
+        { ...ownerP, tx, prepared: { candidates: [] } },
+      ),
+    );
+    assert.equal(facts1["externalSend"], true);
+    assert.equal(facts1["allowedRecipientScope"], "pinned_audience");
+    assert.equal(typeof facts1["audienceDefinitionHash"], "string");
+    const hash1 = facts1["audienceDefinitionHash"] as string;
+    const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+
+    const policyRev1 = (await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: null,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: grantId,
+              name: "Weekly Westport Auto Grant",
+              enabled: true,
+              actor: { kind: "personal_ai", tokenId: personalAiTokenId },
+              action: "broadcasts.campaign.schedule",
+              mode: "auto",
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 10,
+                windowHours: 24,
+                maxRecipientsPerExecution: 100,
+                maxRecipientsPerWindow: 500,
+              },
+              pinnedScope: {
+                audienceDefinitionHash: hash1,
+                senderIds: [sender.id],
+                allowedRecipientScope: "pinned_audience",
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { revision: number };
+
+    // Modify audience -> audienceDefinitionHash changes -> Trust Grant no longer matches (requires approval).
+    await platform.runtime.execute(
+      "broadcasts.audience.update",
+      {
+        id: audience.id,
+        expectedVersion: audience.version,
+        geoFilter: { cities: ["Westport", "Portland"] },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const facts2 = await connection.db.transaction(async (tx) =>
+      scheduleDef.approvalPolicyFacts!(
+        { id: camp.id, scheduledAt },
+        { ...ownerP, tx, prepared: { candidates: [] } },
+      ),
+    );
+    const hash2 = facts2["audienceDefinitionHash"] as string;
+    assert.notEqual(hash2, hash1);
+
+    const mismatchedOutcome = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        { id: camp.id, scheduledAt },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(mismatchedOutcome.status, "pending_approval");
+    await platform.runtime.execute(
+      "workspace.approval.reject",
+      { id: mismatchedOutcome.approvalId, note: "Discard after audience hash mismatch check" },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Also verify veto_window Trust Grant creates a veto-window approval when audience hash matches.
+    const policyRev2 = (await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: policyRev1.revision,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: vetoGrantId,
+              name: "Weekly Westport Veto Grant",
+              enabled: true,
+              actor: { kind: "personal_ai", tokenId: personalAiTokenId },
+              action: "broadcasts.campaign.schedule",
+              mode: "veto_window",
+              vetoWindowMinutes: 15,
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 10,
+                windowHours: 24,
+                maxRecipientsPerExecution: 100,
+                maxRecipientsPerWindow: 500,
+              },
+              pinnedScope: {
+                audienceDefinitionHash: hash2,
+                senderIds: [sender.id],
+                allowedRecipientScope: "pinned_audience",
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { revision: number };
+
+    const vetoOutcome = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        { id: camp.id, scheduledAt },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(vetoOutcome.status, "pending_approval");
+    const vetoApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: vetoOutcome.approvalId },
+      ownerP,
+    )) as { vetoExpiresAt?: string | null };
+    assert.ok(vetoApproval.vetoExpiresAt);
+    await platform.runtime.execute(
+      "workspace.approval.veto",
+      { id: vetoOutcome.approvalId, note: "Veto before scheduling auto campaign" },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Switch grant to mode: "auto" pinned to hash2 -> personalAi schedules directly without approval.
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: policyRev2.revision,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: grantId,
+              name: "Weekly Westport Auto Grant",
+              enabled: true,
+              actor: { kind: "personal_ai", tokenId: personalAiTokenId },
+              action: "broadcasts.campaign.schedule",
+              mode: "auto",
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 10,
+                windowHours: 24,
+                maxRecipientsPerExecution: 100,
+                maxRecipientsPerWindow: 500,
+              },
+              pinnedScope: {
+                audienceDefinitionHash: hash2,
+                senderIds: [sender.id],
+                allowedRecipientScope: "pinned_audience",
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // 3. Campaign scheduled under Trust Grant transitions to paused_policy_revoked on Emergency Pause.
+    const pastScheduledAt = new Date(Date.now() - 5_000).toISOString();
+    const scheduledCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        { id: camp.id, scheduledAt: pastScheduledAt },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(scheduledCamp.status, "scheduled");
+    const [scheduledRow] = await connection.db
+      .select()
+      .from(broadcastCampaigns)
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, camp.id),
+        ),
+      )
+      .limit(1);
+    assert.ok(scheduledRow?.executionAuthorizationId);
+
+    // Trigger real workspace Emergency Pause before worker promotes due scheduled campaign.
+    await platform.runtime.execute(
+      "workspace.approval.emergencyPause.set",
+      { paused: true },
+      ownerP,
+      randomUUID(),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://tg.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.equal(sentEmails.length, 0);
+    const afterPromotePaused = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: camp.id },
+        ownerP,
+      ),
+    );
+    assert.equal(afterPromotePaused.status, "paused_policy_revoked");
+
+    await platform.runtime.execute(
+      "workspace.approval.emergencyPause.set",
+      { paused: false },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Non-human automation cannot resume a paused_policy_revoked campaign without human approval.
+    const autoPrincipal: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        automation: { id: randomUUID(), revisionId: randomUUID() },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+    const autoResumeAttempt = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: camp.id },
+        autoPrincipal,
+        randomUUID(),
+      ),
+    );
+    assert.equal(autoResumeAttempt.status, "pending_approval");
+    await platform.runtime.execute(
+      "workspace.approval.reject",
+      { id: autoResumeAttempt.approvalId, note: "Automation cannot bypass human recovery" },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Human 1-click "Approve remainder manually" via broadcasts.campaign.send succeeds.
+    const resumedManually = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: camp.id, expectedVersion: afterPromotePaused.version },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(resumedManually.status, "sending");
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://tg.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.equal(sentEmails.length, 2);
+
+    // 4. Mid-flight Trust Grant pause transitions sending campaign -> paused_policy_revoked.
+    const campMid = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "TG Mid-Flight Camp",
+          subject: "Mid Flight Dispatch",
+          bodyMarkdown: "Mid flight newsletter",
+          audienceId: audience.id,
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.schedule",
+      { id: campMid.id, scheduledAt: new Date(Date.now() - 5_000).toISOString() },
+      personalAiP,
+      randomUUID(),
+    );
+    // Pause the Trust Grant while campMid is due for delivery.
+    await platform.runtime.execute(
+      "workspace.approval.grant.pause",
+      { grantId, reason: "Operator review" },
+      ownerP,
+      randomUUID(),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://tg.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.equal(sentEmails.length, 2);
+    const midFlightPaused = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: campMid.id },
+        ownerP,
+      ),
+    );
+    assert.equal(midFlightPaused.status, "paused_policy_revoked");
+
+    // Resume manually and let campMid finish delivering.
+    await platform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: campMid.id, expectedVersion: midFlightPaused.version },
+      ownerP,
+      randomUUID(),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://tg.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.equal(sentEmails.length, 4);
+
+    // 5. Circuit breaker trip auto-pauses the backing Trust Grant in workspace_grant_state.
+    await platform.runtime.execute(
+      "workspace.approval.grant.resume",
+      { grantId },
+      ownerP,
+      randomUUID(),
+    );
+    const campCb = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "TG Circuit Breaker Camp",
+          subject: "CB Dispatch",
+          bodyMarkdown: "CB newsletter",
+          audienceId: audience.id,
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.schedule",
+      { id: campCb.id, scheduledAt: new Date(Date.now() - 5_000).toISOString() },
+      personalAiP,
+      randomUUID(),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://tg.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.equal(sentEmails.length, 6);
+
+    const [deliv] = await connection.db
+      .select()
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.campaignId, campCb.id),
+        ),
+      )
+      .limit(1);
+    assert.ok(deliv?.providerMessageId);
+    // Bump sender sentCountTotal to >= 20 so a single hard bounce (> 3%) trips the circuit breaker.
+    await connection.db.execute(sql`
+      update broadcast_senders
+      set sent_count_total = 20
+      where organization_id = ${org} and id = ${sender.id}
+    `);
+    await connection.db.execute(sql`
+      update email_senders
+      set sent_count_total = 20
+      where organization_id = ${org} and id = ${sender.emailSenderId}
+    `);
+    const ingestRes = (await platform.runtime.execute(
+      "broadcasts.webhook.ingest",
+      {
+        provider: "resend",
+        sourceEventId: `cb-grant-${randomUUID()}`,
+        eventType: "email.bounced",
+        payloadHash: createHashSha256(`cb-grant-${randomUUID()}`),
+        kind: "hard_bounce",
+        recipientEmails: [deliv.email],
+        providerMessageId: deliv.providerMessageId,
+        senderId: sender.id,
+      },
+      {
+        organizationId: org,
+        actor: { kind: "service", id: "broadcasts.webhook" },
+        permissions: ["broadcasts:ingest"],
+      },
+      randomUUID(),
+    )) as { circuitBreakerTripped: boolean };
+    assert.equal(ingestRes.circuitBreakerTripped, true);
+
+    const grantStatesRes = (await platform.runtime.execute(
+      "workspace.approval.grant.states",
+      {},
+      ownerP,
+    )) as {
+      states: Array<{
+        grantId: string;
+        pausedAt: string | null;
+        autoPausedByBreaker: boolean;
+      }>;
+    };
+    const grantState = grantStatesRes.states.find((s) => s.grantId === grantId);
+    assert.ok(grantState);
+    assert.equal(grantState.autoPausedByBreaker, true);
+    assert.ok(grantState.pausedAt);
+  },
+);
+
+function createHashSha256(value: string): string {
+  return randomBytes(32).toString("hex") + value.slice(0, 0);
+}
+
+test(
+  "broadcasts loadCampaignPolicyFacts locks campaign & audience and fails closed on concurrent audience mutation",
+  { skip },
+  async () => {
+    const org = `bcast-lock-${randomUUID()}`;
+    const ownerId = `lock-owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+    await setWorkspaceAppEnabled(connection.db, org, "crm", true);
+
+    const emailPort: EmailOutbound = {
+      provider: "resend",
+      async send() {
+        return {
+          status: "sent",
+          providerMessageId: `<lock-${randomUUID()}@resend.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      publicUrl: "https://lock.example.test",
+      withCrmSearch: true,
+    });
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "news@mail.lock.test" },
+        secrets: {
+          emailApiKey: "mail-key-lock",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const sender = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-lock",
+          label: "Lock Sender",
+          providerKind: "resend",
+          fromAddress: "news@mail.lock.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_lock_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: sender.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    const audience = (await platform.runtime.execute(
+      "broadcasts.audience.create",
+      {
+        name: "Lock Westport",
+        slug: "lock-westport",
+        topicKey: "town_news",
+        geoFilter: { cities: ["Westport"] },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { id: string; version: number };
+
+    const camp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Lock Campaign",
+          subject: "Lock Subject",
+          bodyMarkdown: "Lock body",
+          audienceId: audience.id,
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    // 1. Stale prepared.audienceDefinitionHash fails closed with CONFLICT in approvalPolicyFacts and schedule handler.
+    const scheduleDef = platform.actions.get("broadcasts.campaign.schedule");
+    const scheduledAt = new Date(Date.now() + 60_000).toISOString();
+    await assert.rejects(
+      () =>
+        connection.db.transaction(async (tx) =>
+          scheduleDef.approvalPolicyFacts!(
+            { id: camp.id, scheduledAt },
+            {
+              ...ownerP,
+              tx,
+              prepared: {
+                audienceId: audience.id,
+                totalMatchedCrm: 0,
+                candidates: [],
+                evaluatedAt: new Date().toISOString(),
+                audienceDefinitionHash: "0".repeat(64),
+              },
+            },
+          ),
+        ),
+      (err: unknown) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // 2. Concurrent campaign/audience update is blocked while loadCampaignPolicyFacts holds its row locks.
+    await connection.db.transaction(async (tx) => {
+      await scheduleDef.approvalPolicyFacts!(
+        { id: camp.id, scheduledAt },
+        { ...ownerP, tx, prepared: { candidates: [] } },
+      );
+
+      await assert.rejects(
+        () =>
+          connection.db.transaction(async (concurrentTx) => {
+            await concurrentTx.execute(sql`set local lock_timeout = '50ms'`);
+            await concurrentTx
+              .update(broadcastCampaigns)
+              .set({ name: "Race Campaign" })
+              .where(
+                and(
+                  eq(broadcastCampaigns.organizationId, org),
+                  eq(broadcastCampaigns.id, camp.id),
+                ),
+              );
+          }),
+        (err: unknown) => {
+          const cause =
+            err instanceof Error
+              ? (err.cause as { code?: string; message?: string } | undefined)
+              : undefined;
+          return (
+            cause?.code === "55P03" ||
+            Boolean(cause?.message?.includes("lock timeout"))
+          );
+        },
+      );
+
+      await assert.rejects(
+        () =>
+          connection.db.transaction(async (concurrentTx) => {
+            await concurrentTx.execute(sql`set local lock_timeout = '50ms'`);
+            await concurrentTx.execute(sql`
+              update broadcast_audiences
+              set name = 'Race Audience'
+              where organization_id = ${org} and id = ${audience.id}
+            `);
+          }),
+        (err: unknown) => {
+          const cause =
+            err instanceof Error
+              ? (err.cause as { code?: string; message?: string } | undefined)
+              : undefined;
+          return (
+            cause?.code === "55P03" ||
+            Boolean(cause?.message?.includes("lock timeout"))
+          );
+        },
+      );
+    });
+  },
+);
+
+test(
+  "broadcasts Wave 3B: grant recipient cap prevents over-delivery, scheduled pause->resume works, and manual policy_revoked recovery preserves existing deliveries",
+  { skip },
+  async () => {
+    const org = `bcast-w3b-${randomUUID()}`;
+    const ownerId = `w3b-owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+    await setWorkspaceAppEnabled(connection.db, org, "crm", true);
+
+    const compId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: compId,
+      name: "Wave 3B Co",
+    });
+    await connection.db.insert(contacts).values([
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "Cap One",
+        email: "cap1@launch.test",
+        companyId: compId,
+        attributes: { town: "Westport" },
+      },
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "Cap Two",
+        email: "cap2@launch.test",
+        companyId: compId,
+        attributes: { town: "Westport" },
+      },
+    ]);
+
+    const personalAiTokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: personalAiTokenId,
+      userId: ownerId,
+      name: "Wave3B AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+
+    const sentEmails: string[] = [];
+    const emailPort: EmailOutbound = {
+      provider: "resend",
+      async send({ message }) {
+        sentEmails.push(message.to);
+        return {
+          status: "sent",
+          providerMessageId: `<w3b-${randomUUID()}@resend.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      publicUrl: "https://w3b.example.test",
+      withCrmSearch: true,
+    });
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId: personalAiTokenId,
+          name: "Wave3B AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "news@mail.w3b.test" },
+        secrets: {
+          emailApiKey: "mail-key-w3b",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const sender = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-w3b",
+          label: "Wave3B Sender",
+          providerKind: "resend",
+          fromAddress: "news@mail.w3b.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_w3b_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: sender.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    // Only cap1 has DOI consent at schedule time (cap2 confirms later!).
+    await platform.runtime.execute(
+      "broadcasts.consent.record",
+      {
+        email: "cap1@launch.test",
+        topicKey: "town_news",
+        proofKind: "api_double_opt_in",
+        consentSource: "api:test",
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const audience = (await platform.runtime.execute(
+      "broadcasts.audience.create",
+      {
+        name: "Wave3B Westport",
+        slug: "w3b-westport",
+        topicKey: "town_news",
+        geoFilter: { cities: ["Westport"] },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { id: string; version: number };
+
+    const camp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Wave3B Budget Cap",
+          subject: "Budget Check",
+          bodyMarkdown: "Budget body",
+          audienceId: audience.id,
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    const scheduleDef = platform.actions.get("broadcasts.campaign.schedule");
+    const facts = await connection.db.transaction(async (tx) =>
+      scheduleDef.approvalPolicyFacts!(
+        { id: camp.id, scheduledAt: new Date(Date.now() + 60_000).toISOString() },
+        { ...ownerP, tx, prepared: { candidates: [] } },
+      ),
+    );
+    const audienceHash = facts["audienceDefinitionHash"] as string;
+    const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: null,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: "tg-w3b-cap",
+              name: "Wave3B Auto Grant",
+              enabled: true,
+              actor: { kind: "personal_ai", tokenId: personalAiTokenId },
+              action: "broadcasts.campaign.schedule",
+              mode: "auto",
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 10,
+                windowHours: 24,
+                maxRecipientsPerExecution: 1,
+                maxRecipientsPerWindow: 10,
+              },
+              pinnedScope: {
+                audienceDefinitionHash: audienceHash,
+                senderIds: [sender.id],
+                allowedRecipientScope: "pinned_audience",
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // 1. Scheduled under Trust Grant reserves recipientCount = 1 (cap1 only).
+    const futureScheduledAt = new Date(Date.now() + 60_000).toISOString();
+    const scheduled = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        { id: camp.id, scheduledAt: futureScheduledAt },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(scheduled.status, "scheduled");
+    assert.equal(scheduled.recipientCount, 1);
+
+    // Pause -> resume while still scheduled preserves recipientCount=1 and executionAuthorizationId.
+    const pausedScheduled = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.pause",
+        { id: camp.id, expectedVersion: scheduled.version },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(pausedScheduled.status, "paused");
+    const resumedScheduled = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.resume",
+        { id: camp.id, expectedVersion: pausedScheduled.version },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(resumedScheduled.status, "scheduled");
+    assert.equal(resumedScheduled.recipientCount, 1);
+
+    // Advance scheduledAt into the past so the worker promotes the campaign.
+    await connection.db
+      .update(broadcastCampaigns)
+      .set({ scheduledAt: new Date(Date.now() - 5_000) })
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, camp.id),
+        ),
+      );
+
+    // 2. cap2 gains consent before promotion -> eligible grows to 2 (> reserved 1) -> fails closed into paused_policy_revoked.
+    await platform.runtime.execute(
+      "broadcasts.consent.record",
+      {
+        email: "cap2@launch.test",
+        topicKey: "town_news",
+        proofKind: "api_double_opt_in",
+        consentSource: "api:test",
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://w3b.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.equal(sentEmails.length, 0);
+    const overBudgetPaused = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: camp.id },
+        ownerP,
+      ),
+    );
+    assert.equal(overBudgetPaused.status, "paused_policy_revoked");
+
+    // 3. Manual resume on legacy paused_policy_revoked campaign with existing materialized deliveries does not expand to newly joined contacts.
+    const legacyCompId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: legacyCompId,
+      name: "Legacy Paused Co",
+    });
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "Legacy One",
+      email: "legacy1@launch.test",
+      companyId: legacyCompId,
+      attributes: {},
+    });
+    const legacyCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Wave3B Legacy Paused",
+          subject: "Legacy Subject",
+          bodyMarkdown: "Legacy Body",
+          audienceFilter: {
+            companyIds: [legacyCompId],
+            requireEmailOptIn: false,
+          },
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.consent.record",
+      {
+        email: "legacy1@launch.test",
+        topicKey: "marketing",
+        proofKind: "api_double_opt_in",
+        consentSource: "api:test",
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const legacySending = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: legacyCamp.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(legacySending.recipientCount, 1);
+    // Simulate mid-flight policy revocation AND a newly added eligible contact before manual recovery.
+    await connection.db
+      .update(broadcastCampaigns)
+      .set({ status: "paused_policy_revoked" })
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, legacyCamp.id),
+        ),
+      );
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "Legacy Two",
+      email: "legacy2@launch.test",
+      companyId: legacyCompId,
+      attributes: {},
+    });
+    await platform.runtime.execute(
+      "broadcasts.consent.record",
+      {
+        email: "legacy2@launch.test",
+        topicKey: "marketing",
+        proofKind: "api_double_opt_in",
+        consentSource: "api:test",
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const legacyBeforeResume = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: legacyCamp.id },
+        ownerP,
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: legacyCamp.id, expectedVersion: legacyBeforeResume.version },
+      ownerP,
+      randomUUID(),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://w3b.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.deepEqual(sentEmails, ["legacy1@launch.test"]);
+  },
+);
+
+test(
+  "broadcasts persists resolved default sender on grant-scheduled campaigns and supports resume on paused deferred segmented campaigns",
+  { skip },
+  async () => {
+    const org = `bcast-r2-${randomUUID()}`;
+    const ownerId = `r2-owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+    await setWorkspaceAppEnabled(connection.db, org, "crm", true);
+
+    const compId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: compId,
+      name: "Round 2 Co",
+    });
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "Round2 One",
+      email: "r2@launch.test",
+      companyId: compId,
+      attributes: { town: "Westport" },
+    });
+
+    const personalAiTokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: personalAiTokenId,
+      userId: ownerId,
+      name: "Round2 AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+
+    const sentFroms: string[] = [];
+    const emailPort: EmailOutbound = {
+      provider: "resend",
+      async send({ message }) {
+        sentFroms.push(message.from);
+        return {
+          status: "sent",
+          providerMessageId: `<r2-${randomUUID()}@resend.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      publicUrl: "https://r2.example.test",
+      withCrmSearch: true,
+    });
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId: personalAiTokenId,
+          name: "Round2 AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "sender-a@mail.r2.test" },
+        secrets: {
+          emailApiKey: "mail-key-r2",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const senderA = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-a",
+          label: "Sender A",
+          providerKind: "resend",
+          fromAddress: "sender-a@mail.r2.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_a_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const senderB = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-b",
+          label: "Sender B",
+          providerKind: "resend",
+          fromAddress: "sender-b@mail.r2.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_b_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(offlineBroadcastDns, async () => {
+      await platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: senderA.id },
+        ownerP,
+        randomUUID(),
+      );
+      await platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: senderB.id },
+        ownerP,
+        randomUUID(),
+      );
+    });
+
+    await platform.runtime.execute(
+      "broadcasts.consent.record",
+      {
+        email: "r2@launch.test",
+        topicKey: "town_news",
+        proofKind: "api_double_opt_in",
+        consentSource: "api:test",
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const audience = (await platform.runtime.execute(
+      "broadcasts.audience.create",
+      {
+        name: "Round2 Westport",
+        slug: "r2-westport",
+        topicKey: "town_news",
+        geoFilter: { cities: ["Westport"] },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { id: string };
+
+    // 1. Campaign created with null sender resolves default senderA at schedule time and persists it.
+    const camp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Null Sender Grant Camp",
+          subject: "Pinned Sender A",
+          bodyMarkdown: "Body",
+          audienceId: audience.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(camp.broadcastSenderId, null);
+    assert.equal(camp.fromEmail, null);
+
+    const scheduleDef = platform.actions.get("broadcasts.campaign.schedule");
+    const facts = await connection.db.transaction(async (tx) =>
+      scheduleDef.approvalPolicyFacts!(
+        { id: camp.id, scheduledAt: new Date(Date.now() + 60_000).toISOString() },
+        { ...ownerP, tx, prepared: { candidates: [] } },
+      ),
+    );
+    const audienceHash = facts["audienceDefinitionHash"] as string;
+    const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: null,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: "tg-sender-a-pin",
+              name: "Pin Sender A",
+              enabled: true,
+              actor: { kind: "personal_ai", tokenId: personalAiTokenId },
+              action: "broadcasts.campaign.schedule",
+              mode: "auto",
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 5,
+                windowHours: 24,
+                maxRecipientsPerExecution: 50,
+                maxRecipientsPerWindow: 100,
+              },
+              pinnedScope: {
+                audienceDefinitionHash: audienceHash,
+                senderIds: [senderA.id],
+                allowedRecipientScope: "pinned_audience",
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const scheduled = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        { id: camp.id, scheduledAt: new Date(Date.now() - 5_000).toISOString() },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(scheduled.broadcastSenderId, senderA.id);
+    assert.equal(scheduled.fromEmail, "sender-a@mail.r2.test");
+
+    // Mutate workspace defaultFromEmail from A -> B before dispatch; delivery must still NEVER send via B.
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "sender-b@mail.r2.test" },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://r2.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.deepEqual(sentFroms, ["sender-a@mail.r2.test"]);
+
+    // Even if broadcastSenderId/fromEmail were cleared on a grant-backed campaign, worker refuses to swap to default B.
+    const campUnpersisted = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Null Sender Refuses Default Swap",
+          subject: "No Swap",
+          bodyMarkdown: "Body",
+          audienceId: audience.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "sender-a@mail.r2.test" },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.schedule",
+      { id: campUnpersisted.id, scheduledAt: new Date(Date.now() - 5_000).toISOString() },
+      personalAiP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "sender-b@mail.r2.test" },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    // Simulate a legacy row where sender fields were null despite executionAuthorizationId -> pauses to paused_policy_revoked instead of sending via B.
+    await connection.db
+      .update(broadcastCampaigns)
+      .set({ broadcastSenderId: null, fromEmail: null })
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, campUnpersisted.id),
+        ),
+      );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://r2.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.deepEqual(sentFroms, ["sender-a@mail.r2.test"]);
+    const refusedSwap = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: campUnpersisted.id },
+        ownerP,
+      ),
+    );
+    assert.equal(refusedSwap.status, "paused_policy_revoked");
+
+    // 2. broadcasts.campaign.resume succeeds on paused deferred segmented campaign via prepareOutsideTx.
+    const campResumeSeg = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Paused Deferred Segmented",
+          subject: "Resume Segmented",
+          bodyMarkdown: "Body",
+          audienceId: audience.id,
+          broadcastSenderId: senderA.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await connection.db
+      .update(broadcastCampaigns)
+      .set({
+        status: "paused",
+        pausedAt: new Date(),
+        scheduledAt: new Date(Date.now() + 60_000),
+      })
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, campResumeSeg.id),
+        ),
+      );
+    const resumedSeg = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.resume",
+        { id: campResumeSeg.id, expectedVersion: campResumeSeg.version },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(resumedSeg.status, "scheduled");
+  },
+);
+
+test(
+  "broadcasts enforces immutable authorization factsJson in handlers and workers and rejects backdated Trust Grant budget bypass",
+  { skip },
+  async () => {
+    const org = `bcast-r3-${randomUUID()}`;
+    const ownerId = `r3-owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+    await setWorkspaceAppEnabled(connection.db, org, "crm", true);
+
+    const personalAiTokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: personalAiTokenId,
+      userId: ownerId,
+      name: "Round3 AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+
+    const sentEmails: string[] = [];
+    const emailPort: EmailOutbound = {
+      provider: "resend",
+      async send({ message }) {
+        sentEmails.push(message.to);
+        return {
+          status: "sent",
+          providerMessageId: `<r3-${randomUUID()}@resend.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      publicUrl: "https://r3.example.test",
+      withCrmSearch: true,
+    });
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId: personalAiTokenId,
+          name: "Round3 AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "sender-a@mail.r3.test" },
+        secrets: {
+          emailApiKey: "mail-key-r3",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const senderA = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "r3-sender-a",
+          label: "R3 Sender A",
+          providerKind: "resend",
+          fromAddress: "sender-a@mail.r3.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_r3_a_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const senderB = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "r3-sender-b",
+          label: "R3 Sender B",
+          providerKind: "resend",
+          fromAddress: "sender-b@mail.r3.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_r3_b_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(offlineBroadcastDns, async () => {
+      await platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: senderA.id },
+        ownerP,
+        randomUUID(),
+      );
+      await platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: senderB.id },
+        ownerP,
+        randomUUID(),
+      );
+    });
+
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "Round3 C1",
+      email: "r3-c1@launch.test",
+    });
+    await platform.runtime.execute(
+      "broadcasts.consent.record",
+      {
+        email: "r3-c1@launch.test",
+        topicKey: "r3_news",
+        proofKind: "api_double_opt_in",
+        consentSource: "api:test",
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const scheduleDef = platform.actions.get("broadcasts.campaign.schedule");
+    const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+
+    const camp1 = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "R3 Budget Cap Camp 1",
+          subject: "Cap 1",
+          bodyMarkdown: "Body 1",
+          topicKey: "r3_news",
+          broadcastSenderId: senderA.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const facts1 = await connection.db.transaction(async (tx) =>
+      scheduleDef.approvalPolicyFacts!(
+        { id: camp1.id, scheduledAt: new Date(Date.now() + 60_000).toISOString() },
+        { ...ownerP, tx, prepared: { candidates: [] } },
+      ),
+    );
+    const audienceHash = facts1["audienceDefinitionHash"] as string;
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: null,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: "tg-r3-budget",
+              name: "R3 1-Recipient Window Grant",
+              enabled: true,
+              actor: { kind: "personal_ai", tokenId: personalAiTokenId },
+              action: "broadcasts.campaign.schedule",
+              mode: "auto",
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 5,
+                windowHours: 24,
+                maxRecipientsPerExecution: 5,
+                maxRecipientsPerWindow: 1,
+              },
+              pinnedScope: {
+                audienceDefinitionHash: audienceHash,
+                senderIds: [senderA.id],
+                allowedRecipientScope: "pinned_audience",
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // 1. Schedule camp1 (1 recipient) -> consumes the 1-recipient 24h budget.
+    const scheduledCamp1 = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        {
+          id: camp1.id,
+          scheduledAt: new Date(Date.now() - 1_000).toISOString(),
+        },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(scheduledCamp1.status, "scheduled");
+    assert.equal(scheduledCamp1.recipientCount, 1);
+    const [camp1Row] = await connection.db
+      .select()
+      .from(broadcastCampaigns)
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, camp1.id),
+        ),
+      )
+      .limit(1);
+    assert.ok(camp1Row?.executionAuthorizationId);
+
+    // 2. Backdating camp1's submission window (created_at / window_start_at / window_end_at)
+    // while keeping scheduled_for_at in the current delivery window proves the clamped
+    // delivery-window check itself blocks a 2nd backdated scheduledAt (now - 72h) request.
+    await connection.db.execute(sql`
+      UPDATE workspace_grant_reservations
+      SET
+        created_at = NOW() - INTERVAL '72 hours',
+        window_start_at = NOW() - INTERVAL '96 hours',
+        window_end_at = NOW() - INTERVAL '72 hours'
+      WHERE organization_id = ${org}
+    `);
+
+    const campBackdated = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "R3 Backdated Bypass",
+          subject: "Backdated",
+          bodyMarkdown: "Body",
+          topicKey: "r3_news",
+          broadcastSenderId: senderA.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const backdatedOutcome = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        {
+          id: campBackdated.id,
+          scheduledAt: new Date(Date.now() - 72 * 3_600_000).toISOString(),
+        },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(backdatedOutcome.status, "pending_approval");
+
+    // 3. Worker refuses promotion if live consent growth pushes recipient count past auth.factsJson.recipientCount (1).
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "Round3 C2",
+      email: "r3-c2@launch.test",
+    });
+    await platform.runtime.execute(
+      "broadcasts.consent.record",
+      {
+        email: "r3-c2@launch.test",
+        topicKey: "r3_news",
+        proofKind: "api_double_opt_in",
+        consentSource: "api:test",
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://r3.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.equal(sentEmails.length, 0);
+    const camp1PausedGrowth = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: camp1.id },
+        ownerP,
+      ),
+    );
+    assert.equal(camp1PausedGrowth.status, "paused_policy_revoked");
+
+    // 4. Handler fails closed with CONFLICT if resolved recipients > auth.factsJson.recipientCount or sender diverges from auth.factsJson.senderId.
+    await connection.db
+      .update(broadcastCampaigns)
+      .set({ status: "draft", pausedAt: null, scheduledAt: null })
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, camp1.id),
+        ),
+      );
+    await assert.rejects(
+      connection.db.transaction(async (tx) =>
+        scheduleDef.handler(
+          {
+            id: camp1.id,
+            scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+          {
+            organizationId: org,
+            actor: personalAiP.actor,
+            permissions: [...personalAiP.permissions],
+            tx,
+            executionAuthorizationId: camp1Row.executionAuthorizationId!,
+            touch: () => {},
+          },
+        ),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Also verify senderId mismatch against auth.factsJson.senderId fails closed in handler (CONFLICT) and worker (paused_policy_revoked).
+    await connection.db
+      .update(broadcastCampaigns)
+      .set({ broadcastSenderId: senderB.id, fromEmail: "sender-b@mail.r3.test" })
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, camp1.id),
+        ),
+      );
+    await assert.rejects(
+      connection.db.transaction(async (tx) =>
+        scheduleDef.handler(
+          {
+            id: camp1.id,
+            scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+          {
+            organizationId: org,
+            actor: personalAiP.actor,
+            permissions: [...personalAiP.permissions],
+            tx,
+            executionAuthorizationId: camp1Row.executionAuthorizationId!,
+            touch: () => {},
+          },
+        ),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Re-put camp1 into scheduled status with senderB while auth.factsJson pins senderA -> worker must pause instead of sending.
+    await connection.db
+      .update(broadcastCampaigns)
+      .set({
+        status: "scheduled",
+        scheduledAt: new Date(Date.now() - 1_000),
+        pausedAt: null,
+        recipientCount: 2,
+      })
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, camp1.id),
+        ),
+      );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      runBroadcastsDeliveryOnce(
+        {
+          runtime: platform.runtime,
+          db: connection.db,
+          ports: platform.ports,
+          bus: platform.bus,
+          config: { publicUrl: "https://r3.example.test" },
+        },
+        org,
+      ),
+    );
+    assert.equal(sentEmails.length, 0);
+    const camp1PausedSender = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: camp1.id },
+        ownerP,
+      ),
+    );
+    assert.equal(camp1PausedSender.status, "paused_policy_revoked");
   },
 );

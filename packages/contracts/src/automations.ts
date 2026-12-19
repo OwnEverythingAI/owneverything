@@ -504,6 +504,7 @@ export type DeletedScheduledJob = z.infer<typeof DeletedScheduledJob>;
 
 export const ListScheduledJobRuns = z.strictObject({
   scheduleId: z.uuid().optional(),
+  runId: z.uuid().optional(),
   status: ScheduledRunStatus.optional(),
   limit: z.number().int().min(1).max(100).default(50),
 });
@@ -543,6 +544,7 @@ export const ReportPairedScheduledRun = z.strictObject({
   error: z.string().max(4000).optional(),
   approvalId: z.uuid().optional(),
   pausedForApproval: z.boolean().optional(),
+  resumeAfterApproval: z.boolean().optional(),
 });
 export type ReportPairedScheduledRun = z.infer<typeof ReportPairedScheduledRun>;
 
@@ -574,6 +576,17 @@ export const ScriptRunnerPort = definePort<ScriptRunnerService>(
   "automations.script-runner",
   "experimental",
 );
+
+export const SCHEDULE_LINEAGE_CTX_SYMBOL = Symbol.for(
+  "owneverything.automations.scheduleLineage",
+);
+
+export interface ScheduleLineageContext {
+  readonly scheduleId: string;
+  readonly scheduleRunId: string;
+  readonly scheduleDefinitionHash: string;
+  readonly triggerKind: "cron" | "manual" | "resumed";
+}
 
 export interface ScheduleLineageLookupInput {
   readonly organizationId: string;
@@ -629,6 +642,27 @@ export interface ScheduleStandingService {
     db: unknown,
     request: ScheduleStandingRequest,
   ): Promise<ScheduleStandingResult>;
+  verifyPairedRunLease?(
+    db: unknown,
+    input: {
+      organizationId: string;
+      scheduleRunId: string;
+      leaseToken: string;
+      callerUserId: string;
+    },
+  ): Promise<
+    | { ok: true; scheduleId: string; scheduleDefinitionHash: string }
+    | { ok: false }
+  >;
+  lookupScheduledRunLineage?(
+    db: unknown,
+    input: { organizationId: string; scheduleRunId: string },
+  ): Promise<{
+    scheduleId: string;
+    scheduleRunId: string;
+    scheduleDefinitionHash: string;
+    responsibleMemberId: string;
+  } | null>;
 }
 
 /**

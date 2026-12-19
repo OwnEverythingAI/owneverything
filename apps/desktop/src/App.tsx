@@ -30,26 +30,31 @@ import {
   getTotalAttentionCount,
   requiresDirectHumanConfirmation,
 } from "./store/cockpitStore.ts";
-import type {
-  ActiveTurnsPayload,
-  ApprovalNotificationEvent,
-  ApprovalWithWorkspace,
-  InlineView,
-  InlineWebviewBounds,
-  MigrateLocalToCloudResponse,
-  NotificationClickedPayload,
-  OAuthFlowState,
-  OAuthPairingStateEvent,
-  OperationState,
-  PendingAppRoute,
-  RunUpdateEvent,
-  SetInlineWorkspaceViewInput,
-  SidecarStatusEvent,
-  ThreadSummary,
-  TrayActionPayload,
-  WorkspaceEnabledAppsEvent,
-  WorkspaceRouteTarget,
-  WorkspaceSyncStateEvent,
+import {
+  formatApprovalStatusLabel,
+  formatVetoCountdown,
+  isPendingApprovalStatus,
+  isPendingVetoStatus,
+  type ActiveTurnsPayload,
+  type ApprovalNotificationEvent,
+  type ApprovalWithWorkspace,
+  type InlineView,
+  type InlineWebviewBounds,
+  type MigrateLocalToCloudResponse,
+  type NotificationClickedPayload,
+  type OAuthFlowState,
+  type OAuthPairingStateEvent,
+  type OperationState,
+  type PendingAppRoute,
+  type RunUpdateEvent,
+  type SetInlineWorkspaceViewInput,
+  type SidecarStatusEvent,
+  type ThreadSummary,
+  type TrayActionPayload,
+  type WorkspaceApprovalDecision,
+  type WorkspaceEnabledAppsEvent,
+  type WorkspaceRouteTarget,
+  type WorkspaceSyncStateEvent,
 } from "./types.ts";
 
 export function computeInlineWebviewSyncInput(params: {
@@ -434,8 +439,11 @@ export function App() {
       (sum, t) => sum + (t.pendingInteractionCount ?? 0),
       0,
     );
-    return state.approvals.length + threadPending;
-  }, [state.approvals.length, activeThreads]);
+    const activeApprovalsCount = state.approvals.filter((a) =>
+      isPendingApprovalStatus(a.approval.status),
+    ).length;
+    return activeApprovalsCount + threadPending;
+  }, [state.approvals, activeThreads]);
 
   const localRunning = isLocalWorkspaceRunning(state.localStatus);
   const overlayActive =
@@ -1301,15 +1309,35 @@ export function ApprovalsInlineView({
   readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly onResolve: (
     item: ApprovalWithWorkspace,
-    decision: "approve" | "reject",
+    decision: WorkspaceApprovalDecision,
   ) => void;
   readonly onOpenInApp: (item: ApprovalWithWorkspace) => void;
   readonly onOpenPolicy: () => void;
   readonly onRefresh: () => void;
 }) {
-  const pending = approvals.filter((a) => a.approval.status === "pending");
-  const history = approvals.filter((a) => a.approval.status !== "pending");
+  const pending = approvals.filter((a) =>
+    isPendingApprovalStatus(a.approval.status),
+  );
+  const history = approvals.filter(
+    (a) => !isPendingApprovalStatus(a.approval.status),
+  );
   const shown = subNavIndex === 1 ? history : pending;
+  const hasPendingVetoCountdown = pending.some(
+    (a) =>
+      isPendingVetoStatus(a.approval.status) &&
+      typeof a.approval.vetoExpiresAt === "string" &&
+      a.approval.vetoExpiresAt.length > 0,
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasPendingVetoCountdown) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
+    return () => clearInterval(timer);
+  }, [hasPendingVetoCountdown]);
 
   return (
     <section className="main" aria-label="Approvals">
@@ -1340,29 +1368,46 @@ export function ApprovalsInlineView({
           shown.map((item) => {
             const cp = item.approval.checkpoint;
             const op = operationsByKey[`approval:${item.approval.id}`];
-            const isPending = item.approval.status === "pending";
+            const isPending = isPendingApprovalStatus(item.approval.status);
             if (!isPending) {
+              const resolutionTag = (
+                item.approval as ApprovalWithWorkspace["approval"] & {
+                  readonly resolution?: unknown;
+                }
+              ).resolution;
+              const statusLabel = formatApprovalStatusLabel(
+                item.approval.status,
+                resolutionTag,
+              );
               return (
                 <div key={item.approval.id} className="done">
                   {item.approval.status === "approved" && (
                     <CockpitIcon name="check" size={14} />
                   )}
                   <span>
-                    <b>{item.approval.action}</b> · {item.approval.status} (
+                    <b>{item.approval.action}</b> · {statusLabel} (
                     {item.workspaceName})
                   </span>
                 </div>
               );
             }
+            const isVetoWindow = isPendingVetoStatus(item.approval.status);
+            const vetoCountdown = isVetoWindow
+              ? formatVetoCountdown(item.approval.vetoExpiresAt, nowMs)
+              : null;
             const humanOnly = requiresDirectHumanConfirmation(item.approval);
             const isForbiddenError = op?.errorCode === "FORBIDDEN";
             return (
               <div key={item.approval.id} className="card">
                 <div className="lab">
                   <span>
-                    {humanOnly
-                      ? "Direct human confirmation required"
-                      : "Needs your approval"}
+                    {isVetoWindow
+                      ? vetoCountdown
+                        ? `Veto window active · ${vetoCountdown}`
+                        : "Veto window active"
+                      : humanOnly
+                        ? "Direct human confirmation required"
+                        : "Needs your approval"}
                   </span>
                 </div>
                 <div className="ct">{item.approval.action}</div>
@@ -1371,10 +1416,26 @@ export function ApprovalsInlineView({
                   <dd>{item.workspaceName}</dd>
                   <dt>Risk tier</dt>
                   <dd>{item.approval.riskTier}</dd>
+                  {isVetoWindow && item.approval.vetoExpiresAt && (
+                    <>
+                      <dt>Auto-runs</dt>
+                      <dd>
+                        {vetoCountdown
+                          ? `${vetoCountdown} (${item.approval.vetoExpiresAt})`
+                          : item.approval.vetoExpiresAt}
+                      </dd>
+                    </>
+                  )}
                   {item.approval.reason && (
                     <>
                       <dt>Reason</dt>
                       <dd>{item.approval.reason}</dd>
+                    </>
+                  )}
+                  {isVetoWindow && item.approval.deliveryEscalationRequired && (
+                    <>
+                      <dt>Notice</dt>
+                      <dd>Delivery escalation active — confirm or veto before window closes.</dd>
                     </>
                   )}
                 </dl>
@@ -1393,7 +1454,55 @@ export function ApprovalsInlineView({
                   </div>
                 )}
                 <div className="acts">
-                  {humanOnly ? (
+                  {isVetoWindow ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={op?.busy}
+                        onClick={() => onResolve(item, "veto")}
+                      >
+                        Cancel / Veto
+                      </button>
+                      {humanOnly ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn p"
+                            disabled={op?.busy}
+                            onClick={() => onOpenInApp(item)}
+                          >
+                            Open in App
+                          </button>
+                          <span className="hint">
+                            Direct human confirmation is required in the workspace app to run now.
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="btn p"
+                            disabled={op?.busy}
+                            onClick={() => onResolve(item, "run_now")}
+                          >
+                            Run now
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={op?.busy}
+                            onClick={() => onOpenInApp(item)}
+                          >
+                            Open in App
+                          </button>
+                          <span className="hint">
+                            Auto-executes when the veto window expires unless vetoed.
+                          </span>
+                        </>
+                      )}
+                    </>
+                  ) : humanOnly ? (
                     <>
                       <button
                         type="button"

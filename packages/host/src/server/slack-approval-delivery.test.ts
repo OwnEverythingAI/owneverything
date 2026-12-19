@@ -246,3 +246,40 @@ test("the plugin provides notifications.delivery only when configured", () => {
   slackApprovalDeliveryPlugin().install({ ports } as never);
   assert.equal(provided.length, 1);
 });
+
+test("the adapter delivers veto-window cards with status=pending_veto and vetoExpiresAt", async () => {
+  const vetoApproval = {
+    ...approval,
+    action: "broadcasts.campaign.schedule",
+    status: "pending_veto" as const,
+    vetoExpiresAt: "2026-12-19T02:30:00.000Z",
+  };
+  const { calls, delivery } = adapter(() =>
+    ok({ ok: true, channel: "D0123456789", ts: "1800000000.000300" }),
+  );
+  assert.deepEqual(
+    await delivery.deliver(
+      request({
+        kind: "approval-veto-window" as const,
+        approval: vetoApproval,
+      }),
+    ),
+    {
+      status: "sent",
+      messageId: "1800000000.000300",
+      conversationId: "D0123456789",
+    },
+  );
+  assert.equal(calls.length, 1);
+  const posted = JSON.parse(String(calls[0]!.init.body)) as {
+    text: string;
+    blocks: unknown[];
+  };
+  const expected = slackApprovalCard(vetoApproval, {
+    inboxUrl: INBOX_URL,
+    kind: "approval-veto-window",
+  });
+  assert.equal(posted.text, expected.text);
+  assert.deepEqual(posted.blocks, expected.blocks);
+  assert.match(posted.text, /Auto-runs at 2026-12-19 02:30 UTC unless cancelled/);
+});

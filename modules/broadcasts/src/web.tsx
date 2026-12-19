@@ -90,6 +90,7 @@ const STATUS_LABELS: Record<CampaignStatus, string> = {
   sending: "Sending",
   paused: "Paused",
   paused_circuit_breaker: "Paused (Circuit Breaker)",
+  paused_policy_revoked: "Paused (policy revoked)",
   sent: "Sent",
   cancelled: "Cancelled",
 };
@@ -100,6 +101,7 @@ const STATUS_BADGE_CLASS: Record<CampaignStatus, string> = {
   sending: "badge warning",
   paused: "badge warning",
   paused_circuit_breaker: "badge danger",
+  paused_policy_revoked: "badge danger",
   sent: "badge success",
   cancelled: "badge",
 };
@@ -386,12 +388,18 @@ function LiveBroadcasts({
 
   async function handleSend(campaign: CampaignView) {
     if (saving) return;
+    const isPolicyRevoked = campaign.status === "paused_policy_revoked";
     const confirmed = confirm
       ? await confirm({
-          title: `Send "${campaign.name}"?`,
-          message:
-            "This snapshots eligible contacts and begins sending campaign emails.",
-          confirmLabel: "Send campaign",
+          title: isPolicyRevoked
+            ? `Approve remainder of "${campaign.name}" manually?`
+            : `Send "${campaign.name}"?`,
+          message: isPolicyRevoked
+            ? "This campaign was paused because its policy grant or authorization was paused or revoked. Manually approve to resume sending the remaining recipients."
+            : "This snapshots eligible contacts and begins sending campaign emails.",
+          confirmLabel: isPolicyRevoked
+            ? "Approve remainder manually"
+            : "Send campaign",
         })
       : true;
     if (!confirmed) return;
@@ -1024,7 +1032,8 @@ function LiveBroadcasts({
                   {canSend &&
                     (selected.status === "draft" ||
                       selected.status === "scheduled" ||
-                      selected.status === "paused") && (
+                      selected.status === "paused" ||
+                      selected.status === "paused_policy_revoked") && (
                       <button
                         type="button"
                         className="primary"
@@ -1032,9 +1041,11 @@ function LiveBroadcasts({
                         onClick={() => void handleSend(selected)}
                       >
                         <PaperPlaneTilt size={14} aria-hidden="true" />
-                        {selected.status === "paused"
-                          ? "Resume send"
-                          : "Send now"}
+                        {selected.status === "paused_policy_revoked"
+                          ? "Approve remainder manually"
+                          : selected.status === "paused"
+                            ? "Resume send"
+                            : "Send now"}
                       </button>
                     )}
                   {canSend &&
@@ -1065,6 +1076,15 @@ function LiveBroadcasts({
                     )}
                 </div>
               </div>
+
+              {selected.status === "paused_policy_revoked" && (
+                <p className="notice warn" role="status">
+                  This campaign was paused because its trust grant or policy
+                  authorization was paused or revoked. Review the remaining
+                  recipients and click &ldquo;Approve remainder manually&rdquo;
+                  to continue sending.
+                </p>
+              )}
 
               <div className="broadcasts-section">
                 <dl className="record-properties">

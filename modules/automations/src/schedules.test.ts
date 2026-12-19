@@ -8,11 +8,13 @@ import {
   ClaimPairedScheduledRunsResult,
   DeletedScheduledJob,
   PLUGIN_API_VERSION,
+  PendingApprovalOutcome,
   RequestApprovalCheckpointResult,
   ScheduledJob,
   ScheduledJobList,
   ScheduledJobRun,
   ScheduledJobRunList,
+  ScheduleStandingPort,
   ScriptRunnerPort,
   WorkspaceApproval,
   type ScriptRunnerExecutionInput,
@@ -29,7 +31,10 @@ import {
   WorkerLoopRegistry,
   createDb,
   migrateCore,
+  personalMcpTokens,
+  personalTokenHash,
   setWorkspaceAppEnabled,
+  workspaceApprovals,
   type Db,
   type Principal,
   type ServerPlugin,
@@ -38,6 +43,7 @@ import { workspacePlugin } from "@owneverything/core/workspace";
 import { serviceId } from "./index.ts";
 import { scheduledJobs, scheduledRuns } from "./schema.ts";
 import {
+  computeScheduleDefinitionHash,
   createAutomationsPlugin,
   nextScheduledJobWakeAt,
   parseGatekeeperOutput,
@@ -974,7 +980,7 @@ test(
 
     const grants = {
       owner: [...rolePermissions.owner, "agents:manage"],
-      editor: rolePermissions.editor,
+      editor: [...rolePermissions.editor, "configuration:publish"],
       viewer: rolePermissions.viewer,
     } as const;
     const { runtime, ports } = buildModuleHarness(
@@ -1284,5 +1290,911 @@ test(
       }),
     );
     assert.equal(failedRun.status, "failed");
+  },
+);
+
+test(
+  "ScheduleStandingPort enforces enabled/allowOneShotDisabled and definition hash pinning, and sweep cleans up vetoed/expired paused runs",
+  { skip },
+  async () => {
+    const grants = {
+      owner: [...rolePermissions.owner, "agents:manage"],
+      editor: [...rolePermissions.editor, "configuration:publish"],
+      viewer: rolePermissions.viewer,
+    } as const;
+    const { runtime, ports } = buildModuleHarness(undefined, [], grants);
+    const organizationId = `sched-standing-${randomUUID()}`;
+    await setWorkspaceAppEnabled(db, organizationId, "automations", true);
+
+    const owner = await seedMember(organizationId, "owner");
+    const ownerPrincipal: Principal = {
+      ...owner,
+      permissions: [...grants.owner],
+    };
+    const callAs =
+      (principal: Principal) => (name: string, input: unknown) =>
+        runtime.execute(name, input, principal, randomUUID());
+
+    const standingPort = ports.get(ScheduleStandingPort);
+    assert.ok(standingPort);
+
+    // 1. One-shot schedule auto-disables on dispatch; allowOneShotDisabled=true allows it, omitted refuses.
+    const oneShotJob = ScheduledJob.parse(
+      await callAs(ownerPrincipal)("automations.schedule.create", {
+        name: "One-Shot Standing",
+        scheduleKind: "once",
+        runAt: new Date(Date.now() - 5000).toISOString(),
+        mode: "script",
+        executionTarget: "paired_desktop",
+        scriptConfig: { commandId: "one-shot-cmd" },
+      }),
+    );
+    const hashBeforeDispatch = computeScheduleDefinitionHash(oneShotJob);
+    const activeStanding = await standingPort.standing(db, {
+      organizationId,
+      scheduleId: oneShotJob.id,
+      expectedDefinitionHash: hashBeforeDispatch,
+    });
+    assert.equal(activeStanding.ok, true);
+    if (activeStanding.ok) {
+      assert.equal(activeStanding.scheduleDefinitionHash, hashBeforeDispatch);
+      assert.equal(activeStanding.responsibleMemberId, owner.actor.id);
+    }
+
+    const workerPrincipal: Principal = {
+      organizationId,
+      actor: { kind: "service", id: serviceId },
+      permissions: ["automations:run"],
+    };
+    await runtime.execute(
+      "automations.schedule.dispatch",
+      {},
+      workerPrincipal,
+      randomUUID(),
+    );
+
+    const deniedDisabled = await standingPort.standing(db, {
+      organizationId,
+      scheduleId: oneShotJob.id,
+    });
+    assert.equal(deniedDisabled.ok, false);
+
+    const allowedOneShot = await standingPort.standing(db, {
+      organizationId,
+      scheduleId: oneShotJob.id,
+      expectedDefinitionHash: hashBeforeDispatch,
+      allowOneShotDisabled: true,
+    });
+    assert.equal(allowedOneShot.ok, true);
+
+    // 2. Cron schedule disabled is refused even with allowOneShotDisabled=true, and edit changes hash.
+    const cronJob = ScheduledJob.parse(
+      await callAs(ownerPrincipal)("automations.schedule.create", {
+        name: "Cron Standing",
+        scheduleKind: "cron",
+        cronExpression: "0 9 * * *",
+        mode: "agent",
+        agentId: "agent:cron-standing",
+        prompt: "Initial prompt",
+      }),
+    );
+    const initialCronHash = computeScheduleDefinitionHash(cronJob);
+    const editedCronJob = ScheduledJob.parse(
+      await callAs(ownerPrincipal)("automations.schedule.update", {
+        id: cronJob.id,
+        expectedVersion: cronJob.version,
+        prompt: "Changed prompt",
+      }),
+    );
+    const updatedCronHash = computeScheduleDefinitionHash(editedCronJob);
+    assert.notEqual(updatedCronHash, initialCronHash);
+
+    const hashMismatch = await standingPort.standing(db, {
+      organizationId,
+      scheduleId: cronJob.id,
+      expectedDefinitionHash: initialCronHash,
+    });
+    assert.equal(hashMismatch.ok, false);
+
+    await callAs(ownerPrincipal)("automations.schedule.update", {
+      id: cronJob.id,
+      expectedVersion: editedCronJob.version,
+      enabled: false,
+    });
+    const disabledCron = await standingPort.standing(db, {
+      organizationId,
+      scheduleId: cronJob.id,
+      allowOneShotDisabled: true,
+    });
+    assert.equal(disabledCron.ok, false);
+
+    // Manually disabled / unrun one-shot schedule stays blocked even with allowOneShotDisabled=true.
+    const unrunOneShot = ScheduledJob.parse(
+      await callAs(ownerPrincipal)("automations.schedule.create", {
+        name: "Unrun One-Shot",
+        scheduleKind: "once",
+        runAt: new Date(Date.now() + 600_000).toISOString(),
+        mode: "agent",
+        agentId: "agent:unrun-oneshot",
+        prompt: "Never dispatched",
+        enabled: false,
+      }),
+    );
+    const unrunDisabled = await standingPort.standing(db, {
+      organizationId,
+      scheduleId: unrunOneShot.id,
+      allowOneShotDisabled: true,
+    });
+    assert.equal(unrunDisabled.ok, false);
+
+    // 3. Sweep fails paused_approval scheduled_runs when checkpoint approval is vetoed or expired.
+    const pairedJob = ScheduledJob.parse(
+      await callAs(ownerPrincipal)("automations.schedule.create", {
+        name: "Checkpoint Veto/Expired Sweep",
+        scheduleKind: "cron",
+        cronExpression: "0 10 * * *",
+        mode: "script",
+        executionTarget: "paired_desktop",
+        scriptConfig: { commandId: "sweep-check" },
+      }),
+    );
+    for (const terminalStatus of ["vetoed", "expired"] as const) {
+      const triggered = ScheduledJobRun.parse(
+        await callAs(ownerPrincipal)("automations.schedule.trigger", {
+          id: pairedJob.id,
+        }),
+      );
+      const claimed = ClaimPairedScheduledRunsResult.parse(
+        await callAs(ownerPrincipal)("automations.schedule.claimPaired", {
+          limit: 10,
+        }),
+      );
+      const claimItem = claimed.runs.find((r) => r.run.id === triggered.id);
+      assert.ok(claimItem?.run.leaseToken);
+
+      const cp = RequestApprovalCheckpointResult.parse(
+        await callAs(ownerPrincipal)("workspace.approval.requestCheckpoint", {
+          checkpoint: {
+            pipelineId: `schedule:${pairedJob.id}`,
+            scheduleId: pairedJob.id,
+            scheduleRunId: triggered.id,
+            stepIndex: 0,
+            totalSteps: 1,
+            stepTitle: "Step 1",
+            commandPreview: "./step1.sh",
+            remainingSteps: [],
+            resumeContext: {},
+          },
+        }),
+      );
+      await callAs(ownerPrincipal)("automations.schedule.reportPaired", {
+        runId: triggered.id,
+        leaseToken: claimItem.run.leaseToken,
+        approvalId: cp.approvalId,
+        pausedForApproval: true,
+      });
+      await db
+        .update(workspaceApprovals)
+        .set({ status: terminalStatus })
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, organizationId),
+            eq(workspaceApprovals.id, cp.approvalId),
+          ),
+        );
+
+      const ran = await runScheduledJobsOnce(
+        { db, runtime, ports, grants },
+        organizationId,
+      );
+      assert.equal(ran, true);
+
+      const [sweptRun] = await db
+        .select()
+        .from(scheduledRuns)
+        .where(
+          and(
+            eq(scheduledRuns.organizationId, organizationId),
+            eq(scheduledRuns.id, triggered.id),
+          ),
+        );
+      assert.equal(sweptRun?.status, "failed");
+      assert.equal(sweptRun?.leaseToken, null);
+      assert.equal(sweptRun?.leaseExpiresAt, null);
+      assert.equal(
+        sweptRun?.error,
+        terminalStatus === "vetoed"
+          ? "Checkpoint approval vetoed"
+          : "Checkpoint approval expired",
+      );
+    }
+
+    // 4. reportPaired accepts action-level pending and pending_veto approvals, and sweep cleans up vetoed/expired transitions.
+    for (const { approvalStatus, terminalStatus } of [
+      { approvalStatus: "pending", terminalStatus: "expired" },
+      { approvalStatus: "pending_veto", terminalStatus: "vetoed" },
+    ] as const) {
+      const triggered = ScheduledJobRun.parse(
+        await callAs(ownerPrincipal)("automations.schedule.trigger", {
+          id: pairedJob.id,
+        }),
+      );
+      const claimed = ClaimPairedScheduledRunsResult.parse(
+        await callAs(ownerPrincipal)("automations.schedule.claimPaired", {
+          limit: 10,
+        }),
+      );
+      const claimItem = claimed.runs.find((r) => r.run.id === triggered.id);
+      assert.ok(claimItem?.run.leaseToken);
+
+      const foreignApprovalId = randomUUID();
+      await db.insert(workspaceApprovals).values({
+        organizationId,
+        id: foreignApprovalId,
+        agentId: pairedJob.agentId ?? "agent:paired",
+        runId: randomUUID(),
+        action: "crm.deal.update",
+        riskTier: "internal_write",
+        input: { id: randomUUID() },
+        permissions: ["crm:write"],
+        status: approvalStatus,
+        requesterKind: "user",
+        requesterId: owner.actor.id,
+        requestedByMemberId: owner.actor.id,
+        fingerprint: randomUUID(),
+      });
+      await assert.rejects(
+        () =>
+          callAs(ownerPrincipal)("automations.schedule.reportPaired", {
+            runId: triggered.id,
+            leaseToken: claimItem.run.leaseToken!,
+            approvalId: foreignApprovalId,
+            pausedForApproval: true,
+          }),
+        (err: unknown) => err instanceof ActionError && err.code === "CONFLICT",
+      );
+
+      // Caller-controlled idempotencyKey without server originKind="schedule" + runId/originRefId is rejected.
+      const forgedKeyApprovalId = randomUUID();
+      await db.insert(workspaceApprovals).values({
+        organizationId,
+        id: forgedKeyApprovalId,
+        agentId: pairedJob.agentId ?? "agent:paired",
+        runId: null,
+        originKind: "interactive",
+        originRefId: null,
+        idempotencyKey: `step-action:${triggered.id}:forged`,
+        action: "crm.deal.update",
+        riskTier: "internal_write",
+        input: { id: randomUUID() },
+        permissions: ["crm:write"],
+        status: approvalStatus,
+        requesterKind: "user",
+        requesterId: owner.actor.id,
+        requestedByMemberId: owner.actor.id,
+        fingerprint: randomUUID(),
+      });
+      await assert.rejects(
+        () =>
+          callAs(ownerPrincipal)("automations.schedule.reportPaired", {
+            runId: triggered.id,
+            leaseToken: claimItem.run.leaseToken!,
+            approvalId: forgedKeyApprovalId,
+            pausedForApproval: true,
+          }),
+        (err: unknown) => err instanceof ActionError && err.code === "CONFLICT",
+      );
+
+      assert.ok(standingPort.verifyPairedRunLease);
+      const validLease = await standingPort.verifyPairedRunLease(db, {
+        organizationId,
+        scheduleRunId: triggered.id,
+        leaseToken: claimItem.run.leaseToken!,
+        callerUserId: owner.actor.id,
+      });
+      assert.equal(validLease.ok, true);
+      if (validLease.ok) {
+        assert.equal(validLease.scheduleId, pairedJob.id);
+        assert.equal(
+          validLease.scheduleDefinitionHash,
+          computeScheduleDefinitionHash(pairedJob),
+        );
+      }
+      const wrongUserLease = await standingPort.verifyPairedRunLease(db, {
+        organizationId,
+        scheduleRunId: triggered.id,
+        leaseToken: claimItem.run.leaseToken!,
+        callerUserId: "wrong-user",
+      });
+      assert.equal(wrongUserLease.ok, false);
+      const wrongTokenLease = await standingPort.verifyPairedRunLease(db, {
+        organizationId,
+        scheduleRunId: triggered.id,
+        leaseToken: randomUUID(),
+        callerUserId: owner.actor.id,
+      });
+      assert.equal(wrongTokenLease.ok, false);
+
+      const actionApprovalId = randomUUID();
+      await db.insert(workspaceApprovals).values({
+        organizationId,
+        id: actionApprovalId,
+        agentId: pairedJob.agentId ?? "agent:paired",
+        runId: triggered.id,
+        originKind: "schedule",
+        originRefId: triggered.id,
+        idempotencyKey: `step-action:${triggered.id}:0`,
+        action: "crm.deal.update",
+        riskTier: "internal_write",
+        input: { id: randomUUID() },
+        permissions: ["crm:write"],
+        status: approvalStatus,
+        requesterKind: "user",
+        requesterId: owner.actor.id,
+        requestedByMemberId: owner.actor.id,
+        fingerprint: randomUUID(),
+      });
+
+      const pausedRun = ScheduledJobRun.parse(
+        await callAs(ownerPrincipal)("automations.schedule.reportPaired", {
+          runId: triggered.id,
+          leaseToken: claimItem.run.leaseToken!,
+          approvalId: actionApprovalId,
+          pausedForApproval: true,
+        }),
+      );
+      assert.equal(pausedRun.status, "paused_approval");
+      assert.equal(pausedRun.approvalId, actionApprovalId);
+
+      // Consecutive action approval within the same paused run succeeds once prior action approval is approved.
+      await db
+        .update(workspaceApprovals)
+        .set({ status: "approved" })
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, organizationId),
+            eq(workspaceApprovals.id, actionApprovalId),
+          ),
+        );
+      const nextActionApprovalId = randomUUID();
+      await db.insert(workspaceApprovals).values({
+        organizationId,
+        id: nextActionApprovalId,
+        agentId: pairedJob.agentId ?? "agent:paired",
+        runId: triggered.id,
+        originKind: "schedule",
+        originRefId: triggered.id,
+        idempotencyKey: `step-action:${triggered.id}:1`,
+        action: "crm.deal.update",
+        riskTier: "internal_write",
+        input: { id: randomUUID() },
+        permissions: ["crm:write"],
+        status: approvalStatus,
+        requesterKind: "user",
+        requesterId: owner.actor.id,
+        requestedByMemberId: owner.actor.id,
+        fingerprint: randomUUID(),
+      });
+      const pausedAgain = ScheduledJobRun.parse(
+        await callAs(ownerPrincipal)("automations.schedule.reportPaired", {
+          runId: triggered.id,
+          leaseToken: claimItem.run.leaseToken!,
+          approvalId: nextActionApprovalId,
+          pausedForApproval: true,
+        }),
+      );
+      assert.equal(pausedAgain.status, "paused_approval");
+      assert.equal(pausedAgain.approvalId, nextActionApprovalId);
+
+      await db
+        .update(workspaceApprovals)
+        .set({ status: terminalStatus })
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, organizationId),
+            eq(workspaceApprovals.id, nextActionApprovalId),
+          ),
+        );
+
+      const immediateWake = await nextScheduledJobWakeAt({ db, organizationId });
+      assert.ok(immediateWake && immediateWake.getTime() === 0);
+
+      const ran = await runScheduledJobsOnce(
+        { db, runtime, ports, grants },
+        organizationId,
+      );
+      assert.equal(ran, true);
+
+      const [sweptRun] = await db
+        .select()
+        .from(scheduledRuns)
+        .where(
+          and(
+            eq(scheduledRuns.organizationId, organizationId),
+            eq(scheduledRuns.id, triggered.id),
+          ),
+        );
+      assert.equal(sweptRun?.status, "failed");
+      assert.equal(
+        sweptRun?.error,
+        terminalStatus === "vetoed"
+          ? "Checkpoint approval vetoed"
+          : "Checkpoint approval expired",
+      );
+    }
+
+    // 5. Paired schedule with responsibleMemberId !== ownerUserId still allows ownerUserId's checkpoint approval.
+    const editor = await seedMember(organizationId, "editor");
+    const editorPrincipal: Principal = {
+      ...editor,
+      permissions: [...grants.editor],
+    };
+    const editorPaired = ScheduledJob.parse(
+      await callAs(editorPrincipal)("automations.schedule.create", {
+        name: "Editor Paired Job",
+        scheduleKind: "cron",
+        cronExpression: "0 11 * * *",
+        mode: "script",
+        executionTarget: "paired_desktop",
+        scriptConfig: { commandId: "editor-cmd" },
+      }),
+    );
+    await db
+      .update(scheduledJobs)
+      .set({ responsibleMemberId: owner.actor.id })
+      .where(
+        and(
+          eq(scheduledJobs.organizationId, organizationId),
+          eq(scheduledJobs.id, editorPaired.id),
+        ),
+      );
+
+    const editorTriggered = ScheduledJobRun.parse(
+      await callAs(editorPrincipal)("automations.schedule.trigger", {
+        id: editorPaired.id,
+      }),
+    );
+    const editorClaimed = ClaimPairedScheduledRunsResult.parse(
+      await callAs(editorPrincipal)("automations.schedule.claimPaired", {
+        limit: 10,
+      }),
+    );
+    const editorClaim = editorClaimed.runs.find(
+      (r) => r.run.id === editorTriggered.id,
+    );
+    assert.ok(editorClaim?.run.leaseToken);
+    const editorCp = RequestApprovalCheckpointResult.parse(
+      await callAs(editorPrincipal)("workspace.approval.requestCheckpoint", {
+        checkpoint: {
+          pipelineId: `schedule:${editorPaired.id}`,
+          scheduleId: editorPaired.id,
+          scheduleRunId: editorTriggered.id,
+          stepIndex: 0,
+          totalSteps: 1,
+          stepTitle: "Editor step",
+          commandPreview: "./editor.sh",
+          remainingSteps: [],
+          resumeContext: {},
+        },
+      }),
+    );
+    const editorPaused = ScheduledJobRun.parse(
+      await callAs(editorPrincipal)("automations.schedule.reportPaired", {
+        runId: editorTriggered.id,
+        leaseToken: editorClaim.run.leaseToken,
+        approvalId: editorCp.approvalId,
+        pausedForApproval: true,
+      }),
+    );
+    assert.equal(editorPaused.status, "paused_approval");
+    assert.equal(editorPaused.approvalId, editorCp.approvalId);
+  },
+);
+
+test(
+  "paired action-step personalAi approval pause, resumeAfterApproval lease reactivation, and subsequent ActionRuntime execution",
+  { skip },
+  async () => {
+    const executedSteps: string[] = [];
+    const customGrants = {
+      owner: [...rolePermissions.owner, "pairedtest:write"],
+      editor: [...rolePermissions.editor],
+      viewer: [...rolePermissions.viewer],
+    } as const;
+    const stepPlugin: ServerPlugin = {
+      manifest: {
+        name: "pairedtest",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: ["pairedtest:write"],
+        publishes: [],
+        subscribes: [],
+        actions: ["pairedtest.stepSend"],
+      },
+      install({ actions }) {
+        actions.register("pairedtest", {
+          name: "pairedtest.stepSend",
+          description: "Send paired test step",
+          permission: "pairedtest:write",
+          mutation: true,
+          riskTier: "external_effect",
+          externalSend: true,
+          governanceCategories: ["external_send"],
+          input: z.strictObject({ stepName: z.string() }),
+          output: z.strictObject({ sent: z.string() }),
+          approvalPolicyFacts: async () => ({
+            externalSend: true,
+            recipientCount: 1,
+          }),
+          handler: async (input: { stepName: string }) => {
+            executedSteps.push(input.stepName);
+            return { sent: input.stepName };
+          },
+        });
+      },
+    };
+
+    const { runtime, ports } = buildModuleHarness(
+      undefined,
+      [stepPlugin],
+      customGrants,
+    );
+    const organizationId = randomUUID();
+    await setWorkspaceAppEnabled(db, organizationId, "automations", true);
+    const baseOwner = await seedMember(organizationId, "owner");
+    const owner: Principal = {
+      ...baseOwner,
+      permissions: [...customGrants.owner],
+    };
+
+    await runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: null,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [],
+        },
+      },
+      owner,
+      randomUUID(),
+    );
+
+    const pairedJob = ScheduledJob.parse(
+      await runtime.execute(
+        "automations.schedule.create",
+        {
+          name: "Paired Action Step Resume Job",
+          scheduleKind: "cron",
+          cronExpression: "0 12 * * *",
+          mode: "script",
+          executionTarget: "paired_desktop",
+          scriptConfig: { commandId: "paired-action-step-cmd" },
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    const triggeredRun = ScheduledJobRun.parse(
+      await runtime.execute(
+        "automations.schedule.trigger",
+        { id: pairedJob.id },
+        owner,
+        randomUUID(),
+      ),
+    );
+    const claimed = ClaimPairedScheduledRunsResult.parse(
+      await runtime.execute(
+        "automations.schedule.claimPaired",
+        { limit: 10 },
+        owner,
+        randomUUID(),
+      ),
+    );
+    const claimItem = claimed.runs.find((r) => r.run.id === triggeredRun.id);
+    assert.ok(claimItem?.run.leaseToken);
+    const leaseToken = claimItem.run.leaseToken;
+
+    const desktopTokenId = randomUUID();
+    await db.insert(personalMcpTokens).values({
+      organizationId,
+      id: desktopTokenId,
+      userId: owner.actor.id,
+      name: "Desktop Action Step Token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+    const personalAiPrincipal: Principal = {
+      organizationId,
+      actor: {
+        kind: "user",
+        id: owner.actor.id,
+        personalAi: {
+          tokenId: desktopTokenId,
+          name: "Desktop Action Step Token",
+          authMethod: "token",
+        },
+      },
+      permissions: [...customGrants.owner],
+    };
+
+    // Step 1 submits a personalAi action-step approval with pairedScheduleLease.
+    const step1Pending = PendingApprovalOutcome.parse(
+      await runtime.execute(
+        "pairedtest.stepSend",
+        { stepName: "step-1" },
+        personalAiPrincipal,
+        randomUUID(),
+        {
+          pairedScheduleLease: {
+            scheduleRunId: triggeredRun.id,
+            leaseToken,
+          },
+        },
+      ),
+    );
+
+    const paused = ScheduledJobRun.parse(
+      await runtime.execute(
+        "automations.schedule.reportPaired",
+        {
+          runId: triggeredRun.id,
+          leaseToken,
+          approvalId: step1Pending.approvalId,
+          pausedForApproval: true,
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(paused.status, "paused_approval");
+    assert.equal(paused.approvalId, step1Pending.approvalId);
+
+    const standingPort = ports.get(ScheduleStandingPort);
+    assert.ok(standingPort?.verifyPairedRunLease);
+    const pausedLeaseCheck = await standingPort.verifyPairedRunLease(db, {
+      organizationId,
+      scheduleRunId: triggeredRun.id,
+      leaseToken,
+      callerUserId: owner.actor.id,
+    });
+    assert.equal(pausedLeaseCheck.ok, false);
+
+    // Approve the action-step approval, then reactivate the run with resumeAfterApproval.
+    await runtime.execute(
+      "workspace.approval.approve",
+      { id: step1Pending.approvalId },
+      owner,
+      randomUUID(),
+    );
+    assert.deepEqual(executedSteps, ["step-1"]);
+
+    const reactivated = ScheduledJobRun.parse(
+      await runtime.execute(
+        "automations.schedule.reportPaired",
+        {
+          runId: triggeredRun.id,
+          leaseToken,
+          approvalId: step1Pending.approvalId,
+          resumeAfterApproval: true,
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(reactivated.status, "running");
+
+    // Both renewPairedLease and verifyPairedRunLease / ActionRuntime.execute with lease headers succeed.
+    const renewed = (await runtime.execute(
+      "automations.schedule.renewPairedLease",
+      { scheduleRunId: triggeredRun.id, leaseToken, leaseSeconds: 120 },
+      owner,
+      randomUUID(),
+    )) as { scheduleRunId: string; leaseExpiresAt: string };
+    assert.equal(renewed.scheduleRunId, triggeredRun.id);
+    assert.ok(renewed.leaseExpiresAt);
+
+    const activeLeaseCheck = await standingPort.verifyPairedRunLease(db, {
+      organizationId,
+      scheduleRunId: triggeredRun.id,
+      leaseToken,
+      callerUserId: owner.actor.id,
+    });
+    assert.equal(activeLeaseCheck.ok, true);
+    if (activeLeaseCheck.ok) {
+      assert.equal(activeLeaseCheck.scheduleId, pairedJob.id);
+    }
+
+    const step2Pending = PendingApprovalOutcome.parse(
+      await runtime.execute(
+        "pairedtest.stepSend",
+        { stepName: "step-2" },
+        personalAiPrincipal,
+        randomUUID(),
+        {
+          pairedScheduleLease: {
+            scheduleRunId: triggeredRun.id,
+            leaseToken,
+          },
+        },
+      ),
+    );
+    assert.ok(step2Pending.approvalId);
+
+    // Consecutive action approval after resumeAfterApproval: pause on approval_2 -> approve -> resumeAfterApproval -> final settlement.
+    const pausedStep2 = ScheduledJobRun.parse(
+      await runtime.execute(
+        "automations.schedule.reportPaired",
+        {
+          runId: triggeredRun.id,
+          leaseToken,
+          approvalId: step2Pending.approvalId,
+          pausedForApproval: true,
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(pausedStep2.status, "paused_approval");
+    assert.equal(pausedStep2.approvalId, step2Pending.approvalId);
+
+    await runtime.execute(
+      "workspace.approval.approve",
+      { id: step2Pending.approvalId },
+      owner,
+      randomUUID(),
+    );
+    assert.deepEqual(executedSteps, ["step-1", "step-2"]);
+
+    const reactivatedStep2 = ScheduledJobRun.parse(
+      await runtime.execute(
+        "automations.schedule.reportPaired",
+        {
+          runId: triggeredRun.id,
+          leaseToken,
+          approvalId: step2Pending.approvalId,
+          resumeAfterApproval: true,
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(reactivatedStep2.status, "running");
+
+    const settledRun = ScheduledJobRun.parse(
+      await runtime.execute(
+        "automations.schedule.reportPaired",
+        {
+          runId: triggeredRun.id,
+          leaseToken,
+          approvalId: step2Pending.approvalId,
+          exitCode: 0,
+          stdout: "all paired steps completed",
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(settledRun.status, "succeeded");
+    assert.equal(settledRun.approvalId, step2Pending.approvalId);
+
+    // lookupScheduledRunLineage returns authoritative server-derived lineage for valid runs and null for unknown/cross-org runs.
+    assert.ok(standingPort.lookupScheduledRunLineage);
+    const lineage = await standingPort.lookupScheduledRunLineage(db, {
+      organizationId,
+      scheduleRunId: triggeredRun.id,
+    });
+    assert.ok(lineage);
+    assert.equal(lineage.scheduleId, pairedJob.id);
+    assert.equal(lineage.scheduleRunId, triggeredRun.id);
+    assert.equal(lineage.responsibleMemberId, owner.actor.id);
+    assert.match(lineage.scheduleDefinitionHash, /^[0-9a-f]{64}$/);
+
+    assert.equal(
+      await standingPort.lookupScheduledRunLineage(db, {
+        organizationId,
+        scheduleRunId: randomUUID(),
+      }),
+      null,
+    );
+    assert.equal(
+      await standingPort.lookupScheduledRunLineage(db, {
+        organizationId: randomUUID(),
+        scheduleRunId: triggeredRun.id,
+      }),
+      null,
+    );
+  },
+);
+
+test(
+  "automations.schedule.runs supports exact runId lookup past the 100-run window",
+  { skip },
+  async () => {
+    const { runtime } = buildModuleHarness();
+    const organizationId = randomUUID();
+    await setWorkspaceAppEnabled(db, organizationId, "automations", true);
+    const owner = await seedMember(organizationId, "owner");
+
+    const job = ScheduledJob.parse(
+      await runtime.execute(
+        "automations.schedule.create",
+        {
+          name: "Exact RunId Lookup Job",
+          scheduleKind: "cron",
+          cronExpression: "0 9 * * *",
+          mode: "script",
+          executionTarget: "paired_desktop",
+          scriptConfig: { commandId: "exact-runid-cmd" },
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+
+    const oldRunId = randomUUID();
+    const baseMs = Date.now() - 200_000;
+    await db.insert(scheduledRuns).values({
+      organizationId,
+      id: oldRunId,
+      scheduleId: job.id,
+      idempotencyKey: `old-${oldRunId}`,
+      triggerKind: "manual",
+      scheduledFor: new Date(baseMs).toISOString(),
+      mode: "script",
+      executionTarget: "paired_desktop",
+      status: "paused_approval",
+      approvalId: randomUUID(),
+      createdAt: new Date(baseMs).toISOString(),
+      updatedAt: new Date(baseMs).toISOString(),
+    });
+
+    const newerRows = Array.from({ length: 105 }, (_, i) => {
+      const id = randomUUID();
+      const ts = new Date(baseMs + (i + 1) * 1_000).toISOString();
+      return {
+        organizationId,
+        id,
+        scheduleId: job.id,
+        idempotencyKey: `new-${i}-${id}`,
+        triggerKind: "schedule" as const,
+        scheduledFor: ts,
+        mode: "script" as const,
+        executionTarget: "paired_desktop" as const,
+        status: "succeeded" as const,
+        createdAt: ts,
+        updatedAt: ts,
+      };
+    });
+    await db.insert(scheduledRuns).values(newerRows);
+
+    const top100 = ScheduledJobRunList.parse(
+      await runtime.execute(
+        "automations.schedule.runs",
+        { scheduleId: job.id, limit: 100 },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(top100.runs.length, 100);
+    assert.equal(
+      top100.runs.some((r) => r.id === oldRunId),
+      false,
+    );
+
+    const exact = ScheduledJobRunList.parse(
+      await runtime.execute(
+        "automations.schedule.runs",
+        { scheduleId: job.id, runId: oldRunId },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(exact.runs.length, 1);
+    assert.equal(exact.runs[0]?.id, oldRunId);
+    assert.equal(exact.runs[0]?.status, "paused_approval");
   },
 );

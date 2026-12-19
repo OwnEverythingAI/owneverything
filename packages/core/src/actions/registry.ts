@@ -56,6 +56,8 @@ export interface Principal {
   forceApproval?: boolean;
   /** Optional batch grouping metadata persisted on intercepted approvals. */
   approvalBatch?: { id: string; label?: string };
+  /** Optional paired desktop schedule lease verified before creating user-scoped approvals. */
+  pairedScheduleLease?: { scheduleRunId: string; leaseToken: string };
 }
 export interface ActionContext extends Principal {
   tx: DbExecutor;
@@ -96,6 +98,8 @@ export interface ActionContext extends Principal {
   };
   /** Pre-transaction result populated by `ActionRuntime` when `prepareOutsideTx` is defined. */
   prepared?: unknown;
+  /** Execution authorization id minted for direct/grant/approval-backed execution. */
+  readonly executionAuthorizationId?: string;
 }
 /** What `prepareOutsideTx` receives: no transaction, and the caller's identity. */
 export interface PrepareOutsideTxContext {

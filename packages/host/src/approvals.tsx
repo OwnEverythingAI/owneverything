@@ -33,6 +33,8 @@ import {
   type MemoryScopeKind,
   type PluginManifest,
   type RequesterKind,
+  type TrustGrantActor,
+  type TrustGrantPinnedScope,
 } from "@owneverything/contracts";
 import {
   BADGE_REFRESH_EVENT,
@@ -49,6 +51,7 @@ import { Avatar } from "@owneverything/ui";
 import {
   ApprovalPolicyPanel,
   DECIDING_LAYER_LABELS,
+  type TrustGrantPrefill,
 } from "./approvals-policy.tsx";
 import { SlackApprovalSettings } from "./approvals-slack.tsx";
 import { replaceViewState } from "./view-state.ts";
@@ -75,8 +78,10 @@ const RISK_LABELS: Record<ActionRiskTier, string> = {
 };
 export const STATUS_LABELS: Record<ApprovalStatus, string> = {
   pending: "Pending",
+  pending_veto: "Auto-runs soon",
   approved: "Approved",
   rejected: "Rejected",
+  vetoed: "Vetoed",
   expired: "Expired",
 };
 const short = (id: string) => (id.length > 14 ? `${id.slice(0, 12)}…` : id);
@@ -94,8 +99,10 @@ export type ApprovalPanelView =
 export const ALL_APPROVAL_VIEWS: readonly ApprovalPanelView[] = [
   "needs_me",
   "pending",
+  "pending_veto",
   "approved",
   "rejected",
+  "vetoed",
   "expired",
   "all",
   POLICY_VIEW,
@@ -344,13 +351,210 @@ export async function saveApprovalDraftEdit(
   return { saved, refreshed: null };
 }
 
+export async function vetoWorkspaceApproval(
+  actions: ActionClient,
+  target: Pick<WorkspaceApproval, "id" | "version">,
+  note?: string,
+  idempotencyKey: string = crypto.randomUUID(),
+): Promise<WorkspaceApproval> {
+  const trimmed = note?.trim();
+  return WorkspaceApproval.parse(
+    await actions.execute(
+      "workspace.approval.veto",
+      {
+        id: target.id,
+        expectedVersion: target.version,
+        ...(trimmed ? { note: trimmed } : {}),
+      },
+      idempotencyKey,
+    ),
+  );
+}
+
+export async function runNowWorkspaceApproval(
+  actions: ActionClient,
+  target: Pick<WorkspaceApproval, "id" | "version">,
+  note?: string,
+  idempotencyKey: string = crypto.randomUUID(),
+): Promise<WorkspaceApproval> {
+  const trimmed = note?.trim();
+  return WorkspaceApproval.parse(
+    await actions.execute(
+      "workspace.approval.runNow",
+      {
+        id: target.id,
+        expectedVersion: target.version,
+        ...(trimmed ? { note: trimmed } : {}),
+      },
+      idempotencyKey,
+    ),
+  );
+}
+
+const DEFAULT_GRANTABLE_ACTIONS = new Set(["broadcasts.campaign.schedule"]);
+
+export function canCreateTrustGrantFromApproval(
+  row: WorkspaceApproval,
+  grantableActions: ReadonlySet<string> = DEFAULT_GRANTABLE_ACTIONS,
+): boolean {
+  if (row.status !== "approved") return false;
+  if (!grantableActions.has(row.action)) return false;
+  return buildTrustGrantPrefillFromApproval(row) !== null;
+}
+
+export function buildTrustGrantPrefillFromApproval(
+  approval: WorkspaceApproval,
+): TrustGrantPrefill | null {
+  const decision = approval.policyDecision;
+  const facts = decision?.factsSnapshot ?? {};
+  const rawScheduleId =
+    decision?.requesterScheduleId ??
+    (typeof facts["scheduleId"] === "string" ? facts["scheduleId"] : undefined);
+  const scheduleId = rawScheduleId?.trim() || undefined;
+  const rawScheduleHash =
+    decision?.requesterScheduleDefinitionHash ??
+    (typeof facts["scheduleDefinitionHash"] === "string"
+      ? facts["scheduleDefinitionHash"]
+      : undefined);
+  const scheduleDefinitionHash =
+    rawScheduleHash && rawScheduleHash.trim().length >= 16
+      ? rawScheduleHash.trim()
+      : undefined;
+  const triggerKindRaw = decision?.requesterTriggerKind ?? facts["triggerKind"];
+  const triggerKind =
+    triggerKindRaw === "cron" ||
+    triggerKindRaw === "manual" ||
+    triggerKindRaw === "resumed"
+      ? triggerKindRaw
+      : undefined;
+  const rawAutomationHash =
+    decision?.requesterAutomationDefinitionHash ??
+    (typeof facts["automationDefinitionHash"] === "string"
+      ? facts["automationDefinitionHash"]
+      : typeof facts["definitionHash"] === "string"
+        ? facts["definitionHash"]
+        : undefined);
+  const automationDefinitionHash =
+    rawAutomationHash && rawAutomationHash.trim().length >= 16
+      ? rawAutomationHash.trim()
+      : undefined;
+
+  const isScheduleOrigin =
+    approval.originKind === "schedule" || Boolean(scheduleId);
+  if (isScheduleOrigin && (!scheduleId || !scheduleDefinitionHash)) {
+    return null;
+  }
+
+  let actor: TrustGrantActor;
+  if (
+    approval.requesterKind === "personal_ai" ||
+    approval.agentId.startsWith("personal-ai:")
+  ) {
+    const tokenId = approval.agentId.startsWith("personal-ai:")
+      ? approval.agentId.slice("personal-ai:".length)
+      : approval.requesterId || approval.agentId;
+    if (!tokenId.trim()) return null;
+    actor = { kind: "personal_ai", tokenId: tokenId.trim() };
+  } else if (
+    approval.requesterKind === "automation" ||
+    approval.agentId.startsWith("automation:")
+  ) {
+    if (isScheduleOrigin && scheduleId && scheduleDefinitionHash) {
+      actor = { kind: "schedule", scheduleId, scheduleDefinitionHash };
+    } else {
+      if (!automationDefinitionHash) {
+        return null;
+      }
+      const ruleId = approval.agentId.startsWith("automation:")
+        ? approval.agentId.slice("automation:".length)
+        : approval.requesterId || approval.agentId;
+      if (!ruleId.trim()) return null;
+      actor = {
+        kind: "automation_rule",
+        ruleId: ruleId.trim(),
+        definitionHash: automationDefinitionHash,
+      };
+    }
+  } else if (isScheduleOrigin && scheduleId && scheduleDefinitionHash) {
+    actor = {
+      kind: "agent",
+      agentId: approval.agentId,
+      scheduleId,
+      scheduleDefinitionHash,
+      ...(triggerKind ? { triggerKind } : {}),
+    };
+  } else {
+    actor = {
+      kind: "agent",
+      agentId: approval.agentId,
+    };
+  }
+
+  const audienceDefinitionHash =
+    typeof facts["audienceDefinitionHash"] === "string" &&
+    facts["audienceDefinitionHash"].trim().length >= 16
+      ? facts["audienceDefinitionHash"].trim()
+      : undefined;
+  const senderIds = Array.isArray(facts["senderIds"])
+    ? facts["senderIds"].filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0,
+      )
+    : typeof facts["senderId"] === "string" && facts["senderId"].trim().length > 0
+      ? [facts["senderId"].trim()]
+      : undefined;
+
+  if (approval.action === "broadcasts.campaign.schedule") {
+    if (!audienceDefinitionHash || !senderIds || senderIds.length === 0) {
+      return null;
+    }
+  }
+
+  const recipientCountRaw = facts["recipientCount"];
+  const maxRecipientsPerExecution =
+    typeof recipientCountRaw === "number" &&
+    Number.isSafeInteger(recipientCountRaw) &&
+    recipientCountRaw >= 1
+      ? recipientCountRaw
+      : undefined;
+
+  const allowedRecipientScope =
+    approval.action === "broadcasts.campaign.schedule"
+      ? "pinned_audience"
+      : facts["recipientScope"] === "workspace_members"
+        ? "workspace_members"
+        : audienceDefinitionHash
+          ? "pinned_audience"
+          : undefined;
+
+  const pinnedScope: TrustGrantPinnedScope = {
+    ...(audienceDefinitionHash ? { audienceDefinitionHash } : {}),
+    ...(senderIds && senderIds.length > 0 ? { senderIds } : {}),
+    ...(allowedRecipientScope ? { allowedRecipientScope } : {}),
+  };
+
+  return {
+    name: `Trust grant for ${approval.action}`.slice(0, 120),
+    action: approval.action,
+    actor,
+    ...(maxRecipientsPerExecution !== undefined
+      ? { budget: { maxRecipientsPerExecution } }
+      : {}),
+    pinnedScope,
+    sourceApprovalId: approval.id,
+  };
+}
+
 export function applyResolvedRows(
   rows: readonly WorkspaceApproval[],
   updated: readonly WorkspaceApproval[],
   currentView: ApprovalViewTab,
 ): WorkspaceApproval[] {
   const byId = new Map(updated.map((item) => [item.id, item]));
-  if (currentView === "pending" || currentView === "needs_me") {
+  if (
+    currentView === "pending" ||
+    currentView === "needs_me" ||
+    currentView === "pending_veto"
+  ) {
     return rows.filter((row) => !byId.has(row.id));
   }
   return rows.map((row) => byId.get(row.id) ?? row);
@@ -428,8 +632,10 @@ export function inputPreview(
 const VIEWS = [
   ["needs_me", "Needs me", "Needs my approval", UserCheck],
   ["pending", "Pending", "Pending approvals", Hourglass],
+  ["pending_veto", "Veto window", "Veto window approvals", Clock],
   ["approved", "Approved", "Approved", CheckCircle],
   ["rejected", "Rejected", "Rejected", XCircle],
+  ["vetoed", "Vetoed", "Vetoed", XCircle],
   ["expired", "Expired", "Expired approvals", Clock],
   ["all", "All", "All approvals", Tray],
 ] as const;
@@ -442,8 +648,10 @@ const TIER_TONE: Record<ActionRiskTier, string> = {
 };
 export const STATUS_TONE: Record<ApprovalStatus, string> = {
   pending: "",
+  pending_veto: " warn",
   approved: " success",
   rejected: " danger",
+  vetoed: " danger",
   expired: " warn",
 };
 
@@ -486,6 +694,63 @@ export function formatExpiryCountdown(
   return remHours > 0 ? `Expires in ${days}d ${remHours}h` : `Expires in ${days}d`;
 }
 
+export function formatVetoCountdown(
+  vetoExpiresAt: string,
+  nowMs: number = Date.now(),
+): string {
+  const targetMs = Date.parse(vetoExpiresAt);
+  if (!Number.isFinite(targetMs)) return vetoExpiresAt;
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return "Auto-running soon";
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  if (totalMinutes < 60) return `Auto-runs in ${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours < 24) {
+    return minutes > 0
+      ? `Auto-runs in ${hours}h ${minutes}m`
+      : `Auto-runs in ${hours}h`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0
+    ? `Auto-runs in ${days}d ${remHours}h`
+    : `Auto-runs in ${days}d`;
+}
+
+export function VetoWindowNotice({
+  approval,
+  nowMs = Date.now(),
+}: {
+  approval: Pick<WorkspaceApproval, "status" | "vetoExpiresAt">;
+  nowMs?: number;
+}) {
+  if (approval.status !== "pending_veto") return null;
+  const formattedTime = approval.vetoExpiresAt
+    ? formatDateTime(approval.vetoExpiresAt)
+    : "scheduled deadline";
+  return (
+    <div className="notice warn approvals-veto-banner" role="note">
+      <p>
+        <strong>
+          Auto-runs at{" "}
+          {approval.vetoExpiresAt ? (
+            <time dateTime={approval.vetoExpiresAt}>{formattedTime}</time>
+          ) : (
+            formattedTime
+          )}{" "}
+          unless cancelled
+        </strong>
+        {approval.vetoExpiresAt
+          ? ` (${formatVetoCountdown(approval.vetoExpiresAt, nowMs)})`
+          : ""}
+        . You can cancel (veto) this request, edit its input for manual review,
+        or run it immediately as a human confirmation.
+      </p>
+    </div>
+  );
+}
+
 export function ApprovalPolicyBadges({
   approval,
   nowMs = Date.now(),
@@ -506,7 +771,8 @@ export function ApprovalPolicyBadges({
     Boolean(trace) ||
     requiredRole === "owner_only" ||
     requireFourEyes ||
-    (approval.status === "pending" && Boolean(approval.expiresAt));
+    (approval.status === "pending" && Boolean(approval.expiresAt)) ||
+    (approval.status === "pending_veto" && Boolean(approval.vetoExpiresAt));
   if (!hasAny) return null;
 
   return (
@@ -537,6 +803,13 @@ export function ApprovalPolicyBadges({
         <span className="badge warn">Owner only</span>
       )}
       {requireFourEyes && <span className="badge">Four-eyes</span>}
+      {approval.status === "pending_veto" && approval.vetoExpiresAt && (
+        <span className="badge warn" title={formatDateTime(approval.vetoExpiresAt)}>
+          <time dateTime={approval.vetoExpiresAt}>
+            {formatVetoCountdown(approval.vetoExpiresAt, nowMs)}
+          </time>
+        </span>
+      )}
       {approval.status === "pending" && approval.expiresAt && (
         <span className="badge" title={formatDateTime(approval.expiresAt)}>
           <time dateTime={approval.expiresAt}>
@@ -915,11 +1188,21 @@ function LiveApprovals({
   const [editableFieldsByAction, setEditableFieldsByAction] = useState<
     Map<string, readonly string[]>
   >(() => new Map());
+  const [grantableActions, setGrantableActions] = useState<Set<string>>(
+    () => new Set(DEFAULT_GRANTABLE_ACTIONS),
+  );
+  const [trustGrantPrefill, setTrustGrantPrefill] =
+    useState<TrustGrantPrefill | null>(null);
   const [catalogLoaded, setCatalogLoaded] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [inspecting, setInspecting] = useState<WorkspaceApproval | null>(null);
-  const [mode, setMode] = useState<"review" | "edit" | "reject">("review");
-  const [cancelled, setCancelled] = useState<"edit" | "reject" | null>(null);
+  const [mode, setMode] = useState<
+    "review" | "edit" | "reject" | "veto" | "run_now"
+  >("review");
+  const [cancelled, setCancelled] = useState<
+    "edit" | "reject" | "veto" | "run_now" | null
+  >(null);
   const [editedInputJson, setEditedInputJson] = useState("");
   const [editEditorMode, setEditEditorMode] = useState<"structured" | "json">(
     "structured",
@@ -1041,10 +1324,13 @@ function LiveApprovals({
         const parsed = ApprovalPolicyCatalogResult.safeParse(raw);
         if (!parsed.success) return;
         const map = new Map<string, readonly string[]>();
+        const grantable = new Set<string>();
         for (const action of parsed.data.actions) {
           map.set(action.name, action.editableApprovalFields);
+          if (action.allowPolicyGrant) grantable.add(action.name);
         }
         setEditableFieldsByAction(map);
+        setGrantableActions(grantable);
         setCatalogLoaded(true);
       })
       .catch(() => undefined);
@@ -1052,6 +1338,16 @@ function LiveApprovals({
       live = false;
     };
   }, [actions]);
+
+  useEffect(() => {
+    const hasVetoItems =
+      inspecting?.status === "pending_veto" ||
+      rows.some((row) => row.status === "pending_veto");
+    if (!hasVetoItems) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [inspecting?.status, rows]);
 
   useEffect(() => {
     if (!actions.permissions.includes("member:read")) return;
@@ -1302,6 +1598,88 @@ function LiveApprovals({
     }
   }
 
+  async function confirmVeto() {
+    const target = inspecting;
+    if (loading || pending || !canManage || !target) return;
+    setPending(true);
+    setDialogError(null);
+    setNotice("");
+    const key = rowKeys.current.get(`veto:${target.id}`) ?? crypto.randomUUID();
+    rowKeys.current.set(`veto:${target.id}`, key);
+    try {
+      const updated = await vetoWorkspaceApproval(actions, target, note, key);
+      rowKeys.current.delete(`veto:${target.id}`);
+      applyResolved([updated]);
+      closeDetails();
+      setNotice(`Cancelled (vetoed) ${approvalDisplayLabel(updated)}.`);
+    } catch (cause) {
+      setDialogError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function quickVetoRow(row: WorkspaceApproval) {
+    if (loading || pending || !canManage) return;
+    setPending(true);
+    setError("");
+    setNotice("");
+    const key = rowKeys.current.get(`veto:${row.id}`) ?? crypto.randomUUID();
+    rowKeys.current.set(`veto:${row.id}`, key);
+    try {
+      const updated = await vetoWorkspaceApproval(
+        actions,
+        row,
+        "Vetoed in Approvals Inbox",
+        key,
+      );
+      rowKeys.current.delete(`veto:${row.id}`);
+      applyResolved([updated]);
+      setNotice(`Cancelled (vetoed) ${approvalDisplayLabel(updated)}.`);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function confirmRunNow() {
+    const target = inspecting;
+    if (loading || pending || !canManage || !target) return;
+    setPending(true);
+    setDialogError(null);
+    setNotice("");
+    const key =
+      rowKeys.current.get(`runNow:${target.id}`) ?? crypto.randomUUID();
+    rowKeys.current.set(`runNow:${target.id}`, key);
+    try {
+      const updated = await runNowWorkspaceApproval(actions, target, note, key);
+      rowKeys.current.delete(`runNow:${target.id}`);
+      applyResolved([updated]);
+      closeDetails();
+      setNotice(`Executed ${approvalDisplayLabel(updated)} immediately.`);
+    } catch (cause) {
+      setDialogError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  function startTrustGrantFromApproval(row: WorkspaceApproval) {
+    const prefill = buildTrustGrantPrefillFromApproval(row);
+    if (!prefill) return;
+    setTrustGrantPrefill(prefill);
+    if (inspecting) {
+      inspectEpoch.current += 1;
+      lastDeepLinkedId.current = null;
+      setInspecting(null);
+    }
+    setNotice("");
+    setLocalView(POLICY_VIEW);
+    syncUrlAndViewState(POLICY_VIEW, null);
+    navigation?.close();
+  }
+
   async function openBatchReview() {
     const ids = [...selected].sort();
     if (loading || pending || !canManage || !ids.length) return;
@@ -1486,11 +1864,14 @@ function LiveApprovals({
     }
   }
 
-  async function openDetails(row: WorkspaceApproval) {
+  async function openDetails(
+    row: WorkspaceApproval,
+    initialMode: "review" | "veto" | "run_now" = "review",
+  ) {
     if (loading || pending) return;
     const token = ++inspectEpoch.current;
     lastDeepLinkedId.current = row.id;
-    setMode("review");
+    setMode(initialMode);
     setCancelled(null);
     setNote("");
     setDialogError(null);
@@ -1611,7 +1992,8 @@ function LiveApprovals({
   // What the opened request will do is unknown: its description could not be
   // built, or the request could not be read again.
   const unseen = Boolean(
-    inspecting?.status === "pending" &&
+    (inspecting?.status === "pending" ||
+      inspecting?.status === "pending_veto") &&
       (details === "failed" ||
         (details === "loaded" &&
           inspecting.reviewIndividually &&
@@ -1726,6 +2108,8 @@ function LiveApprovals({
             actions={actions}
             Dialog={Dialog}
             {...(confirm ? { confirm } : {})}
+            prefillTrustGrant={trustGrantPrefill}
+            onPrefillConsumed={() => setTrustGrantPrefill(null)}
             onChanged={() => setRefresh((value) => value + 1)}
           />
         </div>
@@ -1982,7 +2366,50 @@ function LiveApprovals({
                           {row.batchLabel || `Batch ${short(row.batchId!)}`}
                         </span>
                       )}
-                      <ApprovalPolicyBadges approval={row} compact />
+                      <ApprovalPolicyBadges approval={row} nowMs={nowMs} compact />
+                      {row.status === "pending_veto" && (
+                        <div className="approvals-veto-row-meta">
+                          <span className="record-caption">
+                            Auto-runs at{" "}
+                            {row.vetoExpiresAt
+                              ? formatDateTime(row.vetoExpiresAt)
+                              : "scheduled deadline"}{" "}
+                            unless cancelled
+                          </span>
+                          {canManage && (
+                            <span className="approvals-veto-row-actions">
+                              <button
+                                type="button"
+                                className="quiet danger"
+                                disabled={loading || pending}
+                                onClick={() => void quickVetoRow(row)}
+                              >
+                                Cancel / Veto
+                              </button>
+                              <button
+                                type="button"
+                                className="quiet"
+                                disabled={loading || pending}
+                                onClick={() => void openDetails(row, "run_now")}
+                              >
+                                Run Now
+                              </button>
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {canCreateTrustGrantFromApproval(row, grantableActions) && (
+                        <div className="approvals-veto-row-meta">
+                          <button
+                            type="button"
+                            className="quiet"
+                            disabled={loading || pending}
+                            onClick={() => startTrustGrantFromApproval(row)}
+                          >
+                            Create trust grant from this…
+                          </button>
+                        </div>
+                      )}
                     </td>
                     <td className="approvals-tier">
                       <span className={`badge${TIER_TONE[row.riskTier]}`}>
@@ -2069,6 +2496,15 @@ function LiveApprovals({
                   Review agent policies
                 </a>
               </>
+            ) : activeTab === "pending_veto" ? (
+              <>
+                <Clock size={20} aria-hidden />
+                <h2>No active veto windows</h2>
+                <p>
+                  Actions running under a veto-window trust grant appear here
+                  until they execute automatically or are cancelled.
+                </p>
+              </>
             ) : (
               <>
                 <CheckCircle size={20} aria-hidden />
@@ -2077,14 +2513,18 @@ function LiveApprovals({
                     ? "Nothing approved yet"
                     : activeTab === "rejected"
                       ? "Nothing rejected yet"
-                      : activeTab === "expired"
-                        ? "Nothing expired yet"
-                        : "No approval requests yet"}
+                      : activeTab === "vetoed"
+                        ? "Nothing vetoed yet"
+                        : activeTab === "expired"
+                          ? "Nothing expired yet"
+                          : "No approval requests yet"}
                 </h2>
                 <p>
                   {activeTab === "expired"
                     ? "Pending requests whose approval window elapses appear here."
-                    : "Requests appear here with who resolved them and the input that ran."}
+                    : activeTab === "vetoed"
+                      ? "Veto-window executions cancelled before auto-run appear here."
+                      : "Requests appear here with who resolved them and the input that ran."}
                 </p>
               </>
             )}
@@ -2136,7 +2576,20 @@ function LiveApprovals({
                 )}
               </p>
             </header>
-            <ApprovalPolicyBadges approval={inspecting} />
+            <ApprovalPolicyBadges approval={inspecting} nowMs={nowMs} />
+            <VetoWindowNotice approval={inspecting} nowMs={nowMs} />
+            {canCreateTrustGrantFromApproval(inspecting, grantableActions) && (
+              <div className="approvals-veto-row-meta">
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={pending}
+                  onClick={() => startTrustGrantFromApproval(inspecting)}
+                >
+                  Create trust grant from this…
+                </button>
+              </div>
+            )}
             <dl className="record-properties">
               <dt>{approvalRequesterLabel(inspecting)}</dt>
               <dd>
@@ -2461,7 +2914,8 @@ function LiveApprovals({
               </div>
             )}
             {canManage &&
-              inspecting.status === "pending" &&
+              (inspecting.status === "pending" ||
+                inspecting.status === "pending_veto") &&
               (mode === "edit" ? (
                 <fieldset className="record-fields approvals-resolve">
                   <div className="approvals-edit-header">
@@ -2483,6 +2937,13 @@ function LiveApprovals({
                       </button>
                     )}
                   </div>
+                  {inspecting.status === "pending_veto" && (
+                    <p className="notice warn" role="note">
+                      Saving draft edits converts this veto-window approval to
+                      manual review (<code>pending</code>) so it will not
+                      auto-run until approved.
+                    </p>
+                  )}
                   {catalogLoaded && editableFields.length === 0 && (
                     <p className="record-caption">
                       This action has no allowlisted editable fields declared in
@@ -2705,6 +3166,128 @@ function LiveApprovals({
                     </button>
                   </div>
                 </fieldset>
+              ) : mode === "veto" ? (
+                <fieldset className="record-fields approvals-resolve">
+                  <label>
+                    Cancellation / veto note (optional)
+                    <textarea
+                      autoFocus
+                      rows={3}
+                      maxLength={500}
+                      value={note}
+                      disabled={pending}
+                      placeholder="Explain why this scheduled execution was cancelled"
+                      onChange={(event) => setNote(event.target.value)}
+                    />
+                  </label>
+                  <p className="record-caption">
+                    Cancelling (vetoing) prevents the action from auto-running.
+                  </p>
+                  <div className="dialog-actions approvals-detail-actions">
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={pending}
+                      onClick={cancelForm}
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      className="danger primary"
+                      disabled={pending}
+                      onClick={() => void confirmVeto()}
+                    >
+                      {pending ? "Cancelling…" : "Confirm Cancel / Veto"}
+                    </button>
+                  </div>
+                </fieldset>
+              ) : mode === "run_now" ? (
+                <fieldset className="record-fields approvals-resolve">
+                  <p className="notice warn" role="note">
+                    Confirm human execution: running now executes this action
+                    immediately instead of waiting for{" "}
+                    {inspecting.vetoExpiresAt
+                      ? formatDateTime(inspecting.vetoExpiresAt)
+                      : "the veto window to expire"}
+                    .
+                  </p>
+                  <label>
+                    Confirmation note (optional)
+                    <textarea
+                      autoFocus
+                      rows={2}
+                      maxLength={500}
+                      value={note}
+                      disabled={pending}
+                      placeholder="Optional note recorded on immediate execution"
+                      onChange={(event) => setNote(event.target.value)}
+                    />
+                  </label>
+                  <div className="dialog-actions approvals-detail-actions">
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={pending}
+                      onClick={cancelForm}
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={pending || approveBlocked}
+                      onClick={() => void confirmRunNow()}
+                    >
+                      {pending ? "Running…" : "Confirm Run Now"}
+                    </button>
+                  </div>
+                </fieldset>
+              ) : inspecting.status === "pending_veto" ? (
+                <div className="dialog-actions approvals-detail-actions">
+                  <button
+                    type="button"
+                    className="danger"
+                    autoFocus={cancelled === "veto"}
+                    disabled={pending}
+                    onClick={() => {
+                      setNote("");
+                      setDialogError(null);
+                      setMode("veto");
+                    }}
+                  >
+                    Cancel / Veto
+                  </button>
+                  <button
+                    type="button"
+                    autoFocus={cancelled === "edit"}
+                    disabled={pending}
+                    onClick={() => {
+                      setEditedInputJson(
+                        JSON.stringify(inspecting.input, null, 2),
+                      );
+                      setEditEditorMode("structured");
+                      setNote("");
+                      setDialogError(null);
+                      setMode("edit");
+                    }}
+                  >
+                    Edit input (moves to manual review)
+                  </button>
+                  <button
+                    type="button"
+                    className="primary"
+                    autoFocus={cancelled === "run_now"}
+                    disabled={pending || approveBlocked}
+                    onClick={() => {
+                      setNote("");
+                      setDialogError(null);
+                      setMode("run_now");
+                    }}
+                  >
+                    Run Now
+                  </button>
+                </div>
               ) : (
                 <div className="dialog-actions approvals-detail-actions">
                   <button

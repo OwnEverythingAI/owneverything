@@ -194,12 +194,30 @@ export async function handleAction(
       ].includes(body.action)
     )
       throw new AccessError(400, "This endpoint accepts only file actions");
-    const result = await workspace.platform.runtime.execute(
-      body.action,
-      body.input,
-      principal,
-      body.idempotencyKey,
-    );
+    const scheduleRunId =
+      request.headers.get("x-owneverything-schedule-run-id")?.trim() ?? "";
+    const scheduleLeaseToken =
+      request.headers.get("x-owneverything-schedule-lease")?.trim() ?? "";
+    const result =
+      scheduleRunId && scheduleLeaseToken
+        ? await workspace.platform.runtime.execute(
+            body.action,
+            body.input,
+            principal,
+            body.idempotencyKey,
+            {
+              pairedScheduleLease: {
+                scheduleRunId,
+                leaseToken: scheduleLeaseToken,
+              },
+            },
+          )
+        : await workspace.platform.runtime.execute(
+            body.action,
+            body.input,
+            principal,
+            body.idempotencyKey,
+          );
     return Response.json(
       { result },
       { headers: { "Cache-Control": "no-store", Vary: "Origin" } },

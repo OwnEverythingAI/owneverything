@@ -215,6 +215,7 @@ async function resolvedCard(
   workspace: ConfiguredWorkspace,
   approval: WorkspaceApproval,
   inboxUrl: string,
+  resolutionAction?: "approve" | "reject" | "veto" | "run_now",
 ): Promise<SlackMessage> {
   const [resolver] = approval.resolvedBy
     ? await workspaceMemberNames(
@@ -226,6 +227,7 @@ async function resolvedCard(
   return slackResolvedApprovalCard(approval, {
     resolverName: resolver?.name ?? null,
     inboxUrl,
+    ...(resolutionAction ? { resolutionAction } : {}),
   });
 }
 
@@ -324,7 +326,9 @@ export async function handleSlackInteraction(
       const click = parsed.data.actions.find(
         (action) =>
           action.action_id === SLACK_APPROVAL_ACTIONS.approve ||
-          action.action_id === SLACK_APPROVAL_ACTIONS.reject,
+          action.action_id === SLACK_APPROVAL_ACTIONS.reject ||
+          action.action_id === SLACK_APPROVAL_ACTIONS.veto ||
+          action.action_id === SLACK_APPROVAL_ACTIONS.runNow,
       );
       // Other apps' buttons and the card's own link button need no work.
       if (!click) return acknowledged();
@@ -332,7 +336,35 @@ export async function handleSlackInteraction(
       const actionTs = SlackTs.safeParse(click.action_ts);
       if (!target || !actionTs.success)
         return refuse(400, "Invalid Slack interaction payload");
-      const approving = click.action_id === SLACK_APPROVAL_ACTIONS.approve;
+
+      const actionSpec =
+        click.action_id === SLACK_APPROVAL_ACTIONS.approve
+          ? ({
+              command: "workspace.approval.approve",
+              note: "Approved in Slack",
+              keyKind: "approve",
+              resolutionAction: "approve",
+            } as const)
+          : click.action_id === SLACK_APPROVAL_ACTIONS.reject
+            ? ({
+                command: "workspace.approval.reject",
+                note: "Rejected in Slack",
+                keyKind: "reject",
+                resolutionAction: "reject",
+              } as const)
+            : click.action_id === SLACK_APPROVAL_ACTIONS.veto
+              ? ({
+                  command: "workspace.approval.veto",
+                  note: "Vetoed in Slack",
+                  keyKind: "veto",
+                  resolutionAction: "veto",
+                } as const)
+              : ({
+                  command: "workspace.approval.runNow",
+                  note: "Executed immediately in Slack",
+                  keyKind: "run_now",
+                  resolutionAction: "run_now",
+                } as const);
 
       const linked = await linkedPrincipal(workspace, teamId, payload.user.id);
       if ("refusal" in linked) {
@@ -343,17 +375,15 @@ export async function handleSlackInteraction(
       try {
         approval = WorkspaceApproval.parse(
           await workspace.platform.runtime.execute(
-            approving
-              ? "workspace.approval.approve"
-              : "workspace.approval.reject",
+            actionSpec.command,
             {
               id: target.id,
               expectedVersion: target.expectedVersion,
-              note: approving ? "Approved in Slack" : "Rejected in Slack",
+              note: actionSpec.note,
             },
             linked.principal,
             // One key per click: a redelivered click replays its recorded result.
-            `slack:${teamId}:${payload.user.id}:${actionTs.data}:${approving ? "approve" : "reject"}:${target.id}`,
+            `slack:${teamId}:${payload.user.id}:${actionTs.data}:${actionSpec.keyKind}:${target.id}`,
           ),
         );
       } catch (error) {
@@ -365,7 +395,11 @@ export async function handleSlackInteraction(
             .execute("workspace.approval.get", { id: target.id }, linked.principal)
             .then((value) => WorkspaceApproval.parse(value))
             .catch(() => null);
-          if (current && current.status !== "pending") {
+          if (
+            current &&
+            current.status !== "pending" &&
+            current.status !== "pending_veto"
+          ) {
             await respond(
               payload.response_url,
               replaceCard(await resolvedCard(workspace, current, inboxUrl)),
@@ -379,7 +413,14 @@ export async function handleSlackInteraction(
       }
       await respond(
         payload.response_url,
-        replaceCard(await resolvedCard(workspace, approval, inboxUrl)),
+        replaceCard(
+          await resolvedCard(
+            workspace,
+            approval,
+            inboxUrl,
+            actionSpec.resolutionAction,
+          ),
+        ),
         fetcher,
       );
       return acknowledged();

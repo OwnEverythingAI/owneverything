@@ -23,7 +23,7 @@ export const workspaceNotificationDeliveries = pgTable(
     organizationId: text("organization_id").notNull(),
     id: uuid("id").notNull(),
     kind: text("kind", {
-      enum: ["approval-requested"],
+      enum: ["approval-requested", "approval-veto-window"],
     }).notNull(),
     /** Connection provider the alert is sent through, for example `slack`. */
     provider: text("provider").notNull(),

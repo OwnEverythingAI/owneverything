@@ -29,6 +29,7 @@ import {
   EmailAddress,
   EmailSender,
   EmailTransportKind,
+  ExecutionAuthorizationPort,
   GetBroadcastCampaign,
   ListBroadcastAudiences,
   ListBroadcastCampaigns,
@@ -72,6 +73,7 @@ import {
   workspaceRole,
   type ActionContext,
   type AgentPresentation,
+  type PortRegistry,
   type ServerPlugin,
 } from "@owneverything/core";
 import {
@@ -122,6 +124,7 @@ import {
   presentWebhookEvent,
   resolveCampaignAudience,
   resolveCampaignAudienceConfig,
+  resolveCampaignDeliveryRecipientsInTx,
   resolveSegmentedAudienceCandidatesInTx,
   revokeConsentRecordsInTx,
   snapshotCampaignDeliveriesInTx,
@@ -392,8 +395,72 @@ function getEncryptionKey(config: BroadcastsServerPluginConfig): Buffer {
 async function resolveSendActor(
   ctx: ActionContext,
   rolePermissions?: BroadcastsServerPluginConfig["rolePermissions"],
-  options?: { allowUnapprovedAutomation?: boolean },
+  options?: {
+    allowUnapprovedAutomation?: boolean;
+    ports?: PortRegistry;
+    actionName?: string;
+    campaignId?: string;
+  },
 ): Promise<{ kind: string; id: string }> {
+  let verifiedBasis:
+    | "direct_human"
+    | "approval"
+    | "policy_grant"
+    | "veto_elapsed"
+    | null = null;
+  let verifiedResponsibleMemberId: string | null = null;
+  if (ctx.executionAuthorizationId) {
+    const authPort = options?.ports?.get(ExecutionAuthorizationPort);
+    if (!authPort) {
+      throw new ActionError(
+        "CONFLICT",
+        "ExecutionAuthorizationPort is required when executionAuthorizationId is present",
+      );
+    }
+    const ver = await authPort.verifyInTx(ctx.tx, {
+      organizationId: ctx.organizationId,
+      executionAuthorizationId: ctx.executionAuthorizationId,
+      ...(options?.actionName
+        ? { expectedActions: [options.actionName] }
+        : {}),
+      ...(options?.campaignId
+        ? {
+            expectedTargetRecordRef: {
+              module: "broadcasts",
+              type: "campaign",
+              id: options.campaignId,
+            },
+          }
+        : {}),
+      requireUnpausedGrant: true,
+    });
+    if (!ver.ok) {
+      throw new ActionError("FORBIDDEN", ver.reason);
+    }
+    const memberRole = await workspaceRole(
+      ctx.tx,
+      ctx.organizationId,
+      ver.responsibleMemberId,
+    );
+    if (memberRole !== "owner" && memberRole !== "editor") {
+      throw new ActionError(
+        "FORBIDDEN",
+        "An owner or editor must authorize campaign delivery",
+      );
+    }
+    if (
+      rolePermissions &&
+      (!rolePermissions[memberRole].includes("broadcasts:send") ||
+        !rolePermissions[memberRole].includes("broadcasts:read"))
+    ) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Authorizing member lacks broadcasts send permission",
+      );
+    }
+    verifiedBasis = ver.basis;
+    verifiedResponsibleMemberId = ver.responsibleMemberId;
+  }
   if (ctx.approvedBy) {
     const approverRole = await workspaceRole(
       ctx.tx,
@@ -414,6 +481,17 @@ async function resolveSendActor(
       );
     }
     return { kind: "user", id: ctx.approvedBy };
+  }
+  if (
+    verifiedResponsibleMemberId &&
+    (verifiedBasis === "policy_grant" ||
+      verifiedBasis === "veto_elapsed" ||
+      verifiedBasis === "approval")
+  ) {
+    if (ctx.actor.kind === "agent") {
+      return { kind: "agent", id: ctx.actor.id };
+    }
+    return { kind: "user", id: verifiedResponsibleMemberId };
   }
   if (ctx.actor.kind === "user") {
     const role = await requireWorkspaceMember(ctx);
@@ -441,7 +519,7 @@ async function assertBroadcastSendPrerequisites(
   ctx: ActionContext,
   campaign: CampaignRow,
   config: BroadcastsServerPluginConfig,
-): Promise<string> {
+): Promise<{ fromEmail: string; broadcastSenderId: string | null }> {
   if (!normalizePublicUrl(config.publicUrl)) {
     throw new ActionError(
       "CONFLICT",
@@ -516,7 +594,10 @@ async function assertBroadcastSendPrerequisites(
         "Configure unsubscribeSigningSecret (or OWNEVERYTHING_UNSUBSCRIBE_SECRET) before sending",
       );
     }
-    return registeredSender.fromAddress;
+    return {
+      fromEmail: registeredSender.fromAddress,
+      broadcastSenderId: registeredSender.id,
+    };
   }
 
   const fromEmail = campaign.fromEmail ?? settings.defaultFromEmail;
@@ -592,7 +673,10 @@ async function assertBroadcastSendPrerequisites(
       "Configure unsubscribeSigningSecret (or OWNEVERYTHING_UNSUBSCRIBE_SECRET) before sending",
     );
   }
-  return fromEmail;
+  return {
+    fromEmail,
+    broadcastSenderId: null,
+  };
 }
 
 function buildBroadcastApprovalPreviewContent(campaign: CampaignRow): {
@@ -636,9 +720,66 @@ function buildCampaignApprovalSummary(
   };
 }
 
+function canonicalFactsJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalFactsJson(entry)).join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries
+      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalFactsJson(v)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+export function computeCampaignAudienceDefinitionHash(params: {
+  audienceId: string | null;
+  topicKey: string;
+  audienceConfig?: FrozenBroadcastAudience | null;
+  audienceFilter?: Record<string, unknown> | null;
+}): string {
+  if (params.audienceId && params.audienceConfig) {
+    return createHash("sha256")
+      .update(
+        canonicalFactsJson({
+          kind: "segmented",
+          audienceId: params.audienceId,
+          topicKey: params.audienceConfig.topicKey,
+          crmListId: params.audienceConfig.crmListId ?? null,
+          crmFilter: params.audienceConfig.crmFilterJson ?? null,
+          geoFilter: params.audienceConfig.geoFilterJson ?? null,
+          tagFilter: params.audienceConfig.tagFilterJson ?? null,
+          captureFormSlugs: [
+            ...(params.audienceConfig.captureFormSlugs ?? []),
+          ].sort(),
+          requireDoubleOptIn: params.audienceConfig.requireDoubleOptIn,
+        }),
+      )
+      .digest("hex");
+  }
+  return createHash("sha256")
+    .update(
+      canonicalFactsJson({
+        kind: "legacy_filter",
+        audienceId: null,
+        topicKey: params.topicKey,
+        audienceFilter: params.audienceFilter ?? {},
+      }),
+    )
+    .digest("hex");
+}
+
+type PreparedSegmentationWithHash = SegmentationSnapshotResult & {
+  audienceDefinitionHash?: string;
+};
+
 async function loadCampaignPolicyFacts(
   ctx: ActionContext & { prepared?: unknown },
   campaignId: string,
+  scheduleMeta?: { scheduledForAt: string },
 ): Promise<Record<string, unknown>> {
   const [campaign] = await ctx.tx
     .select()
@@ -649,29 +790,45 @@ async function loadCampaignPolicyFacts(
         eq(broadcastCampaigns.id, campaignId),
       ),
     )
-    .limit(1);
+    .for("update");
   if (!campaign) return {};
 
-  const prepared = ctx.prepared as SegmentationSnapshotResult | null | undefined;
+  const prepared = ctx.prepared as PreparedSegmentationWithHash | null | undefined;
   let recipientCount = 0;
+  let audienceConfig: FrozenBroadcastAudience | null = null;
   if (campaign.audienceId) {
-    const audience = await resolveCampaignAudienceConfig(
+    audienceConfig = await resolveCampaignAudienceConfig(
       ctx.tx,
       ctx.organizationId,
       campaign,
+      "share",
     );
     const candidates =
       campaign.audienceSnapshotJson ?? prepared?.candidates ?? null;
-    if (!audience || !candidates) {
+    if (!audienceConfig || !candidates) {
       throw new ActionError(
         "CONFLICT",
         "Segmented audience snapshot could not be resolved for approval policy evaluation",
       );
     }
+    if (prepared?.audienceDefinitionHash && !campaign.audienceSnapshotJson) {
+      const liveHash = computeCampaignAudienceDefinitionHash({
+        audienceId: campaign.audienceId,
+        topicKey: campaign.topicKey,
+        audienceConfig,
+        audienceFilter: campaign.audienceFilter ?? {},
+      });
+      if (liveHash !== prepared.audienceDefinitionHash) {
+        throw new ActionError(
+          "CONFLICT",
+          "Segmented audience changed before evaluation; retry",
+        );
+      }
+    }
     const resolved = await resolveSegmentedAudienceCandidatesInTx(
       ctx.tx,
       ctx.organizationId,
-      audience,
+      audienceConfig,
       candidates,
     );
     recipientCount = resolved.eligible.length;
@@ -702,10 +859,36 @@ async function loadCampaignPolicyFacts(
     }
   }
 
+  const targetRecordRef = {
+    module: "broadcasts",
+    type: "campaign",
+    id: campaign.id,
+  };
+
+  if (scheduleMeta) {
+    const audienceDefinitionHash = computeCampaignAudienceDefinitionHash({
+      audienceId: campaign.audienceId ?? null,
+      topicKey: campaign.topicKey,
+      audienceConfig,
+      audienceFilter: campaign.audienceFilter ?? {},
+    });
+    return {
+      recipientCount,
+      audienceId: campaign.audienceId ?? null,
+      audienceDefinitionHash,
+      senderId,
+      scheduledForAt: scheduleMeta.scheduledForAt,
+      externalSend: true,
+      allowedRecipientScope: "pinned_audience",
+      targetRecordRef,
+    };
+  }
+
   return {
     recipientCount,
     audienceId: campaign.audienceId ?? null,
     senderId,
+    targetRecordRef,
   };
 }
 
@@ -2347,7 +2530,7 @@ export function createBroadcastsServerPlugin(
             )
             .limit(1);
           if (!audience) return null;
-          return prepareSegmentationSnapshot({
+          const snapshot = await prepareSegmentationSnapshot({
             execute,
             organizationId,
             audience: {
@@ -2361,6 +2544,15 @@ export function createBroadcastsServerPlugin(
               requireDoubleOptIn: audience.requireDoubleOptIn,
             },
           });
+          return {
+            ...snapshot,
+            audienceDefinitionHash: computeCampaignAudienceDefinitionHash({
+              audienceId: campaign.audienceId,
+              topicKey: campaign.topicKey,
+              audienceConfig: audience,
+              audienceFilter: campaign.audienceFilter ?? {},
+            }),
+          } satisfies PreparedSegmentationWithHash;
         },
         authorize: async (_, ctx) => requireMemberWriter(ctx),
         handler: async (input, ctx) => {
@@ -2619,6 +2811,7 @@ export function createBroadcastsServerPlugin(
         mutation: true,
         riskTier: "external_effect",
         externalSend: true,
+        allowPolicyGrant: true,
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         editableApprovalFields: ["scheduledAt"],
@@ -2652,7 +2845,7 @@ export function createBroadcastsServerPlugin(
               "Segmented audience snapshot could not be resolved for approval policy evaluation",
             );
           }
-          return prepareSegmentationSnapshot({
+          const snapshot = await prepareSegmentationSnapshot({
             execute,
             organizationId,
             audience: {
@@ -2666,9 +2859,23 @@ export function createBroadcastsServerPlugin(
               requireDoubleOptIn: audience.requireDoubleOptIn,
             },
           });
+          return {
+            ...snapshot,
+            audienceDefinitionHash: computeCampaignAudienceDefinitionHash({
+              audienceId: campaign.audienceId,
+              topicKey: campaign.topicKey,
+              audienceConfig: audience,
+              audienceFilter: campaign.audienceFilter ?? {},
+            }),
+          } satisfies PreparedSegmentationWithHash;
         },
         authorize: async (input, ctx) => {
-          await resolveSendActor(ctx, config.rolePermissions);
+          await resolveSendActor(ctx, config.rolePermissions, {
+            allowUnapprovedAutomation: true,
+            ports: context.ports,
+            actionName: "broadcasts.campaign.schedule",
+            campaignId: input.id,
+          });
           if (!hasEmailBulkPort(context.ports)) {
             throw new ActionError(
               "CONFLICT",
@@ -2694,7 +2901,9 @@ export function createBroadcastsServerPlugin(
           await assertBroadcastSendPrerequisites(ctx, campaign, config);
         },
         approvalPolicyFacts: async (input, ctx) =>
-          loadCampaignPolicyFacts(ctx, input.id),
+          loadCampaignPolicyFacts(ctx, input.id, {
+            scheduledForAt: input.scheduledAt,
+          }),
         approvalSummary: async (input, ctx) => {
           const campaign = await loadCampaign(ctx, input.id);
           const prepared = (
@@ -2823,7 +3032,11 @@ export function createBroadcastsServerPlugin(
           };
         },
         handler: async (input, ctx) => {
-          const actor = await resolveSendActor(ctx, config.rolePermissions);
+          const actor = await resolveSendActor(ctx, config.rolePermissions, {
+            ports: context.ports,
+            actionName: "broadcasts.campaign.schedule",
+            campaignId: input.id,
+          });
           if (!hasEmailBulkPort(context.ports)) {
             throw new ActionError(
               "CONFLICT",
@@ -2846,13 +3059,18 @@ export function createBroadcastsServerPlugin(
               "Only draft or scheduled campaigns can be scheduled",
             );
           }
-          await assertBroadcastSendPrerequisites(ctx, current, config);
+          const resolvedSender = await assertBroadcastSendPrerequisites(
+            ctx,
+            current,
+            config,
+          );
 
           const scheduledAt = new Date(input.scheduledAt);
           if (Number.isNaN(scheduledAt.getTime())) {
             throw new ActionError("INVALID_INPUT", "Invalid scheduledAt timestamp");
           }
 
+          const prepared = ctx.prepared as PreparedSegmentationWithHash | null;
           let frozenAudiencePatch: {
             frozenAudienceJson?: FrozenBroadcastAudience;
             topicKey?: string;
@@ -2862,15 +3080,138 @@ export function createBroadcastsServerPlugin(
               ctx.tx,
               ctx.organizationId,
               current.audienceId,
+              "share",
             );
             const frozen = buildFrozenAudienceSnapshot(audience);
+            if (prepared?.audienceDefinitionHash && !current.audienceSnapshotJson) {
+              const liveHash = computeCampaignAudienceDefinitionHash({
+                audienceId: current.audienceId,
+                topicKey: current.topicKey,
+                audienceConfig: frozen,
+                audienceFilter: current.audienceFilter ?? {},
+              });
+              if (liveHash !== prepared.audienceDefinitionHash) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Segmented audience changed before scheduling; retry",
+                );
+              }
+            }
             frozenAudiencePatch = {
               frozenAudienceJson: frozen,
               topicKey: frozen.topicKey,
             };
+          } else if (
+            prepared?.audienceDefinitionHash &&
+            current.audienceId &&
+            !current.audienceSnapshotJson
+          ) {
+            const liveHash = computeCampaignAudienceDefinitionHash({
+              audienceId: current.audienceId,
+              topicKey: current.topicKey,
+              audienceConfig: current.frozenAudienceJson,
+              audienceFilter: current.audienceFilter ?? {},
+            });
+            if (liveHash !== prepared.audienceDefinitionHash) {
+              throw new ActionError(
+                "CONFLICT",
+                "Segmented audience changed before scheduling; retry",
+              );
+            }
           }
 
-          const prepared = ctx.prepared as SegmentationSnapshotResult | null;
+          const effectiveCandidates = current.audienceId
+            ? (current.audienceSnapshotJson ?? prepared?.candidates ?? null)
+            : null;
+          let reservedRecipientCount = current.recipientCount;
+          if (current.audienceId) {
+            const effectiveAudience =
+              frozenAudiencePatch.frozenAudienceJson ??
+              current.frozenAudienceJson ??
+              (await resolveCampaignAudienceConfig(
+                ctx.tx,
+                ctx.organizationId,
+                current,
+                "share",
+              ));
+            if (effectiveAudience && effectiveCandidates) {
+              const resolved = await resolveSegmentedAudienceCandidatesInTx(
+                ctx.tx,
+                ctx.organizationId,
+                effectiveAudience,
+                effectiveCandidates,
+              );
+              reservedRecipientCount = resolved.eligible.length;
+            }
+          } else {
+            const resolvedLegacy = await resolveCampaignAudience(
+              ctx.tx,
+              ctx.organizationId,
+              current.audienceFilter ?? {},
+              { topicKey: current.topicKey },
+            );
+            reservedRecipientCount = resolvedLegacy.preview.sendableCount;
+          }
+
+          const finalBroadcastSenderId =
+            current.broadcastSenderId ?? resolvedSender.broadcastSenderId;
+
+          if (ctx.executionAuthorizationId) {
+            const authPort = context.ports.get(ExecutionAuthorizationPort);
+            if (!authPort) {
+              throw new ActionError(
+                "CONFLICT",
+                "ExecutionAuthorizationPort is required when executionAuthorizationId is present",
+              );
+            }
+            const auth = await authPort.verifyInTx(ctx.tx, {
+              organizationId: ctx.organizationId,
+              executionAuthorizationId: ctx.executionAuthorizationId,
+              expectedActions: [
+                "broadcasts.campaign.schedule",
+                "broadcasts.campaign.send",
+                "broadcasts.campaign.resume",
+              ],
+              expectedTargetRecordRef: {
+                module: "broadcasts",
+                type: "campaign",
+                id: current.id,
+              },
+              ...(actor.kind === "user" && !ctx.approvedBy
+                ? { expectedResponsibleMemberId: actor.id }
+                : {}),
+              requireUnpausedGrant: true,
+            });
+            if (!auth.ok) {
+              throw new ActionError("CONFLICT", auth.reason);
+            }
+            if (
+              auth.basis === "policy_grant" ||
+              auth.basis === "veto_elapsed"
+            ) {
+              const authorizedRecipientCount = Number(
+                auth.factsJson?.["recipientCount"] ?? 0,
+              );
+              if (reservedRecipientCount > authorizedRecipientCount) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Campaign recipient count exceeded authorized Trust Grant budget",
+                );
+              }
+              const authorizedSenderId = auth.factsJson?.["senderId"];
+              if (
+                typeof authorizedSenderId === "string" &&
+                authorizedSenderId.length > 0 &&
+                finalBroadcastSenderId !== authorizedSenderId
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Campaign sender changed after Trust Grant authorization",
+                );
+              }
+            }
+          }
+
           const now = nowDate();
           const [updated] = await ctx.tx
             .update(broadcastCampaigns)
@@ -2880,6 +3221,10 @@ export function createBroadcastsServerPlugin(
               pausedAt: null,
               sentByActorKind: actor.kind,
               sentByActorId: actor.id,
+              broadcastSenderId: finalBroadcastSenderId,
+              fromEmail: current.fromEmail ?? resolvedSender.fromEmail,
+              executionAuthorizationId: ctx.executionAuthorizationId ?? null,
+              recipientCount: reservedRecipientCount,
               ...frozenAudiencePatch,
               ...(prepared && current.audienceId && !current.audienceSnapshotJson
                 ? {
@@ -2961,7 +3306,7 @@ export function createBroadcastsServerPlugin(
               "Segmented audience snapshot could not be resolved for approval policy evaluation",
             );
           }
-          return prepareSegmentationSnapshot({
+          const snapshot = await prepareSegmentationSnapshot({
             execute,
             organizationId,
             audience: {
@@ -2975,10 +3320,22 @@ export function createBroadcastsServerPlugin(
               requireDoubleOptIn: audience.requireDoubleOptIn,
             },
           });
+          return {
+            ...snapshot,
+            audienceDefinitionHash: computeCampaignAudienceDefinitionHash({
+              audienceId: campaign.audienceId,
+              topicKey: campaign.topicKey,
+              audienceConfig: audience,
+              audienceFilter: campaign.audienceFilter ?? {},
+            }),
+          } satisfies PreparedSegmentationWithHash;
         },
         authorize: async (input, ctx) => {
           await resolveSendActor(ctx, config.rolePermissions, {
             allowUnapprovedAutomation: true,
+            ports: context.ports,
+            actionName: "broadcasts.campaign.send",
+            campaignId: input.id,
           });
           if (!hasEmailBulkPort(context.ports)) {
             throw new ActionError(
@@ -2999,7 +3356,8 @@ export function createBroadcastsServerPlugin(
           if (
             campaign.status !== "draft" &&
             campaign.status !== "scheduled" &&
-            campaign.status !== "paused"
+            campaign.status !== "paused" &&
+            campaign.status !== "paused_policy_revoked"
           ) {
             throw new ActionError(
               "CONFLICT",
@@ -3070,7 +3428,8 @@ export function createBroadcastsServerPlugin(
           } else if (
             campaign.status !== "draft" &&
             campaign.status !== "scheduled" &&
-            campaign.status !== "paused"
+            campaign.status !== "paused" &&
+            campaign.status !== "paused_policy_revoked"
           ) {
             warning = `Campaign is ${campaign.status} and cannot be sent.`;
           } else if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
@@ -3152,7 +3511,11 @@ export function createBroadcastsServerPlugin(
           };
         },
         handler: async (input, ctx) => {
-          const actor = await resolveSendActor(ctx, config.rolePermissions);
+          const actor = await resolveSendActor(ctx, config.rolePermissions, {
+            ports: context.ports,
+            actionName: "broadcasts.campaign.send",
+            campaignId: input.id,
+          });
           if (!hasEmailBulkPort(context.ports)) {
             throw new ActionError(
               "CONFLICT",
@@ -3172,11 +3535,24 @@ export function createBroadcastsServerPlugin(
           if (
             current.status !== "draft" &&
             current.status !== "scheduled" &&
-            current.status !== "paused"
+            current.status !== "paused" &&
+            current.status !== "paused_policy_revoked"
           ) {
             throw new ActionError(
               "CONFLICT",
               `Campaign in status "${current.status}" cannot be sent`,
+            );
+          }
+          if (
+            current.status === "paused_policy_revoked" &&
+            !ctx.approvedBy &&
+            (ctx.actor.kind !== "user" ||
+              Boolean(ctx.actor.automation) ||
+              Boolean(ctx.actor.personalAi))
+          ) {
+            throw new ActionError(
+              "FORBIDDEN",
+              "Resuming a policy-revoked campaign requires manual human approval",
             );
           }
           if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
@@ -3185,10 +3561,14 @@ export function createBroadcastsServerPlugin(
               "External sends paused pending suppression reconciliation",
             );
           }
-          await assertBroadcastSendPrerequisites(ctx, current, config);
+          const resolvedSender = await assertBroadcastSendPrerequisites(
+            ctx,
+            current,
+            config,
+          );
 
           const now = nowDate();
-          const prepared = ctx.prepared as SegmentationSnapshotResult | null;
+          const prepared = ctx.prepared as PreparedSegmentationWithHash | null;
           let workingCampaign: CampaignRow = current;
 
           let frozenAudiencePatch: {
@@ -3200,12 +3580,144 @@ export function createBroadcastsServerPlugin(
               ctx.tx,
               ctx.organizationId,
               current.audienceId,
+              "share",
             );
             const frozen = buildFrozenAudienceSnapshot(audience);
+            if (prepared?.audienceDefinitionHash && !current.audienceSnapshotJson) {
+              const liveHash = computeCampaignAudienceDefinitionHash({
+                audienceId: current.audienceId,
+                topicKey: current.topicKey,
+                audienceConfig: frozen,
+                audienceFilter: current.audienceFilter ?? {},
+              });
+              if (liveHash !== prepared.audienceDefinitionHash) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Segmented audience changed before sending; retry",
+                );
+              }
+            }
             frozenAudiencePatch = {
               frozenAudienceJson: frozen,
               topicKey: frozen.topicKey,
             };
+          } else if (
+            prepared?.audienceDefinitionHash &&
+            current.audienceId &&
+            !current.audienceSnapshotJson
+          ) {
+            const liveHash = computeCampaignAudienceDefinitionHash({
+              audienceId: current.audienceId,
+              topicKey: current.topicKey,
+              audienceConfig: current.frozenAudienceJson,
+              audienceFilter: current.audienceFilter ?? {},
+            });
+            if (liveHash !== prepared.audienceDefinitionHash) {
+              throw new ActionError(
+                "CONFLICT",
+                "Segmented audience changed before sending; retry",
+              );
+            }
+          }
+
+          const preSnapshotWorkingCampaign: CampaignRow = {
+            ...current,
+            ...(prepared &&
+            current.audienceId &&
+            !current.audienceSnapshotJson
+              ? { audienceSnapshotJson: [...prepared.candidates] }
+              : {}),
+            ...frozenAudiencePatch,
+          };
+          const deferredWorkerSnapshot =
+            preSnapshotWorkingCampaign.audienceId !== null &&
+            preSnapshotWorkingCampaign.audienceSnapshotJson === null;
+
+          const [existingDeliveryRow] = await ctx.tx
+            .select({ id: broadcastDeliveries.id })
+            .from(broadcastDeliveries)
+            .where(
+              and(
+                eq(broadcastDeliveries.organizationId, ctx.organizationId),
+                eq(broadcastDeliveries.campaignId, current.id),
+              ),
+            )
+            .limit(1);
+          const preserveExistingDeliveries =
+            Boolean(existingDeliveryRow) &&
+            (current.status === "paused" ||
+              current.status === "paused_policy_revoked");
+
+          const preResolvedRecipients =
+            !deferredWorkerSnapshot && !preserveExistingDeliveries
+              ? await resolveCampaignDeliveryRecipientsInTx(
+                  ctx.tx,
+                  ctx.organizationId,
+                  preSnapshotWorkingCampaign,
+                )
+              : null;
+
+          const sendFinalBroadcastSenderId =
+            preSnapshotWorkingCampaign.broadcastSenderId ??
+            resolvedSender.broadcastSenderId;
+
+          if (ctx.executionAuthorizationId) {
+            const authPort = context.ports.get(ExecutionAuthorizationPort);
+            if (!authPort) {
+              throw new ActionError(
+                "CONFLICT",
+                "ExecutionAuthorizationPort is required when executionAuthorizationId is present",
+              );
+            }
+            const auth = await authPort.verifyInTx(ctx.tx, {
+              organizationId: ctx.organizationId,
+              executionAuthorizationId: ctx.executionAuthorizationId,
+              expectedActions: [
+                "broadcasts.campaign.schedule",
+                "broadcasts.campaign.send",
+                "broadcasts.campaign.resume",
+              ],
+              expectedTargetRecordRef: {
+                module: "broadcasts",
+                type: "campaign",
+                id: current.id,
+              },
+              ...(actor.kind === "user" && !ctx.approvedBy
+                ? { expectedResponsibleMemberId: actor.id }
+                : {}),
+              requireUnpausedGrant: true,
+            });
+            if (!auth.ok) {
+              throw new ActionError("CONFLICT", auth.reason);
+            }
+            if (
+              auth.basis === "policy_grant" ||
+              auth.basis === "veto_elapsed"
+            ) {
+              const resolvedSendCount = preResolvedRecipients
+                ? preResolvedRecipients.length
+                : current.recipientCount;
+              const authorizedRecipientCount = Number(
+                auth.factsJson?.["recipientCount"] ?? 0,
+              );
+              if (resolvedSendCount > authorizedRecipientCount) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Campaign recipient count exceeded authorized Trust Grant budget",
+                );
+              }
+              const authorizedSenderId = auth.factsJson?.["senderId"];
+              if (
+                typeof authorizedSenderId === "string" &&
+                authorizedSenderId.length > 0 &&
+                sendFinalBroadcastSenderId !== authorizedSenderId
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Campaign sender changed after Trust Grant authorization",
+                );
+              }
+            }
           }
 
           if (
@@ -3233,19 +3745,39 @@ export function createBroadcastsServerPlugin(
             if (withSnapshot) workingCampaign = withSnapshot;
           }
 
-          // When approving an audienceId campaign asynchronously without prepared snapshot, defer snapshot to worker rather than completing with 0 recipients
-          const deferredWorkerSnapshot =
-            workingCampaign.audienceId !== null &&
-            workingCampaign.audienceSnapshotJson === null;
-
-          if (!deferredWorkerSnapshot) {
+          if (preResolvedRecipients) {
             await snapshotCampaignDeliveriesInTx(
               ctx.tx,
               ctx.organizationId,
               workingCampaign,
               actor,
               now,
+              preResolvedRecipients,
             );
+          }
+
+          if (
+            current.status === "paused" ||
+            current.status === "paused_policy_revoked"
+          ) {
+            await ctx.tx
+              .update(broadcastDeliveries)
+              .set({
+                nextAttemptAt: now,
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(broadcastDeliveries.organizationId, ctx.organizationId),
+                  eq(broadcastDeliveries.campaignId, current.id),
+                  eq(broadcastDeliveries.status, "queued"),
+                  inArray(broadcastDeliveries.errorCode, [
+                    "campaign_paused",
+                    "circuit_breaker",
+                    "policy_revoked",
+                  ]),
+                ),
+              );
           }
 
           const counts = await computeCampaignDeliveryCounts(
@@ -3269,6 +3801,11 @@ export function createBroadcastsServerPlugin(
               pausedAt: null,
               sentByActorKind: actor.kind,
               sentByActorId: actor.id,
+              broadcastSenderId:
+                workingCampaign.broadcastSenderId ??
+                resolvedSender.broadcastSenderId,
+              fromEmail: workingCampaign.fromEmail ?? resolvedSender.fromEmail,
+              executionAuthorizationId: ctx.executionAuthorizationId ?? null,
               recipientCount: counts.recipientCount,
               queuedCount: counts.queuedCount,
               sentCount: counts.sentCount,
@@ -3459,9 +3996,61 @@ export function createBroadcastsServerPlugin(
         touches: (_, out) => [
           { module: "broadcasts", type: "campaign", id: out.id },
         ],
+        prepareOutsideTx: async (input, { db, organizationId }) => {
+          const [campaign] = await db
+            .select()
+            .from(broadcastCampaigns)
+            .where(
+              and(
+                eq(broadcastCampaigns.organizationId, organizationId),
+                eq(broadcastCampaigns.id, input.id),
+              ),
+            )
+            .limit(1);
+          if (!campaign || !campaign.audienceId || campaign.audienceSnapshotJson) {
+            return null;
+          }
+          const audience = await resolveCampaignAudienceConfig(
+            db,
+            organizationId,
+            campaign,
+          );
+          if (!audience) {
+            throw new ActionError(
+              "CONFLICT",
+              "Segmented audience snapshot could not be resolved for approval policy evaluation",
+            );
+          }
+          const snapshot = await prepareSegmentationSnapshot({
+            execute,
+            organizationId,
+            audience: {
+              id: audience.id,
+              topicKey: audience.topicKey,
+              crmListId: audience.crmListId,
+              crmFilter: audience.crmFilterJson,
+              geoFilter: audience.geoFilterJson,
+              tagFilter: audience.tagFilterJson,
+              captureFormSlugs: audience.captureFormSlugs ?? [],
+              requireDoubleOptIn: audience.requireDoubleOptIn,
+            },
+          });
+          return {
+            ...snapshot,
+            audienceDefinitionHash: computeCampaignAudienceDefinitionHash({
+              audienceId: campaign.audienceId,
+              topicKey: campaign.topicKey,
+              audienceConfig: audience,
+              audienceFilter: campaign.audienceFilter ?? {},
+            }),
+          } satisfies PreparedSegmentationWithHash;
+        },
         authorize: async (input, ctx) => {
           await resolveSendActor(ctx, config.rolePermissions, {
             allowUnapprovedAutomation: true,
+            ports: context.ports,
+            actionName: "broadcasts.campaign.resume",
+            campaignId: input.id,
           });
           if (!hasEmailBulkPort(context.ports)) {
             throw new ActionError(
@@ -3481,7 +4070,8 @@ export function createBroadcastsServerPlugin(
           }
           if (
             campaign.status !== "paused" &&
-            campaign.status !== "paused_circuit_breaker"
+            campaign.status !== "paused_circuit_breaker" &&
+            campaign.status !== "paused_policy_revoked"
           ) {
             throw new ActionError(
               "CONFLICT",
@@ -3496,6 +4086,8 @@ export function createBroadcastsServerPlugin(
           }
           await assertBroadcastSendPrerequisites(ctx, campaign, config);
         },
+        approvalPolicyFacts: async (input, ctx) =>
+          loadCampaignPolicyFacts(ctx, input.id),
         approvalSummary: async (input, ctx) => {
           const campaign = await loadCampaign(ctx, input.id);
           return buildCampaignApprovalSummary(
@@ -3509,7 +4101,11 @@ export function createBroadcastsServerPlugin(
           );
         },
         handler: async (input, ctx) => {
-          const actor = await resolveSendActor(ctx, config.rolePermissions);
+          const actor = await resolveSendActor(ctx, config.rolePermissions, {
+            ports: context.ports,
+            actionName: "broadcasts.campaign.resume",
+            campaignId: input.id,
+          });
           const current = await loadCampaign(ctx, input.id, true);
           if (
             input.expectedVersion !== undefined &&
@@ -3522,11 +4118,24 @@ export function createBroadcastsServerPlugin(
           }
           if (
             current.status !== "paused" &&
-            current.status !== "paused_circuit_breaker"
+            current.status !== "paused_circuit_breaker" &&
+            current.status !== "paused_policy_revoked"
           ) {
             throw new ActionError(
               "CONFLICT",
               "Only paused campaigns can be resumed",
+            );
+          }
+          if (
+            current.status === "paused_policy_revoked" &&
+            !ctx.approvedBy &&
+            (ctx.actor.kind !== "user" ||
+              Boolean(ctx.actor.automation) ||
+              Boolean(ctx.actor.personalAi))
+          ) {
+            throw new ActionError(
+              "FORBIDDEN",
+              "Resuming a policy-revoked campaign requires manual human approval",
             );
           }
           if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
@@ -3535,7 +4144,11 @@ export function createBroadcastsServerPlugin(
               "External sends paused pending suppression reconciliation",
             );
           }
-          await assertBroadcastSendPrerequisites(ctx, current, config);
+          const resolvedSender = await assertBroadcastSendPrerequisites(
+            ctx,
+            current,
+            config,
+          );
 
           const counts = await computeCampaignDeliveryCounts(
             ctx.tx,
@@ -3580,10 +4193,52 @@ export function createBroadcastsServerPlugin(
                   inArray(broadcastDeliveries.errorCode, [
                     "campaign_paused",
                     "circuit_breaker",
+                    "policy_revoked",
                   ]),
                 ),
               );
           }
+
+          const prepared = ctx.prepared as PreparedSegmentationWithHash | null;
+          let frozenAudiencePatch: {
+            frozenAudienceJson?: FrozenBroadcastAudience;
+            topicKey?: string;
+          } = {};
+          if (current.audienceId && !current.frozenAudienceJson) {
+            const audience = await loadAudience(
+              ctx.tx,
+              ctx.organizationId,
+              current.audienceId,
+              "share",
+            );
+            const frozen = buildFrozenAudienceSnapshot(audience);
+            if (prepared?.audienceDefinitionHash && !current.audienceSnapshotJson) {
+              const liveHash = computeCampaignAudienceDefinitionHash({
+                audienceId: current.audienceId,
+                topicKey: current.topicKey,
+                audienceConfig: frozen,
+                audienceFilter: current.audienceFilter ?? {},
+              });
+              if (liveHash !== prepared.audienceDefinitionHash) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Segmented audience changed before resuming; retry",
+                );
+              }
+            }
+            frozenAudiencePatch = {
+              frozenAudienceJson: frozen,
+              topicKey: frozen.topicKey,
+            };
+          }
+
+          const nextExecutionAuthorizationId =
+            current.status === "paused_policy_revoked" ||
+            current.status === "paused_circuit_breaker"
+              ? (ctx.executionAuthorizationId ?? null)
+              : (current.executionAuthorizationId ??
+                ctx.executionAuthorizationId ??
+                null);
 
           const [updated] = await ctx.tx
             .update(broadcastCampaigns)
@@ -3597,7 +4252,20 @@ export function createBroadcastsServerPlugin(
               sentAt: nextStatus === "sent" ? (current.sentAt ?? now) : null,
               sentByActorKind: actor.kind,
               sentByActorId: actor.id,
-              recipientCount: counts.recipientCount,
+              broadcastSenderId:
+                current.broadcastSenderId ?? resolvedSender.broadcastSenderId,
+              fromEmail: current.fromEmail ?? resolvedSender.fromEmail,
+              executionAuthorizationId: nextExecutionAuthorizationId,
+              ...frozenAudiencePatch,
+              ...(prepared && current.audienceId && !current.audienceSnapshotJson
+                ? {
+                    audienceSnapshotJson: [...prepared.candidates],
+                  }
+                : {}),
+              recipientCount:
+                nextStatus === "scheduled"
+                  ? current.recipientCount
+                  : counts.recipientCount,
               queuedCount: counts.queuedCount,
               sentCount: counts.sentCount,
               suppressedCount: counts.suppressedCount,
@@ -4825,12 +5493,20 @@ export function createBroadcastsServerPlugin(
                 );
 
               if (circuitBreakerTripped) {
+                const authPort = context.ports.get(ExecutionAuthorizationPort);
                 for (const camp of lockedCampaigns) {
                   const matchesSender =
                     camp.broadcastSenderId === lockedSender.id ||
                     (camp.broadcastSenderId === null &&
                       camp.fromEmail !== null &&
                       normalizeEmail(camp.fromEmail) === normalizedSenderFrom);
+                  if (matchesSender && camp.executionAuthorizationId && authPort) {
+                    await authPort.autoPauseGrantByBreakerInTx(ctx.tx, {
+                      organizationId: ctx.organizationId,
+                      executionAuthorizationId: camp.executionAuthorizationId,
+                      reason: tripReason,
+                    });
+                  }
                   if (
                     matchesSender &&
                     (camp.status === "sending" || camp.status === "scheduled")

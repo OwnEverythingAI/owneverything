@@ -240,6 +240,7 @@ export const broadcastCampaigns = pgTable(
     createdByActorId: text("created_by_actor_id"),
     sentByActorKind: text("sent_by_actor_kind"),
     sentByActorId: text("sent_by_actor_id"),
+    executionAuthorizationId: uuid("execution_authorization_id"),
     createdAt: at("created_at").notNull(),
     updatedAt: at("updated_at").notNull(),
   },
@@ -265,7 +266,7 @@ export const broadcastCampaigns = pgTable(
     ),
     check(
       "broadcast_campaigns_status_chk",
-      sql`${t.status} in ('draft', 'scheduled', 'sending', 'paused', 'paused_circuit_breaker', 'sent', 'cancelled')`,
+      sql`${t.status} in ('draft', 'scheduled', 'sending', 'paused', 'paused_circuit_breaker', 'paused_policy_revoked', 'sent', 'cancelled')`,
     ),
     check(
       "broadcast_campaigns_recipient_count_chk",
