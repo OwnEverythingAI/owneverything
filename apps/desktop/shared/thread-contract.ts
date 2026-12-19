@@ -258,6 +258,12 @@ export type TurnStatus =
   | "failed"
   | "unknown_outcome";
 
+export type TurnTriggerKind =
+  | "user_message"
+  | "queued_follow_up"
+  | "scheduled"
+  | "agent_run";
+
 export interface ThreadTurn {
   readonly id: string;
   readonly threadId: string;
@@ -403,6 +409,9 @@ export interface QueuedInput {
   readonly modelOverride: string | null;
   readonly providerId?: string | null;
   readonly effort?: string | null;
+  readonly providerSpecified?: boolean;
+  readonly modelSpecified?: boolean;
+  readonly effortSpecified?: boolean;
   readonly executionPolicy?: ExecutionPolicy | null;
   readonly status: QueuedInputStatus;
   readonly createdAt: string;
@@ -642,6 +651,7 @@ export interface ThreadUpdatedEvent extends ThreadEventBase {
   readonly payload: {
     readonly thread: ThreadSummary;
     readonly reason?: "title" | "status" | "metadata";
+    readonly triggerKind?: TurnTriggerKind | string;
   };
 }
 

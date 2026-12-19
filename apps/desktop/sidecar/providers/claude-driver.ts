@@ -395,6 +395,99 @@ export function scrubClaudeSpawnEnv(
   return scrubbed;
 }
 
+const CLAUDE_DISCOVERY_ENV_EXACT = new Set([
+  "LANG",
+  "TERM",
+  "TZ",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "COLORTERM",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+]);
+
+export function buildClaudeDiscoveryEnv(
+  rawEnv: Readonly<Record<string, string | undefined>>,
+  options: {
+    readonly resolvedPath: string;
+    readonly ledgerMarker: string;
+    readonly isolatedTempHome: string;
+    readonly isolatedClaudeDir?: string;
+  },
+): NodeJS.ProcessEnv {
+  const isolatedTempHome = options.isolatedTempHome;
+  const isolatedClaudeDir =
+    options.isolatedClaudeDir ?? path.join(isolatedTempHome, ".claude");
+  const env: NodeJS.ProcessEnv = {
+    PATH: options.resolvedPath || rawEnv["PATH"] || "/usr/local/bin:/usr/bin:/bin",
+    HOME: isolatedTempHome,
+    LANG: rawEnv["LANG"] ?? "en_US.UTF-8",
+    TERM: rawEnv["TERM"] ?? "xterm-256color",
+    XDG_CONFIG_HOME: path.join(isolatedTempHome, ".config"),
+    XDG_DATA_HOME: path.join(isolatedTempHome, ".local", "share"),
+    XDG_STATE_HOME: path.join(isolatedTempHome, ".local", "state"),
+    XDG_CACHE_HOME: path.join(isolatedTempHome, ".cache"),
+    CLAUDE_CONFIG_DIR: isolatedClaudeDir,
+    [OE_LEDGER_MARKER]: options.ledgerMarker,
+  };
+
+  for (const [key, val] of Object.entries(rawEnv)) {
+    if (val === undefined) continue;
+    if (key === OE_LEDGER_MARKER) continue;
+    if (
+      key === "PATH" ||
+      key === "HOME" ||
+      key === "CLAUDE_CONFIG_DIR" ||
+      key.startsWith("XDG_")
+    ) {
+      continue;
+    }
+    if (key.startsWith("LC_") || CLAUDE_DISCOVERY_ENV_EXACT.has(key)) {
+      env[key] = val;
+    }
+  }
+
+  return env;
+}
+
+const CLAUDE_DISCOVERY_SAFE_CONFIG_KEYS = [
+  "oauthAccount",
+  "userID",
+  "hasCompletedOnboarding",
+  "lastOnboardingVersion",
+] as const;
+
+export function sanitizeClaudeDiscoveryConfig(
+  rawJson: string,
+): Record<string, unknown> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const src = parsed as Record<string, unknown>;
+  const sanitized: Record<string, unknown> = {};
+  for (const key of CLAUDE_DISCOVERY_SAFE_CONFIG_KEYS) {
+    if (
+      Object.prototype.hasOwnProperty.call(src, key) &&
+      src[key] !== undefined
+    ) {
+      sanitized[key] = src[key];
+    }
+  }
+  return sanitized;
+}
+
 export function buildClaudeProfileSdkOptions(
   capabilityProfile: CapabilityProfile,
   _hasMcpServer: boolean,
@@ -1178,23 +1271,34 @@ export class ClaudeCodeDriver implements ProviderDriver {
       }
       const configSrc = path.join(sourceHome, ".claude.json");
       if (fs.existsSync(configSrc)) {
-        const configDst = path.join(isolatedTempHome, ".claude.json");
-        fs.copyFileSync(configSrc, configDst);
-        fs.chmodSync(configDst, 0o600);
+        try {
+          const rawConfig = fs.readFileSync(configSrc, "utf8");
+          const sanitizedConfig = sanitizeClaudeDiscoveryConfig(rawConfig);
+          if (sanitizedConfig !== null) {
+            const configDst = path.join(isolatedTempHome, ".claude.json");
+            fs.writeFileSync(configDst, JSON.stringify(sanitizedConfig), {
+              encoding: "utf8",
+              mode: 0o600,
+            });
+            fs.chmodSync(configDst, 0o600);
+          }
+        } catch {
+          // Ignore unreadable .claude.json during isolated discovery.
+        }
       }
 
       const spawnClaudeCodeProcess = (
         spawnOpts: SpawnOptions,
       ): SpawnedProcess => {
         const ledgerMarker = generateChildLedgerMarker();
-        const env = scrubClaudeSpawnEnv(spawnOpts.env, {
+        const env = buildClaudeDiscoveryEnv(spawnOpts.env, {
           resolvedPath,
           ledgerMarker,
-          sourceHome: isolatedTempHome,
-          capabilityProfile: "folder-read",
+          isolatedTempHome,
+          isolatedClaudeDir,
         });
         const child = spawn(spawnOpts.command, spawnOpts.args, {
-          cwd: spawnOpts.cwd ?? tempEmptyCwd,
+          cwd: tempEmptyCwd,
           env,
           shell: false,
           detached: process.platform !== "win32",

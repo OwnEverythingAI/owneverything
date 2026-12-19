@@ -8742,8 +8742,603 @@ describe("Stage 3 Integration & Live / Replay / Snapshot Equivalence", () => {
       assert.equal(eq.viewC.turns[1]?.providerId, "fake-b");
       assert.equal(eq.viewC.turns[1]?.model, "model-beta");
       assert.equal(eq.viewC.turns[1]?.effort, "high");
+
+      // Snapshot reload (loadThread) must also preserve dirty composerSelectionByThreadId
+      await storeA.loadThread(tid);
+      assert.deepEqual(storeA.getSnapshot().composerSelectionByThreadId[tid], {
+        providerId: "fake-a",
+        model: "model-next-dirty",
+        effort: "medium",
+        dirty: true,
+      });
     } finally {
       storeA._disposeTimers();
+      await harness.close();
+    }
+  });
+
+  it("isolates clean (dirty: false) and dirty (dirty: true) composerSelectionByThreadId from queued_follow_up drains across live thread_updated/turn_accepted, gap replay, and snapshot reload", async () => {
+    const baseThreadClean = makeThread({
+      id: "th_clean",
+      providerId: "codex",
+      model: "o3",
+      effort: "high",
+      environmentConfig: { providerId: "codex", model: "o3", effort: "high" },
+      lastSeq: 1,
+    });
+    const baseThreadDirty = makeThread({
+      id: "th_dirty",
+      providerId: "codex",
+      model: "o3",
+      effort: "high",
+      environmentConfig: { providerId: "codex", model: "o3", effort: "high" },
+      lastSeq: 1,
+    });
+    const turn1Clean = makeTurn({
+      id: "turn_clean_1",
+      threadId: "th_clean",
+      turnSeq: 1,
+      triggerKind: "user_message",
+      providerId: "codex",
+      model: "o3",
+      effort: "high",
+    });
+    const turn1Dirty = makeTurn({
+      id: "turn_dirty_1",
+      threadId: "th_dirty",
+      turnSeq: 1,
+      triggerKind: "user_message",
+      providerId: "codex",
+      model: "o3",
+      effort: "high",
+    });
+
+    const queuedThreadClean = makeThread({
+      id: "th_clean",
+      title: "Queued follow-up title",
+      providerId: "claude",
+      model: "sonnet",
+      effort: "low",
+      environmentConfig: { providerId: "claude", model: "sonnet", effort: "low" },
+      lastSeq: 3,
+    });
+    const queuedTurnClean = makeTurn({
+      id: "turn_clean_2",
+      threadId: "th_clean",
+      turnSeq: 2,
+      status: "running",
+      triggerKind: "queued_follow_up",
+      providerId: "claude",
+      model: "sonnet",
+      effort: "low",
+    });
+    const queuedThreadDirty = makeThread({
+      id: "th_dirty",
+      providerId: "claude",
+      model: "sonnet",
+      effort: "low",
+      environmentConfig: { providerId: "claude", model: "sonnet", effort: "low" },
+      lastSeq: 3,
+    });
+    const queuedTurnDirty = makeTurn({
+      id: "turn_dirty_2",
+      threadId: "th_dirty",
+      turnSeq: 2,
+      status: "running",
+      triggerKind: "queued_follow_up",
+      providerId: "claude",
+      model: "sonnet",
+      effort: "low",
+    });
+
+    const userThreadClean = makeThread({
+      id: "th_clean",
+      providerId: "gemini",
+      model: "gemini-2.5-pro",
+      effort: "medium",
+      environmentConfig: {
+        providerId: "gemini",
+        model: "gemini-2.5-pro",
+        effort: "medium",
+      },
+      lastSeq: 5,
+    });
+    const userTurnClean = makeTurn({
+      id: "turn_clean_3",
+      threadId: "th_clean",
+      turnSeq: 3,
+      status: "completed",
+      triggerKind: "user_message",
+      providerId: "gemini",
+      model: "gemini-2.5-pro",
+      effort: "medium",
+    });
+
+    let cleanSnap = {
+      ...makeSnapshot(baseThreadClean, 1),
+      turns: [turn1Clean],
+    };
+    let dirtySnap = {
+      ...makeSnapshot(baseThreadDirty, 1),
+      turns: [turn1Dirty],
+    };
+    let cleanGapResult: ThreadSubscribeResult = makeSubscribeResult(cleanSnap);
+    let dirtyGapResult: ThreadSubscribeResult = makeSubscribeResult(dirtySnap);
+
+    const streamListeners = new Map<string, (ev: ThreadStreamEvent) => void>();
+
+    const transport = makeMockTransport(
+      async (method, params, onEvent) => {
+        if (method === "workspace.listThreads") {
+          return { threads: [baseThreadClean, baseThreadDirty] };
+        }
+        if (method === "thread.subscribe") {
+          const tid = String(params["threadId"]);
+          if (onEvent) {
+            streamListeners.set(tid, onEvent as (ev: ThreadStreamEvent) => void);
+          }
+          return tid === "th_clean" ? cleanGapResult : dirtyGapResult;
+        }
+        if (method === "thread.get") {
+          const tid = String(params["threadId"]);
+          return { snapshot: tid === "th_clean" ? cleanSnap : dirtySnap };
+        }
+        if (method === "thread.markRead") {
+          return { ok: true };
+        }
+        return {};
+      },
+      {
+        listWorkspaces: async () => [
+          {
+            id: "ws_north",
+            name: "North",
+            baseUrl: "http://127.0.0.1:8787",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        ],
+      },
+    );
+
+    const makeUserMessage = (
+      tid: string,
+      turnId: string,
+      msgId: string,
+      seq: number,
+      text: string,
+    ) => ({
+      id: msgId,
+      threadId: tid,
+      turnId,
+      role: "user" as const,
+      content: { text },
+      attachments: [],
+      blobPath: null,
+      seq,
+      eventSeq: seq,
+      finalized: true,
+      createdAt: "2026-12-18T00:00:02.500Z",
+      updatedAt: "2026-12-18T00:00:02.500Z",
+    });
+
+    const store = createCockpitStore(transport, { flushIntervalMs: 25 });
+    const storeFresh = createCockpitStore(transport, { flushIntervalMs: 25 });
+
+    try {
+      await store.subscribeThread("th_clean");
+      await store.subscribeThread("th_dirty");
+
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_clean"], {
+        providerId: "codex",
+        model: "o3",
+        effort: "high",
+        dirty: false,
+      });
+
+      // Dirty selection on th_dirty
+      store.setThreadComposerSelection("th_dirty", {
+        providerId: "codex",
+        model: "gpt-5",
+        effort: "medium",
+      });
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_dirty"], {
+        providerId: "codex",
+        model: "gpt-5",
+        effort: "medium",
+        dirty: true,
+      });
+
+      // 1. Live thread_updated (metadata + title) + turn_accepted for queued_follow_up
+      const pushQueuedDrain = (
+        tid: string,
+        updatedThread: ThreadSummary,
+        acceptedTurn: ThreadTurn,
+        reason: "metadata" | "title",
+      ) => {
+        const listener = streamListeners.get(tid);
+        assert.ok(listener);
+        listener({
+          type: "thread_event",
+          threadId: tid,
+          subscriptionId: `sub_${tid}`,
+          payload: {
+            threadId: tid,
+            seq: 2,
+            eventId: `ev_${tid}_2`,
+            turnId: acceptedTurn.id,
+            providerSessionId: null,
+            createdAt: "2026-12-18T00:00:02.000Z",
+            kind: "thread_updated",
+            payload: {
+              thread: updatedThread,
+              reason,
+              triggerKind: "queued_follow_up",
+            },
+          },
+        });
+        listener({
+          type: "thread_event",
+          threadId: tid,
+          subscriptionId: `sub_${tid}`,
+          payload: {
+            threadId: tid,
+            seq: 3,
+            eventId: `ev_${tid}_3`,
+            turnId: acceptedTurn.id,
+            providerSessionId: null,
+            createdAt: "2026-12-18T00:00:02.500Z",
+            kind: "turn_accepted",
+            payload: {
+              turnId: acceptedTurn.id,
+              turnSeq: acceptedTurn.turnSeq,
+              userMessageId: `msg_${tid}_2`,
+              text: "Queued follow-up",
+              turn: acceptedTurn,
+              userMessage: makeUserMessage(
+                tid,
+                acceptedTurn.id,
+                `msg_${tid}_2`,
+                2,
+                "Queued follow-up",
+              ),
+            },
+          },
+        });
+      };
+
+      pushQueuedDrain("th_clean", queuedThreadClean, queuedTurnClean, "title");
+      pushQueuedDrain("th_dirty", queuedThreadDirty, queuedTurnDirty, "metadata");
+
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_clean"], {
+        providerId: "codex",
+        model: "o3",
+        effort: "high",
+        dirty: false,
+      });
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_dirty"], {
+        providerId: "codex",
+        model: "gpt-5",
+        effort: "medium",
+        dirty: true,
+      });
+
+      // 2. Snapshot reload (loadThread) when latest turn is queued_follow_up
+      cleanSnap = {
+        ...makeSnapshot(queuedThreadClean, 3),
+        turns: [turn1Clean, queuedTurnClean],
+      };
+      dirtySnap = {
+        ...makeSnapshot(queuedThreadDirty, 3),
+        turns: [turn1Dirty, queuedTurnDirty],
+      };
+      await store.loadThread("th_clean");
+      await store.loadThread("th_dirty");
+
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_clean"], {
+        providerId: "codex",
+        model: "o3",
+        effort: "high",
+        dirty: false,
+      });
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_dirty"], {
+        providerId: "codex",
+        model: "gpt-5",
+        effort: "medium",
+        dirty: true,
+      });
+
+      // 3. Gap replay via subscribeThread (gapDetected: true + replay events seq 4..5)
+      const queuedTurnClean2 = makeTurn({
+        id: "turn_clean_2b",
+        threadId: "th_clean",
+        turnSeq: 2,
+        status: "completed",
+        triggerKind: "queued_follow_up",
+        providerId: "claude",
+        model: "sonnet",
+        effort: "low",
+      });
+      const queuedThreadCleanGap = makeThread({
+        ...queuedThreadClean,
+        lastSeq: 5,
+      });
+      cleanSnap = {
+        ...makeSnapshot(queuedThreadClean, 3),
+        turns: [turn1Clean, queuedTurnClean2],
+      };
+      cleanGapResult = makeSubscribeResult(cleanSnap, {
+        gapDetected: true,
+        events: [
+          {
+            threadId: "th_clean",
+            seq: 4,
+            eventId: "ev_clean_4",
+            turnId: "turn_clean_2b",
+            providerSessionId: null,
+            createdAt: "2026-12-18T00:00:04.000Z",
+            kind: "thread_updated",
+            payload: {
+              thread: queuedThreadCleanGap,
+              reason: "metadata",
+              triggerKind: "queued_follow_up",
+            },
+          },
+          {
+            threadId: "th_clean",
+            seq: 5,
+            eventId: "ev_clean_5",
+            turnId: "turn_clean_2b",
+            providerSessionId: null,
+            createdAt: "2026-12-18T00:00:04.500Z",
+            kind: "turn_accepted",
+            payload: {
+              turnId: "turn_clean_2b",
+              turnSeq: queuedTurnClean2.turnSeq,
+              userMessageId: "msg_clean_2b",
+              text: "Queued follow-up gap replay",
+              turn: queuedTurnClean2,
+              userMessage: makeUserMessage(
+                "th_clean",
+                "turn_clean_2b",
+                "msg_clean_2b",
+                3,
+                "Queued follow-up gap replay",
+              ),
+            },
+          },
+        ],
+      });
+      dirtyGapResult = makeSubscribeResult(dirtySnap, {
+        gapDetected: true,
+        events: [
+          {
+            threadId: "th_dirty",
+            seq: 4,
+            eventId: "ev_dirty_4",
+            turnId: "turn_dirty_2",
+            providerSessionId: null,
+            createdAt: "2026-12-18T00:00:04.000Z",
+            kind: "thread_updated",
+            payload: {
+              thread: makeThread({ ...queuedThreadDirty, lastSeq: 5 }),
+              reason: "metadata",
+              triggerKind: "queued_follow_up",
+            },
+          },
+        ],
+      });
+
+      await store.subscribeThread("th_clean");
+      await store.subscribeThread("th_dirty");
+
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_clean"], {
+        providerId: "codex",
+        model: "o3",
+        effort: "high",
+        dirty: false,
+      });
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_dirty"], {
+        providerId: "codex",
+        model: "gpt-5",
+        effort: "medium",
+        dirty: true,
+      });
+
+      // 4. First load on a fresh store (no existingSelection) initializes from snapshot.thread
+      await storeFresh.subscribeThread("th_clean");
+      assert.deepEqual(
+        storeFresh.getSnapshot().composerSelectionByThreadId["th_clean"],
+        {
+          providerId: "claude",
+          model: "sonnet",
+          effort: "low",
+          dirty: false,
+        },
+      );
+
+      // 5. Subsequent normal user turn (triggerKind !== "queued_follow_up") syncs clean selection on reload,
+      //    while dirty selection on th_dirty remains isolated
+      cleanSnap = {
+        ...makeSnapshot(userThreadClean, 5),
+        turns: [turn1Clean, queuedTurnClean2, userTurnClean],
+      };
+      dirtySnap = {
+        ...makeSnapshot(
+          makeThread({
+            ...userThreadClean,
+            id: "th_dirty",
+          }),
+          5,
+        ),
+        turns: [
+          turn1Dirty,
+          queuedTurnDirty,
+          makeTurn({
+            ...userTurnClean,
+            id: "turn_dirty_3",
+            threadId: "th_dirty",
+          }),
+        ],
+      };
+      await store.loadThread("th_clean");
+      await store.loadThread("th_dirty");
+
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_clean"], {
+        providerId: "gemini",
+        model: "gemini-2.5-pro",
+        effort: "medium",
+        dirty: false,
+      });
+      assert.deepEqual(store.getSnapshot().composerSelectionByThreadId["th_dirty"], {
+        providerId: "codex",
+        model: "gpt-5",
+        effort: "medium",
+        dirty: true,
+      });
+    } finally {
+      store._disposeTimers();
+      storeFresh._disposeTimers();
+    }
+  });
+
+  it("isolates clean (dirty: false) composerSelectionByThreadId from queued_follow_up drains in live sidecar, replay, and loadThread snapshot reload", async () => {
+    const registry = new ProviderRegistry({
+      extraDrivers: [
+        new FakeDriver({ id: "fake-a", chunkDelayMs: 60 }),
+        new FakeDriver({ id: "fake-b", chunkDelayMs: 10 }),
+      ],
+    });
+    const harness = await createSidecarHarness({
+      workspaceId: "ws_s3_iso_clean",
+      providerRegistry: registry,
+    });
+    const storeA = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+    const storeReplay = createCockpitStore(harness.makeTransport(), {
+      flushIntervalMs: 25,
+    });
+
+    try {
+      await storeA.initialize();
+      const first = await storeA.createAndSend({
+        workspaceConnectionId: harness.wsId,
+        providerId: "fake-a",
+        model: "model-alpha",
+        effort: "low",
+        text: "[chunks:First|Turn|Slow][delay:60]",
+      });
+      const tid = first.thread.id;
+      const initialEmptySnap: ThreadSnapshot = {
+        thread: first.thread,
+        viewState: {
+          threadId: tid,
+          draftText: "",
+          lastReadSeq: 0,
+          scrollOffset: 0,
+          contextRailOpen: false,
+          updatedAt: first.thread.createdAt,
+        },
+        messages: [],
+        turns: [],
+        interactions: [],
+        queuedInputs: [],
+        records: [],
+        toolExecutions: [],
+        toolCalls: [],
+        providerSessions: [],
+        lastSeq: 0,
+        hasMoreMessages: false,
+        oldestMessageSeq: null,
+      };
+
+      assert.deepEqual(storeA.getSnapshot().composerSelectionByThreadId[tid], {
+        providerId: "fake-a",
+        model: "model-alpha",
+        effort: "low",
+        dirty: false,
+      });
+
+      // Enqueue a follow-up override while composerSelectionByThreadId[tid] stays clean (dirty: false)
+      await storeA.enqueueFollowUp({
+        threadId: tid,
+        text: "Queued turn on fake-b",
+        providerId: "fake-b",
+        modelOverride: "model-beta",
+        effort: "high",
+      });
+
+      await waitUntilStage1(() => {
+        const turns = storeA.getSnapshot().turnsByThread[tid] ?? [];
+        return (
+          turns.length === 2 &&
+          turns[0]?.status === "completed" &&
+          turns[1]?.status === "completed"
+        );
+      });
+
+      // Live: clean composerSelectionByThreadId[tid] must remain on fake-a/model-alpha/low
+      assert.deepEqual(storeA.getSnapshot().composerSelectionByThreadId[tid], {
+        providerId: "fake-a",
+        model: "model-alpha",
+        effort: "low",
+        dirty: false,
+      });
+
+      // Snapshot reload (loadThread) must preserve clean composerSelectionByThreadId[tid]
+      await storeA.loadThread(tid);
+      assert.deepEqual(storeA.getSnapshot().composerSelectionByThreadId[tid], {
+        providerId: "fake-a",
+        model: "model-alpha",
+        effort: "low",
+        dirty: false,
+      });
+
+      // Replay from initialEmptySnap must also preserve clean composerSelectionByThreadId[tid]
+      storeReplay._applySnapshotForTest(initialEmptySnap);
+      let afterSeq = 0;
+      let hasMore = true;
+      while (hasMore) {
+        const page = await harness.host.getEvents({
+          threadId: tid,
+          afterSeq,
+          limit: 50,
+        });
+        for (const ev of page.events) {
+          storeReplay._injectStreamEventForTest({
+            type: "thread_event",
+            threadId: tid,
+            subscriptionId: "replay_clean",
+            payload: ev,
+          });
+        }
+        hasMore = page.hasMore;
+        if (page.nextAfterSeq <= afterSeq) break;
+        afterSeq = page.nextAfterSeq;
+      }
+      assert.deepEqual(
+        storeReplay.getSnapshot().composerSelectionByThreadId[tid],
+        {
+          providerId: "fake-a",
+          model: "model-alpha",
+          effort: "low",
+          dirty: false,
+        },
+      );
+
+      await replayAndVerifyEquivalence({
+        harness,
+        storeA,
+        threadId: tid,
+        initialSnapshot: initialEmptySnap,
+        isVisibleActiveThread: true,
+      });
+    } finally {
+      storeA._disposeTimers();
+      storeReplay._disposeTimers();
       await harness.close();
     }
   });

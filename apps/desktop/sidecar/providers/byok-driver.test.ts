@@ -1519,4 +1519,136 @@ describe("ByokApiDriver", () => {
       false,
     );
   });
+
+  it("routes back to default configured provider/model on explicit null reset via applySelection or sendTurn(model: null) on a warm session", async () => {
+    const base = makeTempDir("oe-byok-reset-");
+    const scratchCwd = path.join(base, "scratch", "th-reset");
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    const seenRequests: Array<{ readonly url: string; readonly model: unknown }> = [];
+
+    const driver = new ByokApiDriver({
+      initialCredentials: {
+        anthropic: "sk-ant-default-0001",
+        openai: "sk-openai-override-0002",
+      },
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        seenRequests.push({ url, model: body["model"] });
+
+        if (url === "https://api.openai.com/v1/chat/completions") {
+          return makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"openai ok"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+        if (url === "https://api.anthropic.com/v1/messages") {
+          return makeSseResponse([
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"anthropic ok"}}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]);
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      },
+    });
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "s-reset",
+        threadId: "th-reset",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        model: "openai:gpt-4.1",
+      },
+      (e) => events.push(e),
+    );
+
+    try {
+      // Turn 1: inherits initial session model openai:gpt-4.1
+      await handle.sendTurn({
+        turnId: "t-reset-1",
+        prompt: "Turn 1",
+        executionPolicy: BUSINESS_POLICY,
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-reset-1"),
+      );
+      assert.deepEqual(seenRequests[0], {
+        url: "https://api.openai.com/v1/chat/completions",
+        model: "gpt-4.1",
+      });
+
+      // Reset via applySelection({ model: null, effort: null }) -> Turn 2 with model: null
+      const applied = await handle.applySelection!({ model: null, effort: null });
+      assert.equal(applied, true);
+
+      await handle.sendTurn({
+        turnId: "t-reset-2",
+        prompt: "Turn 2",
+        model: null,
+        executionPolicy: BUSINESS_POLICY,
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-reset-2"),
+      );
+      assert.deepEqual(seenRequests[1], {
+        url: "https://api.anthropic.com/v1/messages",
+        model: "claude-sonnet-4-5",
+      });
+
+      // Switch back to openai:gpt-4.1 via applySelection, then send Turn 3 omitted (hits OpenAI)
+      await handle.applySelection!({ model: "openai:gpt-4.1", effort: null });
+      await handle.sendTurn({
+        turnId: "t-reset-3",
+        prompt: "Turn 3",
+        executionPolicy: BUSINESS_POLICY,
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-reset-3"),
+      );
+      assert.deepEqual(seenRequests[2], {
+        url: "https://api.openai.com/v1/chat/completions",
+        model: "gpt-4.1",
+      });
+
+      // Turn 4: sendTurn({ model: null }) directly WITHOUT applySelection resets to default Anthropic provider/model
+      await handle.sendTurn({
+        turnId: "t-reset-4",
+        prompt: "Turn 4",
+        model: null,
+        executionPolicy: BUSINESS_POLICY,
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-reset-4"),
+      );
+      assert.deepEqual(seenRequests[3], {
+        url: "https://api.anthropic.com/v1/messages",
+        model: "claude-sonnet-4-5",
+      });
+
+      // Turn 5: omitted model after Turn 4's explicit null reset stays on default Anthropic
+      await handle.sendTurn({
+        turnId: "t-reset-5",
+        prompt: "Turn 5",
+        executionPolicy: BUSINESS_POLICY,
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-reset-5"),
+      );
+      assert.deepEqual(seenRequests[4], {
+        url: "https://api.anthropic.com/v1/messages",
+        model: "claude-sonnet-4-5",
+      });
+    } finally {
+      await handle.close();
+    }
+  });
 });

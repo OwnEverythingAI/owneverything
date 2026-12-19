@@ -44,7 +44,7 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 10);
+      assert.equal(info.migrations.length, 11);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
@@ -55,6 +55,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[7]!.version, 8);
       assert.equal(info.migrations[8]!.version, 9);
       assert.equal(info.migrations[9]!.version, 10);
+      assert.equal(info.migrations[10]!.version, 11);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -1866,8 +1867,9 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 10);
+      assert.equal(info.migrations.length, 11);
       assert.equal(info.migrations[9]!.version, 10);
+      assert.equal(info.migrations[10]!.version, 11);
     } finally {
       await store2.close();
     }
@@ -2205,6 +2207,194 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(resetRes.thread.effort, null);
     } finally {
       await store.close();
+    }
+  });
+
+  it("Migration v11 tracks queued_inputs field presence, backfills pre-v11 rows safely, and tags thread_updated with triggerKind", async () => {
+    const appDataDir = path.join(makeTempDir("oe-store-v11-"), "data");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const authority = {
+      read: "allow",
+      internal_write: "allow",
+      external_effect: "confirm",
+      destructive: "confirm",
+      admin: "confirm",
+    } as const;
+
+    const store1 = await ThreadStore.open({ dbPath });
+    try {
+      await store1.createThread({
+        id: "th-v11",
+        title: "v11 Migration",
+        workspaceConnectionId: "ws-v11",
+        executionPolicy: {
+          workspaceAuthority: authority,
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {
+          providerId: "codex",
+          model: "gpt-5.4",
+          effort: "high",
+        },
+        originKind: "user",
+        originRef: null,
+      });
+    } finally {
+      await store1.close();
+    }
+
+    // Simulate pre-v11 schema & rows in queued_inputs
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("ALTER TABLE queued_inputs DROP COLUMN provider_specified;");
+    raw.exec("ALTER TABLE queued_inputs DROP COLUMN model_specified;");
+    raw.exec("ALTER TABLE queued_inputs DROP COLUMN effort_specified;");
+    raw.exec("DELETE FROM schema_migrations WHERE version = 11;");
+    const now = new Date().toISOString();
+    // Row 1: pre-v11 omitted { threadId, text } -> non-null provider_id, NULL model_override, NULL effort
+    raw
+      .prepare(
+        `INSERT INTO queued_inputs
+         (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '[]', NULL, 'codex', NULL, NULL, 'queued', ?, ?)`,
+      )
+      .run("qi-legacy-omitted", "th-v11", 1, "Legacy omitted", now, now);
+    // Row 2: pre-v11 partial model override -> non-null model_override, NULL effort
+    raw
+      .prepare(
+        `INSERT INTO queued_inputs
+         (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '[]', 'gpt-5.3-codex', 'codex', NULL, NULL, 'queued', ?, ?)`,
+      )
+      .run("qi-legacy-model", "th-v11", 2, "Legacy model", now, now);
+    // Row 3: pre-v11 partial effort override -> NULL model_override, non-null effort
+    raw
+      .prepare(
+        `INSERT INTO queued_inputs
+         (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '[]', NULL, 'codex', 'low', NULL, 'queued', ?, ?)`,
+      )
+      .run("qi-legacy-effort", "th-v11", 3, "Legacy effort", now, now);
+    raw.close();
+
+    const store2 = await ThreadStore.open({ dbPath });
+    try {
+      const info = await store2.getSchemaInfo();
+      assert.equal(info.migrations.length, 11);
+      assert.equal(info.migrations[10]!.version, 11);
+
+      const snap = await store2.getThreadSnapshot("th-v11");
+      const qOmitted = snap.queuedInputs.find((q) => q.id === "qi-legacy-omitted")!;
+      assert.equal(qOmitted.providerSpecified, false);
+      assert.equal(qOmitted.modelSpecified, false);
+      assert.equal(qOmitted.effortSpecified, false);
+
+      const qModel = snap.queuedInputs.find((q) => q.id === "qi-legacy-model")!;
+      assert.equal(qModel.providerSpecified, false);
+      assert.equal(qModel.modelSpecified, true);
+      assert.equal(qModel.modelOverride, "gpt-5.3-codex");
+      assert.equal(qModel.effortSpecified, false);
+
+      const qEffort = snap.queuedInputs.find((q) => q.id === "qi-legacy-effort")!;
+      assert.equal(qEffort.providerSpecified, false);
+      assert.equal(qEffort.modelSpecified, false);
+      assert.equal(qEffort.effortSpecified, true);
+      assert.equal(qEffort.effort, "low");
+
+      // Direct acceptOrEnqueueTurn defaults specified flags from property presence unless overridden
+      const tActive = await store2.acceptOrEnqueueTurn({
+        threadId: "th-v11",
+        turnId: "turn-v11-1",
+        userMessageId: "msg-v11-1",
+        text: "Active turn",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "codex",
+        model: "gpt-5.4",
+        effort: "high",
+      });
+      assert.equal(tActive.queued, false);
+      const updEv1 = tActive.updatedThreadEvents.find(
+        (e) => e.kind === "thread_updated",
+      );
+      if (updEv1 && updEv1.kind === "thread_updated") {
+        assert.equal(updEv1.payload.triggerKind, "user_message");
+      }
+
+      // Enqueue with explicit providerSpecified=false, modelSpecified=true (null), effortSpecified=false
+      const qExplicitReset = await store2.acceptOrEnqueueTurn({
+        threadId: "th-v11",
+        turnId: "turn-unused",
+        userMessageId: "msg-unused",
+        queuedInputIdForEnqueue: "qi-explicit-reset",
+        text: "Reset model only",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "codex",
+        model: null,
+        providerSpecified: false,
+        modelSpecified: true,
+        effortSpecified: false,
+      });
+      assert.equal(qExplicitReset.queued, true);
+      assert.equal(qExplicitReset.queuedInput.providerSpecified, false);
+      assert.equal(qExplicitReset.queuedInput.modelSpecified, true);
+      assert.equal(qExplicitReset.queuedInput.modelOverride, null);
+      assert.equal(qExplicitReset.queuedInput.effortSpecified, false);
+
+      // Enqueue via direct ThreadStore caller omitting *Specified flags -> infers from property presence
+      const qDirect = await store2.acceptOrEnqueueTurn({
+        threadId: "th-v11",
+        turnId: "turn-unused-2",
+        userMessageId: "msg-unused-2",
+        queuedInputIdForEnqueue: "qi-direct-flags",
+        text: "Direct store caller",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+        providerId: "claude",
+      });
+      assert.equal(qDirect.queued, true);
+      assert.equal(qDirect.queuedInput.providerSpecified, true);
+      assert.equal(qDirect.queuedInput.modelSpecified, false);
+      assert.equal(qDirect.queuedInput.effortSpecified, false);
+
+      // Complete turn and drain with triggerKind="queued_follow_up" -> thread_updated carries triggerKind
+      await store2.updateTurnStatus({
+        threadId: "th-v11",
+        turnId: "turn-v11-1",
+        status: "completed",
+      });
+      const drained = await store2.acceptOrEnqueueTurn({
+        threadId: "th-v11",
+        turnId: "turn-v11-2",
+        userMessageId: "msg-v11-2",
+        queuedInputId: "qi-explicit-reset",
+        text: "Reset model only",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "queued_follow_up",
+        providerId: "codex",
+        model: null,
+        mode: "drain_queued",
+      });
+      assert.equal(drained.queued, false);
+      const updEv2 = drained.updatedThreadEvents.find(
+        (e): e is Extract<typeof e, { kind: "thread_updated" }> =>
+          e.kind === "thread_updated",
+      );
+      assert.ok(updEv2, "Expected thread_updated event on metadata change");
+      assert.equal(updEv2.payload.triggerKind, "queued_follow_up");
+      assert.equal(drained.turn.model, null);
+      assert.equal(drained.turn.effort, "high");
+    } finally {
+      await store2.close();
     }
   });
 });

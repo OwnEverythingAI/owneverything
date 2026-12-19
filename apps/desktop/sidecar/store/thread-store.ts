@@ -747,6 +747,9 @@ export class ThreadStore {
     readonly model?: string | null;
     readonly modelOverride?: string | null;
     readonly effort?: string | null;
+    readonly providerSpecified?: boolean;
+    readonly modelSpecified?: boolean;
+    readonly effortSpecified?: boolean;
     readonly executionPolicy?: ExecutionPolicy;
     readonly clientRequestId?: string;
     readonly mode?: "normal" | "drain_queued";
@@ -900,6 +903,9 @@ export class ThreadStore {
     readonly modelOverride?: string | null;
     readonly providerId?: string | null;
     readonly effort?: string | null;
+    readonly providerSpecified?: boolean;
+    readonly modelSpecified?: boolean;
+    readonly effortSpecified?: boolean;
     readonly executionPolicy?: ExecutionPolicy | null;
     readonly clientRequestId?: string;
   }): Promise<{ queuedInput: QueuedInput; event: ThreadEvent }> {

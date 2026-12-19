@@ -2146,8 +2146,12 @@ export class GeminiAcpDriver implements ProviderDriver {
                   { configOptions: updatedRec["configOptions"] },
                   this.#kind,
                 );
+                appliedModel = acpCatalog.currentModel ?? targetModel;
+                appliedEffort = acpCatalog.currentEffort ?? null;
+              } else {
+                appliedModel = targetModel;
+                appliedEffort = null;
               }
-              appliedModel = targetModel;
             } catch (optErr) {
               throw makeDriverError(
                 "PROTOCOL_ERROR",
@@ -2158,11 +2162,22 @@ export class GeminiAcpDriver implements ProviderDriver {
             }
           } else {
             try {
-              await connection.request("session/set_model", {
+              const setRes = await connection.request("session/set_model", {
                 sessionId: remoteSessionId,
                 modelId: targetModel,
               });
-              appliedModel = targetModel;
+              const updatedRec = asRecord(setRes);
+              if (Array.isArray(updatedRec["configOptions"])) {
+                acpCatalog = extractAcpSessionCatalog(
+                  { configOptions: updatedRec["configOptions"] },
+                  this.#kind,
+                );
+                appliedModel = acpCatalog.currentModel ?? targetModel;
+                appliedEffort = acpCatalog.currentEffort ?? null;
+              } else {
+                appliedModel = targetModel;
+                appliedEffort = null;
+              }
             } catch (setErr) {
               throw makeDriverError(
                 "PROTOCOL_ERROR",
@@ -2174,11 +2189,13 @@ export class GeminiAcpDriver implements ProviderDriver {
           }
         }
 
-        if (
-          targetEffort &&
-          targetEffort !== appliedEffort &&
-          acpCatalog.effortConfigId
-        ) {
+        if (targetEffort) {
+          if (!acpCatalog.effortConfigId) {
+            throw makeDriverError(
+              "PROTOCOL_ERROR",
+              `${this.#kind} ACP does not support reasoning effort selection (requested '${targetEffort}')`,
+            );
+          }
           const normalized = targetEffort.toLowerCase();
           const matched = acpCatalog.availableEfforts.find(
             (e) =>
@@ -2192,27 +2209,49 @@ export class GeminiAcpDriver implements ProviderDriver {
               `${this.#kind} ACP does not advertise requested reasoning effort '${targetEffort}'`,
             );
           }
-          try {
-            const optRes = await connection.setSessionConfigOption({
-              sessionId: remoteSessionId,
-              configId: acpCatalog.effortConfigId,
-              value: matched.value,
-            });
-            const updatedRec = asRecord(optRes);
-            if (Array.isArray(updatedRec["configOptions"])) {
-              acpCatalog = extractAcpSessionCatalog(
-                { configOptions: updatedRec["configOptions"] },
-                this.#kind,
+          if (matched.value !== appliedEffort) {
+            try {
+              const optRes = await connection.setSessionConfigOption({
+                sessionId: remoteSessionId,
+                configId: acpCatalog.effortConfigId,
+                value: matched.value,
+              });
+              const updatedRec = asRecord(optRes);
+              if (Array.isArray(updatedRec["configOptions"])) {
+                acpCatalog = extractAcpSessionCatalog(
+                  { configOptions: updatedRec["configOptions"] },
+                  this.#kind,
+                );
+                if (
+                  acpCatalog.currentEffort !== null &&
+                  acpCatalog.currentEffort !== matched.value &&
+                  acpCatalog.currentEffort.toLowerCase() !==
+                    matched.value.toLowerCase()
+                ) {
+                  throw makeDriverError(
+                    "PROTOCOL_ERROR",
+                    `${this.#kind} ACP did not apply requested reasoning effort '${matched.value}' (reported '${acpCatalog.currentEffort}')`,
+                  );
+                }
+                appliedEffort = acpCatalog.currentEffort ?? matched.value;
+              } else {
+                appliedEffort = matched.value;
+              }
+            } catch (optErr) {
+              if (
+                optErr &&
+                typeof optErr === "object" &&
+                (optErr as { code?: unknown }).code === "PROTOCOL_ERROR"
+              ) {
+                throw optErr;
+              }
+              throw makeDriverError(
+                "PROTOCOL_ERROR",
+                `${this.#kind} ACP setSessionConfigOption failed for effort '${targetEffort}': ${
+                  optErr instanceof Error ? optErr.message : String(optErr)
+                }`,
               );
             }
-            appliedEffort = matched.value;
-          } catch (optErr) {
-            throw makeDriverError(
-              "PROTOCOL_ERROR",
-              `${this.#kind} ACP setSessionConfigOption failed for effort '${targetEffort}': ${
-                optErr instanceof Error ? optErr.message : String(optErr)
-              }`,
-            );
           }
         }
       };

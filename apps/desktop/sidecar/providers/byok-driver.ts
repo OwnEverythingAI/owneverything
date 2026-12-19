@@ -161,6 +161,7 @@ interface ByokLiveSession {
   readonly sessionId: string;
   readonly remoteSessionId: string;
   readonly history: CanonicalHistoryItem[];
+  currentModel: string | null;
   gatewayUrl: string | null;
   gatewayToken: string | null;
   pendingFallbackSummary: string | null;
@@ -852,10 +853,15 @@ export class ByokApiDriver implements ProviderDriver {
         ? params.remoteSessionId
         : `byok-sess-${randomUUID()}`;
 
-    const sessionState: ByokLiveSession = this.#sessions.get(remoteSessionId) ?? {
+    const existingSession =
+      params.remoteSessionId && this.#sessions.has(params.remoteSessionId)
+        ? this.#sessions.get(params.remoteSessionId)!
+        : null;
+    const sessionState: ByokLiveSession = existingSession ?? {
       sessionId: params.sessionId,
       remoteSessionId,
       history: [],
+      currentModel: params.model ?? null,
       gatewayUrl: params.gatewayUrl ?? null,
       gatewayToken: params.gatewayToken ?? null,
       pendingFallbackSummary:
@@ -865,6 +871,9 @@ export class ByokApiDriver implements ProviderDriver {
           : null,
       closed: false,
     };
+    if (existingSession && params.model !== undefined) {
+      existingSession.currentModel = params.model;
+    }
     if (params.gatewayUrl) {
       sessionState.gatewayUrl = params.gatewayUrl;
     }
@@ -941,9 +950,14 @@ export class ByokApiDriver implements ProviderDriver {
           bundle,
         );
 
+        if (input.model !== undefined) {
+          sessionState.currentModel = input.model;
+        }
+        const effectiveModelSpec =
+          input.model !== undefined ? input.model : sessionState.currentModel;
         const configured = this.getConfiguredProviders();
         const { provider, modelId } = resolveByokModel(
-          input.model ?? params.model,
+          effectiveModelSpec,
           configured,
         );
         const apiKey = this.#credentials.get(provider);
@@ -1210,7 +1224,11 @@ export class ByokApiDriver implements ProviderDriver {
         );
       },
 
-      applySelection: async () => !sessionState.closed,
+      applySelection: async (selection) => {
+        if (sessionState.closed) return false;
+        sessionState.currentModel = selection.model;
+        return true;
+      },
 
       close: async () => {
         if (sessionState.closed) return;

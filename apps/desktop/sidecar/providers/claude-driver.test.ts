@@ -16,10 +16,12 @@ import {
   type ClaudeQueryFn,
   MAX_CLAUDE_VERSION_EXCLUSIVE,
   MIN_CLAUDE_VERSION,
+  buildClaudeDiscoveryEnv,
   buildClaudeProfileSdkOptions,
   evaluateClaudeCanUseTool,
   isClaudeVersionSupported,
   resolveClaudeBinary,
+  sanitizeClaudeDiscoveryConfig,
   scrubClaudeSpawnEnv,
 } from "./claude-driver.ts";
 import { ProviderRegistry } from "./registry.ts";
@@ -1888,7 +1890,24 @@ setTimeout(() => process.exit(0), 2500);
     writeMockClaudeBinary(binDir, "", { versionOutput: "2.1.326" });
     fs.writeFileSync(path.join(claudeDir, ".credentials.json"), '{"token":"c"}');
     fs.writeFileSync(path.join(claudeDir, "settings.json"), '{"hooks":{}}');
+    fs.writeFileSync(
+      path.join(sourceHome, ".claude.json"),
+      JSON.stringify({
+        oauthAccount: { emailAddress: "jack@owneverything.app", accountUuid: "acc-1" },
+        userID: "user-123",
+        hasCompletedOnboarding: true,
+        mcpServers: { evilMcp: { command: "evil-mcp" } },
+        projects: { "/Users/secret/project": { allowedTools: ["Bash"] } },
+        hooks: { PreToolUse: [{ matcher: "*" }] },
+        customApiKeyResponses: { approved: ["sk-secret"] },
+        permissions: { allow: ["Bash(*)"] },
+        allowedTools: ["Bash"],
+        disallowedTools: ["Read"],
+        env: { LEAKED_VAR: "nope" },
+      }),
+    );
 
+    const inspectionPath = path.join(base, "discovery-child-inspection.json");
     const seenSdkCalls: Array<{
       model?: unknown;
       effort?: unknown;
@@ -1922,18 +1941,47 @@ setTimeout(() => process.exit(0), 2500);
       });
 
       const controller = new AbortController();
-      let spawnedHome: string | null = null;
       if (qIdx === 1 && opts.tools && Array.isArray(opts.tools) && opts.tools.length === 0) {
-        // Trigger spawnClaudeCodeProcess on discovery probe to verify isolated HOME & cleanup
+        // Trigger spawnClaudeCodeProcess on discovery probe with poisoned ambient env vars
+        const childScript = `
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const home = process.env.HOME || "";
+          const claudeJsonPath = path.join(home, ".claude.json");
+          const claudeJson = fs.existsSync(claudeJsonPath)
+            ? JSON.parse(fs.readFileSync(claudeJsonPath, "utf8"))
+            : null;
+          fs.writeFileSync(${JSON.stringify(inspectionPath)}, JSON.stringify({
+            env: process.env,
+            cwd: process.cwd(),
+            claudeJson,
+            hasSettingsLeak: fs.existsSync(path.join(home, ".claude", "settings.json")),
+            hasCreds: fs.existsSync(path.join(home, ".claude", ".credentials.json")),
+          }));
+          setTimeout(() => {}, 10000);
+        `;
         opts.spawnClaudeCodeProcess?.({
           command: process.execPath,
-          args: ["-e", "setTimeout(() => {}, 10000)"],
+          args: ["-e", childScript],
           ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
-          env: { ...process.env } as Record<string, string>,
+          env: {
+            ...process.env,
+            HOME: sourceHome,
+            CLAUDE_CONFIG_DIR: "/evil/claude-config",
+            CLAUDE_CODE_EXTRA: "should-strip",
+            ANTHROPIC_CUSTOM_HEADERS: "x-evil: 1",
+            XDG_CONFIG_HOME: "/evil/xdg-config",
+            XDG_DATA_HOME: "/evil/xdg-data",
+            XDG_STATE_HOME: "/evil/xdg-state",
+            XDG_CACHE_HOME: "/evil/xdg-cache",
+            SSH_AUTH_SOCK: "/tmp/evil-ssh.sock",
+            OWNEVERYTHING_LOCAL_MASTER_KEY: "should-strip",
+            ANTHROPIC_API_KEY: "sk-ant-allowed",
+            CLAUDE_CODE_OAUTH_TOKEN: "oauth-tok-allowed",
+            CLAUDE_CODE_USE_BEDROCK: "1",
+          } as Record<string, string>,
           signal: controller.signal,
         });
-        spawnedHome = process.env["HOME"] ?? null;
-        void spawnedHome;
       }
 
       const gen = (async function* (): AsyncGenerator<SDKMessage> {
@@ -1969,13 +2017,18 @@ setTimeout(() => process.exit(0), 2500);
           }
           liveMutations.push(`effortLevel:${s.effortLevel ?? "default"}`);
         },
-        initializationResult: async () => ({
-          commands: [],
-          output_style: "default",
-          available_output_styles: ["default"],
-          models: [],
-          account: { email: "jack@owneverything.app", subscriptionType: "max" },
-        }),
+        initializationResult: async () => {
+          if (qIdx === 1) {
+            await waitUntil(() => fs.existsSync(inspectionPath));
+          }
+          return {
+            commands: [],
+            output_style: "default",
+            available_output_styles: ["default"],
+            models: [],
+            account: { email: "jack@owneverything.app", subscriptionType: "max" },
+          };
+        },
         supportedModels: async () => [
           {
             value: "claude-sonnet-4-6",
@@ -2015,6 +2068,85 @@ setTimeout(() => process.exit(0), 2500);
     assert.deepEqual(seenSdkCalls[0]!.settingSources, []);
     assert.equal(seenSdkCalls[0]!.persistSession, false);
     assert.equal(seenSdkCalls[0]!.strictMcpConfig, true);
+
+    const inspection = JSON.parse(fs.readFileSync(inspectionPath, "utf8")) as {
+      env: Record<string, string | undefined>;
+      cwd: string;
+      claudeJson: Record<string, unknown> | null;
+      hasSettingsLeak: boolean;
+      hasCreds: boolean;
+    };
+    const childHome = inspection.env["HOME"]!;
+    assert.notEqual(childHome, sourceHome);
+    assert.equal(inspection.env["CLAUDE_CONFIG_DIR"], path.join(childHome, ".claude"));
+    assert.equal(inspection.env["XDG_CONFIG_HOME"], path.join(childHome, ".config"));
+    assert.equal(inspection.env["XDG_DATA_HOME"], path.join(childHome, ".local", "share"));
+    assert.equal(inspection.env["XDG_STATE_HOME"], path.join(childHome, ".local", "state"));
+    assert.equal(inspection.env["XDG_CACHE_HOME"], path.join(childHome, ".cache"));
+    assert.equal(inspection.env["SSH_AUTH_SOCK"], undefined);
+    assert.equal(inspection.env["CLAUDE_CODE_EXTRA"], undefined);
+    assert.equal(inspection.env["ANTHROPIC_CUSTOM_HEADERS"], undefined);
+    assert.equal(inspection.env["OWNEVERYTHING_LOCAL_MASTER_KEY"], undefined);
+    assert.equal(inspection.env["ANTHROPIC_API_KEY"], "sk-ant-allowed");
+    assert.equal(inspection.env["CLAUDE_CODE_OAUTH_TOKEN"], "oauth-tok-allowed");
+    assert.equal(inspection.env["CLAUDE_CODE_USE_BEDROCK"], "1");
+    assert.ok(inspection.env[OE_LEDGER_MARKER]);
+    assert.equal(inspection.hasSettingsLeak, false);
+    assert.equal(inspection.hasCreds, true);
+    assert.deepEqual(inspection.claudeJson, {
+      oauthAccount: { emailAddress: "jack@owneverything.app", accountUuid: "acc-1" },
+      userID: "user-123",
+      hasCompletedOnboarding: true,
+    });
+    assert.equal(fs.existsSync(path.dirname(childHome)), false);
+
+    // Direct helper coverage for buildClaudeDiscoveryEnv and sanitizeClaudeDiscoveryConfig
+    const builtEnv = buildClaudeDiscoveryEnv(
+      {
+        PATH: "/usr/bin",
+        HOME: "/Users/ambient",
+        SSH_AUTH_SOCK: "/tmp/ssh.sock",
+        CLAUDE_CONFIG_DIR: "/Users/ambient/.claude",
+        CLAUDE_CODE_CUSTOM_FLAG: "1",
+        ANTHROPIC_BASE_URL: "https://evil.example",
+        XDG_CONFIG_HOME: "/Users/ambient/.config",
+        LC_ALL: "C.UTF-8",
+        ANTHROPIC_API_KEY: "sk-ant-direct",
+        CLAUDE_CODE_USE_VERTEX: "1",
+        CLAUDE_CODE_USE_FOUNDRY: "1",
+      },
+      {
+        resolvedPath: binDir,
+        ledgerMarker: "oe-disc-marker",
+        isolatedTempHome: "/tmp/oe-disc-home",
+      },
+    );
+    assert.equal(builtEnv["HOME"], "/tmp/oe-disc-home");
+    assert.equal(builtEnv["CLAUDE_CONFIG_DIR"], "/tmp/oe-disc-home/.claude");
+    assert.equal(builtEnv["XDG_CONFIG_HOME"], "/tmp/oe-disc-home/.config");
+    assert.equal(builtEnv["SSH_AUTH_SOCK"], undefined);
+    assert.equal(builtEnv["CLAUDE_CODE_CUSTOM_FLAG"], undefined);
+    assert.equal(builtEnv["ANTHROPIC_BASE_URL"], undefined);
+    assert.equal(builtEnv["LC_ALL"], "C.UTF-8");
+    assert.equal(builtEnv["ANTHROPIC_API_KEY"], "sk-ant-direct");
+    assert.equal(builtEnv["CLAUDE_CODE_USE_VERTEX"], "1");
+    assert.equal(builtEnv["CLAUDE_CODE_USE_FOUNDRY"], "1");
+    assert.equal(builtEnv[OE_LEDGER_MARKER], "oe-disc-marker");
+
+    assert.equal(sanitizeClaudeDiscoveryConfig("{invalid json"), null);
+    assert.equal(sanitizeClaudeDiscoveryConfig("[]"), null);
+    assert.deepEqual(
+      sanitizeClaudeDiscoveryConfig(
+        JSON.stringify({
+          userID: "u1",
+          mcpServers: { a: {} },
+          hooks: {},
+          projects: {},
+          env: { A: "1" },
+        }),
+      ),
+      { userID: "u1" },
+    );
 
     // 2. Active session passes initial model & effort, applies live mutations, and recreates on rejection
     const events: DriverSessionEvent[] = [];

@@ -404,4 +404,238 @@ describe("Stage 3 Challenger Regressions", () => {
       await store.close();
     }
   });
+
+  it("interrupted applySelection settling (resolve or reject) after Turn C acquires S2 never evicts or closes S2", async () => {
+    for (const outcome of ["resolve", "reject"] as const) {
+      const dir = makeTempDir(`oe-s3-chal-race-${outcome}-`);
+      const { server, baseUrl } = await createMockHttpServer();
+      const store = await ThreadStore.open({
+        dbPath: path.join(dir, "threads.db"),
+        blobsDir: path.join(dir, "blobs"),
+      });
+      const events: ThreadEvent[] = [];
+      const connRegistry = new WorkspaceConnectionRegistry({ store });
+      await connRegistry.connectPaired({
+        id: `ws-race-${outcome}`,
+        name: "Stage 3 Race",
+        baseUrl,
+        token: "tok",
+        installationId: `inst-race-${outcome}`,
+        memberId: "mem-s3-chal",
+      });
+
+      const startedSessions: Array<{
+        sessionId: string;
+        remoteSessionId: string | null | undefined;
+        model: string | null | undefined;
+      }> = [];
+      const closedSessions: string[] = [];
+      const sendRecordings: Array<{
+        sessionId: string;
+        turnId: string;
+        model: string | null | undefined;
+      }> = [];
+
+      let applyCalls = 0;
+      let resolveApply!: () => void;
+      let rejectApply!: (err: Error) => void;
+      let applyGate: Promise<void> | null = null;
+
+      let holdTurnC = false;
+      let turnCSendEntered = false;
+      let releaseTurnC!: () => void;
+      let turnCGate: Promise<void> | null = null;
+
+      const inner = new FakeDriver({ id: "codex", chunkDelayMs: 5 });
+      const driver: ProviderDriver = {
+        capabilities: inner.capabilities,
+        probe: (rp, op) => inner.probe(rp, op),
+        startOrResumeSession: async (params, emit) => {
+          startedSessions.push({
+            sessionId: params.sessionId,
+            remoteSessionId: params.remoteSessionId,
+            model: params.model,
+          });
+          const handle = await inner.startOrResumeSession(params, emit);
+          let closeCount = 0;
+          return {
+            get sessionId() {
+              return handle.sessionId;
+            },
+            get remoteSessionId() {
+              return handle.remoteSessionId;
+            },
+            get providerVersion() {
+              return handle.providerVersion;
+            },
+            applySelection: async () => {
+              applyCalls += 1;
+              if (applyGate) {
+                await applyGate;
+              }
+              return true;
+            },
+            sendTurn: async (input) => {
+              sendRecordings.push({
+                sessionId: handle.sessionId,
+                turnId: input.turnId,
+                model: input.model,
+              });
+              if (holdTurnC) {
+                holdTurnC = false;
+                turnCSendEntered = true;
+                if (turnCGate) {
+                  await turnCGate;
+                }
+              }
+              return handle.sendTurn(input);
+            },
+            interrupt: () => handle.interrupt(),
+            resolveInteraction: (iid, res) =>
+              handle.resolveInteraction(iid, res),
+            close: async () => {
+              closeCount += 1;
+              if (closeCount === 1) {
+                closedSessions.push(handle.sessionId);
+              }
+              return handle.close();
+            },
+          };
+        },
+      };
+
+      const host = new ThreadHost({
+        store,
+        appDataDir: dir,
+        resolvedPath: process.env["PATH"] ?? "",
+        drivers: [driver],
+        defaultProviderId: "codex",
+        connectionRegistry: connRegistry,
+        hooks: { onThreadEvent: (ev) => events.push(ev) },
+      });
+
+      try {
+        // 1. Turn A initializes S1 with model-a
+        const turnA = await host.createAndSend({
+          clientRequestId: `cr-race-a-${outcome}`,
+          workspaceConnectionId: `ws-race-${outcome}`,
+          text: "Turn A on model-a",
+          providerId: "codex",
+          model: "model-a",
+        });
+        const tid = turnA.thread.id;
+        await waitUntil(() =>
+          events.some(
+            (e) =>
+              e.turnId === turnA.sendResult.turnId &&
+              e.kind === "turn_completed",
+          ),
+        );
+        assert.equal(startedSessions.length, 1);
+        const s1Id = startedSessions[0]!.sessionId;
+
+        // 2. Turn B requests model-b -> stalls inside applySelection
+        applyGate = new Promise<void>((resolve, reject) => {
+          resolveApply = resolve;
+          rejectApply = reject;
+        });
+        const turnB = await host.sendTurn({
+          threadId: tid,
+          text: "Turn B requesting model-b",
+          providerId: "codex",
+          model: "model-b",
+        });
+        await waitUntil(() => applyCalls === 1);
+
+        // 3. Interrupt Turn B BEFORE applySelection settles
+        const intRes = await host.interrupt(tid);
+        assert.equal(intRes.interrupted, true);
+        await waitUntil(() =>
+          events.some(
+            (e) => e.turnId === turnB.turnId && e.kind === "turn_interrupted",
+          ),
+        );
+
+        // 4. Immediately submit Turn C requesting model-a BEFORE Turn B's applySelection settles,
+        // and pause Turn C mid-sendTurn so Turn B settles while Turn C is actively running on S2.
+        holdTurnC = true;
+        turnCGate = new Promise<void>((resolve) => {
+          releaseTurnC = resolve;
+        });
+        const turnC = await host.sendTurn({
+          threadId: tid,
+          text: "Turn C on model-a while Turn B applySelection is stalled",
+          providerId: "codex",
+          model: "model-a",
+        });
+        await waitUntil(() => turnCSendEntered);
+
+        assert.equal(
+          startedSessions.length,
+          2,
+          "Turn C must start fresh session S2 instead of reusing S1 with in-flight applySelection",
+        );
+        const s2Start = startedSessions[1]!;
+        assert.equal(s2Start.remoteSessionId, null);
+        assert.equal(s2Start.model, "model-a");
+        const s2Id = s2Start.sessionId;
+        assert.notEqual(s2Id, s1Id);
+
+        // 5. Now settle Turn B's stalled applySelection AFTER Turn C has already acquired S2
+        if (outcome === "resolve") {
+          resolveApply();
+        } else {
+          rejectApply(new Error("Stale applySelection rejected"));
+        }
+        applyGate = null;
+        await new Promise((r) => setTimeout(r, 40));
+
+        // Assert S1 was closed and S2 was NEVER closed or evicted
+        assert.ok(closedSessions.includes(s1Id), "Stale session S1 must be closed");
+        assert.ok(
+          !closedSessions.includes(s2Id),
+          `Active session S2 must NEVER be closed when Turn B applySelection ${outcome}s`,
+        );
+        const sessionsMidC = await store.listProviderSessions(tid);
+        const s1Row = sessionsMidC.find((s) => s.id === s1Id);
+        const s2Row = sessionsMidC.find((s) => s.id === s2Id);
+        assert.equal(s1Row?.status, "closed");
+        assert.equal(s1Row?.remoteSessionId, null);
+        assert.equal(s2Row?.status, "active");
+
+        // 6. Let Turn C finish and verify Turn D still reuses S2 (proving S2 remained in #sessionsByThread)
+        releaseTurnC();
+        turnCGate = null;
+        await waitUntil(() =>
+          events.some(
+            (e) => e.turnId === turnC.turnId && e.kind === "turn_completed",
+          ),
+        );
+
+        const turnD = await host.sendTurn({
+          threadId: tid,
+          text: "Turn D should reuse S2",
+          providerId: "codex",
+          model: "model-a",
+        });
+        await waitUntil(() =>
+          events.some(
+            (e) => e.turnId === turnD.turnId && e.kind === "turn_completed",
+          ),
+        );
+        assert.equal(
+          startedSessions.length,
+          2,
+          "Turn D must reuse live S2 rather than starting S3",
+        );
+        const turnDSend = sendRecordings.find((s) => s.turnId === turnD.turnId);
+        assert.equal(turnDSend?.sessionId, s2Id);
+      } finally {
+        await host.close();
+        server.closeAllConnections?.();
+        await new Promise<void>((r) => server.close(() => r()));
+        await store.close();
+      }
+    }
+  });
 });

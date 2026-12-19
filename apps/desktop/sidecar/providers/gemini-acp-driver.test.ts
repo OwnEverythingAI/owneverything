@@ -2260,5 +2260,249 @@ rl.on("line", (line) => {
     assert.deepEqual(legCalls, [
       { sessionId: "acp-leg-1", modelId: "gemini-2.5-flash" },
     ]);
+
+    // 5. Missing effortConfigId rejects explicit non-null effort with PROTOCOL_ERROR (no silent ignore)
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "s3-leg-effort-fail",
+            threadId: "th-s3-leg",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: legacyBinDir,
+            model: "gemini-2.5-flash",
+            effort: "high",
+          },
+          () => {},
+        ),
+      (err: Error & { code?: string }) => err.code === "PROTOCOL_ERROR",
+    );
+
+    const legacyNoEffortHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-leg-effort-mid",
+        threadId: "th-s3-leg",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: legacyBinDir,
+        model: "gemini-2.5-pro",
+      },
+      () => {},
+    );
+    try {
+      await assert.rejects(
+        () =>
+          legacyNoEffortHandle.applySelection!({
+            model: "gemini-2.5-flash",
+            effort: "medium",
+          }),
+        (err: Error & { code?: string }) => err.code === "PROTOCOL_ERROR",
+      );
+    } finally {
+      await legacyNoEffortHandle.close();
+    }
+
+    // 6. Model change returning updated configOptions with reset effort reconciles appliedEffort and reapplies requested effort;
+    //    and rejects with PROTOCOL_ERROR if remote reports a different currentValue after setSessionConfigOption
+    const resetBinDir = path.join(base, "reset-bin");
+    fs.mkdirSync(resetBinDir, { recursive: true });
+    const resetLogPath = path.join(base, "reset-calls.json");
+    writeMockAgyBinary(
+      resetBinDir,
+      `
+const resetLogPath = ${JSON.stringify(resetLogPath)};
+const calls = [];
+let rejectEffortValue = process.env.ACP_IGNORE_EFFORT === "1";
+const configOptions = [
+  {
+    id: "opt-model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "gemini-2.5-pro",
+    options: [
+      { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+      { value: "gemini-2.5-flash", name: "Gemini 2.5 Flash" }
+    ]
+  },
+  {
+    id: "opt-effort",
+    name: "Thought Level",
+    category: "thought_level",
+    type: "select",
+    currentValue: "medium",
+    options: [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" }
+    ]
+  }
+];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.6.0" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "acp-reset-1", configOptions }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    calls.push(msg.params);
+    fs.writeFileSync(resetLogPath, JSON.stringify(calls));
+    const opt = configOptions.find((o) => o.id === msg.params.configId);
+    if (msg.params.configId === "opt-model") {
+      if (opt) opt.currentValue = msg.params.value;
+      // Switching model resets thought_level back to "medium"
+      const effortOpt = configOptions.find((o) => o.id === "opt-effort");
+      if (effortOpt) effortOpt.currentValue = "medium";
+    } else if (msg.params.configId === "opt-effort") {
+      if (opt && !rejectEffortValue) {
+        opt.currentValue = msg.params.value;
+      }
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions }
+    }) + "\\n");
+    return;
+  }
+});
+`,
+    );
+
+    const resetHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-reset-1",
+        threadId: "th-s3-reset",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: resetBinDir,
+        model: "gemini-2.5-pro",
+        effort: "high",
+      },
+      () => {},
+    );
+    try {
+      // Switch model while keeping effort: "high" -> server resets effort to "medium" on model switch,
+      // driver reconciles appliedEffort and MUST re-apply "high"!
+      const switched = await resetHandle.applySelection!({
+        model: "gemini-2.5-flash",
+        effort: "high",
+      });
+      assert.equal(switched, true);
+      const resetCalls = JSON.parse(fs.readFileSync(resetLogPath, "utf8")) as Array<{
+        configId: string;
+        value: string;
+      }>;
+      assert.deepEqual(
+        resetCalls.map((c) => `${c.configId}=${c.value}`),
+        ["opt-effort=high", "opt-model=gemini-2.5-flash", "opt-effort=high"],
+      );
+    } finally {
+      await resetHandle.close();
+    }
+
+    // If remote ignores setSessionConfigOption for effort (keeps currentValue: "medium"), fail loudly with PROTOCOL_ERROR
+    const prevIgnore = process.env["ACP_IGNORE_EFFORT"];
+    process.env["ACP_IGNORE_EFFORT"] = "1";
+    // Note: GeminiAcpDriver scrubs env during spawn, so write a binary that ignores effort unconditionally
+    const ignoreBinDir = path.join(base, "ignore-effort-bin");
+    fs.mkdirSync(ignoreBinDir, { recursive: true });
+    writeMockAgyBinary(
+      ignoreBinDir,
+      `
+const configOptions = [
+  {
+    id: "opt-model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "gemini-2.5-pro",
+    options: [{ value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }]
+  },
+  {
+    id: "opt-effort",
+    name: "Thought Level",
+    category: "thought_level",
+    type: "select",
+    currentValue: "medium",
+    options: [
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" }
+    ]
+  }
+];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.6.0" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "acp-ign-1", configOptions }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    // Deliberately ignore the effort change and keep currentValue: "medium"
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions }
+    }) + "\\n");
+  }
+});
+`,
+    );
+    if (prevIgnore === undefined) {
+      delete process.env["ACP_IGNORE_EFFORT"];
+    } else {
+      process.env["ACP_IGNORE_EFFORT"] = prevIgnore;
+    }
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "s3-ign-1",
+            threadId: "th-s3-ign",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: ignoreBinDir,
+            model: "gemini-2.5-pro",
+            effort: "high",
+          },
+          () => {},
+        ),
+      (err: Error & { code?: string }) => err.code === "PROTOCOL_ERROR",
+    );
   });
 });

@@ -575,7 +575,7 @@ interface StreamBuffer {
 }
 
 interface ActiveThreadSession {
-  readonly session: ProviderSession;
+  session: ProviderSession;
   readonly handle: ProviderSessionHandle;
   readonly capabilityProfile: CapabilityProfile;
   readonly workspaceConnectionId: string;
@@ -583,6 +583,8 @@ interface ActiveThreadSession {
   readonly connectionGeneration: number;
   gatewaySessionId: string | null;
   fallbackHistorySummary: string | null;
+  selectionInFlightToken: number | null;
+  closed?: boolean;
 }
 
 interface EnsuredDriverSession extends ActiveThreadSession {
@@ -635,6 +637,7 @@ export class ThreadHost {
   #resolvedPath: string;
   #providerOverrides: Record<string, string>;
   #lastReportedActiveTurns = -1;
+  #nextSelectionMutationToken = 0;
   #closed = false;
 
   constructor(options: ThreadHostOptions) {
@@ -1331,7 +1334,22 @@ export class ThreadHost {
   async #closeActiveSession(
     active: ActiveThreadSession,
     reason: "connection_revoked" | "manual" | "shutdown",
+    clearRemoteSessionId = false,
   ): Promise<void> {
+    if (active.closed) {
+      if (clearRemoteSessionId && active.session.remoteSessionId !== null) {
+        const cleared: ProviderSession = {
+          ...active.session,
+          status: "closed",
+          remoteSessionId: null,
+          updatedAt: new Date().toISOString(),
+        };
+        active.session = cleared;
+        await this.#store.upsertProviderSession(cleared).catch(() => {});
+      }
+      return;
+    }
+    active.closed = true;
     if (active.gatewaySessionId && this.#gateway) {
       this.#gateway.revokeSession(active.gatewaySessionId);
       active.gatewaySessionId = null;
@@ -1343,13 +1361,14 @@ export class ThreadHost {
     } else {
       await active.handle.close().catch(() => {});
     }
-    await this.#store
-      .upsertProviderSession({
-        ...active.session,
-        status: "closed",
-        updatedAt: new Date().toISOString(),
-      })
-      .catch(() => {});
+    const closedSession: ProviderSession = {
+      ...active.session,
+      status: "closed",
+      ...(clearRemoteSessionId ? { remoteSessionId: null } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    active.session = closedSession;
+    await this.#store.upsertProviderSession(closedSession).catch(() => {});
   }
 
   async #handleConnectionRevocation(workspaceConnectionId: string): Promise<void> {
@@ -5465,6 +5484,9 @@ export class ThreadHost {
         ? { modelOverride: params.modelOverride }
         : {}),
       ...(params.effort !== undefined ? { effort: params.effort } : {}),
+      providerSpecified: params.providerId !== undefined,
+      modelSpecified: effectiveModel !== undefined,
+      effortSpecified: params.effort !== undefined,
       executionPolicy: effectivePolicy,
       ...(params.queuedInputId ? { queuedInputId: params.queuedInputId } : {}),
       ...(params.clientRequestId
@@ -5903,6 +5925,7 @@ export class ThreadHost {
       const structuralMatch =
         !forceFresh &&
         existing &&
+        existing.selectionInFlightToken == null &&
         inPool &&
         existing.session.providerId === params.providerId &&
         existing.capabilityProfile === params.capabilityProfile &&
@@ -5953,10 +5976,14 @@ export class ThreadHost {
             !this.#gateway || !this.#connectionRegistry || existing.gatewaySessionId,
           );
           if (canUpdateGateway) {
+            const applyToken = ++this.#nextSelectionMutationToken;
+            existing.selectionInFlightToken = applyToken;
             return {
               kind: "apply_selection" as const,
+              sessionRef: existing,
               sessionId: existing.session.id,
               handle: existing.handle,
+              applyToken,
             };
           }
         }
@@ -5968,9 +5995,11 @@ export class ThreadHost {
         const resettingSelection =
           (targetModel === null && (existing.session.model ?? null) !== null) ||
           (targetEffort === null && (existing.session.effort ?? null) !== null);
+        const selectionInFlight = existing.selectionInFlightToken != null;
         if (
           !forceFresh &&
           !resettingSelection &&
+          !selectionInFlight &&
           params.driver.capabilities.durableResume &&
           existing.session.providerId === params.providerId &&
           existing.capabilityProfile === params.capabilityProfile &&
@@ -5982,7 +6011,7 @@ export class ThreadHost {
           failedPriorSession = existing.session;
         }
         this.#sessionsByThread.delete(params.thread.id);
-        await this.#closeActiveSession(existing, "manual");
+        await this.#closeActiveSession(existing, "manual", selectionInFlight);
       } else if (!forceFresh && params.driver.capabilities.durableResume) {
         const prior = [...params.providerSessions]
           .reverse()
@@ -6091,22 +6120,10 @@ export class ThreadHost {
     const evictOrCloseLiveSession = async (
       live: ActiveThreadSession,
     ): Promise<void> => {
-      this.#sessionsByThread.delete(params.thread.id);
-      if (this.#sessionPool?.getSession(live.session.id)) {
-        await this.#sessionPool
-          .evictSession(live.session.id, "manual")
-          .catch(() => {});
-      } else {
-        await this.#closeActiveSession(live, "manual");
+      if (this.#sessionsByThread.get(params.thread.id) === live) {
+        this.#sessionsByThread.delete(params.thread.id);
       }
-      await this.#store
-        .upsertProviderSession({
-          ...live.session,
-          status: "closed",
-          remoteSessionId: null,
-          updatedAt: new Date().toISOString(),
-        })
-        .catch(() => {});
+      await this.#closeActiveSession(live, "manual", true);
     };
 
     let skipResumeAfterApplyFailure = false;
@@ -6120,8 +6137,17 @@ export class ThreadHost {
       } catch (applyErr) {
         await this.#enqueueThread(params.thread.id, async () => {
           const live = this.#sessionsByThread.get(params.thread.id);
-          if (live && live.session.id === prep.sessionId) {
+          const isSameInFlightSession =
+            live === prep.sessionRef &&
+            live.session.id === prep.sessionId &&
+            live.selectionInFlightToken === prep.applyToken;
+          if (prep.sessionRef.selectionInFlightToken === prep.applyToken) {
+            prep.sessionRef.selectionInFlightToken = null;
+          }
+          if (isSameInFlightSession) {
             await evictOrCloseLiveSession(live);
+          } else {
+            await this.#closeActiveSession(prep.sessionRef, "manual", true);
           }
         }).catch(() => {});
         throw applyErr;
@@ -6133,18 +6159,26 @@ export class ThreadHost {
           this.#closed ||
           !this.#activeTurns.has(params.turnId);
         const live = this.#sessionsByThread.get(params.thread.id);
+        const isSameInFlightSession =
+          live === prep.sessionRef &&
+          live.session.id === prep.sessionId &&
+          live.selectionInFlightToken === prep.applyToken;
+        if (prep.sessionRef.selectionInFlightToken === prep.applyToken) {
+          prep.sessionRef.selectionInFlightToken = null;
+        }
 
         if (abortedOrClosed) {
-          if (live && live.session.id === prep.sessionId) {
+          if (isSameInFlightSession) {
             await evictOrCloseLiveSession(live);
+          } else {
+            await this.#closeActiveSession(prep.sessionRef, "manual", true);
           }
           return { kind: "aborted" as const };
         }
 
         if (
           applied &&
-          live &&
-          live.session.id === prep.sessionId &&
+          isSameInFlightSession &&
           live.session.status !== "closed" &&
           live.session.status !== "broken"
         ) {
@@ -6175,9 +6209,9 @@ export class ThreadHost {
               effort: targetEffort,
               updatedAt: new Date().toISOString(),
             };
+            live.session = updatedSession;
             const updatedLive: EnsuredDriverSession = {
               ...live,
-              session: updatedSession,
               gatewayUrl:
                 this.#gateway?.baseUrl && live.gatewaySessionId
                   ? `${this.#gateway.baseUrl}/mcp/${live.gatewaySessionId}`
@@ -6186,14 +6220,16 @@ export class ThreadHost {
               fallbackHistorySummary: live.fallbackHistorySummary,
               resumedFromRemoteSessionId: null,
             };
-            this.#sessionsByThread.set(params.thread.id, updatedLive);
+            this.#sessionsByThread.set(params.thread.id, live);
             await this.#store.upsertProviderSession(updatedSession);
             return { kind: "reused" as const, session: updatedLive };
           }
         }
-        // applySelection returned false (or session vanished): cleanly close & start fresh WITHOUT resumeRemoteSessionId
-        if (live && live.session.id === prep.sessionId) {
+        // applySelection returned false (or session vanished / was displaced): cleanly close & start fresh WITHOUT resumeRemoteSessionId
+        if (isSameInFlightSession) {
           await evictOrCloseLiveSession(live);
+        } else {
+          await this.#closeActiveSession(prep.sessionRef, "manual", true);
         }
         return { kind: "restart" as const };
       });
@@ -6469,6 +6505,7 @@ export class ThreadHost {
         connectionGeneration: params.connectionGeneration,
         gatewaySessionId: started.gatewaySessionId,
         fallbackHistorySummary,
+        selectionInFlightToken: null,
       };
       this.#sessionsByThread.set(params.thread.id, active);
       return {
@@ -6856,7 +6893,7 @@ export class ThreadHost {
               event.providerVersion ?? active.session.providerVersion,
             updatedAt: new Date().toISOString(),
           };
-          this.#sessionsByThread.set(threadId, { ...active, session: updated });
+          active.session = updated;
           await this.#store.upsertProviderSession(updated);
         }
         return;
@@ -7069,6 +7106,7 @@ export class ThreadHost {
         const active = this.#sessionsByThread.get(threadId);
         if (active && active.session.id === sessionId) {
           this.#sessionsByThread.delete(threadId);
+          active.closed = true;
           if (active.gatewaySessionId && this.#gateway) {
             this.#gateway.revokeSession(active.gatewaySessionId);
             active.gatewaySessionId = null;
@@ -7081,6 +7119,7 @@ export class ThreadHost {
             status: event.code === 0 ? "closed" : "broken",
             updatedAt: new Date().toISOString(),
           };
+          active.session = updated;
           await this.#store.upsertProviderSession(updated);
         }
         for (const [turnId, entry] of this.#activeTurns.entries()) {
@@ -7111,18 +7150,11 @@ export class ThreadHost {
         threadId,
         text: head.text,
         attachments: head.attachments,
-        ...(head.providerId
-          ? {
-              providerId: head.providerId,
-              model: head.modelOverride,
-              effort: head.effort ?? null,
-            }
-          : {
-              ...(head.modelOverride !== null
-                ? { model: head.modelOverride }
-                : {}),
-              ...(head.effort != null ? { effort: head.effort } : {}),
-            }),
+        ...(head.providerSpecified && head.providerId
+          ? { providerId: head.providerId }
+          : {}),
+        ...(head.modelSpecified ? { model: head.modelOverride } : {}),
+        ...(head.effortSpecified ? { effort: head.effort ?? null } : {}),
         ...(head.executionPolicy
           ? { executionPolicy: head.executionPolicy }
           : {}),
@@ -7244,7 +7276,11 @@ export class ThreadHost {
         );
         if (timedOut) {
           this.#sessionsByThread.delete(threadId);
-          void this.#closeActiveSession(session, "manual").catch(() => {});
+          void this.#closeActiveSession(
+            session,
+            "manual",
+            session.selectionInFlightToken != null,
+          ).catch(() => {});
           this.#hooks.onDiagnostic?.(
             `Driver interrupt timed out after ${this.#interruptTimeoutMs}ms on thread ${threadId}; closed wedged session`,
           );

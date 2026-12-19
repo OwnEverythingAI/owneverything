@@ -129,7 +129,16 @@ export function inspectCodexAuthJson(authJsonPath: string): {
       };
     }
     const raw = fs.readFileSync(authJsonPath, "utf8");
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const parsedRaw: unknown = JSON.parse(raw);
+    if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+      return {
+        authenticated: false,
+        authStatus: "unauthenticated",
+        authMessage:
+          "Sign in to Codex (`codex login`) or fix ~/.codex/auth.json.",
+      };
+    }
+    const parsed = parsedRaw as Record<string, unknown>;
     const apiKey = parsed["OPENAI_API_KEY"];
     const tokens =
       parsed["tokens"] &&
@@ -1550,12 +1559,16 @@ export class CodexDriver implements ProviderDriver {
       rl.on("line", (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
-        let msg: Record<string, unknown>;
+        let parsed: unknown;
         try {
-          msg = JSON.parse(trimmed) as Record<string, unknown>;
+          parsed = JSON.parse(trimmed);
         } catch {
           return;
         }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return;
+        }
+        const msg = parsed as Record<string, unknown>;
         if (typeof msg["id"] === "number" && !msg["method"]) {
           const pending = pendingRpc.get(msg["id"]);
           if (!pending) return;
@@ -2950,12 +2963,16 @@ export class CodexDriver implements ProviderDriver {
       rl.on("line", (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
-        let msg: Record<string, unknown>;
+        let parsed: unknown;
         try {
-          msg = JSON.parse(trimmed) as Record<string, unknown>;
+          parsed = JSON.parse(trimmed);
         } catch {
           return;
         }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return;
+        }
+        const msg = parsed as Record<string, unknown>;
 
         const hasId = msg["id"] !== undefined && msg["id"] !== null;
         const hasMethod = typeof msg["method"] === "string";

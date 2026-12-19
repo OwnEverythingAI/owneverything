@@ -1674,6 +1674,16 @@ export function createCockpitStore(
         }
       : null;
 
+    const existingComposerSelection = prev.composerSelectionByThreadId[tid];
+    const latestTurn = snapshot.turns.reduce<ThreadTurn | null>(
+      (best, t) => (!best || t.turnSeq > best.turnSeq ? t : best),
+      null,
+    );
+    const shouldSyncComposerSelection =
+      !existingComposerSelection ||
+      (!existingComposerSelection.dirty &&
+        latestTurn?.triggerKind !== "queued_follow_up");
+
     return {
       ...prev,
       threadsById: nextThreadsById,
@@ -1741,15 +1751,14 @@ export function createCockpitStore(
         ...prev.contextRailOpenByThread,
         [tid]: defaultRailOpen,
       },
-      ...(!prev.composerSelectionByThreadId[tid] ||
-      !prev.composerSelectionByThreadId[tid]!.dirty
+      ...(shouldSyncComposerSelection
         ? {
             composerSelectionByThreadId: {
               ...prev.composerSelectionByThreadId,
               [tid]: {
                 providerId:
                   resolveThreadProviderId(thread) ??
-                  prev.composerSelectionByThreadId[tid]?.providerId ??
+                  existingComposerSelection?.providerId ??
                   "",
                 model: thread.model ?? null,
                 effort: thread.effort ?? null,
@@ -1888,7 +1897,10 @@ export function createCockpitStore(
             summaryIncorporatedUpToSeq,
             thread.lastSeq,
           );
-          if (!composerSelection || !composerSelection.dirty) {
+          if (
+            ev.payload.triggerKind !== "queued_follow_up" &&
+            (!composerSelection || !composerSelection.dirty)
+          ) {
             composerSelection = {
               providerId:
                 resolveThreadProviderId(thread) ??

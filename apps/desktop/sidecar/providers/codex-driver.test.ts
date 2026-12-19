@@ -2162,4 +2162,151 @@ rl.on("line", (line) => {
       await handle.close();
     }
   });
+
+  it("ignores malformed JSON, null, primitives, and arrays in Codex discovery and session stdout streams without crashing", async () => {
+    const base = makeTempDir("oe-codex-malformed-");
+    const binDir = path.join(base, "bin");
+    const sourceCodexHome = path.join(base, "src-codex");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(sourceCodexHome, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    // Non-object auth.json does not crash inspectCodexAuthJson
+    const nullAuthPath = path.join(base, "null-auth.json");
+    fs.writeFileSync(nullAuthPath, "null");
+    assert.equal(inspectCodexAuthJson(nullAuthPath).authenticated, false);
+    const arrAuthPath = path.join(base, "arr-auth.json");
+    fs.writeFileSync(arrAuthPath, "[]");
+    assert.equal(inspectCodexAuthJson(arrAuthPath).authenticated, false);
+
+    fs.writeFileSync(
+      path.join(sourceCodexHome, "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: "sk-test-codex-malformed" }),
+    );
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function emitNoise() {
+  process.stdout.write("{not valid json\\n");
+  process.stdout.write("null\\n");
+  process.stdout.write("42\\n");
+  process.stdout.write('"ok"\\n');
+  process.stdout.write("true\\n");
+  process.stdout.write("[]\\n");
+}
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  emitNoise();
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { userAgent: "codex-cli 0.177.3-mock" }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "model/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        data: [
+          {
+            id: "gpt-5.4",
+            displayName: "GPT-5.4",
+            description: "Frontier",
+            supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
+            defaultReasoningEffort: "medium"
+          }
+        ],
+        nextCursor: null
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "config/read") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { config: { model: "gpt-5.4", model_reasoning_effort: "medium" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        thread: { id: "thr-malformed-1" },
+        approvalPolicy: msg.params.approvalPolicy,
+        sandbox: { type: "readOnly" },
+        cwd: msg.params.cwd
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { turn: { id: "rt-mal-1" } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "turn/completed",
+      params: { turn: { id: "rt-mal-1", status: "completed" } }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const driver = new CodexDriver({ sourceCodexHome });
+    const disc = await driver.discoverModels(binDir);
+    assert.equal(disc.source, "live");
+    assert.equal(disc.health.authenticated, true);
+    assert.equal(disc.models.length, 1);
+    assert.equal(disc.models[0]!.id, "gpt-5.4");
+    assert.equal(disc.defaultModel, "gpt-5.4");
+    assert.equal(disc.defaultReasoningEffort, "medium");
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "codex-mal-1",
+        threadId: "th-codex-mal",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+    try {
+      await handle.sendTurn({
+        turnId: "t-mal-1",
+        prompt: "hi",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-mal-1"),
+      );
+    } finally {
+      await handle.close();
+    }
+  });
 });

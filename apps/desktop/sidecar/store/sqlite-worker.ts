@@ -563,6 +563,13 @@ const MIGRATIONS: ReadonlyArray<{
       -- provider_id TEXT, model TEXT, effort TEXT
     `,
   },
+  {
+    version: 11,
+    sql: `
+      -- Column existence checked idempotently in #applyMigrations via PRAGMA table_info('queued_inputs'):
+      -- provider_specified INTEGER NOT NULL DEFAULT 0, model_specified INTEGER NOT NULL DEFAULT 0, effort_specified INTEGER NOT NULL DEFAULT 0
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -1001,6 +1008,9 @@ function mapQueuedInput(row: Record<string, unknown>): QueuedInput {
     providerId:
       row["provider_id"] != null ? String(row["provider_id"]) : null,
     effort: row["effort"] != null ? String(row["effort"]) : null,
+    providerSpecified: Number(row["provider_specified"] ?? 0) === 1,
+    modelSpecified: Number(row["model_specified"] ?? 0) === 1,
+    effortSpecified: Number(row["effort_specified"] ?? 0) === 1,
     executionPolicy: parsedPolicy,
     status: String(row["status"]) as QueuedInputStatus,
     createdAt: String(row["created_at"]),
@@ -1234,6 +1244,38 @@ class SqliteWorkerEngine {
           }
           if (!existingCols.has("effort")) {
             this.#db.exec("ALTER TABLE turns ADD COLUMN effort TEXT");
+          }
+        } else if (migration.version === 11) {
+          const qiCols = this.#db
+            .prepare("PRAGMA table_info('queued_inputs')")
+            .all() as Array<{ name: string }>;
+          const existingCols = new Set(qiCols.map((c) => String(c.name)));
+          const addedModelSpec = !existingCols.has("model_specified");
+          const addedEffortSpec = !existingCols.has("effort_specified");
+          if (!existingCols.has("provider_specified")) {
+            this.#db.exec(
+              "ALTER TABLE queued_inputs ADD COLUMN provider_specified INTEGER NOT NULL DEFAULT 0",
+            );
+          }
+          if (addedModelSpec) {
+            this.#db.exec(
+              "ALTER TABLE queued_inputs ADD COLUMN model_specified INTEGER NOT NULL DEFAULT 0",
+            );
+          }
+          if (addedEffortSpec) {
+            this.#db.exec(
+              "ALTER TABLE queued_inputs ADD COLUMN effort_specified INTEGER NOT NULL DEFAULT 0",
+            );
+          }
+          if (addedModelSpec) {
+            this.#db.exec(
+              "UPDATE queued_inputs SET model_specified = CASE WHEN model_override IS NOT NULL THEN 1 ELSE 0 END",
+            );
+          }
+          if (addedEffortSpec) {
+            this.#db.exec(
+              "UPDATE queued_inputs SET effort_specified = CASE WHEN effort IS NOT NULL THEN 1 ELSE 0 END",
+            );
           }
         } else {
           this.#db.exec(migration.sql);
@@ -2491,6 +2533,9 @@ class SqliteWorkerEngine {
           model?: string | null;
           modelOverride?: string | null;
           effort?: string | null;
+          providerSpecified?: boolean;
+          modelSpecified?: boolean;
+          effortSpecified?: boolean;
           executionPolicy?: ExecutionPolicy;
           clientRequestId?: string;
           mode?: "normal" | "drain_queued";
@@ -2645,11 +2690,17 @@ class SqliteWorkerEngine {
               )
               .get(p.threadId) as { next_pos: number };
             const position = Number(posRow.next_pos);
+            const providerSpecified =
+              p.providerSpecified ?? p.providerId !== undefined;
+            const modelSpecified =
+              p.modelSpecified ??
+              (p.modelOverride !== undefined || p.model !== undefined);
+            const effortSpecified = p.effortSpecified ?? p.effort !== undefined;
             this.#db
               .prepare(
                 `INSERT INTO queued_inputs
-                 (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, client_request_id, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+                 (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, provider_specified, model_specified, effort_specified, execution_policy_json, status, client_request_id, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
               )
               .run(
                 qiId,
@@ -2660,6 +2711,9 @@ class SqliteWorkerEngine {
                 p.modelOverride ?? p.model ?? null,
                 p.providerId ?? null,
                 p.effort ?? null,
+                providerSpecified ? 1 : 0,
+                modelSpecified ? 1 : 0,
+                effortSpecified ? 1 : 0,
                 p.executionPolicy ? JSON.stringify(p.executionPolicy) : null,
                 clientRequestId,
                 ts,
@@ -2900,6 +2954,7 @@ class SqliteWorkerEngine {
               payload: {
                 thread: updatedSummary,
                 reason: titleUpdated ? "title" : "metadata",
+                ...(p.triggerKind ? { triggerKind: p.triggerKind } : {}),
               },
               createdAt: ts,
             });
@@ -3596,6 +3651,9 @@ class SqliteWorkerEngine {
           modelOverride?: string | null;
           providerId?: string | null;
           effort?: string | null;
+          providerSpecified?: boolean;
+          modelSpecified?: boolean;
+          effortSpecified?: boolean;
           executionPolicy?: ExecutionPolicy | null;
           clientRequestId?: string;
         };
@@ -3607,11 +3665,16 @@ class SqliteWorkerEngine {
             )
             .get(p.threadId) as { next_pos: number };
           const position = Number(posRow.next_pos);
+          const providerSpecified =
+            p.providerSpecified ?? p.providerId !== undefined;
+          const modelSpecified =
+            p.modelSpecified ?? p.modelOverride !== undefined;
+          const effortSpecified = p.effortSpecified ?? p.effort !== undefined;
           this.#db
             .prepare(
               `INSERT INTO queued_inputs
-               (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, client_request_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+               (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, provider_specified, model_specified, effort_specified, execution_policy_json, status, client_request_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
             )
             .run(
               p.id,
@@ -3622,6 +3685,9 @@ class SqliteWorkerEngine {
               p.modelOverride ?? null,
               p.providerId ?? null,
               p.effort ?? null,
+              providerSpecified ? 1 : 0,
+              modelSpecified ? 1 : 0,
+              effortSpecified ? 1 : 0,
               p.executionPolicy ? JSON.stringify(p.executionPolicy) : null,
               p.clientRequestId ?? null,
               ts,
