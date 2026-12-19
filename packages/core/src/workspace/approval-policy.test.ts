@@ -9,6 +9,7 @@ import {
   AutomationApprovalPort,
   BatchApproveWorkspaceApprovalsResult,
   BatchRejectWorkspaceApprovalsResult,
+  ConfigurationRevision,
   DEFAULT_AGENT_AUTONOMY_POLICY,
   DEFAULT_APPROVAL_POLICY_V2,
   ExternalToolPort,
@@ -48,10 +49,12 @@ import {
 import {
   APPROVAL_POLICY_KEY,
   clearApprovalPolicyCacheForTests,
+  computeGrantContentHash,
   evaluateApprovalPolicy,
   loadApprovalPolicyStrict,
   migrateApprovalPolicyV1ToV2,
   type PolicyEvalInput,
+  validateTrustGrantRule,
 } from "./approval-policy.ts";
 import {
   workspaceApprovalRuntimeState,
@@ -112,9 +115,17 @@ function makeGrant(overrides: Partial<TrustGrantRule> = {}): TrustGrantRule {
     action: "broadcasts.campaign.schedule",
     mode: "auto",
     duration: "30d",
-    expiresAt: "2027-01-18T12:00:00.000Z",
-    budget: { maxExecutionsPerWindow: 5, windowHours: 24 },
-    pinnedScope: {},
+    expiresAt: "2027-01-17T12:00:00.000Z",
+    budget: {
+      maxExecutionsPerWindow: 5,
+      windowHours: 24,
+      maxRecipientsPerExecution: 500,
+    },
+    pinnedScope: {
+      allowedRecipientScope: "pinned_audience",
+      audienceDefinitionHash: "hash-audience-default-0123456789",
+      senderIds: ["sender-1"],
+    },
     createdByUserId: "owner-1",
     ...overrides,
   };
@@ -910,7 +921,11 @@ test("evaluateApprovalPolicy: Trust Grants enforce allowPolicyGrant, grantStates
     trustGrants: [
       makeGrant({
         id: "rule-only",
-        actor: { kind: "automation_rule", ruleId: "rule-1" },
+        actor: {
+          kind: "automation_rule",
+          ruleId: "rule-1",
+          definitionHash: "hash-auto-rule-v1-0123456789",
+        },
       }),
     ],
   });
@@ -2896,7 +2911,11 @@ test("Phase 0 repairs (pure): P0-3 Four-Eyes across all requesters, P1-4 agentAu
   const relaxedByGrant = evaluateApprovalPolicy(
     baseEvalInput({
       policy: fourEyesWithGrant,
-      facts: { recipientCount: 10 },
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
       agentAutonomyDecision: "auto",
     }),
   );
@@ -2932,7 +2951,11 @@ test("Phase 0 repairs (pure): P0-3 Four-Eyes across all requesters, P1-4 agentAu
         governanceCategories: ["external_send"],
         allowPolicyGrant: true,
       },
-      facts: { recipientCount: 10 },
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
       agentAutonomyDecision: "auto",
       agentActionOverride: null,
     }),
@@ -2960,7 +2983,11 @@ test("Phase 0 repairs (pure): P0-3 Four-Eyes across all requesters, P1-4 agentAu
   const noFallbackTrace = evaluateApprovalPolicy(
     baseEvalInput({
       policy: noFallbackPolicy,
-      facts: { recipientCount: 100 },
+      facts: {
+        recipientCount: 100,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
     }),
   );
   assert.equal(noFallbackTrace.outcome, "require_approval");
@@ -2969,32 +2996,82 @@ test("Phase 0 repairs (pure): P0-3 Four-Eyes across all requesters, P1-4 agentAu
 
   // P1-5: Window/total budget cap fails closed unless reservationLedgerReady: true.
   for (const [label, budget] of [
-    ["maxExecutionsPerWindow", { maxExecutionsPerWindow: 5, windowHours: 24 }],
-    ["maxRecipientsPerWindow", { maxRecipientsPerWindow: 100, windowHours: 24 }],
-    ["maxAmountMinorPerWindow", { maxAmountMinorPerWindow: 5000, currency: "USD" }],
-    ["windowHoursOnly", { windowHours: 24 }],
+    [
+      "maxExecutionsPerWindow",
+      { maxExecutionsPerWindow: 5, windowHours: 24, maxRecipientsPerExecution: 500 },
+    ],
+    [
+      "maxRecipientsPerWindow",
+      { maxRecipientsPerWindow: 100, windowHours: 24, maxRecipientsPerExecution: 500 },
+    ],
+    [
+      "maxAmountMinorPerWindow",
+      { maxAmountMinorPerWindow: 5000, currency: "USD", maxRecipientsPerExecution: 500 },
+    ],
   ] as const) {
     const windowPolicy = ApprovalPolicyConfigurationV2.parse({
       ...DEFAULT_APPROVAL_POLICY_V2,
       trustGrants: [makeGrant({ id: `grant-${label}`, budget })],
     });
     const closedTrace = evaluateApprovalPolicy(
-      baseEvalInput({ policy: windowPolicy, reservationLedgerReady: false }),
+      baseEvalInput({
+        policy: windowPolicy,
+        facts: {
+          recipientCount: 10,
+          audienceDefinitionHash: "hash-audience-default-0123456789",
+          senderId: "sender-1",
+        },
+        reservationLedgerReady: false,
+      }),
     );
     assert.equal(closedTrace.outcome, "require_approval", `${label} closed`);
     assert.equal(closedTrace.matchedGrantId, null, `${label} closed`);
 
     const defaultClosedTrace = evaluateApprovalPolicy(
-      baseEvalInput({ policy: windowPolicy }),
+      baseEvalInput({
+        policy: windowPolicy,
+        facts: {
+          recipientCount: 10,
+          audienceDefinitionHash: "hash-audience-default-0123456789",
+          senderId: "sender-1",
+        },
+      }),
     );
     assert.equal(defaultClosedTrace.outcome, "require_approval", `${label} default`);
 
     const readyTrace = evaluateApprovalPolicy(
-      baseEvalInput({ policy: windowPolicy, reservationLedgerReady: true }),
+      baseEvalInput({
+        policy: windowPolicy,
+        facts: {
+          recipientCount: 10,
+          audienceDefinitionHash: "hash-audience-default-0123456789",
+          senderId: "sender-1",
+        },
+        reservationLedgerReady: true,
+      }),
     );
     assert.equal(readyTrace.outcome, "allow", `${label} ready`);
     assert.equal(readyTrace.matchedGrantId, `grant-${label}`, `${label} ready`);
   }
+
+  // windowHours-only budget (no numeric cap) is invalid and fails closed even with reservationLedgerReady.
+  const windowHoursOnlyPolicy = ApprovalPolicyConfigurationV2.parse({
+    ...DEFAULT_APPROVAL_POLICY_V2,
+    trustGrants: [makeGrant({ id: "grant-windowHoursOnly", budget: { windowHours: 24 } })],
+  });
+  const windowHoursOnlyTrace = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: windowHoursOnlyPolicy,
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(windowHoursOnlyTrace.outcome, "require_approval");
+  assert.equal(windowHoursOnlyTrace.matchedGrantId, null);
 });
 
 test(
@@ -3246,25 +3323,43 @@ test(
     assert.equal(extAppPolicyTrace.outcome, "allow");
     assert.equal(extAppPolicyTrace.decidingLayer, "excluded");
 
-    // P1-5: workspace.approval.policy.publish rejects non-empty trustGrants in Phase 0.
-    await expectActionError(
-      () =>
-        runtime.execute(
-          "workspace.approval.policy.publish",
-          {
-            content: {
-              schemaVersion: 2,
-              humanConfirmationForAiSends: false,
-              fourEyesApproval: false,
-              extraChecks: [],
-              trustGrants: [makeGrant()],
-            },
-            expectedRevision: 1,
+    // Phase 2A: workspace.approval.policy.publish accepts Trust Grants and tracks revisions cleanly.
+    const grantPublished = ConfigurationRevision.parse(
+      await runtime.execute(
+        "workspace.approval.policy.publish",
+        {
+          content: {
+            schemaVersion: 2,
+            humanConfirmationForAiSends: false,
+            fourEyesApproval: true,
+            extraChecks: [],
+            trustGrants: [
+              makeGrant({
+                expiresAt: new Date(Date.now() + 25 * 86_400_000).toISOString(),
+              }),
+            ],
           },
-          ownerA,
-          randomUUID(),
-        ),
-      "INVALID_INPUT",
+          expectedRevision: 1,
+        },
+        ownerA,
+        randomUUID(),
+      ),
+    );
+    assert.equal(grantPublished.revision, 2);
+    await runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: false,
+          fourEyesApproval: true,
+          extraChecks: [],
+          trustGrants: [],
+        },
+        expectedRevision: 2,
+      },
+      ownerA,
+      randomUUID(),
     );
 
     // P1-6: service actor is never misclassified as "user" and never intercepted by fourEyes/Extra Checks/forceApproval.
@@ -4272,3 +4367,439 @@ test(
     }
   },
 );
+
+test("Wave 1A: computeGrantContentHash stability and Trust Grant scope/budget tightening", () => {
+  const schedId = randomUUID();
+  const defHash = "hash-sched-v1-0123456789";
+  const audHash = "hash-audience-a-0123456789";
+
+  const baseGrant = makeGrant({
+    id: "grant-hash-test",
+    name: "Weekly newsletter send",
+    mode: "veto_window",
+    vetoWindowMinutes: 30,
+    actor: {
+      kind: "agent",
+      agentId: "agent:newsletter",
+      scheduleId: schedId,
+      scheduleDefinitionHash: defHash,
+      triggerKind: "cron",
+    },
+    pinnedScope: {
+      audienceDefinitionHash: audHash,
+      senderIds: ["sender-1"],
+      allowedRecipientScope: "pinned_audience",
+    },
+    budget: {
+      maxRecipientsPerExecution: 200,
+    },
+  });
+
+  // Cosmetic rename must NOT change the content hash.
+  const renamedGrant = { ...baseGrant, name: "Renamed newsletter send" };
+  assert.equal(
+    computeGrantContentHash(baseGrant),
+    computeGrantContentHash(renamedGrant),
+  );
+
+  // Semantic edits (veto window, schedule hash, budget, pinnedScope, enabled) MUST change hash.
+  const editedBudget = {
+    ...baseGrant,
+    budget: { maxRecipientsPerExecution: 201 },
+  };
+  assert.notEqual(
+    computeGrantContentHash(baseGrant),
+    computeGrantContentHash(editedBudget),
+  );
+
+  const editedHash = {
+    ...baseGrant,
+    actor: { ...baseGrant.actor, scheduleDefinitionHash: "hash-sched-v2-0123456789" },
+  };
+  assert.notEqual(
+    computeGrantContentHash(baseGrant),
+    computeGrantContentHash(editedHash),
+  );
+
+  // Agent grant with scheduleId + scheduleDefinitionHash must fail closed on mismatch or missing hash.
+  const policy = ApprovalPolicyConfigurationV2.parse({
+    ...DEFAULT_APPROVAL_POLICY_V2,
+    trustGrants: [baseGrant],
+  });
+  const matched = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy,
+      actor: {
+        requesterKind: "agent",
+        requesterId: "agent:newsletter",
+        agentId: "agent:newsletter",
+        scheduleId: schedId,
+        scheduleDefinitionHash: defHash,
+        triggerKind: "cron",
+      },
+      facts: {
+        audienceDefinitionHash: audHash,
+        senderId: "sender-1",
+        recipientCount: 100,
+      },
+    }),
+  );
+  assert.equal(matched.outcome, "veto_window");
+  assert.equal(matched.matchedGrantId, "grant-hash-test");
+
+  const wrongSchedHash = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy,
+      actor: {
+        requesterKind: "agent",
+        requesterId: "agent:newsletter",
+        agentId: "agent:newsletter",
+        scheduleId: schedId,
+        scheduleDefinitionHash: "hash-sched-tampered-0123456789",
+        triggerKind: "cron",
+      },
+      facts: {
+        audienceDefinitionHash: audHash,
+        senderId: "sender-1",
+        recipientCount: 100,
+      },
+    }),
+  );
+  assert.equal(wrongSchedHash.outcome, "require_approval");
+  assert.equal(wrongSchedHash.matchedGrantId, null);
+
+  // Negative recipientCount or empty audienceDefinitionHash or externalSend on workspace_members fails closed.
+  const negativeRecipients = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy,
+      actor: {
+        requesterKind: "agent",
+        requesterId: "agent:newsletter",
+        agentId: "agent:newsletter",
+        scheduleId: schedId,
+        scheduleDefinitionHash: defHash,
+        triggerKind: "cron",
+      },
+      facts: {
+        audienceDefinitionHash: audHash,
+        senderId: "sender-1",
+        recipientCount: -1,
+      },
+    }),
+  );
+  assert.equal(negativeRecipients.outcome, "require_approval");
+  assert.equal(negativeRecipients.matchedGrantId, null);
+
+  const memberScopeGrant = makeGrant({
+    id: "grant-members-only",
+    action: "p0mod.internalAutoOnly",
+    mode: "auto",
+    actor: {
+      kind: "schedule",
+      scheduleId: schedId,
+      scheduleDefinitionHash: defHash,
+    },
+    pinnedScope: {
+      allowedRecipientScope: "workspace_members",
+    },
+    budget: { maxExecutionsPerWindow: 5, windowHours: 24 },
+  });
+  const memberPolicy = ApprovalPolicyConfigurationV2.parse({
+    ...DEFAULT_APPROVAL_POLICY_V2,
+    trustGrants: [memberScopeGrant],
+  });
+  const externalAttempt = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: memberPolicy,
+      action: {
+        name: "p0mod.internalAutoOnly",
+        plugin: "p0mod",
+        mutation: true,
+        riskTier: "external_effect",
+        externalSend: true,
+        alwaysRequireAgentApproval: false,
+        governanceExcluded: false,
+        governanceCategories: ["external_send"],
+        allowPolicyGrant: true,
+      },
+      actor: {
+        requesterKind: "automation",
+        requesterId: `schedule:${schedId}`,
+        scheduleId: schedId,
+        scheduleDefinitionHash: defHash,
+      },
+      facts: {
+        recipientScope: "workspace_members",
+        externalSend: true,
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(externalAttempt.outcome, "require_approval");
+  assert.equal(externalAttempt.matchedGrantId, null);
+});
+
+test("validateTrustGrantRule and Wave 3A pinning/revocation/lineage trace guards", () => {
+  const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+  // Valid 30d grant passes.
+  assert.equal(validateTrustGrantRule(makeGrant(), { nowMs }), null);
+
+  // Empty budget or windowHours-only fails.
+  assert.match(
+    validateTrustGrantRule(
+      makeGrant({ action: "p0mod.internalAutoOnly", budget: {}, pinnedScope: {} }),
+      { nowMs },
+    ) ?? "",
+    /budget/i,
+  );
+  assert.match(
+    validateTrustGrantRule(
+      makeGrant({
+        action: "p0mod.internalAutoOnly",
+        budget: { windowHours: 24 },
+        pinnedScope: {},
+      }),
+      { nowMs },
+    ) ?? "",
+    /budget/i,
+  );
+
+  // Missing or out-of-ceiling expiresAt fails.
+  assert.match(
+    validateTrustGrantRule(makeGrant({ expiresAt: null }), { nowMs }) ?? "",
+    /expiresAt/i,
+  );
+  assert.match(
+    validateTrustGrantRule(makeGrant({ expiresAt: "2099-01-01T00:00:00.000Z" }), { nowMs }) ?? "",
+    /30d/i,
+  );
+  assert.equal(
+    validateTrustGrantRule(
+      makeGrant({ duration: "90d", expiresAt: "2027-03-19T00:00:00.000Z" }),
+      { nowMs },
+    ),
+    null,
+  );
+
+  // broadcasts.campaign.schedule requires maxRecipientsPerExecution + pinned_audience + audienceDefinitionHash + senderIds.
+  assert.match(
+    validateTrustGrantRule(
+      makeGrant({ budget: { maxExecutionsPerWindow: 5, windowHours: 24 } }),
+      { nowMs },
+    ) ?? "",
+    /maxRecipientsPerExecution/i,
+  );
+  assert.match(
+    validateTrustGrantRule(
+      makeGrant({
+        pinnedScope: {
+          allowedRecipientScope: "workspace_members",
+          audienceDefinitionHash: "hash-audience-default-0123456789",
+          senderIds: ["sender-1"],
+        },
+      }),
+      { nowMs },
+    ) ?? "",
+    /pinned_audience/i,
+  );
+  assert.match(
+    validateTrustGrantRule(
+      makeGrant({
+        pinnedScope: {
+          allowedRecipientScope: "pinned_audience",
+          senderIds: ["sender-1"],
+        },
+      }),
+      { nowMs },
+    ) ?? "",
+    /audienceDefinitionHash/i,
+  );
+  assert.match(
+    validateTrustGrantRule(
+      makeGrant({
+        pinnedScope: {
+          allowedRecipientScope: "pinned_audience",
+          audienceDefinitionHash: "hash-audience-default-0123456789",
+          senderIds: [],
+        },
+      }),
+      { nowMs },
+    ) ?? "",
+    /senderIds/i,
+  );
+
+  // Scheduled agent grant requires scheduleDefinitionHash.
+  assert.match(
+    validateTrustGrantRule(
+      makeGrant({
+        actor: { kind: "agent", agentId: "agent:newsletter", scheduleId: "sched-1" },
+      }),
+      { nowMs },
+    ) ?? "",
+    /scheduleDefinitionHash/i,
+  );
+
+  // automation_rule grant requires definitionHash.
+  assert.match(
+    validateTrustGrantRule(
+      makeGrant({
+        actor: { kind: "automation_rule", ruleId: "rule-1" },
+      }),
+      { nowMs },
+    ) ?? "",
+    /definitionHash/i,
+  );
+
+  // Evaluator fails closed on unpinned/unbounded legacy grants.
+  const legacyInvalidPolicy = ApprovalPolicyConfigurationV2.parse({
+    ...DEFAULT_APPROVAL_POLICY_V2,
+    trustGrants: [
+      makeGrant({
+        id: "legacy-unpinned-broadcast",
+        budget: { maxExecutionsPerWindow: 5, windowHours: 24 },
+        pinnedScope: {},
+      }),
+    ],
+  });
+  const legacyTrace = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: legacyInvalidPolicy,
+      now: new Date(nowMs),
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(legacyTrace.outcome, "require_approval");
+  assert.equal(legacyTrace.matchedGrantId, null);
+
+  // Evaluator rejects grants with revokedAt set in grantStates.
+  const activePolicy = ApprovalPolicyConfigurationV2.parse({
+    ...DEFAULT_APPROVAL_POLICY_V2,
+    trustGrants: [makeGrant({ id: "grant-revoked" })],
+  });
+  const revokedTrace = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: activePolicy,
+      now: new Date(nowMs),
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+      grantStates: new Map([
+        [
+          "grant-revoked",
+          {
+            pausedAt: null,
+            revokedAt: new Date(nowMs - 1000),
+            autoPausedByBreaker: false,
+          },
+        ],
+      ]),
+    }),
+  );
+  assert.equal(revokedTrace.outcome, "require_approval");
+  assert.equal(revokedTrace.matchedGrantId, null);
+
+  // automation_rule definitionHash pinning & lineage trace propagation.
+  const ruleGrant = makeGrant({
+    id: "grant-auto-rule",
+    actor: {
+      kind: "automation_rule",
+      ruleId: "rule-1",
+      definitionHash: "hash-auto-rule-v1-0123456789",
+    },
+  });
+  const rulePolicy = ApprovalPolicyConfigurationV2.parse({
+    ...DEFAULT_APPROVAL_POLICY_V2,
+    trustGrants: [ruleGrant],
+  });
+  const ruleMismatch = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: rulePolicy,
+      now: new Date(nowMs),
+      actor: {
+        requesterKind: "automation",
+        requesterId: "rule-1",
+        automationRuleId: "rule-1",
+        automationDefinitionHash: "hash-auto-rule-v2-changed",
+      },
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(ruleMismatch.outcome, "require_approval");
+  assert.equal(ruleMismatch.matchedGrantId, null);
+  assert.equal(ruleMismatch.requesterAutomationDefinitionHash, "hash-auto-rule-v2-changed");
+
+  const lineageTrace = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: DEFAULT_APPROVAL_POLICY_V2,
+      now: new Date(nowMs),
+      actor: {
+        requesterKind: "agent",
+        requesterId: "agent:newsletter",
+        agentId: "agent:newsletter",
+        scheduleId: "sched-ctx-1",
+        scheduleDefinitionHash: "hash-sched-ctx-0123456789",
+        triggerKind: "cron",
+      },
+    }),
+  );
+  assert.equal(lineageTrace.requesterScheduleId, "sched-ctx-1");
+  assert.equal(lineageTrace.requesterScheduleDefinitionHash, "hash-sched-ctx-0123456789");
+  assert.equal(lineageTrace.requesterTriggerKind, "cron");
+
+  const ruleMatch = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: rulePolicy,
+      now: new Date(nowMs),
+      actor: {
+        requesterKind: "automation",
+        requesterId: "rule-1",
+        automationRuleId: "rule-1",
+        automationDefinitionHash: "hash-auto-rule-v1-0123456789",
+      },
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(ruleMatch.outcome, "allow");
+  assert.equal(ruleMatch.matchedGrantId, "grant-auto-rule");
+  assert.equal(ruleMatch.requesterAutomationDefinitionHash, "hash-auto-rule-v1-0123456789");
+
+  // Evaluator rejects legacy/reverted overlong 30d grant (e.g. expiresAt 2099) at runtime.
+  const overlongPolicy = ApprovalPolicyConfigurationV2.parse({
+    ...DEFAULT_APPROVAL_POLICY_V2,
+    trustGrants: [
+      makeGrant({
+        id: "legacy-overlong-30d",
+        duration: "30d",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      }),
+    ],
+  });
+  const overlongTrace = evaluateApprovalPolicy(
+    baseEvalInput({
+      policy: overlongPolicy,
+      now: new Date(nowMs),
+      facts: {
+        recipientCount: 10,
+        audienceDefinitionHash: "hash-audience-default-0123456789",
+        senderId: "sender-1",
+      },
+      reservationLedgerReady: true,
+    }),
+  );
+  assert.equal(overlongTrace.outcome, "require_approval");
+  assert.equal(overlongTrace.matchedGrantId, null);
+});

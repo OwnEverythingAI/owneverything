@@ -24,21 +24,28 @@ import {
   DEFAULT_APPROVAL_POLICY_V2,
   EmergencyPauseState,
   ExtraCheckRule,
+  ListPersonalAiTokensResult,
+  ListTrustGrantStatesResult,
   SimulateApprovalPolicy,
   SimulateApprovalPolicyResult,
+  TrustGrantRule,
+  TrustGrantStateView,
   type ActionRiskTier,
   type ApprovalPolicyCatalogAction,
   type ApprovalPolicyCatalogExternalTool,
   type ApprovalPolicyCatalogResult as ApprovalPolicyCatalogResultType,
   type ApprovalPolicyConfigurationV2 as ApprovalPolicyConfigurationV2Type,
   type ApprovalPolicyDecisionLayer,
-  type ApprovalPolicyDecisionTrace,
   type ApprovalPolicyOutcome,
   type ApproverEligibility,
   type ExtraCheckRule as ExtraCheckRuleType,
   type GovernanceCategory,
   type InstalledExternalToolPin,
+  type PersonalAiTokenMetadata,
   type RequesterKind,
+  type TrustGrantActor,
+  type TrustGrantPinnedScope,
+  type TrustGrantRule as TrustGrantRuleType,
 } from "@owneverything/contracts";
 import {
   errorText,
@@ -388,6 +395,8 @@ export interface SimulateFormState {
   currency: string;
   recipientCount: string;
   customModuleId: string;
+  audienceDefinitionHash?: string;
+  senderId?: string;
 }
 
 export function buildSimulateInput(
@@ -419,6 +428,12 @@ export function buildSimulateInput(
   }
   if (form.customModuleId.trim() !== "") {
     facts["customModuleId"] = form.customModuleId.trim();
+  }
+  if (form.audienceDefinitionHash && form.audienceDefinitionHash.trim() !== "") {
+    facts["audienceDefinitionHash"] = form.audienceDefinitionHash.trim();
+  }
+  if (form.senderId && form.senderId.trim() !== "") {
+    facts["senderId"] = form.senderId.trim();
   }
 
   let externalTool: { appSlug: string; toolName: string } | undefined;
@@ -465,6 +480,578 @@ export function buildSimulateInput(
     };
   }
   return { ok: true, input: parsed.data };
+}
+
+export type BoundedGrantDuration = "30d" | "90d";
+export type TrustGrantActorKind = TrustGrantActor["kind"];
+
+export interface TrustGrantPrefill {
+  name: string;
+  action: string;
+  actor: TrustGrantActor;
+  budget?: {
+    maxRecipientsPerExecution?: number;
+  };
+  pinnedScope: TrustGrantPinnedScope;
+  sourceApprovalId?: string;
+}
+
+export interface TrustGrantDraft {
+  id: string;
+  name: string;
+  enabled: boolean;
+  actorKind: TrustGrantActorKind;
+  personalTokenId: string;
+  automationRuleId: string;
+  automationDefinitionHash: string;
+  agentId: string;
+  agentScheduleId: string;
+  agentScheduleDefinitionHash: string;
+  agentTriggerKind: "" | "cron" | "manual" | "resumed";
+  scheduleId: string;
+  scheduleDefinitionHash: string;
+  action: string;
+  mode: "auto" | "veto_window";
+  vetoWindowMinutes: string;
+  duration: BoundedGrantDuration;
+  expiresAt: string;
+  maxExecutionsPerWindow: string;
+  windowHours: string;
+  maxRecipientsPerExecution: string;
+  maxRecipientsPerWindow: string;
+  maxAmountMinorPerWindow: string;
+  currency: string;
+  audienceDefinitionHash: string;
+  senderIdsText: string;
+  allowedRecipientScope: "" | "workspace_members" | "pinned_audience";
+  createdByUserId: string;
+}
+
+export function computeBoundedGrantExpiresAt(
+  duration: BoundedGrantDuration,
+  nowMs: number = Date.now(),
+): string {
+  const days = duration === "90d" ? 90 : 30;
+  return new Date(nowMs + days * 86_400_000).toISOString();
+}
+
+export function emptyTrustGrantDraft(options?: {
+  createId?: () => string;
+  defaultAction?: string;
+  createdByUserId?: string;
+  nowMs?: number;
+}): TrustGrantDraft {
+  const nowMs = options?.nowMs ?? Date.now();
+  const createId =
+    options?.createId ?? (() => `grant-${crypto.randomUUID().slice(0, 8)}`);
+  return {
+    id: createId(),
+    name: "",
+    enabled: true,
+    actorKind: "personal_ai",
+    personalTokenId: "",
+    automationRuleId: "",
+    automationDefinitionHash: "",
+    agentId: "",
+    agentScheduleId: "",
+    agentScheduleDefinitionHash: "",
+    agentTriggerKind: "",
+    scheduleId: "",
+    scheduleDefinitionHash: "",
+    action: options?.defaultAction ?? "",
+    mode: "veto_window",
+    vetoWindowMinutes: "15",
+    duration: "30d",
+    expiresAt: computeBoundedGrantExpiresAt("30d", nowMs),
+    maxExecutionsPerWindow: "",
+    windowHours: "",
+    maxRecipientsPerExecution: "",
+    maxRecipientsPerWindow: "",
+    maxAmountMinorPerWindow: "",
+    currency: "",
+    audienceDefinitionHash: "",
+    senderIdsText: "",
+    allowedRecipientScope: "",
+    createdByUserId: options?.createdByUserId || "workspace-owner",
+  };
+}
+
+export function trustGrantFromPrefill(
+  prefill: TrustGrantPrefill,
+  options?: {
+    createId?: () => string;
+    createdByUserId?: string;
+    nowMs?: number;
+  },
+): TrustGrantDraft {
+  const base = emptyTrustGrantDraft({
+    ...(options?.createId ? { createId: options.createId } : {}),
+    defaultAction: prefill.action,
+    ...(options?.createdByUserId
+      ? { createdByUserId: options.createdByUserId }
+      : {}),
+    ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+  });
+  const actor = prefill.actor;
+  return {
+    ...base,
+    name: prefill.name,
+    action: prefill.action,
+    actorKind: actor.kind,
+    personalTokenId: actor.kind === "personal_ai" ? actor.tokenId : "",
+    automationRuleId: actor.kind === "automation_rule" ? actor.ruleId : "",
+    automationDefinitionHash:
+      actor.kind === "automation_rule" && actor.definitionHash
+        ? actor.definitionHash
+        : "",
+    agentId: actor.kind === "agent" ? actor.agentId : "",
+    agentScheduleId:
+      actor.kind === "agent" && actor.scheduleId ? actor.scheduleId : "",
+    agentScheduleDefinitionHash:
+      actor.kind === "agent" && actor.scheduleDefinitionHash
+        ? actor.scheduleDefinitionHash
+        : "",
+    agentTriggerKind:
+      actor.kind === "agent" && actor.triggerKind ? actor.triggerKind : "",
+    scheduleId: actor.kind === "schedule" ? actor.scheduleId : "",
+    scheduleDefinitionHash:
+      actor.kind === "schedule" ? actor.scheduleDefinitionHash : "",
+    maxRecipientsPerExecution:
+      prefill.budget?.maxRecipientsPerExecution !== undefined
+        ? String(prefill.budget.maxRecipientsPerExecution)
+        : "",
+    audienceDefinitionHash: prefill.pinnedScope.audienceDefinitionHash ?? "",
+    senderIdsText: prefill.pinnedScope.senderIds?.join(", ") ?? "",
+    allowedRecipientScope: prefill.pinnedScope.allowedRecipientScope ?? "",
+  };
+}
+
+export function trustGrantToDraft(grant: TrustGrantRuleType): TrustGrantDraft {
+  const actor = grant.actor;
+  return {
+    id: grant.id,
+    name: grant.name,
+    enabled: grant.enabled,
+    actorKind: actor.kind,
+    personalTokenId: actor.kind === "personal_ai" ? actor.tokenId : "",
+    automationRuleId: actor.kind === "automation_rule" ? actor.ruleId : "",
+    automationDefinitionHash:
+      actor.kind === "automation_rule" && actor.definitionHash
+        ? actor.definitionHash
+        : "",
+    agentId: actor.kind === "agent" ? actor.agentId : "",
+    agentScheduleId:
+      actor.kind === "agent" && actor.scheduleId ? actor.scheduleId : "",
+    agentScheduleDefinitionHash:
+      actor.kind === "agent" && actor.scheduleDefinitionHash
+        ? actor.scheduleDefinitionHash
+        : "",
+    agentTriggerKind:
+      actor.kind === "agent" && actor.triggerKind ? actor.triggerKind : "",
+    scheduleId: actor.kind === "schedule" ? actor.scheduleId : "",
+    scheduleDefinitionHash:
+      actor.kind === "schedule" ? actor.scheduleDefinitionHash : "",
+    action: grant.action,
+    mode: grant.mode,
+    vetoWindowMinutes:
+      grant.vetoWindowMinutes !== undefined
+        ? String(grant.vetoWindowMinutes)
+        : "15",
+    duration: grant.duration,
+    expiresAt:
+      grant.expiresAt ?? computeBoundedGrantExpiresAt(grant.duration),
+    maxExecutionsPerWindow:
+      grant.budget.maxExecutionsPerWindow !== undefined
+        ? String(grant.budget.maxExecutionsPerWindow)
+        : "",
+    windowHours:
+      grant.budget.windowHours !== undefined
+        ? String(grant.budget.windowHours)
+        : "",
+    maxRecipientsPerExecution:
+      grant.budget.maxRecipientsPerExecution !== undefined
+        ? String(grant.budget.maxRecipientsPerExecution)
+        : "",
+    maxRecipientsPerWindow:
+      grant.budget.maxRecipientsPerWindow !== undefined
+        ? String(grant.budget.maxRecipientsPerWindow)
+        : "",
+    maxAmountMinorPerWindow:
+      grant.budget.maxAmountMinorPerWindow !== undefined
+        ? String(grant.budget.maxAmountMinorPerWindow)
+        : "",
+    currency: grant.budget.currency ?? "",
+    audienceDefinitionHash: grant.pinnedScope.audienceDefinitionHash ?? "",
+    senderIdsText: grant.pinnedScope.senderIds?.join(", ") ?? "",
+    allowedRecipientScope: grant.pinnedScope.allowedRecipientScope ?? "",
+    createdByUserId: grant.createdByUserId,
+  };
+}
+
+function parseOptionalPositiveInt(
+  raw: string,
+  label: string,
+  max?: number,
+): { ok: true; value: number | undefined } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: undefined };
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num < 1 || (max !== undefined && num > max)) {
+    return {
+      ok: false,
+      error:
+        max !== undefined
+          ? `${label} must be an integer between 1 and ${max}.`
+          : `${label} must be a positive integer.`,
+    };
+  }
+  return { ok: true, value: num };
+}
+
+export function buildTrustGrantRuleFromDraft(
+  draft: TrustGrantDraft,
+  nowMs: number = Date.now(),
+): { ok: true; rule: TrustGrantRuleType } | { ok: false; error: string } {
+  const id = draft.id.trim();
+  const name = draft.name.trim();
+  const action = draft.action.trim();
+  if (!id) return { ok: false, error: "Grant ID is required." };
+  if (!name) return { ok: false, error: "Grant name is required." };
+  if (!action) return { ok: false, error: "Select a grant-eligible action." };
+
+  if (draft.duration !== "30d" && draft.duration !== "90d") {
+    return {
+      ok: false,
+      error: "Only bounded 30d or 90d trust grants are supported.",
+    };
+  }
+
+  let actor: TrustGrantActor;
+  if (draft.actorKind === "personal_ai") {
+    const tokenId = draft.personalTokenId.trim();
+    if (!tokenId) return { ok: false, error: "Personal AI token ID is required." };
+    actor = { kind: "personal_ai", tokenId };
+  } else if (draft.actorKind === "automation_rule") {
+    const ruleId = draft.automationRuleId.trim();
+    const definitionHash = draft.automationDefinitionHash.trim();
+    if (!ruleId) return { ok: false, error: "Automation rule ID is required." };
+    if (definitionHash.length < 16) {
+      return {
+        ok: false,
+        error:
+          "Automation rule definition hash must be at least 16 characters.",
+      };
+    }
+    actor = { kind: "automation_rule", ruleId, definitionHash };
+  } else if (draft.actorKind === "schedule") {
+    const scheduleId = draft.scheduleId.trim();
+    const scheduleDefinitionHash = draft.scheduleDefinitionHash.trim();
+    if (!scheduleId) return { ok: false, error: "Schedule UUID is required." };
+    if (scheduleDefinitionHash.length < 16) {
+      return {
+        ok: false,
+        error: "Schedule definition hash must be at least 16 characters.",
+      };
+    }
+    actor = { kind: "schedule", scheduleId, scheduleDefinitionHash };
+  } else {
+    const agentId = draft.agentId.trim();
+    if (!agentId) return { ok: false, error: "Agent ID is required." };
+    const scheduleId = draft.agentScheduleId.trim();
+    const scheduleDefinitionHash = draft.agentScheduleDefinitionHash.trim();
+    if (scheduleId && scheduleDefinitionHash.length < 16) {
+      return {
+        ok: false,
+        error:
+          "Agent schedule definition hash (min 16 chars) is required when a schedule UUID is specified.",
+      };
+    }
+    if (scheduleDefinitionHash && scheduleDefinitionHash.length < 16) {
+      return {
+        ok: false,
+        error: "Agent schedule definition hash must be at least 16 characters.",
+      };
+    }
+    actor = {
+      kind: "agent",
+      agentId,
+      ...(scheduleId ? { scheduleId } : {}),
+      ...(scheduleDefinitionHash ? { scheduleDefinitionHash } : {}),
+      ...(draft.agentTriggerKind ? { triggerKind: draft.agentTriggerKind } : {}),
+    };
+  }
+
+  let vetoWindowMinutes: number | undefined;
+  if (draft.mode === "veto_window") {
+    const parsedVeto = parseOptionalPositiveInt(
+      draft.vetoWindowMinutes,
+      "Veto window (minutes)",
+      1440,
+    );
+    if (!parsedVeto.ok) return parsedVeto;
+    if (parsedVeto.value === undefined) {
+      return {
+        ok: false,
+        error: "Veto window minutes (1–1440) are required for veto-window grants.",
+      };
+    }
+    vetoWindowMinutes = parsedVeto.value;
+  }
+
+  const maxExec = parseOptionalPositiveInt(
+    draft.maxExecutionsPerWindow,
+    "Max executions per window",
+  );
+  if (!maxExec.ok) return maxExec;
+  const windowHours = parseOptionalPositiveInt(
+    draft.windowHours,
+    "Budget window (hours)",
+    720,
+  );
+  if (!windowHours.ok) return windowHours;
+  const maxRecipExec = parseOptionalPositiveInt(
+    draft.maxRecipientsPerExecution,
+    "Max recipients per execution",
+  );
+  if (!maxRecipExec.ok) return maxRecipExec;
+  const maxRecipWin = parseOptionalPositiveInt(
+    draft.maxRecipientsPerWindow,
+    "Max recipients per window",
+  );
+  if (!maxRecipWin.ok) return maxRecipWin;
+  const maxAmount = parseOptionalPositiveInt(
+    draft.maxAmountMinorPerWindow,
+    "Max amount (minor units) per window",
+  );
+  if (!maxAmount.ok) return maxAmount;
+
+  const hasBudgetCap =
+    maxExec.value !== undefined ||
+    maxRecipExec.value !== undefined ||
+    maxRecipWin.value !== undefined ||
+    maxAmount.value !== undefined;
+  if (!hasBudgetCap) {
+    return {
+      ok: false,
+      error:
+        "Trust grants must specify at least one budget cap (max executions, max recipients, or max amount).",
+    };
+  }
+
+  const budget: Record<string, unknown> = {};
+  if (maxExec.value !== undefined) budget["maxExecutionsPerWindow"] = maxExec.value;
+  if (windowHours.value !== undefined) budget["windowHours"] = windowHours.value;
+  if (maxRecipExec.value !== undefined) {
+    budget["maxRecipientsPerExecution"] = maxRecipExec.value;
+  }
+  if (maxRecipWin.value !== undefined) {
+    budget["maxRecipientsPerWindow"] = maxRecipWin.value;
+  }
+  if (maxAmount.value !== undefined) {
+    budget["maxAmountMinorPerWindow"] = maxAmount.value;
+  }
+  if (draft.currency.trim() !== "") {
+    const curr = draft.currency.trim().toUpperCase();
+    if (curr.length < 3 || curr.length > 8) {
+      return { ok: false, error: "Currency must be 3 to 8 characters (e.g. USD)." };
+    }
+    budget["currency"] = curr;
+  }
+
+  const pinnedScope: Record<string, unknown> = {};
+  const audienceHash = draft.audienceDefinitionHash.trim();
+  if (audienceHash) {
+    if (audienceHash.length < 16) {
+      return {
+        ok: false,
+        error: "Audience definition hash must be at least 16 characters.",
+      };
+    }
+    pinnedScope["audienceDefinitionHash"] = audienceHash;
+  }
+  const senderIds = draft.senderIdsText
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 50);
+  if (senderIds.length > 0) {
+    pinnedScope["senderIds"] = senderIds;
+  }
+  if (draft.allowedRecipientScope) {
+    pinnedScope["allowedRecipientScope"] = draft.allowedRecipientScope;
+  }
+
+  if (action === "broadcasts.campaign.schedule") {
+    if (maxRecipExec.value === undefined || maxRecipExec.value < 1) {
+      return {
+        ok: false,
+        error:
+          "Broadcast scheduling grants require Max recipients per execution (>= 1).",
+      };
+    }
+    if (draft.allowedRecipientScope !== "pinned_audience") {
+      return {
+        ok: false,
+        error:
+          'Broadcast scheduling grants require Allowed recipient scope set to "Pinned audience".',
+      };
+    }
+    if (audienceHash.length < 16) {
+      return {
+        ok: false,
+        error:
+          "Broadcast scheduling grants require an Audience definition hash (min 16 chars).",
+      };
+    }
+    if (senderIds.length === 0) {
+      return {
+        ok: false,
+        error:
+          "Broadcast scheduling grants require at least one Sender ID.",
+      };
+    }
+  }
+
+  const trimmedExpiry = draft.expiresAt.trim();
+  const expiresAt =
+    trimmedExpiry && Number.isFinite(Date.parse(trimmedExpiry))
+      ? new Date(Date.parse(trimmedExpiry)).toISOString()
+      : computeBoundedGrantExpiresAt(draft.duration, nowMs);
+
+  const rawRule: Record<string, unknown> = {
+    id,
+    name,
+    enabled: draft.enabled,
+    actor,
+    action,
+    mode: draft.mode,
+    ...(vetoWindowMinutes !== undefined ? { vetoWindowMinutes } : {}),
+    duration: draft.duration,
+    expiresAt,
+    budget,
+    pinnedScope,
+    createdByUserId: draft.createdByUserId.trim() || "workspace-owner",
+  };
+
+  const parsed = TrustGrantRule.safeParse(rawRule);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: parsed.error.issues[0]?.message ?? "Invalid trust grant rule.",
+    };
+  }
+  return { ok: true, rule: parsed.data };
+}
+
+export function shouldLoadPersonalAiTokens(
+  callerRole: "owner" | "editor" | "viewer" | null,
+  canPublishPermission: boolean,
+): boolean {
+  return callerRole !== null
+    ? callerRole === "owner" && canPublishPermission
+    : canPublishPermission;
+}
+
+export function VetoWindowChannelNotice() {
+  return (
+    <p className="notice" role="status">
+      Veto windows require an active out-of-app notification channel (such as
+      Slack); without one, requests escalate automatically to manual review.
+    </p>
+  );
+}
+
+export function computeTrustGrantStatus(
+  grant: TrustGrantRuleType,
+  state: TrustGrantStateView | undefined,
+  nowMs: number = Date.now(),
+): {
+  label: string;
+  tone: "" | " success" | " warn" | " danger";
+  isPaused: boolean;
+  isExpired: boolean;
+} {
+  if (state?.autoPausedByBreaker) {
+    return {
+      label: "Auto-paused by breaker",
+      tone: " danger",
+      isPaused: true,
+      isExpired: false,
+    };
+  }
+  if (state?.pausedAt) {
+    return {
+      label: "Paused",
+      tone: " warn",
+      isPaused: true,
+      isExpired: false,
+    };
+  }
+  const expiresMs = grant.expiresAt ? Date.parse(grant.expiresAt) : NaN;
+  if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
+    return {
+      label: "Expired",
+      tone: " warn",
+      isPaused: false,
+      isExpired: true,
+    };
+  }
+  if (!grant.enabled) {
+    return {
+      label: "Disabled",
+      tone: "",
+      isPaused: false,
+      isExpired: false,
+    };
+  }
+  return {
+    label: "Active",
+    tone: " success",
+    isPaused: false,
+    isExpired: false,
+  };
+}
+
+export function formatTrustGrantSummary(grant: TrustGrantRuleType): string {
+  const parts: string[] = [`action: ${grant.action}`];
+  const actor = grant.actor;
+  if (actor.kind === "personal_ai") {
+    parts.push(`Personal AI token: ${actor.tokenId}`);
+  } else if (actor.kind === "automation_rule") {
+    parts.push(`automation rule: ${actor.ruleId}`);
+  } else if (actor.kind === "schedule") {
+    parts.push(`schedule: ${actor.scheduleId}`);
+  } else {
+    parts.push(`agent: ${actor.agentId}`);
+  }
+  if (grant.pinnedScope.allowedRecipientScope) {
+    parts.push(`scope: ${grant.pinnedScope.allowedRecipientScope}`);
+  }
+  if (grant.pinnedScope.audienceDefinitionHash) {
+    parts.push(
+      `audience: ${grant.pinnedScope.audienceDefinitionHash.slice(0, 12)}…`,
+    );
+  }
+  if (grant.pinnedScope.senderIds?.length) {
+    parts.push(`senders: ${grant.pinnedScope.senderIds.join(", ")}`);
+  }
+  if (grant.budget.maxExecutionsPerWindow !== undefined) {
+    parts.push(
+      `cap: ${grant.budget.maxExecutionsPerWindow} runs${grant.budget.windowHours ? ` / ${grant.budget.windowHours}h` : ""}`,
+    );
+  }
+  if (grant.budget.maxRecipientsPerExecution !== undefined) {
+    parts.push(`<= ${grant.budget.maxRecipientsPerExecution} recipients/run`);
+  }
+  if (grant.budget.maxRecipientsPerWindow !== undefined) {
+    parts.push(`<= ${grant.budget.maxRecipientsPerWindow} recipients/window`);
+  }
+  if (grant.budget.maxAmountMinorPerWindow !== undefined) {
+    parts.push(
+      `<= ${grant.budget.maxAmountMinorPerWindow}${grant.budget.currency ? ` ${grant.budget.currency}` : ""}/window`,
+    );
+  }
+  return parts.join(" · ");
 }
 
 function formatExtraCheckSummary(rule: ExtraCheckRuleType): string {
@@ -524,6 +1111,7 @@ function revisionSummary(rawContent: unknown): string {
       : "AI send confirm: off",
     c.fourEyesApproval ? "Four-eyes: on" : "Four-eyes: off",
     `${c.extraChecks.length} extra ${c.extraChecks.length === 1 ? "check" : "checks"}`,
+    `${c.trustGrants.length} trust ${c.trustGrants.length === 1 ? "grant" : "grants"}`,
   ];
   return parts.join(" · ");
 }
@@ -773,6 +1361,189 @@ export interface ApprovalPolicyPanelProps {
   confirm?: ConfirmAction;
   Dialog?: ComponentType<ComponentPropsWithRef<"dialog">> | "dialog";
   onChanged?: () => void;
+  prefillTrustGrant?: TrustGrantPrefill | null;
+  onPrefillConsumed?: () => void;
+}
+
+export function TrustGrantsSection({
+  trustGrants,
+  savedGrantIds,
+  grantStates,
+  grantableActions,
+  isOwner,
+  canManageApproval,
+  loading,
+  busy,
+  onAddGrant,
+  onToggleEnabled,
+  onEditGrant,
+  onRemoveGrant,
+  onPauseGrant,
+  onResumeGrant,
+}: {
+  trustGrants: readonly TrustGrantRuleType[];
+  savedGrantIds: ReadonlySet<string>;
+  grantStates: ReadonlyMap<string, TrustGrantStateView>;
+  grantableActions: readonly ApprovalPolicyCatalogAction[];
+  isOwner: boolean;
+  canManageApproval: boolean;
+  loading: boolean;
+  busy: boolean;
+  onAddGrant: () => void;
+  onToggleEnabled: (index: number, enabled: boolean) => void;
+  onEditGrant: (index: number) => void;
+  onRemoveGrant: (index: number) => void;
+  onPauseGrant: (grantId: string) => void;
+  onResumeGrant: (grantId: string) => void;
+}) {
+  const nowMs = Date.now();
+  return (
+    <section
+      className="module-section"
+      aria-labelledby="policy-trust-grants-heading"
+    >
+      <div className="module-section-heading">
+        <div>
+          <h2 id="policy-trust-grants-heading">
+            Bounded Trust Grants <span className="count">{trustGrants.length}</span>
+          </h2>
+          <p>
+            Time-bounded (30-day or 90-day) scoped delegations for eligible
+            actions using auto-allow or veto-window execution. Grants never
+            bypass the Locked Security Floor or matching Extra Checks.
+          </p>
+        </div>
+        {isOwner && (
+          <button
+            type="button"
+            className="quiet"
+            disabled={loading || busy}
+            onClick={onAddGrant}
+          >
+            <Plus size={14} aria-hidden />
+            Add trust grant
+          </button>
+        )}
+      </div>
+
+      {grantableActions.length === 0 && (
+        <p className="record-caption" role="note">
+          No grant-eligible actions are currently enabled in this workspace
+          (for example <code>broadcasts.campaign.schedule</code>). Enable an
+          app with grantable actions before creating new trust grants.
+        </p>
+      )}
+
+      {trustGrants.length === 0 ? (
+        <p className="module-empty">
+          No bounded trust grants configured. Delegated and autonomous actions
+          use Extra Checks, agent autonomy, and workspace guardrails.
+        </p>
+      ) : (
+        <div className="approvals-policy-rules">
+          {trustGrants.map((grant, index) => {
+            const state = grantStates.get(grant.id);
+            const status = computeTrustGrantStatus(grant, state, nowMs);
+            const isSaved = savedGrantIds.has(grant.id);
+            return (
+              <article
+                key={grant.id}
+                id={`trust-grant-${grant.id}`}
+                className="approvals-policy-rule-card"
+              >
+                <div className="approvals-policy-rule-head">
+                  <div>
+                    <strong>{grant.name}</strong>{" "}
+                    <code>{grant.id}</code>{" "}
+                    <span className={`badge${status.tone}`}>{status.label}</span>{" "}
+                    <span className="badge">
+                      {grant.mode === "veto_window"
+                        ? `Veto window (${grant.vetoWindowMinutes ?? 15}m)`
+                        : "Auto"}
+                    </span>{" "}
+                    <span className="badge">{grant.duration}</span>{" "}
+                    {state && (
+                      <span className="badge">
+                        Gen v{state.revocationGeneration}
+                      </span>
+                    )}
+                  </div>
+                  {isOwner && (
+                    <div className="toolbar-actions">
+                      {isSaved &&
+                        canManageApproval &&
+                        (status.isPaused ? (
+                          <button
+                            type="button"
+                            className="quiet"
+                            disabled={busy}
+                            onClick={() => onResumeGrant(grant.id)}
+                          >
+                            Resume grant
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="quiet"
+                            disabled={busy}
+                            onClick={() => onPauseGrant(grant.id)}
+                          >
+                            Pause grant
+                          </button>
+                        ))}
+                      <label className="checkbox-label">
+                        <input
+                          type="checkbox"
+                          checked={grant.enabled}
+                          disabled={busy}
+                          onChange={(event) =>
+                            onToggleEnabled(index, event.target.checked)
+                          }
+                        />
+                        <span>Enabled</span>
+                      </label>
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={busy}
+                        onClick={() => onEditGrant(index)}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        className="quiet danger"
+                        disabled={busy}
+                        aria-label={`Remove ${grant.name}`}
+                        onClick={() => onRemoveGrant(index)}
+                      >
+                        <Trash size={14} aria-hidden />
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <p className="record-caption">
+                  {formatTrustGrantSummary(grant)}
+                  {grant.expiresAt
+                    ? ` · Expires ${formatDateTime(grant.expiresAt)}`
+                    : ""}
+                  {state?.lastExecutedAt
+                    ? ` · Last run ${formatDateTime(state.lastExecutedAt)}`
+                    : ""}
+                </p>
+                {state?.pauseReason && (
+                  <p className="record-caption">
+                    Pause reason: {state.pauseReason}
+                  </p>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
 }
 
 export function ApprovalPolicyPanel({
@@ -780,6 +1551,8 @@ export function ApprovalPolicyPanel({
   confirm,
   Dialog = "dialog",
   onChanged,
+  prefillTrustGrant,
+  onPrefillConsumed,
 }: ApprovalPolicyPanelProps) {
   const canPublishPermission = actions.permissions.includes(
     "configuration:publish",
@@ -798,6 +1571,7 @@ export function ApprovalPolicyPanel({
   const [callerRole, setCallerRole] = useState<"owner" | "editor" | "viewer" | null>(
     null,
   );
+  const [callerMemberId, setCallerMemberId] = useState("");
   const [policyRevision, setPolicyRevision] = useState<number | null>(null);
   const [savedPolicy, setSavedPolicy] = useState<ApprovalPolicyConfigurationV2Type>(
     DEFAULT_APPROVAL_POLICY_V2,
@@ -816,6 +1590,12 @@ export function ApprovalPolicyPanel({
     managedAgents: [],
     approverCounts: { owners: 1, eligibleEditors: 0 },
   });
+  const [grantStates, setGrantStates] = useState<Map<string, TrustGrantStateView>>(
+    () => new Map(),
+  );
+  const [personalTokens, setPersonalTokens] = useState<PersonalAiTokenMetadata[]>(
+    [],
+  );
   const [customModules, setCustomModules] = useState<CustomModuleSummary[]>([]);
   const [history, setHistory] = useState<
     Array<ReturnType<typeof ConfigurationRevision.parse>>
@@ -835,6 +1615,16 @@ export function ApprovalPolicyPanel({
   const [ruleFormError, setRuleFormError] = useState("");
   const [customModuleInput, setCustomModuleInput] = useState("");
   const ruleDialog = useRef<HTMLDialogElement>(null);
+
+  // Bounded Trust Grant modal editor (30d / 90d only)
+  const [editingGrantIndex, setEditingGrantIndex] = useState<
+    number | "new" | null
+  >(null);
+  const [grantDraft, setGrantDraft] = useState<TrustGrantDraft>(() =>
+    emptyTrustGrantDraft(),
+  );
+  const [grantFormError, setGrantFormError] = useState("");
+  const grantDialog = useRef<HTMLDialogElement>(null);
 
   // Effective Policy Explorer
   const [explorerQuery, setExplorerQuery] = useState("");
@@ -900,35 +1690,56 @@ export function ApprovalPolicyPanel({
     [catalog.actions],
   );
 
+  const grantableActions = useMemo(
+    () => catalog.actions.filter((action) => action.allowPolicyGrant),
+    [catalog.actions],
+  );
+
+  const savedGrantIds = useMemo(
+    () => new Set(savedPolicy.trustGrants.map((g) => g.id)),
+    [savedPolicy.trustGrants],
+  );
+
   async function loadAll() {
     const token = ++loadEpoch.current;
     setLoading(true);
     setLoadError("");
     try {
-      const [policyRaw, catalogRaw, historyRaw, customRaw, whoamiRaw] =
-        await Promise.all([
-          actions.execute("workspace.approval.policy.get", {}),
-          actions.execute("workspace.approval.policy.catalog", {}),
-          actions.execute("workspace.approval.policy.history", { limit: 25 }),
-          canReadCustomModules
-            ? actions
-                .execute("workspace.customModule.list", {
-                  includeDisabled: true,
-                })
-                .catch(() => [])
-            : Promise.resolve([]),
-          canReadMembers
-            ? actions
-                .execute("workspace.member.whoami", {})
-                .catch(() => null)
-            : Promise.resolve(null),
-        ]);
+      const [
+        policyRaw,
+        catalogRaw,
+        historyRaw,
+        customRaw,
+        whoamiRaw,
+        grantStatesRaw,
+      ] = await Promise.all([
+        actions.execute("workspace.approval.policy.get", {}),
+        actions.execute("workspace.approval.policy.catalog", {}),
+        actions.execute("workspace.approval.policy.history", { limit: 25 }),
+        canReadCustomModules
+          ? actions
+              .execute("workspace.customModule.list", {
+                includeDisabled: true,
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        canReadMembers
+          ? actions
+              .execute("workspace.member.whoami", {})
+              .catch(() => null)
+          : Promise.resolve(null),
+        actions
+          .execute("workspace.approval.grant.states", {})
+          .catch(() => null),
+      ]);
       if (token !== loadEpoch.current) return;
 
       const parsedPolicy = ApprovalPolicyState.parse(policyRaw);
       const parsedCatalog = ApprovalPolicyCatalogResult.parse(catalogRaw);
       const parsedHistory = ApprovalPolicyHistoryPage.parse(historyRaw);
       const parsedCustom = CustomModuleSummary.array().safeParse(customRaw);
+      const parsedGrantStates =
+        ListTrustGrantStatesResult.safeParse(grantStatesRaw);
       const roleVal =
         whoamiRaw &&
         typeof whoamiRaw === "object" &&
@@ -938,17 +1749,34 @@ export function ApprovalPolicyPanel({
           whoamiRaw.role === "viewer")
           ? whoamiRaw.role
           : null;
+      const personalTokensRaw = shouldLoadPersonalAiTokens(
+        roleVal,
+        canPublishPermission,
+      )
+        ? await actions
+            .execute("workspace.approval.personalTokens.list", {})
+            .catch(() => null)
+        : null;
+      if (token !== loadEpoch.current) return;
+      const parsedPersonalTokens =
+        ListPersonalAiTokensResult.safeParse(personalTokensRaw);
+      const memberIdVal =
+        whoamiRaw &&
+        typeof whoamiRaw === "object" &&
+        "memberId" in whoamiRaw &&
+        typeof whoamiRaw.memberId === "string"
+          ? whoamiRaw.memberId
+          : "";
 
-      // Phase 1 invariant: never surface or carry trustGrants in Phase 1 UI.
-      const cleanContent: ApprovalPolicyConfigurationV2Type = {
+      const loadedContent: ApprovalPolicyConfigurationV2Type = {
         ...parsedPolicy.content,
-        trustGrants: [],
       };
 
       setCallerRole(roleVal);
+      setCallerMemberId(memberIdVal);
       setPolicyRevision(parsedPolicy.revision);
-      setSavedPolicy(cleanContent);
-      setDraftPolicy(cleanContent);
+      setSavedPolicy(loadedContent);
+      setDraftPolicy(loadedContent);
       setEmergencyPause(
         parsedPolicy.emergencyPause ?? {
           paused: false,
@@ -957,6 +1785,14 @@ export function ApprovalPolicyPanel({
         },
       );
       setCatalog(parsedCatalog);
+      setGrantStates(
+        parsedGrantStates.success
+          ? new Map(parsedGrantStates.data.states.map((s) => [s.grantId, s]))
+          : new Map(),
+      );
+      setPersonalTokens(
+        parsedPersonalTokens.success ? parsedPersonalTokens.data.tokens : [],
+      );
       if (parsedCustom.success) {
         setCustomModules(parsedCustom.data);
       }
@@ -997,6 +1833,25 @@ export function ApprovalPolicyPanel({
     if (editingRuleIndex !== null && !dialog.open) dialog.showModal();
     else if (editingRuleIndex === null && dialog.open) dialog.close();
   }, [editingRuleIndex]);
+
+  useEffect(() => {
+    const dialog = grantDialog.current;
+    if (!dialog) return;
+    if (editingGrantIndex !== null && !dialog.open) dialog.showModal();
+    else if (editingGrantIndex === null && dialog.open) dialog.close();
+  }, [editingGrantIndex]);
+
+  useEffect(() => {
+    if (!prefillTrustGrant || loading) return;
+    setGrantFormError("");
+    setGrantDraft(
+      trustGrantFromPrefill(prefillTrustGrant, {
+        ...(callerMemberId ? { createdByUserId: callerMemberId } : {}),
+      }),
+    );
+    setEditingGrantIndex("new");
+    onPrefillConsumed?.();
+  }, [prefillTrustGrant, loading, callerMemberId, onPrefillConsumed]);
 
   const explorerRows = useMemo<ExplorerRow[]>(() => {
     const q = explorerQuery.trim().toLowerCase();
@@ -1160,7 +2015,6 @@ export function ApprovalPolicyPanel({
       const payloadContent: ApprovalPolicyConfigurationV2Type = {
         ...draftPolicy,
         schemaVersion: 2,
-        trustGrants: [],
       };
       const rev = ConfigurationRevision.parse(
         await actions.execute(
@@ -1180,6 +2034,109 @@ export function ApprovalPolicyPanel({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function pauseGrant(grantId: string) {
+    if (!isOwner || !canManageApproval || busy) return;
+    setBusy(true);
+    setNotice("");
+    setActionError("");
+    try {
+      const updated = TrustGrantStateView.parse(
+        await actions.execute(
+          "workspace.approval.grant.pause",
+          { grantId, reason: "Paused by workspace owner" },
+          crypto.randomUUID(),
+        ),
+      );
+      setGrantStates((prev) => {
+        const next = new Map(prev);
+        next.set(updated.grantId, updated);
+        return next;
+      });
+      setExplorerSimResults({});
+      setNotice(`Paused trust grant "${grantId}".`);
+      onChanged?.();
+    } catch (cause) {
+      setActionError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resumeGrant(grantId: string) {
+    if (!isOwner || !canManageApproval || busy) return;
+    setBusy(true);
+    setNotice("");
+    setActionError("");
+    try {
+      const updated = TrustGrantStateView.parse(
+        await actions.execute(
+          "workspace.approval.grant.resume",
+          { grantId },
+          crypto.randomUUID(),
+        ),
+      );
+      setGrantStates((prev) => {
+        const next = new Map(prev);
+        next.set(updated.grantId, updated);
+        return next;
+      });
+      setExplorerSimResults({});
+      setNotice(`Resumed trust grant "${grantId}".`);
+      onChanged?.();
+    } catch (cause) {
+      setActionError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openNewGrant() {
+    setGrantFormError("");
+    setGrantDraft(
+      emptyTrustGrantDraft({
+        defaultAction: grantableActions[0]?.name ?? "",
+        ...(callerMemberId ? { createdByUserId: callerMemberId } : {}),
+      }),
+    );
+    setEditingGrantIndex("new");
+  }
+
+  function openEditGrant(index: number) {
+    const grant = draftPolicy.trustGrants[index];
+    if (!grant) return;
+    setGrantFormError("");
+    setGrantDraft(trustGrantToDraft(grant));
+    setEditingGrantIndex(index);
+  }
+
+  function saveGrantDraft(event: FormEvent) {
+    event.preventDefault();
+    const built = buildTrustGrantRuleFromDraft(grantDraft);
+    if (!built.ok) {
+      setGrantFormError(built.error);
+      return;
+    }
+    let duplicateId = false;
+    setDraftPolicy((prev) => {
+      const next = [...prev.trustGrants];
+      if (editingGrantIndex === "new") {
+        if (next.some((g) => g.id === built.rule.id)) {
+          duplicateId = true;
+          return prev;
+        }
+        next.push(built.rule);
+      } else if (typeof editingGrantIndex === "number") {
+        next[editingGrantIndex] = built.rule;
+      }
+      return { ...prev, trustGrants: next };
+    });
+    if (duplicateId) {
+      setGrantFormError(`Trust grant ID "${built.rule.id}" already exists.`);
+      return;
+    }
+    setEditingGrantIndex(null);
   }
 
   async function revertToRevision(targetRevision: number) {
@@ -1639,6 +2596,49 @@ export function ApprovalPolicyPanel({
         )}
       </section>
 
+      <TrustGrantsSection
+        trustGrants={draftPolicy.trustGrants}
+        savedGrantIds={savedGrantIds}
+        grantStates={grantStates}
+        grantableActions={grantableActions}
+        isOwner={isOwner}
+        canManageApproval={canManageApproval}
+        loading={loading}
+        busy={busy}
+        onAddGrant={openNewGrant}
+        onToggleEnabled={(index, enabled) =>
+          setDraftPolicy((prev) => ({
+            ...prev,
+            trustGrants: prev.trustGrants.map((item, i) =>
+              i === index ? { ...item, enabled } : item,
+            ),
+          }))
+        }
+        onEditGrant={openEditGrant}
+        onRemoveGrant={(index) =>
+          setDraftPolicy((prev) => ({
+            ...prev,
+            trustGrants: prev.trustGrants.filter((_, i) => i !== index),
+          }))
+        }
+        onPauseGrant={(grantId) => void pauseGrant(grantId)}
+        onResumeGrant={(grantId) => void resumeGrant(grantId)}
+      />
+
+      {isOwner && isDirty && draftPolicy.trustGrants.length > 0 && (
+        <div className="approvals-policy-dirty-bar" role="status">
+          <span>You have unpublished changes to your approval policy.</span>
+          <button
+            type="button"
+            className="primary"
+            disabled={busy}
+            onClick={() => void publishPolicy()}
+          >
+            {busy ? "Publishing…" : "Publish policy"}
+          </button>
+        </div>
+      )}
+
       <section
         className="module-section"
         aria-labelledby="policy-explorer-heading"
@@ -1776,6 +2776,14 @@ export function ApprovalPolicyPanel({
                           <span className="badge">
                             {DECIDING_LAYER_LABELS[decision.decidingLayer]}
                           </span>
+                          {decision.matchedGrantId && (
+                            <div className="record-caption">
+                              Grant: {decision.matchedGrantId}
+                              {decision.vetoWindowMinutes
+                                ? ` (${decision.vetoWindowMinutes}m veto)`
+                                : ""}
+                            </div>
+                          )}
                           {decision.matchedExtraCheckIds.length > 0 && (
                             <div className="record-caption">
                               Rules: {decision.matchedExtraCheckIds.join(", ")}
@@ -1932,18 +2940,38 @@ export function ApprovalPolicyPanel({
               )}
               {simForm.requesterKind === "personal_ai" && (
                 <label>
-                  Personal AI token ID (optional)
-                  <input
-                    type="text"
-                    value={simForm.personalTokenId}
-                    placeholder="token-id"
-                    onChange={(event) =>
-                      setSimForm((prev) => ({
-                        ...prev,
-                        personalTokenId: event.target.value,
-                      }))
-                    }
-                  />
+                  Personal AI token (optional)
+                  {personalTokens.length > 0 ? (
+                    <select
+                      value={simForm.personalTokenId}
+                      onChange={(event) =>
+                        setSimForm((prev) => ({
+                          ...prev,
+                          personalTokenId: event.target.value,
+                        }))
+                      }
+                    >
+                      <option value="">Any Personal AI token</option>
+                      {personalTokens.map((tok) => (
+                        <option key={tok.id} value={tok.id}>
+                          {tok.label} ({tok.id})
+                          {tok.active ? "" : " — inactive"}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={simForm.personalTokenId}
+                      placeholder="token-id"
+                      onChange={(event) =>
+                        setSimForm((prev) => ({
+                          ...prev,
+                          personalTokenId: event.target.value,
+                        }))
+                      }
+                    />
+                  )}
                 </label>
               )}
               <label>
@@ -1968,6 +2996,55 @@ export function ApprovalPolicyPanel({
                   ))}
                 </select>
               </label>
+            </div>
+
+            <div className="record-field-pair">
+              <label>
+                Schedule UUID (optional)
+                <input
+                  type="text"
+                  placeholder="Schedule UUID"
+                  value={simForm.scheduleId}
+                  onChange={(event) =>
+                    setSimForm((prev) => ({
+                      ...prev,
+                      scheduleId: event.target.value,
+                    }))
+                  }
+                />
+              </label>
+              <label>
+                Audience hash (optional)
+                <input
+                  type="text"
+                  placeholder="audienceDefinitionHash"
+                  value={simForm.audienceDefinitionHash ?? ""}
+                  onChange={(event) =>
+                    setSimForm((prev) => ({
+                      ...prev,
+                      audienceDefinitionHash: event.target.value,
+                    }))
+                  }
+                />
+              </label>
+            </div>
+
+            <div className="record-field-pair">
+              <label>
+                Sender ID (optional)
+                <input
+                  type="text"
+                  placeholder="senderId"
+                  value={simForm.senderId ?? ""}
+                  onChange={(event) =>
+                    setSimForm((prev) => ({
+                      ...prev,
+                      senderId: event.target.value,
+                    }))
+                  }
+                />
+              </label>
+              <div />
             </div>
 
             <div className="record-field-pair">
@@ -2097,6 +3174,20 @@ export function ApprovalPolicyPanel({
               <dd>{simResult.decision.requireFourEyes ? "Required" : "No"}</dd>
               <dt>Your role</dt>
               <dd>{simResult.effectiveRole}</dd>
+              {simResult.decision.matchedGrantId && (
+                <>
+                  <dt>Matched trust grant</dt>
+                  <dd>
+                    <code>{simResult.decision.matchedGrantId}</code>
+                  </dd>
+                </>
+              )}
+              {simResult.decision.vetoWindowMinutes != null && (
+                <>
+                  <dt>Veto window</dt>
+                  <dd>{simResult.decision.vetoWindowMinutes} minutes</dd>
+                </>
+              )}
               {simResult.decision.matchedExtraCheckIds.length > 0 && (
                 <>
                   <dt>Matched checks</dt>
@@ -2609,6 +3700,595 @@ export function ApprovalPolicyPanel({
               </button>
               <button type="submit" className="primary">
                 Save rule to draft
+              </button>
+            </div>
+          </form>
+        )}
+      </Dialog>
+
+      <Dialog
+        ref={grantDialog}
+        aria-label={
+          editingGrantIndex === "new" ? "Add trust grant" : "Edit trust grant"
+        }
+        onClose={() => setEditingGrantIndex(null)}
+      >
+        {editingGrantIndex !== null && (
+          <form onSubmit={saveGrantDraft}>
+            <h2>
+              {editingGrantIndex === "new"
+                ? "Add bounded trust grant"
+                : "Edit bounded trust grant"}
+            </h2>
+            <fieldset className="record-fields">
+              <div className="record-field-pair">
+                <label>
+                  Grant name
+                  <input
+                    required
+                    maxLength={120}
+                    placeholder="e.g. Scheduled newsletter veto window"
+                    value={grantDraft.name}
+                    onChange={(event) =>
+                      setGrantDraft((prev) => ({
+                        ...prev,
+                        name: event.target.value,
+                      }))
+                    }
+                  />
+                </label>
+                <label>
+                  Grant ID
+                  <input
+                    required
+                    maxLength={80}
+                    disabled={editingGrantIndex !== "new"}
+                    value={grantDraft.id}
+                    onChange={(event) =>
+                      setGrantDraft((prev) => ({
+                        ...prev,
+                        id: event.target.value,
+                      }))
+                    }
+                  />
+                </label>
+              </div>
+
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={grantDraft.enabled}
+                  onChange={(event) =>
+                    setGrantDraft((prev) => ({
+                      ...prev,
+                      enabled: event.target.checked,
+                    }))
+                  }
+                />
+                <span>Grant enabled</span>
+              </label>
+
+              <label>
+                Grant-eligible action
+                <select
+                  required
+                  value={grantDraft.action}
+                  onChange={(event) =>
+                    setGrantDraft((prev) => ({
+                      ...prev,
+                      action: event.target.value,
+                    }))
+                  }
+                >
+                  <option value="">Select a grant-eligible action…</option>
+                  {grantableActions.map((action) => (
+                    <option key={action.name} value={action.name}>
+                      {action.name} ({action.plugin})
+                    </option>
+                  ))}
+                  {grantDraft.action &&
+                    !grantableActions.some(
+                      (a) => a.name === grantDraft.action,
+                    ) && (
+                      <option value={grantDraft.action}>
+                        {grantDraft.action} (currently unavailable)
+                      </option>
+                    )}
+                </select>
+              </label>
+
+              <fieldset>
+                <legend>Actor</legend>
+                <label>
+                  Actor type
+                  <select
+                    value={grantDraft.actorKind}
+                    onChange={(event) =>
+                      setGrantDraft((prev) => ({
+                        ...prev,
+                        actorKind: event.target.value as TrustGrantActorKind,
+                      }))
+                    }
+                  >
+                    <option value="personal_ai">Personal AI token</option>
+                    <option value="automation_rule">Automation rule</option>
+                    <option value="agent">Agent</option>
+                    <option value="schedule">Schedule</option>
+                  </select>
+                </label>
+
+                {grantDraft.actorKind === "personal_ai" && (
+                  <>
+                    {personalTokens.length > 0 && (
+                      <label>
+                        Personal AI token
+                        <select
+                          value={
+                            personalTokens.some(
+                              (t) => t.id === grantDraft.personalTokenId,
+                            )
+                              ? grantDraft.personalTokenId
+                              : ""
+                          }
+                          onChange={(event) => {
+                            if (event.target.value) {
+                              setGrantDraft((prev) => ({
+                                ...prev,
+                                personalTokenId: event.target.value,
+                              }));
+                            }
+                          }}
+                        >
+                          <option value="">Select token…</option>
+                          {personalTokens.map((tok) => (
+                            <option key={tok.id} value={tok.id}>
+                              {tok.label} ({tok.id})
+                              {tok.active ? "" : " — inactive"}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <label>
+                      Token ID
+                      <input
+                        required
+                        placeholder="tok_..."
+                        value={grantDraft.personalTokenId}
+                        onChange={(event) =>
+                          setGrantDraft((prev) => ({
+                            ...prev,
+                            personalTokenId: event.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                  </>
+                )}
+
+                {grantDraft.actorKind === "automation_rule" && (
+                  <div className="record-field-pair">
+                    <label>
+                      Automation rule ID
+                      <input
+                        required
+                        placeholder="rule-id"
+                        value={grantDraft.automationRuleId}
+                        onChange={(event) =>
+                          setGrantDraft((prev) => ({
+                            ...prev,
+                            automationRuleId: event.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Automation definition hash (min 16 chars)
+                      <input
+                        required
+                        placeholder="sha256:..."
+                        value={grantDraft.automationDefinitionHash}
+                        onChange={(event) =>
+                          setGrantDraft((prev) => ({
+                            ...prev,
+                            automationDefinitionHash: event.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {grantDraft.actorKind === "agent" && (
+                  <>
+                    {catalog.managedAgents.length > 0 && (
+                      <label>
+                        Managed agent
+                        <select
+                          value={
+                            catalog.managedAgents.some(
+                              (a) => a.agentId === grantDraft.agentId,
+                            )
+                              ? grantDraft.agentId
+                              : ""
+                          }
+                          onChange={(event) => {
+                            if (event.target.value) {
+                              setGrantDraft((prev) => ({
+                                ...prev,
+                                agentId: event.target.value,
+                              }));
+                            }
+                          }}
+                        >
+                          <option value="">Select agent…</option>
+                          {catalog.managedAgents.map((agent) => (
+                            <option key={agent.agentId} value={agent.agentId}>
+                              {agent.name
+                                ? `${agent.name} (${agent.agentId})`
+                                : agent.agentId}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <label>
+                      Agent ID
+                      <input
+                        required
+                        placeholder="agent:..."
+                        value={grantDraft.agentId}
+                        onChange={(event) =>
+                          setGrantDraft((prev) => ({
+                            ...prev,
+                            agentId: event.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                    <div className="record-field-pair">
+                      <label>
+                        Schedule UUID (optional)
+                        <input
+                          placeholder="Schedule UUID"
+                          value={grantDraft.agentScheduleId}
+                          onChange={(event) =>
+                            setGrantDraft((prev) => ({
+                              ...prev,
+                              agentScheduleId: event.target.value,
+                            }))
+                          }
+                        />
+                      </label>
+                      <label>
+                        Trigger kind (optional)
+                        <select
+                          value={grantDraft.agentTriggerKind}
+                          onChange={(event) =>
+                            setGrantDraft((prev) => ({
+                              ...prev,
+                              agentTriggerKind: event.target.value as
+                                | ""
+                                | "cron"
+                                | "manual"
+                                | "resumed",
+                            }))
+                          }
+                        >
+                          <option value="">Any trigger</option>
+                          <option value="cron">Cron</option>
+                          <option value="manual">Manual</option>
+                          <option value="resumed">Resumed</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label>
+                      Schedule definition hash (min 16 chars
+                      {grantDraft.agentScheduleId.trim()
+                        ? ", required for schedule"
+                        : ", optional"}
+                      )
+                      <input
+                        required={Boolean(grantDraft.agentScheduleId.trim())}
+                        placeholder="sha256:..."
+                        value={grantDraft.agentScheduleDefinitionHash}
+                        onChange={(event) =>
+                          setGrantDraft((prev) => ({
+                            ...prev,
+                            agentScheduleDefinitionHash: event.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                  </>
+                )}
+
+                {grantDraft.actorKind === "schedule" && (
+                  <div className="record-field-pair">
+                    <label>
+                      Schedule UUID
+                      <input
+                        required
+                        placeholder="Schedule UUID"
+                        value={grantDraft.scheduleId}
+                        onChange={(event) =>
+                          setGrantDraft((prev) => ({
+                            ...prev,
+                            scheduleId: event.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Schedule definition hash (min 16 chars)
+                      <input
+                        required
+                        placeholder="sha256:..."
+                        value={grantDraft.scheduleDefinitionHash}
+                        onChange={(event) =>
+                          setGrantDraft((prev) => ({
+                            ...prev,
+                            scheduleDefinitionHash: event.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                  </div>
+                )}
+              </fieldset>
+
+              <fieldset>
+                <legend>Execution mode &amp; bounded duration</legend>
+                <div className="record-field-pair">
+                  <label>
+                    Mode
+                    <select
+                      value={grantDraft.mode}
+                      onChange={(event) =>
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          mode: event.target.value as "auto" | "veto_window",
+                        }))
+                      }
+                    >
+                      <option value="veto_window">Veto window</option>
+                      <option value="auto">Auto-allow</option>
+                    </select>
+                  </label>
+                  {grantDraft.mode === "veto_window" && (
+                    <label>
+                      Veto window (minutes, 1–1440)
+                      <input
+                        type="number"
+                        required
+                        min={1}
+                        max={1440}
+                        step={1}
+                        value={grantDraft.vetoWindowMinutes}
+                        onChange={(event) =>
+                          setGrantDraft((prev) => ({
+                            ...prev,
+                            vetoWindowMinutes: event.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                  )}
+                </div>
+                <div className="record-field-pair">
+                  <label>
+                    Bounded duration
+                    <select
+                      value={grantDraft.duration}
+                      onChange={(event) => {
+                        const nextDuration = event.target
+                          .value as BoundedGrantDuration;
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          duration: nextDuration,
+                          expiresAt: computeBoundedGrantExpiresAt(nextDuration),
+                        }));
+                      }}
+                    >
+                      <option value="30d">30 days</option>
+                      <option value="90d">90 days</option>
+                    </select>
+                  </label>
+                  <label>
+                    Expires at (UTC)
+                    <input
+                      type="text"
+                      readOnly
+                      value={grantDraft.expiresAt}
+                    />
+                  </label>
+                </div>
+                {grantDraft.mode === "veto_window" && (
+                  <VetoWindowChannelNotice />
+                )}
+              </fieldset>
+
+              <fieldset>
+                <legend>Budget caps (at least one required)</legend>
+                <div className="record-field-pair">
+                  <label>
+                    Max executions per window
+                    <input
+                      type="number"
+                      min={1}
+                      step={1}
+                      placeholder="e.g. 10"
+                      value={grantDraft.maxExecutionsPerWindow}
+                      onChange={(event) =>
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          maxExecutionsPerWindow: event.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                  <label>
+                    Window (hours, 1–720)
+                    <input
+                      type="number"
+                      min={1}
+                      max={720}
+                      step={1}
+                      placeholder="e.g. 24"
+                      value={grantDraft.windowHours}
+                      onChange={(event) =>
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          windowHours: event.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="record-field-pair">
+                  <label>
+                    Max recipients per execution
+                    <input
+                      type="number"
+                      min={1}
+                      step={1}
+                      placeholder="e.g. 500"
+                      value={grantDraft.maxRecipientsPerExecution}
+                      onChange={(event) =>
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          maxRecipientsPerExecution: event.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                  <label>
+                    Max recipients per window
+                    <input
+                      type="number"
+                      min={1}
+                      step={1}
+                      placeholder="e.g. 2000"
+                      value={grantDraft.maxRecipientsPerWindow}
+                      onChange={(event) =>
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          maxRecipientsPerWindow: event.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="record-field-pair">
+                  <label>
+                    Max amount (minor units) per window
+                    <input
+                      type="number"
+                      min={1}
+                      step={1}
+                      placeholder="e.g. 50000"
+                      value={grantDraft.maxAmountMinorPerWindow}
+                      onChange={(event) =>
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          maxAmountMinorPerWindow: event.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                  <label>
+                    Currency
+                    <input
+                      type="text"
+                      maxLength={8}
+                      placeholder="USD"
+                      value={grantDraft.currency}
+                      onChange={(event) =>
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          currency: event.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
+              </fieldset>
+
+              <fieldset>
+                <legend>
+                  Pinned scope
+                  {grantDraft.action === "broadcasts.campaign.schedule"
+                    ? " (required for broadcasts)"
+                    : " (optional)"}
+                </legend>
+                <div className="record-field-pair">
+                  <label>
+                    Allowed recipient scope
+                    <select
+                      value={grantDraft.allowedRecipientScope}
+                      onChange={(event) =>
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          allowedRecipientScope: event.target.value as
+                            | ""
+                            | "workspace_members"
+                            | "pinned_audience",
+                        }))
+                      }
+                    >
+                      <option value="">Any scope</option>
+                      <option value="pinned_audience">Pinned audience</option>
+                      <option value="workspace_members">Workspace members</option>
+                    </select>
+                  </label>
+                  <label>
+                    Sender IDs (comma-separated)
+                    <input
+                      type="text"
+                      placeholder="sender-1, sender-2"
+                      value={grantDraft.senderIdsText}
+                      onChange={(event) =>
+                        setGrantDraft((prev) => ({
+                          ...prev,
+                          senderIdsText: event.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
+                <label>
+                  Audience definition hash (min 16 chars)
+                  <input
+                    type="text"
+                    placeholder="audienceDefinitionHash"
+                    value={grantDraft.audienceDefinitionHash}
+                    onChange={(event) =>
+                      setGrantDraft((prev) => ({
+                        ...prev,
+                        audienceDefinitionHash: event.target.value,
+                      }))
+                    }
+                  />
+                </label>
+              </fieldset>
+            </fieldset>
+
+            {grantFormError && (
+              <p role="alert" className="notice danger">
+                {grantFormError}
+              </p>
+            )}
+
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => setEditingGrantIndex(null)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="primary">
+                Save grant to draft
               </button>
             </div>
           </form>

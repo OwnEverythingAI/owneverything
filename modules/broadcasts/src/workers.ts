@@ -17,6 +17,7 @@ import {
   EmailAddress,
   EmailDisplayName,
   EmailSendReceipt,
+  ExecutionAuthorizationPort,
   OutboundEmail,
   type SegmentedRecipientCandidate,
 } from "@owneverything/contracts";
@@ -77,6 +78,7 @@ import {
   nowDate,
   readBroadcastsSettings,
   resolveCampaignAudienceConfig,
+  resolveCampaignDeliveryRecipientsInTx,
   snapshotCampaignDeliveriesInTx,
   type AudienceRow,
   type BroadcastsEventPublisher,
@@ -385,9 +387,48 @@ async function resolveRegisteredSenderContext(
 }> {
   let sender: SenderRow | null = null;
   if (campaign.broadcastSenderId) {
-    sender = await loadBroadcastSender(tx, organizationId, campaign.broadcastSenderId);
+    const [foundSender] = await tx
+      .select()
+      .from(broadcastSenders)
+      .where(
+        and(
+          eq(broadcastSenders.organizationId, organizationId),
+          eq(broadcastSenders.id, campaign.broadcastSenderId),
+        ),
+      )
+      .limit(1);
+    sender = foundSender ?? null;
+    if (!sender) {
+      return {
+        sender: null,
+        coreSenderId: null,
+        fromEmail: null,
+        replyToEmail: campaign.replyToEmail,
+        blockOutcome: "blocked",
+        blockCode: campaign.executionAuthorizationId
+          ? "sender_authorization_mismatch"
+          : "sender_not_configured",
+      };
+    }
+    if (
+      campaign.executionAuthorizationId &&
+      campaign.fromEmail &&
+      normalizeEmail(sender.fromAddress) !== normalizeEmail(campaign.fromEmail)
+    ) {
+      return {
+        sender,
+        coreSenderId: sender.emailSenderId,
+        fromEmail: sender.fromAddress,
+        replyToEmail: campaign.replyToEmail ?? sender.replyTo,
+        blockOutcome: "blocked",
+        blockCode: "sender_authorization_mismatch",
+      };
+    }
   } else {
-    const candidateFrom = campaign.fromEmail ?? settings.defaultFromEmail;
+    // When executionAuthorizationId is pinned, never swap to a mutated workspace defaultFromEmail.
+    const candidateFrom = campaign.executionAuthorizationId
+      ? campaign.fromEmail
+      : (campaign.fromEmail ?? settings.defaultFromEmail);
     if (candidateFrom) {
       sender = await findBroadcastSenderForCampaign(
         tx,
@@ -401,7 +442,9 @@ async function resolveRegisteredSenderContext(
   }
 
   if (!sender) {
-    const fromEmail = campaign.fromEmail ?? settings.defaultFromEmail;
+    const fromEmail = campaign.executionAuthorizationId
+      ? campaign.fromEmail
+      : (campaign.fromEmail ?? settings.defaultFromEmail);
     if (
       !fromEmail ||
       !EmailAddress.safeParse(fromEmail).success ||
@@ -413,7 +456,9 @@ async function resolveRegisteredSenderContext(
         fromEmail: null,
         replyToEmail: campaign.replyToEmail,
         blockOutcome: "blocked",
-        blockCode: "sender_not_configured",
+        blockCode: campaign.executionAuthorizationId
+          ? "sender_authorization_mismatch"
+          : "sender_not_configured",
       };
     }
     const normalizedFrom = fromEmail.trim().toLowerCase();
@@ -737,7 +782,7 @@ async function applyDeliveryOutcomeUpdate(
 }
 
 export function installBroadcastsWorkerActions(
-  { actions }: Pick<Parameters<ServerPlugin["install"]>[0], "actions">,
+  { actions, ports }: Pick<Parameters<ServerPlugin["install"]>[0], "actions" | "ports">,
   config: BroadcastsServerPluginConfig,
   publish: BroadcastsEventPublisher,
 ) {
@@ -757,6 +802,7 @@ export function installBroadcastsWorkerActions(
     delivery: DeliveryRow | null,
     ctx: ActionContext,
     settings: Awaited<ReturnType<typeof broadcastsConfiguration>>,
+    options?: { readOnly?: boolean },
   ): Promise<
     | {
         ok: true;
@@ -780,7 +826,8 @@ export function installBroadcastsWorkerActions(
     }
     if (
       campaign.status === "paused" ||
-      campaign.status === "paused_circuit_breaker"
+      campaign.status === "paused_circuit_breaker" ||
+      campaign.status === "paused_policy_revoked"
     ) {
       return {
         ok: false,
@@ -788,7 +835,9 @@ export function installBroadcastsWorkerActions(
         code:
           campaign.status === "paused_circuit_breaker"
             ? "circuit_breaker"
-            : "campaign_paused",
+            : campaign.status === "paused_policy_revoked"
+              ? "policy_revoked"
+              : "campaign_paused",
       };
     }
     if (campaign.status !== "sending") {
@@ -821,6 +870,72 @@ export function installBroadcastsWorkerActions(
     if (!authorized) {
       return { ok: false, outcome: "blocked", code: "unauthorized" };
     }
+
+    let verifiedBasis: string | null = null;
+    let verifiedFactsJson: Readonly<Record<string, unknown>> | null = null;
+    if (campaign.executionAuthorizationId && !options?.readOnly) {
+      const authPort = ports.get(ExecutionAuthorizationPort);
+      if (!authPort) {
+        return {
+          ok: false,
+          outcome: "blocked",
+          code: "authorization_port_unavailable",
+        };
+      }
+      const authRes = await authPort.verifyInTx(ctx.tx, {
+        organizationId: ctx.organizationId,
+        executionAuthorizationId: campaign.executionAuthorizationId,
+        expectedActions: [
+          "broadcasts.campaign.schedule",
+          "broadcasts.campaign.send",
+          "broadcasts.campaign.resume",
+        ],
+        expectedTargetRecordRef: {
+          module: "broadcasts",
+          type: "campaign",
+          id: campaign.id,
+        },
+        requireUnpausedGrant: true,
+      });
+      if (!authRes.ok) {
+        if (authRes.policyRevoked) {
+          const nowPause = nowDate();
+          const nextVersion = campaign.version + 1;
+          await ctx.tx
+            .update(broadcastCampaigns)
+            .set({
+              status: "paused_policy_revoked",
+              pausedAt: campaign.pausedAt ?? nowPause,
+              version: nextVersion,
+              updatedAt: nowPause,
+            })
+            .where(
+              and(
+                eq(broadcastCampaigns.organizationId, ctx.organizationId),
+                eq(broadcastCampaigns.id, campaign.id),
+              ),
+            );
+          await publish(
+            "broadcasts.campaign.paused",
+            campaign.id,
+            {
+              campaignId: campaign.id,
+              status: "paused_policy_revoked",
+              version: nextVersion,
+            },
+            ctx,
+          );
+          return { ok: false, outcome: "requeue", code: "policy_revoked" };
+        }
+        return {
+          ok: false,
+          outcome: "blocked",
+          code: "authorization_revoked",
+        };
+      }
+      verifiedBasis = authRes.basis;
+      verifiedFactsJson = authRes.factsJson ?? null;
+    }
     if (!normalizePublicUrl(config.publicUrl)) {
       return {
         ok: false,
@@ -851,6 +966,81 @@ export function installBroadcastsWorkerActions(
       settings,
       config,
     );
+    const authorizedSenderId =
+      (verifiedBasis === "policy_grant" || verifiedBasis === "veto_elapsed") &&
+      verifiedFactsJson?.["senderId"] != null
+        ? String(verifiedFactsJson["senderId"])
+        : null;
+    if (
+      authorizedSenderId !== null &&
+      (senderCtx.sender?.id ?? campaign.broadcastSenderId ?? null) !==
+        authorizedSenderId
+    ) {
+      if (!options?.readOnly) {
+        const nowPause = nowDate();
+        const nextVersion = campaign.version + 1;
+        await ctx.tx
+          .update(broadcastCampaigns)
+          .set({
+            status: "paused_policy_revoked",
+            pausedAt: campaign.pausedAt ?? nowPause,
+            version: nextVersion,
+            updatedAt: nowPause,
+          })
+          .where(
+            and(
+              eq(broadcastCampaigns.organizationId, ctx.organizationId),
+              eq(broadcastCampaigns.id, campaign.id),
+            ),
+          );
+        await publish(
+          "broadcasts.campaign.paused",
+          campaign.id,
+          {
+            campaignId: campaign.id,
+            status: "paused_policy_revoked",
+            version: nextVersion,
+          },
+          ctx,
+        );
+        return { ok: false, outcome: "requeue", code: "policy_revoked" };
+      }
+      return { ok: false, outcome: "blocked", code: "policy_revoked" };
+    }
+    if (
+      campaign.executionAuthorizationId &&
+      !options?.readOnly &&
+      (senderCtx.blockCode === "sender_authorization_mismatch" ||
+        senderCtx.blockCode === "sender_not_active")
+    ) {
+      const nowPause = nowDate();
+      const nextVersion = campaign.version + 1;
+      await ctx.tx
+        .update(broadcastCampaigns)
+        .set({
+          status: "paused_policy_revoked",
+          pausedAt: campaign.pausedAt ?? nowPause,
+          version: nextVersion,
+          updatedAt: nowPause,
+        })
+        .where(
+          and(
+            eq(broadcastCampaigns.organizationId, ctx.organizationId),
+            eq(broadcastCampaigns.id, campaign.id),
+          ),
+        );
+      await publish(
+        "broadcasts.campaign.paused",
+        campaign.id,
+        {
+          campaignId: campaign.id,
+          status: "paused_policy_revoked",
+          version: nextVersion,
+        },
+        ctx,
+      );
+      return { ok: false, outcome: "requeue", code: "policy_revoked" };
+    }
     if (senderCtx.blockOutcome && senderCtx.blockCode) {
       return {
         ok: false,
@@ -976,6 +1166,7 @@ export function installBroadcastsWorkerActions(
     campaign: CampaignRow,
     delivery: DeliveryRow,
     ctx: ActionContext,
+    options?: { readOnly?: boolean },
   ): Promise<
     | {
         ok: true;
@@ -995,6 +1186,7 @@ export function installBroadcastsWorkerActions(
       delivery,
       ctx,
       settings,
+      options,
     );
     if (!campaignCheck.ok) {
       return campaignCheck;
@@ -1214,6 +1406,7 @@ export function installBroadcastsWorkerActions(
           } else if (
             reason === "send_barrier" ||
             reason === "campaign_paused" ||
+            reason === "policy_revoked" ||
             reason === "quota_exceeded" ||
             reason === "circuit_breaker" ||
             reason === "rate_limited"
@@ -1358,6 +1551,88 @@ export function installBroadcastsWorkerActions(
         continue;
       }
 
+      let verifiedBasis: string | null = null;
+      let verifiedFactsJson: Readonly<Record<string, unknown>> | null = null;
+      if (campaign.executionAuthorizationId) {
+        const authPort = ports.get(ExecutionAuthorizationPort);
+        if (!authPort) {
+          const nextVersion = campaign.version + 1;
+          await ctx.tx
+            .update(broadcastCampaigns)
+            .set({
+              status: "paused",
+              pausedAt: now,
+              version: nextVersion,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(broadcastCampaigns.organizationId, ctx.organizationId),
+                eq(broadcastCampaigns.id, campaign.id),
+              ),
+            );
+          await publish(
+            "broadcasts.campaign.paused",
+            campaign.id,
+            {
+              campaignId: campaign.id,
+              status: "paused",
+              version: nextVersion,
+            },
+            ctx,
+          );
+          continue;
+        }
+        const authRes = await authPort.verifyInTx(ctx.tx, {
+          organizationId: ctx.organizationId,
+          executionAuthorizationId: campaign.executionAuthorizationId,
+          expectedActions: [
+            "broadcasts.campaign.schedule",
+            "broadcasts.campaign.send",
+            "broadcasts.campaign.resume",
+          ],
+          expectedTargetRecordRef: {
+            module: "broadcasts",
+            type: "campaign",
+            id: campaign.id,
+          },
+          requireUnpausedGrant: true,
+        });
+        if (!authRes.ok) {
+          const nextPausedStatus = authRes.policyRevoked
+            ? ("paused_policy_revoked" as const)
+            : ("paused" as const);
+          const nextVersion = campaign.version + 1;
+          await ctx.tx
+            .update(broadcastCampaigns)
+            .set({
+              status: nextPausedStatus,
+              pausedAt: now,
+              version: nextVersion,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(broadcastCampaigns.organizationId, ctx.organizationId),
+                eq(broadcastCampaigns.id, campaign.id),
+              ),
+            );
+          await publish(
+            "broadcasts.campaign.paused",
+            campaign.id,
+            {
+              campaignId: campaign.id,
+              status: nextPausedStatus,
+              version: nextVersion,
+            },
+            ctx,
+          );
+          continue;
+        }
+        verifiedBasis = authRes.basis;
+        verifiedFactsJson = authRes.factsJson ?? null;
+      }
+
       const settings = await broadcastsConfiguration(
         ctx.tx,
         ctx.organizationId,
@@ -1426,19 +1701,38 @@ export function installBroadcastsWorkerActions(
         id: campaign.id,
       });
 
+      const authorizedSenderId =
+        (verifiedBasis === "policy_grant" || verifiedBasis === "veto_elapsed") &&
+        verifiedFactsJson?.["senderId"] != null
+          ? String(verifiedFactsJson["senderId"])
+          : null;
+      const senderMismatch =
+        authorizedSenderId !== null &&
+        (senderCtx.sender?.id ?? campaign.broadcastSenderId ?? null) !==
+          authorizedSenderId;
+
       if (
         !actorOk ||
+        senderMismatch ||
         senderCtx.blockOutcome !== undefined ||
         !senderCtx.fromEmail ||
         !EmailAddress.safeParse(senderCtx.fromEmail).success ||
         !hasUnsubSecret ||
         !hasPublicUrl
       ) {
+        const nextPausedStatus =
+          campaign.executionAuthorizationId &&
+          (senderMismatch ||
+            senderCtx.blockCode === "sender_authorization_mismatch" ||
+            senderCtx.blockCode === "sender_not_active" ||
+            senderCtx.blockCode === "sender_not_configured")
+            ? ("paused_policy_revoked" as const)
+            : ("paused" as const);
         const nextVersion = campaign.version + 1;
         await ctx.tx
           .update(broadcastCampaigns)
           .set({
-            status: "paused",
+            status: nextPausedStatus,
             pausedAt: now,
             version: nextVersion,
             updatedAt: now,
@@ -1454,7 +1748,7 @@ export function installBroadcastsWorkerActions(
           campaign.id,
           {
             campaignId: campaign.id,
-            status: "paused",
+            status: nextPausedStatus,
             version: nextVersion,
           },
           ctx,
@@ -1466,12 +1760,55 @@ export function installBroadcastsWorkerActions(
         kind: senderKind ?? "user",
         id: senderId ?? "system",
       };
+      const resolvedRecipients = await resolveCampaignDeliveryRecipientsInTx(
+        ctx.tx,
+        ctx.organizationId,
+        campaign,
+      );
+      const authorizedRecipientCap =
+        typeof verifiedFactsJson?.["recipientCount"] === "number" &&
+        Number.isFinite(verifiedFactsJson["recipientCount"])
+          ? Number(verifiedFactsJson["recipientCount"])
+          : campaign.recipientCount;
+      if (
+        (verifiedBasis === "policy_grant" || verifiedBasis === "veto_elapsed") &&
+        (resolvedRecipients.length > campaign.recipientCount ||
+          resolvedRecipients.length > authorizedRecipientCap)
+      ) {
+        const nextVersion = campaign.version + 1;
+        await ctx.tx
+          .update(broadcastCampaigns)
+          .set({
+            status: "paused_policy_revoked",
+            pausedAt: now,
+            version: nextVersion,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(broadcastCampaigns.organizationId, ctx.organizationId),
+              eq(broadcastCampaigns.id, campaign.id),
+            ),
+          );
+        await publish(
+          "broadcasts.campaign.paused",
+          campaign.id,
+          {
+            campaignId: campaign.id,
+            status: "paused_policy_revoked",
+            version: nextVersion,
+          },
+          ctx,
+        );
+        continue;
+      }
       await snapshotCampaignDeliveriesInTx(
         ctx.tx,
         ctx.organizationId,
         campaign,
         actor,
         now,
+        resolvedRecipients,
       );
       const counts = await computeCampaignDeliveryCounts(
         ctx.tx,
@@ -1781,7 +2118,9 @@ export function installBroadcastsWorkerActions(
           id: row.id,
         });
 
-        const check = await checkDeliverySendable(campaign, row, ctx);
+        const check = await checkDeliverySendable(campaign, row, ctx, {
+        readOnly: true,
+      });
         if (!check.ok) {
           if (check.outcome === "requeue") {
             continue;
@@ -1907,7 +2246,9 @@ export function installBroadcastsWorkerActions(
         };
       }
 
-      const check = await checkDeliverySendable(campaign, row, ctx);
+      const check = await checkDeliverySendable(campaign, row, ctx, {
+        readOnly: true,
+      });
       if (!check.ok) {
         return {
           ok: false as const,
@@ -2778,24 +3119,132 @@ export async function runBroadcastsDeliveryOnce(
               eq(broadcastCampaigns.id, batch.campaignId),
             ),
           )
-          .limit(1);
+          .limit(1)
+          .for("update");
         if (!campaign) {
           return { ok: false, reason: "campaign_not_sending" };
         }
         if (
           campaign.status === "paused" ||
-          campaign.status === "paused_circuit_breaker"
+          campaign.status === "paused_circuit_breaker" ||
+          campaign.status === "paused_policy_revoked"
         ) {
           return {
             ok: false,
             reason:
               campaign.status === "paused_circuit_breaker"
                 ? "circuit_breaker"
-                : "campaign_paused",
+                : campaign.status === "paused_policy_revoked"
+                  ? "policy_revoked"
+                  : "campaign_paused",
           };
         }
         if (campaign.status !== "sending") {
           return { ok: false, reason: "campaign_not_sending" };
+        }
+        if (campaign.executionAuthorizationId) {
+          const authPort = platform.ports.get(ExecutionAuthorizationPort);
+          if (!authPort) {
+            return { ok: false, reason: "authorization_port_unavailable" };
+          }
+          const authRes = await authPort.verifyInTx(tx, {
+            organizationId,
+            executionAuthorizationId: campaign.executionAuthorizationId,
+            expectedActions: [
+              "broadcasts.campaign.schedule",
+              "broadcasts.campaign.send",
+              "broadcasts.campaign.resume",
+            ],
+            expectedTargetRecordRef: {
+              module: "broadcasts",
+              type: "campaign",
+              id: campaign.id,
+            },
+            requireUnpausedGrant: true,
+          });
+          if (!authRes.ok) {
+            if (authRes.policyRevoked) {
+              const nowPause = nowDate();
+              const nextVersion = campaign.version + 1;
+              await tx
+                .update(broadcastCampaigns)
+                .set({
+                  status: "paused_policy_revoked",
+                  pausedAt: campaign.pausedAt ?? nowPause,
+                  version: nextVersion,
+                  updatedAt: nowPause,
+                })
+                .where(
+                  and(
+                    eq(broadcastCampaigns.organizationId, organizationId),
+                    eq(broadcastCampaigns.id, campaign.id),
+                  ),
+                );
+              if (platform.bus) {
+                await platform.bus.publish(
+                  {
+                    id: randomUUID(),
+                    type: "broadcasts.campaign.paused",
+                    aggregateId: campaign.id,
+                    organizationId,
+                    occurredAt: nowPause.toISOString(),
+                    actor: { kind: "service", id: BROADCASTS_EMAIL_WORKER },
+                    payload: {
+                      campaignId: campaign.id,
+                      status: "paused_policy_revoked",
+                      version: nextVersion,
+                    },
+                  },
+                  { tx },
+                );
+              }
+              return { ok: false, reason: "policy_revoked" };
+            }
+            return { ok: false, reason: "authorization_revoked" };
+          }
+          if (
+            (authRes.basis === "policy_grant" ||
+              authRes.basis === "veto_elapsed") &&
+            authRes.factsJson?.["senderId"] != null &&
+            (campaign.broadcastSenderId ?? null) !==
+              String(authRes.factsJson["senderId"])
+          ) {
+            const nowPause = nowDate();
+            const nextVersion = campaign.version + 1;
+            await tx
+              .update(broadcastCampaigns)
+              .set({
+                status: "paused_policy_revoked",
+                pausedAt: campaign.pausedAt ?? nowPause,
+                version: nextVersion,
+                updatedAt: nowPause,
+              })
+              .where(
+                and(
+                  eq(broadcastCampaigns.organizationId, organizationId),
+                  eq(broadcastCampaigns.id, campaign.id),
+                ),
+              );
+            if (platform.bus) {
+              await platform.bus.publish(
+                {
+                  id: randomUUID(),
+                  type: "broadcasts.campaign.paused",
+                  aggregateId: campaign.id,
+                  organizationId,
+                  occurredAt: nowPause.toISOString(),
+                  actor: { kind: "service", id: BROADCASTS_EMAIL_WORKER },
+                  payload: {
+                    campaignId: campaign.id,
+                    status: "paused_policy_revoked",
+                    version: nextVersion,
+                  },
+                },
+                { tx },
+              );
+            }
+            return { ok: false, reason: "policy_revoked" };
+          }
         }
         if (batch.broadcastSenderId) {
           const [sender] = await tx
@@ -3021,6 +3470,15 @@ export async function runBroadcastsDeliveryOnce(
           outcome: "requeue",
           dispatchId: outcome.dispatchId,
           code: "campaign_paused",
+        });
+      } else if (reason === "policy_revoked") {
+        finishItems.push({
+          id: claimItem.id,
+          leaseToken: claimItem.leaseToken,
+          outcome: "requeue",
+          dispatchId: outcome.dispatchId,
+          code: "policy_revoked",
+          nextAttemptAt: laterDate(5 * 60_000).toISOString(),
         });
       } else if (reason === "quota_exceeded") {
         finishItems.push({

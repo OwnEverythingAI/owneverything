@@ -156,6 +156,9 @@ const ApprovalResolvedPayload = z.object({
   approvalId: z.uuid(),
   action: z.string(),
   status: z.enum(["approved", "rejected"]),
+  resolution: z
+    .enum(["approved", "veto_elapsed", "rejected", "vetoed", "expired"])
+    .optional(),
 });
 
 function toMailboxView(
@@ -5511,10 +5514,12 @@ export function createOutboundServerPlugin(
       bus.subscribe("workspace.approval.resolved", async (event) => {
         const parsed = ApprovalResolvedPayload.safeParse(event.payload);
         if (!parsed.success) return;
-        if (
-          parsed.data.action !== "outbound.step.send" ||
-          parsed.data.status !== "rejected"
-        ) {
+        const isRejected =
+          parsed.data.status === "rejected" ||
+          parsed.data.resolution === "rejected" ||
+          parsed.data.resolution === "vetoed" ||
+          parsed.data.resolution === "expired";
+        if (parsed.data.action !== "outbound.step.send" || !isRejected) {
           return;
         }
         await execute(

@@ -11,6 +11,7 @@ import {
   ClaimedRunResult,
   DEFAULT_AGENT_AUTONOMY_POLICY,
   PLUGIN_API_VERSION,
+  ScheduleLineagePort,
   matchesEventPattern,
   type AgentRunRequest,
 } from "@owneverything/contracts";
@@ -1822,6 +1823,216 @@ test(
       assert.equal(committed.at(-1)?.touched.length, 1);
       assert.equal(committed.at(-1)?.touched[0]?.module, "agents");
       assert.equal(committed.at(-1)?.touched[0]?.type, "run");
+    } finally {
+      await close();
+    }
+  },
+);
+
+test(
+  "agents.run.trigger forbids forged schedule lineage and ScheduleLineagePort returns server-derived lineage",
+  { skip: !process.env["DATABASE_URL"] ? "DATABASE_URL not set" : false },
+  async () => {
+    const { db, close } = createDb(process.env["DATABASE_URL"]!);
+    const rolePermissions = {
+      owner: [
+        ...workspacePlugin.manifest.permissions,
+        "agents:manage",
+        "agents:run",
+        "agents:report",
+        "agents:paired",
+      ],
+      editor: ["approval:checkpoint", "agents:paired"],
+      viewer: [],
+    } as const;
+    const encryptionKey = randomBytes(32).toString("base64");
+    const plugins = new PluginRegistry();
+    const configurations = new ConfigurationRegistry();
+    const actions = new ActionRegistry(plugins);
+    const attributes = new AttributeRegistry(plugins);
+    const bus = new PostgresOutboxEventBus(db);
+    const ports = new PortRegistry(plugins);
+    const workers = new WorkerLoopRegistry(plugins);
+    const runtime = new ActionRuntime(db, actions, bus, ports);
+    const agentsPlugin = createAgentsServerPlugin({
+      encryptionKey,
+      rolePermissions,
+    });
+
+    for (const p of [workspacePlugin, agentsPlugin]) {
+      plugins.register(p.manifest);
+      p.install({
+        actions,
+        configurations,
+        attributes,
+        bus: bus.forSubscriber(p.manifest.name),
+        execute: runtime.execute.bind(runtime),
+        ports,
+        workers,
+      });
+    }
+
+    try {
+      await migrateCore(db);
+      await agentsPlugin.migrate?.(db);
+
+      const organizationId = `lineage-${randomUUID()}`;
+      const ownerId = randomUUID();
+      await db.execute(sql`
+        insert into auth_user (id, name, email, email_verified, created_at, updated_at)
+        values (${ownerId}, 'Lineage Owner', ${`${ownerId}@example.test`}, false, now(), now())
+      `);
+      await db.execute(sql`
+        insert into memberships (organization_id, user_id, version, role)
+        values (${organizationId}, ${ownerId}, 1, 'owner')
+      `);
+      await setWorkspaceAppEnabled(db, organizationId, "agents", true);
+
+      const ownerPrincipal: Principal = {
+        organizationId,
+        actor: { kind: "user", id: ownerId },
+        permissions: [...rolePermissions.owner],
+      };
+
+      await runtime.execute(
+        "workspace.agent.register",
+        {
+          agentId: "agent:lineage-test",
+          name: "Lineage Test Agent",
+          responsibleUserId: ownerId,
+        },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      await runtime.execute(
+        "agents.profile.save",
+        {
+          agentId: "agent:lineage-test",
+          runnerKind: "cli",
+          cliConfig: { preset: "gemini", timeoutMs: 60_000 },
+          triggers: [],
+          permissions: [],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      );
+
+      // 1. Caller cannot forge scheduleId / scheduleDefinitionHash on agents.run.trigger input.
+      await assert.rejects(
+        () =>
+          runtime.execute(
+            "agents.run.trigger",
+            {
+              agentId: "agent:lineage-test",
+              triggerKind: "manual",
+              promptContext: "Attempted forge",
+              scheduleId: randomUUID(),
+              scheduleDefinitionHash: "a".repeat(64),
+            },
+            ownerPrincipal,
+            randomUUID(),
+          ),
+        (err) => err instanceof z.ZodError,
+      );
+
+      // 2. Direct manual run has null lineage via ScheduleLineagePort.
+      const manualRun = AgentRun.parse(
+        await runtime.execute(
+          "agents.run.trigger",
+          {
+            agentId: "agent:lineage-test",
+            triggerKind: "manual",
+            promptContext: "Plain manual run",
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      );
+      const lineagePort = ports.get(ScheduleLineagePort);
+      assert.ok(lineagePort);
+      assert.equal(
+        await lineagePort.lookupRunLineage(db, {
+          organizationId,
+          runId: manualRun.id,
+        }),
+        null,
+      );
+
+      // 3. Mismatched actor.automation vs server lineage symbol is rejected.
+      const scheduleLineageSym = Symbol.for(
+        "owneverything.automations.scheduleLineage",
+      );
+      const schedId = randomUUID();
+      const schedRunId = randomUUID();
+      const defHash = "b".repeat(64);
+      await assert.rejects(
+        () =>
+          runtime.execute(
+            "agents.run.trigger",
+            {
+              agentId: "agent:lineage-test",
+              triggerKind: "manual",
+              promptContext: "Mismatched actor",
+            },
+            {
+              ...ownerPrincipal,
+              [scheduleLineageSym]: {
+                scheduleId: schedId,
+                scheduleRunId: schedRunId,
+                scheduleDefinitionHash: defHash,
+                triggerKind: "cron",
+              },
+            } as Principal,
+            randomUUID(),
+          ),
+        (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+
+      // 4. Authoritative server-side schedule lineage records and resolves cleanly.
+      const scheduledAgentRun = AgentRun.parse(
+        await runtime.execute(
+          "agents.run.trigger",
+          {
+            agentId: "agent:lineage-test",
+            triggerKind: "manual",
+            promptContext: "Scheduled run",
+            triggerRef: `schedule:${schedId}:${schedRunId}`,
+          },
+          {
+            organizationId,
+            actor: {
+              kind: "user",
+              id: ownerId,
+              automation: { id: schedId, revisionId: schedId },
+            },
+            permissions: ["agents:manage"],
+            [scheduleLineageSym]: {
+              scheduleId: schedId,
+              scheduleRunId: schedRunId,
+              scheduleDefinitionHash: defHash,
+              triggerKind: "cron",
+            },
+          } as Principal,
+          randomUUID(),
+        ),
+      );
+      const byRun = await lineagePort.lookupRunLineage(db, {
+        organizationId,
+        runId: scheduledAgentRun.id,
+      });
+      assert.deepEqual(byRun, {
+        scheduleId: schedId,
+        scheduleRunId: schedRunId,
+        scheduleDefinitionHash: defHash,
+        triggerKind: "cron",
+        responsibleMemberId: ownerId,
+        agentId: "agent:lineage-test",
+      });
+      const bySched = await lineagePort.lookupRunLineage(db, {
+        organizationId,
+        scheduleId: schedId,
+      });
+      assert.deepEqual(bySched, byRun);
     } finally {
       await close();
     }

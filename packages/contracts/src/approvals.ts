@@ -59,7 +59,14 @@ export const PendingApprovalOutcome = z.strictObject({
 });
 export type PendingApprovalOutcome = z.infer<typeof PendingApprovalOutcome>;
 
-export const ApprovalStatus = z.enum(["pending", "approved", "rejected", "expired"]);
+export const ApprovalStatus = z.enum([
+  "pending",
+  "pending_veto",
+  "approved",
+  "rejected",
+  "vetoed",
+  "expired",
+]);
 export type ApprovalStatus = z.infer<typeof ApprovalStatus>;
 
 export const ExecutionBasis = z.enum([
@@ -202,6 +209,7 @@ export const TrustGrantActor = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("automation_rule"),
     ruleId: z.string().min(1).max(200),
+    definitionHash: z.string().min(16).max(200).optional(),
   }),
   z.strictObject({
     kind: z.literal("agent"),
@@ -346,6 +354,10 @@ export const ApprovalPolicyDecisionTrace = z.strictObject({
   vetoWindowMinutes: z.number().int().positive().nullable().optional(),
   blockedReason: z.string().optional(),
   originalResponsibleUserIds: z.array(z.string().min(1)).optional(),
+  requesterScheduleId: z.string().nullable().optional(),
+  requesterScheduleDefinitionHash: z.string().nullable().optional(),
+  requesterTriggerKind: z.enum(["cron", "manual", "resumed"]).nullable().optional(),
+  requesterAutomationDefinitionHash: z.string().nullable().optional(),
   factsSnapshot: z.record(z.string(), z.unknown()),
 });
 export type ApprovalPolicyDecisionTrace = z.infer<
@@ -410,6 +422,10 @@ export const WorkspaceApproval = z.object({
   requiredApproverRole: ApproverEligibility.nullable().optional(),
   requireFourEyes: z.boolean().optional(),
   expiresAt: z.iso.datetime().nullable().optional(),
+  vetoExpiresAt: z.iso.datetime().nullable().optional(),
+  reservationId: z.uuid().nullable().optional(),
+  executionAuthorizationId: z.uuid().nullable().optional(),
+  deliveryEscalationRequired: z.boolean().optional(),
   requestedByMemberId: z.string().nullable().optional(),
   originKind: ApprovalOriginKind.nullable().optional(),
   originRefId: z.string().nullable().optional(),
@@ -460,6 +476,69 @@ export const ApproveWorkspaceApproval = z.strictObject({
   input: z.unknown().optional(),
 });
 export type ApproveWorkspaceApproval = z.infer<typeof ApproveWorkspaceApproval>;
+
+export const VetoWorkspaceApproval = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive().optional(),
+  note: z.string().trim().max(500).optional(),
+});
+export type VetoWorkspaceApproval = z.infer<typeof VetoWorkspaceApproval>;
+
+export const RunNowWorkspaceApproval = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive().optional(),
+  note: z.string().trim().max(500).optional(),
+  input: z.unknown().optional(),
+});
+export type RunNowWorkspaceApproval = z.infer<typeof RunNowWorkspaceApproval>;
+
+export const PauseTrustGrantInput = z.strictObject({
+  grantId: z.string().min(1).max(200),
+  reason: z.string().trim().min(1).max(500).optional(),
+});
+export type PauseTrustGrantInput = z.infer<typeof PauseTrustGrantInput>;
+
+export const ResumeTrustGrantInput = z.strictObject({
+  grantId: z.string().min(1).max(200),
+});
+export type ResumeTrustGrantInput = z.infer<typeof ResumeTrustGrantInput>;
+
+export const TrustGrantStateView = z.object({
+  grantId: z.string(),
+  pausedAt: z.iso.datetime().nullable(),
+  pauseReason: z.string().nullable(),
+  autoPausedByBreaker: z.boolean(),
+  revocationGeneration: z.number().int().positive(),
+  lastCheckedInAt: z.iso.datetime().nullable(),
+  lastExecutedAt: z.iso.datetime().nullable(),
+  updatedAt: z.iso.datetime(),
+});
+export type TrustGrantStateView = z.infer<typeof TrustGrantStateView>;
+
+export const ListTrustGrantStatesResult = z.object({
+  states: z.array(TrustGrantStateView),
+});
+export type ListTrustGrantStatesResult = z.infer<
+  typeof ListTrustGrantStatesResult
+>;
+
+export const PersonalAiTokenMetadata = z.object({
+  id: z.string(),
+  label: z.string(),
+  userId: z.string(),
+  active: z.boolean(),
+  expiresAt: z.iso.datetime().nullable(),
+  revokedAt: z.iso.datetime().nullable(),
+  lastUsedAt: z.iso.datetime().nullable(),
+});
+export type PersonalAiTokenMetadata = z.infer<typeof PersonalAiTokenMetadata>;
+
+export const ListPersonalAiTokensResult = z.object({
+  tokens: z.array(PersonalAiTokenMetadata),
+});
+export type ListPersonalAiTokensResult = z.infer<
+  typeof ListPersonalAiTokensResult
+>;
 
 export const EditWorkspaceApproval = z.strictObject({
   id: z.uuid(),
@@ -710,6 +789,54 @@ export const AgentRunTriggererPort = definePort<AgentRunTriggererService>(
   "experimental",
 );
 
+export type ExecutionAuthorizationVerificationResult =
+  | {
+      ok: true;
+      basis: ExecutionBasis;
+      responsibleMemberId: string;
+      grantId: string | null;
+      authorizationId: string;
+      reservationId: string | null;
+      factsJson?: Readonly<Record<string, unknown>> | null;
+    }
+  | {
+      ok: false;
+      reason: string;
+      policyRevoked: boolean;
+    };
+
+export interface ExecutionAuthorizationService {
+  verifyInTx(
+    tx: unknown,
+    input: {
+      organizationId: string;
+      executionAuthorizationId: string;
+      action?: string;
+      expectedActions?: readonly string[];
+      expectedResponsibleMemberId?: string;
+      expectedTargetRecordRef?: RecordReference | null;
+      expectedContentFingerprint?: string;
+      requireUnpausedGrant?: boolean;
+      requireBinding?: boolean;
+    },
+  ): Promise<ExecutionAuthorizationVerificationResult>;
+  autoPauseGrantByBreakerInTx(
+    tx: unknown,
+    input: {
+      organizationId: string;
+      executionAuthorizationId?: string | null;
+      grantId?: string | null;
+      reason: string;
+    },
+  ): Promise<{ paused: boolean; grantId: string | null }>;
+}
+
+export const ExecutionAuthorizationPort =
+  definePort<ExecutionAuthorizationService>(
+    "workspace.execution-authorization",
+    "experimental",
+  );
+
 export const workspaceApprovalEvents = [
   defineEvent(
     "workspace.approval.requested",
@@ -723,6 +850,7 @@ export const workspaceApprovalEvents = [
       requesterId: z.string().optional(),
       batchId: z.uuid().nullable().optional(),
       contentVersion: z.number().int().positive().optional(),
+      vetoExpiresAt: z.iso.datetime().nullable().optional(),
     }),
   ),
   defineEvent(

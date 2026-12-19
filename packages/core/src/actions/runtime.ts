@@ -12,6 +12,7 @@ import {
   Id,
   RecordReference,
   ScheduleLineagePort,
+  ScheduleStandingPort,
   appIdForPlugin,
   type ActionRiskTier,
   type ApprovalOriginKind,
@@ -34,10 +35,16 @@ import {
   loadApprovalPolicyStrict,
 } from "../workspace/approval-policy.ts";
 import {
-  workspaceApprovalRuntimeState,
   workspaceApprovals,
   workspaceGrantState,
 } from "../workspace/approval-schema.ts";
+import {
+  consumeGrantReservationInTx,
+  lockRuntimeStateShare,
+  mintExecutionAuthorizationInTx,
+  reserveGrantBudgetInTx,
+  resolveDbNow,
+} from "../workspace/approvals.ts";
 import { isAppEnabled } from "../workspace/apps.ts";
 import {
   ActionError,
@@ -132,6 +139,7 @@ async function resolveAgentOriginInTx(
   scheduleId: string | null;
   scheduleDefinitionHash: string | null;
   scheduleTriggerKind: "cron" | "manual" | "resumed" | null;
+  scheduleStandingFailed: boolean;
 }> {
   if (agentActor.runId) {
     const lineage = await ports?.get(ScheduleLineagePort)?.lookupRunLineage(tx, {
@@ -139,13 +147,24 @@ async function resolveAgentOriginInTx(
       runId: agentActor.runId,
     });
     if (lineage) {
+      const standingPort = ports?.get(ScheduleStandingPort);
+      const standing = await standingPort?.standing(tx, {
+        organizationId,
+        scheduleId: lineage.scheduleId,
+        expectedDefinitionHash: lineage.scheduleDefinitionHash,
+        allowOneShotDisabled: true,
+      });
+      const standingOk = Boolean(standingPort && standing?.ok);
       return {
         requestedByMemberId: lineage.responsibleMemberId,
         originKind: "schedule",
         originRefId: lineage.scheduleRunId ?? lineage.scheduleId,
-        scheduleId: lineage.scheduleId,
-        scheduleDefinitionHash: lineage.scheduleDefinitionHash,
-        scheduleTriggerKind: lineage.triggerKind,
+        scheduleId: standingOk ? lineage.scheduleId : null,
+        scheduleDefinitionHash: standingOk
+          ? lineage.scheduleDefinitionHash
+          : null,
+        scheduleTriggerKind: standingOk ? lineage.triggerKind : null,
+        scheduleStandingFailed: !standingOk,
       };
     }
     const triggererUserId = await ports
@@ -161,6 +180,7 @@ async function resolveAgentOriginInTx(
       scheduleId: null,
       scheduleDefinitionHash: null,
       scheduleTriggerKind: null,
+      scheduleStandingFailed: false,
     };
   }
   return {
@@ -170,6 +190,7 @@ async function resolveAgentOriginInTx(
     scheduleId: null,
     scheduleDefinitionHash: null,
     scheduleTriggerKind: null,
+    scheduleStandingFailed: false,
   };
 }
 
@@ -203,6 +224,9 @@ export class ActionRuntime {
     input: unknown,
     principal: Principal,
     idempotencyKey?: string,
+    options?: {
+      pairedScheduleLease?: { scheduleRunId: string; leaseToken: string };
+    },
   ): Promise<unknown> {
     let action: ReturnType<ActionRegistry["get"]> | undefined;
     try {
@@ -211,7 +235,13 @@ export class ActionRuntime {
       // Unknown names come from callers; they are not recorded verbatim.
     }
     try {
-      return await this.#execute(name, input, principal, idempotencyKey);
+      return await this.#execute(
+        name,
+        input,
+        principal,
+        idempotencyKey,
+        options,
+      );
     } catch (error) {
       if (action?.mutation)
         await this.#recordFailure(
@@ -259,6 +289,9 @@ export class ActionRuntime {
     input: unknown,
     principal: Principal,
     idempotencyKey: string | undefined,
+    options?: {
+      pairedScheduleLease?: { scheduleRunId: string; leaseToken: string };
+    },
   ): Promise<unknown> {
     Id.parse(principal.organizationId);
     Actor.parse(principal.actor);
@@ -603,6 +636,7 @@ export class ActionRuntime {
               fingerprint: workspaceApprovals.fingerprint,
               status: workspaceApprovals.status,
               executionReceiptKey: workspaceApprovals.executionReceiptKey,
+              vetoExpiresAt: workspaceApprovals.vetoExpiresAt,
             })
             .from(workspaceApprovals)
             .where(
@@ -617,11 +651,18 @@ export class ActionRuntime {
                 "CONFLICT",
                 "Idempotency key already used for a different request",
               );
-            if (existingApproval.status === "pending") {
+            if (
+              existingApproval.status === "pending" ||
+              existingApproval.status === "pending_veto"
+            ) {
               replayed = true;
               return {
                 status: "pending_approval",
                 approvalId: existingApproval.id,
+                ...(existingApproval.status === "pending_veto" &&
+                existingApproval.vetoExpiresAt
+                  ? { autoRunsAt: existingApproval.vetoExpiresAt.toISOString() }
+                  : {}),
               } satisfies PendingApprovalOutcome;
             }
             if (existingApproval.status === "approved") {
@@ -674,8 +715,11 @@ export class ActionRuntime {
           }
         }
 
-        const now = new Date();
         const isServiceActor = principal.actor.kind === "service";
+        const now =
+          action.mutation && !action.governanceExcluded && !isServiceActor
+            ? await resolveDbNow(tx)
+            : new Date();
         const requesterKind: RequesterKind | null = personalAiActor
           ? "personal_ai"
           : automationActor
@@ -699,9 +743,37 @@ export class ActionRuntime {
         let scheduleId: string | null = null;
         let scheduleDefinitionHash: string | null = null;
         let scheduleTriggerKind: "cron" | "manual" | "resumed" | null = null;
+        let scheduleStandingFailed = false;
+        let automationStandingFailed = false;
+        let automationDefinitionHash: string | null = null;
+        let pairedScheduleRunId: string | null = null;
+
+        const effectivePairedLease =
+          options?.pairedScheduleLease ?? principal.pairedScheduleLease;
+        const leaseCaller = preHumanUser ?? personalAiActor;
+        if (effectivePairedLease && leaseCaller) {
+          const leaseVerify = await this.ports
+            ?.get(ScheduleStandingPort)
+            ?.verifyPairedRunLease?.(tx, {
+              organizationId: principal.organizationId,
+              scheduleRunId: effectivePairedLease.scheduleRunId,
+              leaseToken: effectivePairedLease.leaseToken,
+              callerUserId: leaseCaller.id,
+            });
+          if (!leaseVerify || !leaseVerify.ok) {
+            throw new ActionError("CONFLICT", "Invalid paired schedule lease");
+          }
+          pairedScheduleRunId = effectivePairedLease.scheduleRunId;
+          scheduleId = leaseVerify.scheduleId;
+          scheduleDefinitionHash = leaseVerify.scheduleDefinitionHash;
+          scheduleTriggerKind = "cron";
+        }
 
         let policyTrace: ApprovalPolicyDecisionTrace | null = null;
         let shouldInterceptApproval = false;
+        let pendingVetoExpiresAt: Date | null = null;
+        let pendingReservationId: string | null = null;
+        let executionAuthorizationId: string | undefined;
 
         if (
           action.mutation &&
@@ -721,51 +793,51 @@ export class ActionRuntime {
             scheduleId = resolvedOrigin.scheduleId;
             scheduleDefinitionHash = resolvedOrigin.scheduleDefinitionHash;
             scheduleTriggerKind = resolvedOrigin.scheduleTriggerKind;
+            scheduleStandingFailed = resolvedOrigin.scheduleStandingFailed;
             originKind = resolvedOrigin.originKind;
             originRefId = resolvedOrigin.originRefId;
           } else if (automationActor) {
-            const standing = await this.ports
-              ?.get(AutomationApprovalPort)
-              ?.standing(tx, {
-                organizationId: principal.organizationId,
-                automationId: automationActor.automation!.id,
-                retryKey: idempotencyKey ?? null,
-              });
+            const automationPort = this.ports?.get(AutomationApprovalPort);
+            const standing = await automationPort?.standing(tx, {
+              organizationId: principal.organizationId,
+              automationId: automationActor.automation!.id,
+              retryKey: idempotencyKey ?? null,
+            });
+            if (automationPort && !standing?.ok) {
+              automationStandingFailed = true;
+            }
             requestedByMemberId = standing?.ok
               ? standing.responsibleMemberId
-              : automationActor.id;
+              : null;
+            automationDefinitionHash = standing?.ok
+              ? (standing.definitionHash ?? null)
+              : null;
             originKind = "automation_rule";
             originRefId = automationActor.automation!.id;
           } else if (personalAiActor) {
             requestedByMemberId = personalAiActor.id;
-            originKind = "personal_token";
-            originRefId = personalAiActor.personalAi?.tokenId ?? null;
+            originKind = pairedScheduleRunId ? "schedule" : "personal_token";
+            originRefId =
+              pairedScheduleRunId ?? personalAiActor.personalAi?.tokenId ?? null;
           } else if (preHumanUser) {
             requestedByMemberId = preHumanUser.id;
-            originKind = "interactive";
-            originRefId = null;
+            originKind = pairedScheduleRunId ? "schedule" : "interactive";
+            originRefId = pairedScheduleRunId;
           }
 
+          const runtimeStateRow = await lockRuntimeStateShare(
+            tx,
+            principal.organizationId,
+          );
           const { content: txApprovalPolicy } = await loadApprovalPolicyStrict(
             tx,
             principal.organizationId,
           );
-          const [runtimeStateRow] = await tx
-            .select({
-              emergencyPausedAt: workspaceApprovalRuntimeState.emergencyPausedAt,
-              emergencyPausedBy: workspaceApprovalRuntimeState.emergencyPausedBy,
-            })
-            .from(workspaceApprovalRuntimeState)
-            .where(
-              eq(
-                workspaceApprovalRuntimeState.organizationId,
-                principal.organizationId,
-              ),
-            );
           const grantStatesMap = new Map<
             string,
             {
               pausedAt: Date | null;
+              revokedAt: Date | null;
               pauseReason: string | null;
               autoPausedByBreaker: boolean;
               revocationGeneration: number;
@@ -781,6 +853,7 @@ export class ActionRuntime {
             for (const g of grantRows) {
               grantStatesMap.set(g.grantId, {
                 pausedAt: g.pausedAt,
+                revokedAt: g.revokedAt,
                 pauseReason: g.pauseReason,
                 autoPausedByBreaker: g.autoPausedByBreaker,
                 revocationGeneration: g.revocationGeneration,
@@ -815,7 +888,10 @@ export class ActionRuntime {
               userId: requestedByMemberId,
               agentId: agentActor?.id ?? null,
               personalTokenId: personalAiActor?.personalAi?.tokenId ?? null,
-              automationRuleId: automationActor?.automation?.id ?? null,
+              automationRuleId: automationStandingFailed
+                ? null
+                : (automationActor?.automation?.id ?? null),
+              automationDefinitionHash,
               scheduleId,
               scheduleDefinitionHash,
               triggerKind: scheduleTriggerKind,
@@ -841,7 +917,7 @@ export class ActionRuntime {
               : null,
             runtimeState: runtimeStateRow ?? null,
             grantStates: grantStatesMap,
-            reservationLedgerReady: false,
+            reservationLedgerReady: true,
             facts,
           });
 
@@ -859,6 +935,26 @@ export class ActionRuntime {
             };
           }
 
+          if (
+            (scheduleStandingFailed || automationStandingFailed) &&
+            policyTrace.outcome !== "block" &&
+            (policyTrace.matchedGrantId !== null ||
+              policyTrace.decidingLayer === "trust_grant" ||
+              policyTrace.outcome === "veto_window" ||
+              (scheduleStandingFailed && policyTrace.outcome !== "require_approval"))
+          ) {
+            policyTrace = {
+              ...policyTrace,
+              outcome: "require_approval",
+              decidingLayer: "workspace_guardrail",
+              matchedGrantId: null,
+              vetoWindowMinutes: null,
+              blockedReason: scheduleStandingFailed
+                ? "Scheduled job standing verification failed; manual approval required"
+                : "Automation rule standing verification failed; trust grant cannot apply",
+            };
+          }
+
           if (policyTrace.outcome === "block") {
             throw new ActionError(
               policyTrace.decidingLayer === "schema_drift"
@@ -869,9 +965,140 @@ export class ActionRuntime {
             );
           }
 
-          shouldInterceptApproval =
-            policyTrace.outcome === "require_approval" ||
-            policyTrace.outcome === "veto_window";
+          const rawScheduledFor = facts["scheduledForAt"];
+          const parsedScheduledFor =
+            rawScheduledFor instanceof Date
+              ? rawScheduledFor
+              : typeof rawScheduledFor === "string" &&
+                  !Number.isNaN(Date.parse(rawScheduledFor))
+                ? new Date(rawScheduledFor)
+                : null;
+
+          if (
+            (policyTrace.outcome === "allow" &&
+              policyTrace.decidingLayer === "trust_grant" &&
+              policyTrace.matchedGrantId) ||
+            policyTrace.outcome === "veto_window"
+          ) {
+            const matchedGrant = policyTrace.matchedGrantId
+              ? txApprovalPolicy.trustGrants.find(
+                  (g) => g.id === policyTrace!.matchedGrantId,
+                )
+              : undefined;
+            if (!matchedGrant) {
+              policyTrace = {
+                ...policyTrace,
+                outcome: "require_approval",
+                decidingLayer: "workspace_guardrail",
+                matchedGrantId: null,
+                vetoWindowMinutes: null,
+              };
+              shouldInterceptApproval = true;
+            } else {
+              const reservation = await reserveGrantBudgetInTx(tx, {
+                organizationId: principal.organizationId,
+                grant: matchedGrant,
+                facts,
+                dbNow: now,
+                scheduledForAt: parsedScheduledFor,
+                runtimeStateAlreadyLocked: true,
+              });
+              if (!reservation.ok) {
+                policyTrace = {
+                  ...policyTrace,
+                  outcome: "require_approval",
+                  decidingLayer: "workspace_guardrail",
+                  matchedGrantId: null,
+                  vetoWindowMinutes: null,
+                  blockedReason: reservation.reason,
+                };
+                shouldInterceptApproval = true;
+              } else if (policyTrace.outcome === "allow") {
+                const lockedNow = reservation.effectiveNow;
+                await consumeGrantReservationInTx(
+                  tx,
+                  principal.organizationId,
+                  reservation.reservationId,
+                  lockedNow,
+                );
+                await tx
+                  .update(workspaceGrantState)
+                  .set({ lastExecutedAt: lockedNow, updatedAt: lockedNow })
+                  .where(
+                    and(
+                      eq(
+                        workspaceGrantState.organizationId,
+                        principal.organizationId,
+                      ),
+                      eq(workspaceGrantState.grantId, matchedGrant.id),
+                    ),
+                  );
+                const parsedTargetRef = RecordReference.safeParse(
+                  facts["targetRecordRef"],
+                );
+                executionAuthorizationId = await mintExecutionAuthorizationInTx(
+                  tx,
+                  {
+                    organizationId: principal.organizationId,
+                    action: name,
+                    requesterKind,
+                    requesterId,
+                    responsibleMemberId:
+                      requestedByMemberId ?? principal.actor.id,
+                    basis: "policy_grant",
+                    grantId: matchedGrant.id,
+                    grantContentHash: reservation.grantContentHash,
+                    revocationGeneration:
+                      reservation.grantState.revocationGeneration,
+                    ...(parsedTargetRef.success
+                      ? { targetRecordRef: parsedTargetRef.data }
+                      : {}),
+                    reservationId: reservation.reservationId,
+                    contentFingerprint: fingerprint,
+                    factsJson: facts,
+                  },
+                );
+              } else {
+                const vetoMinutes =
+                  matchedGrant.vetoWindowMinutes ??
+                  policyTrace.vetoWindowMinutes ??
+                  15;
+                pendingVetoExpiresAt = new Date(
+                  reservation.effectiveNow.getTime() + vetoMinutes * 60_000,
+                );
+                pendingReservationId = reservation.reservationId;
+                shouldInterceptApproval = true;
+              }
+            }
+          } else {
+            shouldInterceptApproval = policyTrace.outcome === "require_approval";
+            if (
+              !shouldInterceptApproval &&
+              policyTrace.outcome === "allow" &&
+              (action.allowPolicyGrant || action.externalSend) &&
+              requesterKind === "user"
+            ) {
+              const parsedTargetRef = RecordReference.safeParse(
+                facts["targetRecordRef"],
+              );
+              executionAuthorizationId = await mintExecutionAuthorizationInTx(
+                tx,
+                {
+                  organizationId: principal.organizationId,
+                  action: name,
+                  requesterKind,
+                  requesterId,
+                  responsibleMemberId: requestedByMemberId ?? principal.actor.id,
+                  basis: "direct_human",
+                  ...(parsedTargetRef.success
+                    ? { targetRecordRef: parsedTargetRef.data }
+                    : {}),
+                  contentFingerprint: fingerprint,
+                  factsJson: facts,
+                },
+              );
+            }
+          }
         } else if (!action.mutation && !action.governanceExcluded) {
           shouldInterceptApproval = Boolean(isAgent && decision === "approve");
           if (shouldInterceptApproval && agentActor) {
@@ -938,7 +1165,7 @@ export class ActionRuntime {
           const runId =
             principal.actor.kind === "agent"
               ? (principal.actor.runId ?? null)
-              : null;
+              : pairedScheduleRunId;
           const invokeReason =
             externalToolInput?.reason && externalToolInput.reason.trim().length > 0
               ? externalToolInput.reason.trim()
@@ -963,6 +1190,7 @@ export class ActionRuntime {
                 now.getTime() + policyTrace.expiresAfterHours * 3_600_000,
               )
             : null;
+          const isVetoWindow = Boolean(pendingVetoExpiresAt);
           await tx.insert(workspaceApprovals).values({
             organizationId: principal.organizationId,
             id: approvalId,
@@ -978,7 +1206,7 @@ export class ActionRuntime {
             reason: approvalReason,
             idempotencyKey: idempotencyKey ?? null,
             fingerprint,
-            status: "pending",
+            status: isVetoWindow ? "pending_veto" : "pending",
             version: 1,
             requestedAt: now,
             requesterKind,
@@ -989,7 +1217,9 @@ export class ActionRuntime {
             policyDecision: policyTrace,
             requiredApproverRole: policyTrace?.requiredApproverRole ?? null,
             requireFourEyes: policyTrace?.requireFourEyes ?? false,
-            expiresAt,
+            expiresAt: isVetoWindow ? null : expiresAt,
+            vetoExpiresAt: pendingVetoExpiresAt,
+            reservationId: pendingReservationId,
             requestedByMemberId,
             originKind,
             originRefId,
@@ -1011,6 +1241,9 @@ export class ActionRuntime {
               requesterId,
               batchId,
               contentVersion: 1,
+              ...(pendingVetoExpiresAt
+                ? { vetoExpiresAt: pendingVetoExpiresAt.toISOString() }
+                : {}),
             },
           };
           if (this.bus) {
@@ -1031,6 +1264,9 @@ export class ActionRuntime {
           return {
             status: "pending_approval",
             approvalId,
+            ...(pendingVetoExpiresAt
+              ? { autoRunsAt: pendingVetoExpiresAt.toISOString() }
+              : {}),
           } satisfies PendingApprovalOutcome;
         }
         const touched = new Map<string, RecordReference>();
@@ -1047,6 +1283,7 @@ export class ActionRuntime {
             ...(action.mutation && idempotencyKey ? { touch } : {}),
             ...(action.mutation ? { onAbort, onCommit } : {}),
             ...(prepared !== undefined ? { prepared } : {}),
+            ...(executionAuthorizationId ? { executionAuthorizationId } : {}),
           });
           if (action.mutation && idempotencyKey)
             await tx.insert(actionReceipts).values({

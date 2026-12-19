@@ -4,6 +4,7 @@ import {
   BuiltinAgentRunnerPort,
   CliAgentRunnerPort,
   PLUGIN_API_VERSION,
+  ScheduleLineagePort,
   WebhookAgentRunnerPort,
   agentRunnerEvents,
   defineEvent,
@@ -74,6 +75,7 @@ export const manifest: PluginManifest = {
   provides: [
     AgentActionRateLimitPort.key,
     AgentRunTriggererPort.key,
+    ScheduleLineagePort.key,
     BuiltinAgentRunnerPort.key,
     WebhookAgentRunnerPort.key,
     CliAgentRunnerPort.key,

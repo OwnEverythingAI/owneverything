@@ -218,6 +218,20 @@
       "when": 1797643744481,
       "tag": "0030_scrub_excluded_secret_approvals",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1797645400435,
+      "tag": "0031_phase2_execution_auth_and_veto",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1797649692354,
+      "tag": "0032_phase2_grant_hardening",
+      "breakpoints": true
     }
   ]
 }

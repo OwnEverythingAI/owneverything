@@ -15,6 +15,13 @@
       "when": 1797149320284,
       "tag": "0001_shiny_justin_hammer",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797645977849,
+      "tag": "0002_narrow_tag",
+      "breakpoints": true
     }
   ]
 }

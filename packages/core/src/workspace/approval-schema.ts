@@ -1,9 +1,11 @@
 import type {
   ApprovalPolicyDecisionTrace,
+  RecordReference,
   RunnerStepCheckpoint,
 } from "@owneverything/contracts";
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   index,
   integer,
@@ -38,7 +40,14 @@ export const workspaceApprovals = pgTable(
     fingerprint: text("fingerprint").notNull(),
     editFingerprint: text("edit_fingerprint"),
     status: text("status", {
-      enum: ["pending", "approved", "rejected", "expired"],
+      enum: [
+        "pending",
+        "pending_veto",
+        "approved",
+        "rejected",
+        "vetoed",
+        "expired",
+      ],
     })
       .notNull()
       .default("pending"),
@@ -86,6 +95,13 @@ export const workspaceApprovals = pgTable(
     }),
     originRefId: text("origin_ref_id"),
     retryAttempts: integer("retry_attempts").notNull().default(0),
+    reservationId: uuid("reservation_id"),
+    executionAuthorizationId: uuid("execution_authorization_id"),
+    vetoExpiresAt: timestamp("veto_expires_at", { withTimezone: true }),
+    vetoAttempts: integer("veto_attempts").notNull().default(0),
+    deliveryEscalationRequired: boolean("delivery_escalation_required")
+      .notNull()
+      .default(false),
   },
   (t) => [
     primaryKey({ columns: [t.organizationId, t.id] }),
@@ -107,6 +123,9 @@ export const workspaceApprovals = pgTable(
     index("workspace_approvals_expires_idx")
       .on(t.organizationId, t.expiresAt)
       .where(sql`status = 'pending' and expires_at is not null`),
+    index("workspace_approvals_veto_wake_idx")
+      .on(t.organizationId, t.vetoExpiresAt)
+      .where(sql`status = 'pending_veto' and veto_expires_at is not null`),
   ],
 );
 
@@ -142,6 +161,7 @@ export const workspaceGrantState = pgTable(
       .notNull()
       .default(false),
     revocationGeneration: integer("revocation_generation").notNull().default(1),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
     lastCheckedInAt: timestamp("last_checked_in_at", { withTimezone: true }),
     lastExecutedAt: timestamp("last_executed_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true })
@@ -149,4 +169,81 @@ export const workspaceGrantState = pgTable(
       .defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.organizationId, t.grantId] })],
+);
+
+/**
+ * Immutable execution authorization records minted for direct, approved,
+ * grant-backed, or veto-elapsed executions (ADR 0095).
+ */
+export const workspaceExecutionAuthorizations = pgTable(
+  "workspace_execution_authorizations",
+  {
+    organizationId: text("organization_id").notNull(),
+    id: uuid("id").defaultRandom().notNull(),
+    action: text("action").notNull(),
+    requesterKind: text("requester_kind").notNull(),
+    requesterId: text("requester_id").notNull(),
+    responsibleMemberId: text("responsible_member_id").notNull(),
+    basis: text("basis").notNull(),
+    approvalId: text("approval_id"),
+    grantId: text("grant_id"),
+    grantContentHash: text("grant_content_hash"),
+    revocationGeneration: integer("revocation_generation"),
+    targetRecordRef: jsonb("target_record_ref").$type<RecordReference | null>(),
+    contentFingerprint: text("content_fingerprint").notNull(),
+    factsJson: jsonb("facts_json").$type<Record<string, unknown> | null>(),
+    reservationId: uuid("reservation_id"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.organizationId, t.id] }),
+    index("workspace_exec_auth_grant_idx").on(t.organizationId, t.grantId),
+    index("workspace_exec_auth_approval_idx").on(
+      t.organizationId,
+      t.approvalId,
+    ),
+  ],
+);
+
+/**
+ * Transactional budget reservation ledger for Trust Grants (ADR 0095).
+ */
+export const workspaceGrantReservations = pgTable(
+  "workspace_grant_reservations",
+  {
+    organizationId: text("organization_id").notNull(),
+    reservationId: uuid("reservation_id").notNull(),
+    grantId: text("grant_id").notNull(),
+    grantContentHash: text("grant_content_hash").notNull(),
+    revocationGeneration: integer("revocation_generation").notNull().default(1),
+    status: text("status", {
+      enum: ["reserved", "consumed", "released"],
+    }).notNull(),
+    windowStartAt: timestamp("window_start_at", {
+      withTimezone: true,
+    }).notNull(),
+    windowEndAt: timestamp("window_end_at", { withTimezone: true }).notNull(),
+    scheduledForAt: timestamp("scheduled_for_at", { withTimezone: true }),
+    executionsCount: integer("executions_count").notNull().default(1),
+    recipientsCount: integer("recipients_count").notNull().default(0),
+    amountMinor: bigint("amount_minor", { mode: "number" }).notNull().default(0),
+    currency: text("currency"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    settledAt: timestamp("settled_at", { withTimezone: true }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.organizationId, t.reservationId] }),
+    index("workspace_grant_res_window_idx").on(
+      t.organizationId,
+      t.grantId,
+      t.status,
+      t.windowStartAt,
+      t.windowEndAt,
+    ),
+  ],
 );

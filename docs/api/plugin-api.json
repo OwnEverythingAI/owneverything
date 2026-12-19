@@ -49,7 +49,8 @@
         "agents.run-triggerer",
         "agents.runner.builtin",
         "agents.runner.cli",
-        "agents.runner.webhook"
+        "agents.runner.webhook",
+        "automations.schedule-lineage"
       ],
       "publishes": [
         "agents.agent.paused",
@@ -149,7 +150,8 @@
         "configuration:publish"
       ],
       "provides": [
-        "automations.approval-standing"
+        "automations.approval-standing",
+        "automations.schedule-standing"
       ],
       "publishes": [
         "automations.configuration.published"
@@ -1185,7 +1187,11 @@
         "workspace.approval.emergencyPause.set",
         "workspace.approval.expireSweep",
         "workspace.approval.get",
+        "workspace.approval.grant.pause",
+        "workspace.approval.grant.resume",
+        "workspace.approval.grant.states",
         "workspace.approval.list",
+        "workspace.approval.personalTokens.list",
         "workspace.approval.policy.catalog",
         "workspace.approval.policy.get",
         "workspace.approval.policy.history",
@@ -1194,6 +1200,8 @@
         "workspace.approval.policy.simulate",
         "workspace.approval.reject",
         "workspace.approval.requestCheckpoint",
+        "workspace.approval.runNow",
+        "workspace.approval.veto",
         "workspace.audit.configuration.get",
         "workspace.audit.configuration.publish",
         "workspace.audit.events",
@@ -1308,7 +1316,8 @@
       ],
       "provides": [
         "suppressions.replay",
-        "workspace.email-dispatch"
+        "workspace.email-dispatch",
+        "workspace.execution-authorization"
       ],
       "publishes": [
         "workspace.agent.changed",
@@ -14259,6 +14268,9 @@
           "pausedForApproval": {
             "type": "boolean"
           },
+          "resumeAfterApproval": {
+            "type": "boolean"
+          },
           "runId": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -14716,6 +14728,11 @@
             "maximum": 100,
             "minimum": 1,
             "type": "integer"
+          },
+          "runId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
           },
           "scheduleId": {
             "format": "uuid",
@@ -21614,6 +21631,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -22086,6 +22104,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -22425,6 +22444,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -22517,6 +22537,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -22598,6 +22619,7 @@
                         "sending",
                         "paused",
                         "paused_circuit_breaker",
+                        "paused_policy_revoked",
                         "sent",
                         "cancelled"
                       ],
@@ -22896,6 +22918,7 @@
                         "sending",
                         "paused",
                         "paused_circuit_breaker",
+                        "paused_policy_revoked",
                         "sent",
                         "cancelled"
                       ],
@@ -23252,6 +23275,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -23592,6 +23616,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -24010,6 +24035,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -24418,6 +24444,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -24769,6 +24796,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -25114,6 +25142,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -25594,6 +25623,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -123503,10 +123533,25 @@
             "maximum": 9007199254740991,
             "type": "integer"
           },
+          "deliveryEscalationRequired": {
+            "type": "boolean"
+          },
           "editedBy": {
             "type": [
               "string",
               "null"
+            ]
+          },
+          "executionAuthorizationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "executionReceiptKey": {
@@ -123644,6 +123689,39 @@
                       "block"
                     ],
                     "type": "string"
+                  },
+                  "requesterAutomationDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterTriggerKind": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "cron",
+                          "manual",
+                          "resumed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "requireFourEyes": {
                     "type": "boolean"
@@ -123793,6 +123871,18 @@
               }
             ]
           },
+          "reservationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "resolutionNote": {
             "type": [
               "string",
@@ -123838,8 +123928,10 @@
           "status": {
             "enum": [
               "pending",
+              "pending_veto",
               "approved",
               "rejected",
+              "vetoed",
               "expired"
             ],
             "type": "string"
@@ -123950,6 +124042,18 @@
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "vetoExpiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -124214,10 +124318,25 @@
                           "maximum": 9007199254740991,
                           "type": "integer"
                         },
+                        "deliveryEscalationRequired": {
+                          "type": "boolean"
+                        },
                         "editedBy": {
                           "type": [
                             "string",
                             "null"
+                          ]
+                        },
+                        "executionAuthorizationId": {
+                          "anyOf": [
+                            {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
                           ]
                         },
                         "executionReceiptKey": {
@@ -124355,6 +124474,39 @@
                                     "block"
                                   ],
                                   "type": "string"
+                                },
+                                "requesterAutomationDefinitionHash": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "requesterScheduleDefinitionHash": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "requesterScheduleId": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "requesterTriggerKind": {
+                                  "anyOf": [
+                                    {
+                                      "enum": [
+                                        "cron",
+                                        "manual",
+                                        "resumed"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
                                 },
                                 "requireFourEyes": {
                                   "type": "boolean"
@@ -124504,6 +124656,18 @@
                             }
                           ]
                         },
+                        "reservationId": {
+                          "anyOf": [
+                            {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
                         "resolutionNote": {
                           "type": [
                             "string",
@@ -124549,8 +124713,10 @@
                         "status": {
                           "enum": [
                             "pending",
+                            "pending_veto",
                             "approved",
                             "rejected",
+                            "vetoed",
                             "expired"
                           ],
                           "type": "string"
@@ -124661,6 +124827,18 @@
                           "exclusiveMinimum": 0,
                           "maximum": 9007199254740991,
                           "type": "integer"
+                        },
+                        "vetoExpiresAt": {
+                          "anyOf": [
+                            {
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         }
                       },
                       "required": [
@@ -124968,10 +125146,25 @@
                           "maximum": 9007199254740991,
                           "type": "integer"
                         },
+                        "deliveryEscalationRequired": {
+                          "type": "boolean"
+                        },
                         "editedBy": {
                           "type": [
                             "string",
                             "null"
+                          ]
+                        },
+                        "executionAuthorizationId": {
+                          "anyOf": [
+                            {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
                           ]
                         },
                         "executionReceiptKey": {
@@ -125109,6 +125302,39 @@
                                     "block"
                                   ],
                                   "type": "string"
+                                },
+                                "requesterAutomationDefinitionHash": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "requesterScheduleDefinitionHash": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "requesterScheduleId": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "requesterTriggerKind": {
+                                  "anyOf": [
+                                    {
+                                      "enum": [
+                                        "cron",
+                                        "manual",
+                                        "resumed"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
                                 },
                                 "requireFourEyes": {
                                   "type": "boolean"
@@ -125258,6 +125484,18 @@
                             }
                           ]
                         },
+                        "reservationId": {
+                          "anyOf": [
+                            {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
                         "resolutionNote": {
                           "type": [
                             "string",
@@ -125303,8 +125541,10 @@
                         "status": {
                           "enum": [
                             "pending",
+                            "pending_veto",
                             "approved",
                             "rejected",
+                            "vetoed",
                             "expired"
                           ],
                           "type": "string"
@@ -125415,6 +125655,18 @@
                           "exclusiveMinimum": 0,
                           "maximum": 9007199254740991,
                           "type": "integer"
+                        },
+                        "vetoExpiresAt": {
+                          "anyOf": [
+                            {
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         }
                       },
                       "required": [
@@ -125895,10 +126147,25 @@
             "maximum": 9007199254740991,
             "type": "integer"
           },
+          "deliveryEscalationRequired": {
+            "type": "boolean"
+          },
           "editedBy": {
             "type": [
               "string",
               "null"
+            ]
+          },
+          "executionAuthorizationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "executionReceiptKey": {
@@ -126036,6 +126303,39 @@
                       "block"
                     ],
                     "type": "string"
+                  },
+                  "requesterAutomationDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterTriggerKind": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "cron",
+                          "manual",
+                          "resumed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "requireFourEyes": {
                     "type": "boolean"
@@ -126185,6 +126485,18 @@
               }
             ]
           },
+          "reservationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "resolutionNote": {
             "type": [
               "string",
@@ -126230,8 +126542,10 @@
           "status": {
             "enum": [
               "pending",
+              "pending_veto",
               "approved",
               "rejected",
+              "vetoed",
               "expired"
             ],
             "type": "string"
@@ -126342,6 +126656,18 @@
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "vetoExpiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -126433,7 +126759,23 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "executedActions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "expiredCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vetoEscalatedCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vetoExecutedCount": {
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -126634,10 +126976,25 @@
             "maximum": 9007199254740991,
             "type": "integer"
           },
+          "deliveryEscalationRequired": {
+            "type": "boolean"
+          },
           "editedBy": {
             "type": [
               "string",
               "null"
+            ]
+          },
+          "executionAuthorizationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "executionReceiptKey": {
@@ -126775,6 +127132,39 @@
                       "block"
                     ],
                     "type": "string"
+                  },
+                  "requesterAutomationDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterTriggerKind": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "cron",
+                          "manual",
+                          "resumed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "requireFourEyes": {
                     "type": "boolean"
@@ -126924,6 +127314,18 @@
               }
             ]
           },
+          "reservationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "resolutionNote": {
             "type": [
               "string",
@@ -126969,8 +127371,10 @@
           "status": {
             "enum": [
               "pending",
+              "pending_veto",
               "approved",
               "rejected",
+              "vetoed",
               "expired"
             ],
             "type": "string"
@@ -127081,6 +127485,18 @@
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "vetoExpiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -127098,6 +127514,296 @@
           "runId",
           "status",
           "version"
+        ],
+        "type": "object"
+      },
+      "permission": "approval:read"
+    },
+    "workspace.approval.grant.pause": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "grantId": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "grantId"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "autoPausedByBreaker": {
+            "type": "boolean"
+          },
+          "grantId": {
+            "type": "string"
+          },
+          "lastCheckedInAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastExecutedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pauseReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pausedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revocationGeneration": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "autoPausedByBreaker",
+          "grantId",
+          "lastCheckedInAt",
+          "lastExecutedAt",
+          "pauseReason",
+          "pausedAt",
+          "revocationGeneration",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "permission": "approval:manage"
+    },
+    "workspace.approval.grant.resume": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "grantId": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "grantId"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "autoPausedByBreaker": {
+            "type": "boolean"
+          },
+          "grantId": {
+            "type": "string"
+          },
+          "lastCheckedInAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastExecutedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pauseReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pausedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revocationGeneration": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "autoPausedByBreaker",
+          "grantId",
+          "lastCheckedInAt",
+          "lastExecutedAt",
+          "pauseReason",
+          "pausedAt",
+          "revocationGeneration",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "permission": "approval:manage"
+    },
+    "workspace.approval.grant.states": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "states": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "autoPausedByBreaker": {
+                  "type": "boolean"
+                },
+                "grantId": {
+                  "type": "string"
+                },
+                "lastCheckedInAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "lastExecutedAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "pauseReason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pausedAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "revocationGeneration": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "updatedAt": {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "autoPausedByBreaker",
+                "grantId",
+                "lastCheckedInAt",
+                "lastExecutedAt",
+                "pauseReason",
+                "pausedAt",
+                "revocationGeneration",
+                "updatedAt"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "states"
         ],
         "type": "object"
       },
@@ -127153,8 +127859,10 @@
           "status": {
             "enum": [
               "pending",
+              "pending_veto",
               "approved",
               "rejected",
+              "vetoed",
               "expired"
             ],
             "type": "string"
@@ -127344,10 +128052,25 @@
                   "maximum": 9007199254740991,
                   "type": "integer"
                 },
+                "deliveryEscalationRequired": {
+                  "type": "boolean"
+                },
                 "editedBy": {
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "executionAuthorizationId": {
+                  "anyOf": [
+                    {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "executionReceiptKey": {
@@ -127485,6 +128208,39 @@
                             "block"
                           ],
                           "type": "string"
+                        },
+                        "requesterAutomationDefinitionHash": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "requesterScheduleDefinitionHash": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "requesterScheduleId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "requesterTriggerKind": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "cron",
+                                "manual",
+                                "resumed"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         },
                         "requireFourEyes": {
                           "type": "boolean"
@@ -127634,6 +128390,18 @@
                     }
                   ]
                 },
+                "reservationId": {
+                  "anyOf": [
+                    {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "resolutionNote": {
                   "type": [
                     "string",
@@ -127679,8 +128447,10 @@
                 "status": {
                   "enum": [
                     "pending",
+                    "pending_veto",
                     "approved",
                     "rejected",
+                    "vetoed",
                     "expired"
                   ],
                   "type": "string"
@@ -127791,6 +128561,18 @@
                   "exclusiveMinimum": 0,
                   "maximum": 9007199254740991,
                   "type": "integer"
+                },
+                "vetoExpiresAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -127817,6 +128599,92 @@
         "required": [
           "nextAfter",
           "rows"
+        ],
+        "type": "object"
+      },
+      "permission": "approval:read"
+    },
+    "workspace.approval.personalTokens.list": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "tokens": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "active": {
+                  "type": "boolean"
+                },
+                "expiresAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "lastUsedAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "revokedAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "userId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "active",
+                "expiresAt",
+                "id",
+                "label",
+                "lastUsedAt",
+                "revokedAt",
+                "userId"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tokens"
         ],
         "type": "object"
       },
@@ -128395,6 +129263,11 @@
                         {
                           "additionalProperties": false,
                           "properties": {
+                            "definitionHash": {
+                              "maxLength": 200,
+                              "minLength": 16,
+                              "type": "string"
+                            },
                             "kind": {
                               "const": "automation_rule",
                               "type": "string"
@@ -129117,6 +129990,11 @@
                         {
                           "additionalProperties": false,
                           "properties": {
+                            "definitionHash": {
+                              "maxLength": 200,
+                              "minLength": 16,
+                              "type": "string"
+                            },
                             "kind": {
                               "const": "automation_rule",
                               "type": "string"
@@ -129839,6 +130717,39 @@
                 ],
                 "type": "string"
               },
+              "requesterAutomationDefinitionHash": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "requesterScheduleDefinitionHash": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "requesterScheduleId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "requesterTriggerKind": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "cron",
+                      "manual",
+                      "resumed"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "requireFourEyes": {
                 "type": "boolean"
               },
@@ -130093,10 +131004,25 @@
             "maximum": 9007199254740991,
             "type": "integer"
           },
+          "deliveryEscalationRequired": {
+            "type": "boolean"
+          },
           "editedBy": {
             "type": [
               "string",
               "null"
+            ]
+          },
+          "executionAuthorizationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "executionReceiptKey": {
@@ -130234,6 +131160,39 @@
                       "block"
                     ],
                     "type": "string"
+                  },
+                  "requesterAutomationDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterTriggerKind": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "cron",
+                          "manual",
+                          "resumed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "requireFourEyes": {
                     "type": "boolean"
@@ -130383,6 +131342,18 @@
               }
             ]
           },
+          "reservationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "resolutionNote": {
             "type": [
               "string",
@@ -130428,8 +131399,10 @@
           "status": {
             "enum": [
               "pending",
+              "pending_veto",
               "approved",
               "rejected",
+              "vetoed",
               "expired"
             ],
             "type": "string"
@@ -130540,6 +131513,18 @@
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "vetoExpiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -130721,6 +131706,1487 @@
         "type": "object"
       },
       "permission": "approval:checkpoint"
+    },
+    "workspace.approval.runNow": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "input": {},
+          "note": {
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "agentId": {
+            "type": "string"
+          },
+          "batchId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "batchLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkpoint": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "commandPreview": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ownerUserId": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "pipelineId": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "remainingSteps": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "script",
+                            "cli",
+                            "action"
+                          ],
+                          "type": "string"
+                        },
+                        "spec": {
+                          "additionalProperties": {},
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "stepIndex": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "title": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "spec",
+                        "stepIndex",
+                        "title"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  },
+                  "resumeContext": {
+                    "additionalProperties": {},
+                    "default": {},
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "scheduleId": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  },
+                  "scheduleRunId": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  },
+                  "stepIndex": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "stepTitle": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "totalSteps": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "workingDir": {
+                    "anyOf": [
+                      {
+                        "maxLength": 500,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "commandPreview",
+                  "pipelineId",
+                  "remainingSteps",
+                  "resumeContext",
+                  "stepIndex",
+                  "stepTitle",
+                  "totalSteps"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "checkpointState": {
+            "anyOf": [
+              {
+                "enum": [
+                  "awaiting_approval",
+                  "ready_to_resume",
+                  "resumed",
+                  "abandoned"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "contentVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "deliveryEscalationRequired": {
+            "type": "boolean"
+          },
+          "editedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executionAuthorizationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "executionReceiptKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "externalSend": {
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "input": {},
+          "originKind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "interactive",
+                  "agent_run",
+                  "automation_rule",
+                  "schedule",
+                  "mcp",
+                  "personal_token"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "originRefId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "originalInput": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policyDecision": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "blockedReason": {
+                    "type": "string"
+                  },
+                  "decidingLayer": {
+                    "enum": [
+                      "excluded",
+                      "read_only",
+                      "explicit_deny",
+                      "disabled_identity",
+                      "schema_drift",
+                      "emergency_pause",
+                      "locked_floor",
+                      "extra_check_block",
+                      "extra_check_approval",
+                      "agent_ceiling",
+                      "external_tool_ceiling",
+                      "workspace_guardrail",
+                      "trust_grant",
+                      "default_allow"
+                    ],
+                    "type": "string"
+                  },
+                  "expiresAfterHours": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "factsSnapshot": {
+                    "additionalProperties": {},
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "matchedExtraCheckIds": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "matchedGrantId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "originalResponsibleUserIds": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "allow",
+                      "require_approval",
+                      "veto_window",
+                      "block"
+                    ],
+                    "type": "string"
+                  },
+                  "requesterAutomationDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterTriggerKind": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "cron",
+                          "manual",
+                          "resumed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "requireFourEyes": {
+                    "type": "boolean"
+                  },
+                  "requiredApproverRole": {
+                    "enum": [
+                      "any_approver",
+                      "owner_only"
+                    ],
+                    "type": "string"
+                  },
+                  "vetoWindowMinutes": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "decidingLayer",
+                  "factsSnapshot",
+                  "matchedExtraCheckIds",
+                  "matchedGrantId",
+                  "outcome",
+                  "requireFourEyes",
+                  "requiredApproverRole"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "renderedPreview": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 110000,
+                    "type": "string"
+                  },
+                  "bodyFormat": {
+                    "default": "text",
+                    "enum": [
+                      "text",
+                      "html"
+                    ],
+                    "type": "string"
+                  },
+                  "mailLane": {
+                    "enum": [
+                      "transactional",
+                      "outbound_1to1",
+                      "broadcast_bulk"
+                    ],
+                    "type": "string"
+                  },
+                  "recipient": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "sender": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "subject": {
+                    "maxLength": 998,
+                    "type": "string"
+                  },
+                  "textBody": {
+                    "anyOf": [
+                      {
+                        "maxLength": 20000,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "body",
+                  "bodyFormat",
+                  "recipient",
+                  "sender",
+                  "subject"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requestedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "requestedByMemberId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requesterId": {
+            "type": "string"
+          },
+          "requesterKind": {
+            "enum": [
+              "user",
+              "personal_ai",
+              "automation",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "requireFourEyes": {
+            "type": "boolean"
+          },
+          "requiredApproverRole": {
+            "anyOf": [
+              {
+                "enum": [
+                  "any_approver",
+                  "owner_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reservationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolutionNote": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolvedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolvedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewIndividually": {
+            "type": "boolean"
+          },
+          "riskTier": {
+            "enum": [
+              "read",
+              "internal_write",
+              "external_effect",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "pending_veto",
+              "approved",
+              "rejected",
+              "vetoed",
+              "expired"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "excerpt": {
+                    "anyOf": [
+                      {
+                        "maxLength": 2000,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "excerptCut": {
+                    "type": "boolean"
+                  },
+                  "fields": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "label": {
+                          "maxLength": 60,
+                          "type": "string"
+                        },
+                        "value": {
+                          "maxLength": 500,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "value"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 12,
+                    "type": "array"
+                  },
+                  "record": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$",
+                            "type": "string"
+                          },
+                          "module": {
+                            "pattern": "^[a-z][a-z0-9-]{0,79}$",
+                            "type": "string"
+                          },
+                          "type": {
+                            "pattern": "^[a-z][a-z0-9-]{0,79}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "module",
+                          "type"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "warning": {
+                    "anyOf": [
+                      {
+                        "maxLength": 300,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "excerpt",
+                  "excerptCut",
+                  "fields",
+                  "record",
+                  "warning"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summaryUnavailable": {
+            "type": "boolean"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "vetoExpiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "agentId",
+          "executionReceiptKey",
+          "id",
+          "input",
+          "reason",
+          "requestedAt",
+          "resolutionNote",
+          "resolvedAt",
+          "resolvedBy",
+          "riskTier",
+          "runId",
+          "status",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "approval:manage"
+    },
+    "workspace.approval.veto": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "note": {
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "agentId": {
+            "type": "string"
+          },
+          "batchId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "batchLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkpoint": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "commandPreview": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ownerUserId": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "pipelineId": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "remainingSteps": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "script",
+                            "cli",
+                            "action"
+                          ],
+                          "type": "string"
+                        },
+                        "spec": {
+                          "additionalProperties": {},
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "stepIndex": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "title": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "spec",
+                        "stepIndex",
+                        "title"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  },
+                  "resumeContext": {
+                    "additionalProperties": {},
+                    "default": {},
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "scheduleId": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  },
+                  "scheduleRunId": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  },
+                  "stepIndex": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "stepTitle": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "totalSteps": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "workingDir": {
+                    "anyOf": [
+                      {
+                        "maxLength": 500,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "commandPreview",
+                  "pipelineId",
+                  "remainingSteps",
+                  "resumeContext",
+                  "stepIndex",
+                  "stepTitle",
+                  "totalSteps"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "checkpointState": {
+            "anyOf": [
+              {
+                "enum": [
+                  "awaiting_approval",
+                  "ready_to_resume",
+                  "resumed",
+                  "abandoned"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "contentVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "deliveryEscalationRequired": {
+            "type": "boolean"
+          },
+          "editedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executionAuthorizationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "executionReceiptKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "externalSend": {
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "input": {},
+          "originKind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "interactive",
+                  "agent_run",
+                  "automation_rule",
+                  "schedule",
+                  "mcp",
+                  "personal_token"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "originRefId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "originalInput": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policyDecision": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "blockedReason": {
+                    "type": "string"
+                  },
+                  "decidingLayer": {
+                    "enum": [
+                      "excluded",
+                      "read_only",
+                      "explicit_deny",
+                      "disabled_identity",
+                      "schema_drift",
+                      "emergency_pause",
+                      "locked_floor",
+                      "extra_check_block",
+                      "extra_check_approval",
+                      "agent_ceiling",
+                      "external_tool_ceiling",
+                      "workspace_guardrail",
+                      "trust_grant",
+                      "default_allow"
+                    ],
+                    "type": "string"
+                  },
+                  "expiresAfterHours": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "factsSnapshot": {
+                    "additionalProperties": {},
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "matchedExtraCheckIds": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "matchedGrantId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "originalResponsibleUserIds": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "allow",
+                      "require_approval",
+                      "veto_window",
+                      "block"
+                    ],
+                    "type": "string"
+                  },
+                  "requesterAutomationDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleDefinitionHash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterScheduleId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requesterTriggerKind": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "cron",
+                          "manual",
+                          "resumed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "requireFourEyes": {
+                    "type": "boolean"
+                  },
+                  "requiredApproverRole": {
+                    "enum": [
+                      "any_approver",
+                      "owner_only"
+                    ],
+                    "type": "string"
+                  },
+                  "vetoWindowMinutes": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "decidingLayer",
+                  "factsSnapshot",
+                  "matchedExtraCheckIds",
+                  "matchedGrantId",
+                  "outcome",
+                  "requireFourEyes",
+                  "requiredApproverRole"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "renderedPreview": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 110000,
+                    "type": "string"
+                  },
+                  "bodyFormat": {
+                    "default": "text",
+                    "enum": [
+                      "text",
+                      "html"
+                    ],
+                    "type": "string"
+                  },
+                  "mailLane": {
+                    "enum": [
+                      "transactional",
+                      "outbound_1to1",
+                      "broadcast_bulk"
+                    ],
+                    "type": "string"
+                  },
+                  "recipient": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "sender": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "subject": {
+                    "maxLength": 998,
+                    "type": "string"
+                  },
+                  "textBody": {
+                    "anyOf": [
+                      {
+                        "maxLength": 20000,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "body",
+                  "bodyFormat",
+                  "recipient",
+                  "sender",
+                  "subject"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requestedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "requestedByMemberId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requesterId": {
+            "type": "string"
+          },
+          "requesterKind": {
+            "enum": [
+              "user",
+              "personal_ai",
+              "automation",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "requireFourEyes": {
+            "type": "boolean"
+          },
+          "requiredApproverRole": {
+            "anyOf": [
+              {
+                "enum": [
+                  "any_approver",
+                  "owner_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reservationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolutionNote": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolvedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolvedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewIndividually": {
+            "type": "boolean"
+          },
+          "riskTier": {
+            "enum": [
+              "read",
+              "internal_write",
+              "external_effect",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "pending_veto",
+              "approved",
+              "rejected",
+              "vetoed",
+              "expired"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "excerpt": {
+                    "anyOf": [
+                      {
+                        "maxLength": 2000,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "excerptCut": {
+                    "type": "boolean"
+                  },
+                  "fields": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "label": {
+                          "maxLength": 60,
+                          "type": "string"
+                        },
+                        "value": {
+                          "maxLength": 500,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "value"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 12,
+                    "type": "array"
+                  },
+                  "record": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$",
+                            "type": "string"
+                          },
+                          "module": {
+                            "pattern": "^[a-z][a-z0-9-]{0,79}$",
+                            "type": "string"
+                          },
+                          "type": {
+                            "pattern": "^[a-z][a-z0-9-]{0,79}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "module",
+                          "type"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "warning": {
+                    "anyOf": [
+                      {
+                        "maxLength": 300,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "excerpt",
+                  "excerptCut",
+                  "fields",
+                  "record",
+                  "warning"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summaryUnavailable": {
+            "type": "boolean"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "vetoExpiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "agentId",
+          "executionReceiptKey",
+          "id",
+          "input",
+          "reason",
+          "requestedAt",
+          "resolutionNote",
+          "resolvedAt",
+          "resolvedBy",
+          "riskTier",
+          "runId",
+          "status",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "approval:manage"
     },
     "workspace.audit.configuration.get": {
       "input": {
@@ -158061,10 +160527,29 @@
                     ],
                     "type": "string"
                   },
+                  "status": {
+                    "enum": [
+                      "pending",
+                      "pending_veto"
+                    ],
+                    "type": "string"
+                  },
                   "version": {
                     "exclusiveMinimum": 0,
                     "maximum": 9007199254740991,
                     "type": "integer"
+                  },
+                  "vetoExpiresAt": {
+                    "anyOf": [
+                      {
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -158082,7 +160567,8 @@
               },
               "kind": {
                 "enum": [
-                  "approval-requested"
+                  "approval-requested",
+                  "approval-veto-window"
                 ],
                 "type": "string"
               },
@@ -158171,7 +160657,10 @@
         "additionalProperties": false,
         "properties": {
           "kind": {
-            "const": "approval-requested",
+            "enum": [
+              "approval-requested",
+              "approval-veto-window"
+            ],
             "type": "string"
           },
           "subjectId": {
@@ -158340,7 +160829,8 @@
             },
             "kind": {
               "enum": [
-                "approval-requested"
+                "approval-requested",
+                "approval-veto-window"
               ],
               "type": "string"
             },
@@ -160346,6 +162836,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -160378,7 +162869,8 @@
           "status": {
             "enum": [
               "paused",
-              "paused_circuit_breaker"
+              "paused_circuit_breaker",
+              "paused_policy_revoked"
             ],
             "type": "string"
           },
@@ -160533,6 +163025,7 @@
               "sending",
               "paused",
               "paused_circuit_breaker",
+              "paused_policy_revoked",
               "sent",
               "cancelled"
             ],
@@ -164425,6 +166918,11 @@
                     {
                       "additionalProperties": false,
                       "properties": {
+                        "definitionHash": {
+                          "maxLength": 200,
+                          "minLength": 16,
+                          "type": "string"
+                        },
                         "kind": {
                           "const": "automation_rule",
                           "type": "string"

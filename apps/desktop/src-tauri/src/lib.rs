@@ -3070,8 +3070,12 @@ async fn desktop_resolve_approval<R: tauri::Runtime>(
     input: ResolveApprovalInput,
 ) -> Result<Value, String> {
     assert_main_cockpit_caller(&webview)?;
-    if input.decision != "approve" && input.decision != "reject" {
-        return Err("Decision must be 'approve' or 'reject'".to_string());
+    if input.decision != "approve"
+        && input.decision != "reject"
+        && input.decision != "veto"
+        && input.decision != "run_now"
+    {
+        return Err("Decision must be 'approve', 'reject', 'veto', or 'run_now'".to_string());
     }
     state
         .sidecar

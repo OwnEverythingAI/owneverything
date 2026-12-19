@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -12,6 +12,7 @@ import {
   PauseScheduledJob,
   ReportPairedScheduledRun,
   ResumeScheduledJob,
+  SCHEDULE_LINEAGE_CTX_SYMBOL,
   ScheduledJob,
   ScheduledJobList,
   ScheduledJobRun,
@@ -19,6 +20,7 @@ import {
   ScriptRunnerPort,
   TriggerScheduledJob,
   UpdateScheduledJob,
+  type ScheduleLineageContext,
   type ScheduledScriptConfig,
 } from "@owneverything/contracts";
 import {
@@ -40,7 +42,59 @@ import {
   type WorkerLoopRegistry,
 } from "@owneverything/core";
 import { serviceId } from "./index.ts";
+import { canonical } from "./rules.ts";
 import { scheduledJobs, scheduledRuns } from "./schema.ts";
+
+export function computeScheduleDefinitionHash(job: {
+  id: string;
+  scheduleKind: "cron" | "once";
+  cronExpression: string | null;
+  timeZone: string;
+  runAt: string | null;
+  mode: "agent" | "script";
+  executionTarget: "cloud" | "paired_desktop";
+  ownerUserId: string | null;
+  agentId: string | null;
+  threadMode: "fresh" | "persistent";
+  threadKey: string | null;
+  prompt: string;
+  scriptConfigJson?: ScheduledScriptConfig | null;
+  scriptConfig?: ScheduledScriptConfig | null;
+  responsibleMemberId: string;
+}): string {
+  const scriptConfig =
+    job.scriptConfigJson !== undefined
+      ? job.scriptConfigJson
+      : (job.scriptConfig ?? null);
+  return createHash("sha256")
+    .update(
+      canonical({
+        id: job.id,
+        scheduleKind: job.scheduleKind,
+        cronExpression: job.cronExpression ?? null,
+        timeZone: job.timeZone,
+        runAt: job.runAt ?? null,
+        mode: job.mode,
+        executionTarget: job.executionTarget,
+        ownerUserId: job.ownerUserId ?? null,
+        agentId: job.agentId ?? null,
+        threadMode: job.threadMode,
+        threadKey: job.threadKey ?? null,
+        prompt: job.prompt,
+        scriptConfig,
+        responsibleMemberId: job.responsibleMemberId,
+      }),
+    )
+    .digest("hex");
+}
+
+function toLineageTriggerKind(
+  triggerKind: "schedule" | "manual" | "resume",
+): "cron" | "manual" | "resumed" {
+  if (triggerKind === "manual") return "manual";
+  if (triggerKind === "resume") return "resumed";
+  return "cron";
+}
 
 export type ScheduleRolePermissions = Readonly<
   Record<"owner" | "editor" | "viewer", readonly string[]>
@@ -596,8 +650,22 @@ export async function nextScheduledJobWakeAt(params: {
           and ${scheduledRuns.status} in ('queued', 'running')
           and ${scheduledRuns.leaseExpiresAt} is not null
       )`,
+      hasTerminalPaused: sql<boolean>`exists (
+        select 1
+        from ${scheduledRuns} r
+        inner join ${workspaceApprovals} a
+          on a.organization_id = r.organization_id
+         and a.id = r.approval_id::text
+        where r.organization_id = ${params.organizationId}
+          and r.status = 'paused_approval'
+          and a.status in ('rejected', 'vetoed', 'expired')
+      )`,
     })
     .from(sql`(select 1) as _automations_wake_probe`);
+
+  if (row?.hasTerminalPaused) {
+    return new Date(0);
+  }
 
   const candidates = [row?.nextJobAt, row?.nextLeaseAt]
     .filter((value): value is string => typeof value === "string" && value.length > 0)
@@ -1193,6 +1261,7 @@ export function installScheduledJobActions(options: {
             input.scheduleId
               ? eq(scheduledRuns.scheduleId, input.scheduleId)
               : undefined,
+            input.runId ? eq(scheduledRuns.id, input.runId) : undefined,
             input.status ? eq(scheduledRuns.status, input.status) : undefined,
           ),
         )
@@ -1411,7 +1480,10 @@ export function installScheduledJobActions(options: {
             "approvalId does not match the run's checkpoint approvalId",
           );
         }
-        if (run.status === "paused_approval") {
+        if (
+          run.status === "paused_approval" ||
+          (run.status === "running" && run.approvalId !== null)
+        ) {
           if (run.approvalId === null) {
             throw new ActionError(
               "CONFLICT",
@@ -1420,6 +1492,7 @@ export function installScheduledJobActions(options: {
           }
           const [prevApproval] = await ctx.tx
             .select({
+              action: workspaceApprovals.action,
               status: workspaceApprovals.status,
               checkpointState: workspaceApprovals.checkpointState,
             })
@@ -1431,10 +1504,11 @@ export function installScheduledJobActions(options: {
               ),
             )
             .for("update");
-          if (
-            prevApproval?.status !== "approved" ||
-            prevApproval.checkpointState !== "resumed"
-          ) {
+          const prevReady =
+            prevApproval?.status === "approved" &&
+            (prevApproval.action !== RUNNER_STEP_CHECKPOINT_ACTION ||
+              prevApproval.checkpointState === "resumed");
+          if (!prevReady) {
             throw new ActionError(
               "CONFLICT",
               "approvalId does not match the paused run's checkpoint approvalId",
@@ -1458,6 +1532,9 @@ export function installScheduledJobActions(options: {
             status: workspaceApprovals.status,
             action: workspaceApprovals.action,
             checkpointJson: workspaceApprovals.checkpointJson,
+            runId: workspaceApprovals.runId,
+            originKind: workspaceApprovals.originKind,
+            originRefId: workspaceApprovals.originRefId,
           })
           .from(workspaceApprovals)
           .where(
@@ -1470,28 +1547,140 @@ export function installScheduledJobActions(options: {
         if (!nextApproval) {
           throw new ActionError("NOT_FOUND", "Checkpoint approval not found");
         }
-        if (
-          nextApproval.status !== "pending" ||
-          nextApproval.action !== RUNNER_STEP_CHECKPOINT_ACTION
-        ) {
-          throw new ActionError(
-            "CONFLICT",
-            "approvalId must reference a pending runner checkpoint record",
-          );
-        }
-        if (
-          nextApproval.checkpointJson?.scheduleRunId !== run.id ||
-          (nextApproval.checkpointJson?.ownerUserId &&
-            nextApproval.checkpointJson.ownerUserId !== job.ownerUserId)
-        ) {
-          throw new ActionError(
-            "CONFLICT",
-            "Checkpoint approval does not belong to this scheduled run or owner",
-          );
+        if (nextApproval.action === RUNNER_STEP_CHECKPOINT_ACTION) {
+          if (nextApproval.status !== "pending") {
+            throw new ActionError(
+              "CONFLICT",
+              "approvalId must reference a pending runner checkpoint record",
+            );
+          }
+          if (
+            nextApproval.checkpointJson?.scheduleRunId !== run.id ||
+            nextApproval.checkpointJson?.ownerUserId !==
+              (job.ownerUserId ?? job.responsibleMemberId)
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Checkpoint approval does not belong to this scheduled run or owner",
+            );
+          }
+        } else {
+          if (
+            nextApproval.status !== "pending" &&
+            nextApproval.status !== "pending_veto"
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "approvalId must reference a pending or pending_veto approval record",
+            );
+          }
+          const tiedToRun =
+            nextApproval.runId === run.id &&
+            nextApproval.originRefId === run.id &&
+            nextApproval.originKind === "schedule";
+          if (!tiedToRun) {
+            throw new ActionError(
+              "CONFLICT",
+              "Approval does not belong to this scheduled run",
+            );
+          }
         }
       }
 
       const nowIso = new Date().toISOString();
+
+      if (input.pausedForApproval && input.resumeAfterApproval) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "Cannot set both pausedForApproval and resumeAfterApproval",
+        );
+      }
+
+      if (input.resumeAfterApproval) {
+        if (run.status !== "paused_approval") {
+          throw new ActionError(
+            "CONFLICT",
+            "Only paused_approval runs can resume after approval",
+          );
+        }
+        if (ctx.actor.id !== (job.ownerUserId ?? job.responsibleMemberId)) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Only the paired schedule owner can resume after approval",
+          );
+        }
+        const targetApprovalId = input.approvalId ?? run.approvalId;
+        if (!targetApprovalId) {
+          throw new ActionError(
+            "CONFLICT",
+            "Paused run is missing an approvalId",
+          );
+        }
+        const [approval] = await ctx.tx
+          .select({
+            id: workspaceApprovals.id,
+            action: workspaceApprovals.action,
+            status: workspaceApprovals.status,
+            checkpointState: workspaceApprovals.checkpointState,
+          })
+          .from(workspaceApprovals)
+          .where(
+            and(
+              eq(workspaceApprovals.organizationId, ctx.organizationId),
+              eq(workspaceApprovals.id, targetApprovalId),
+            ),
+          )
+          .for("update");
+        if (!approval) {
+          throw new ActionError("NOT_FOUND", "Approval record not found");
+        }
+        if (approval.status !== "approved") {
+          throw new ActionError(
+            "CONFLICT",
+            "Approval must be approved before resuming run",
+          );
+        }
+        if (approval.action === RUNNER_STEP_CHECKPOINT_ACTION) {
+          if (
+            approval.checkpointState !== "ready_to_resume" &&
+            approval.checkpointState !== "resumed"
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Checkpoint approval is not ready to resume",
+            );
+          }
+          if (approval.checkpointState === "ready_to_resume") {
+            await ctx.tx
+              .update(workspaceApprovals)
+              .set({ checkpointState: "resumed" })
+              .where(
+                and(
+                  eq(workspaceApprovals.organizationId, ctx.organizationId),
+                  eq(workspaceApprovals.id, approval.id),
+                ),
+              );
+          }
+        }
+        const refreshedLeaseExpiresAt = new Date(
+          Date.now() + DEFAULT_PAIRED_LEASE_MS,
+        ).toISOString();
+        const [resumedRun] = await ctx.tx
+          .update(scheduledRuns)
+          .set({
+            status: "running",
+            leaseExpiresAt: refreshedLeaseExpiresAt,
+            updatedAt: nowIso,
+          })
+          .where(
+            and(
+              eq(scheduledRuns.organizationId, ctx.organizationId),
+              eq(scheduledRuns.id, run.id),
+            ),
+          )
+          .returning();
+        return scheduledRunView(resumedRun!);
+      }
 
       if (input.pausedForApproval) {
         const [pausedRun] = await ctx.tx
@@ -1546,6 +1735,7 @@ export function installScheduledJobActions(options: {
         }
         const [settledApproval] = await ctx.tx
           .select({
+            action: workspaceApprovals.action,
             status: workspaceApprovals.status,
             checkpointState: workspaceApprovals.checkpointState,
           })
@@ -1557,10 +1747,11 @@ export function installScheduledJobActions(options: {
             ),
           )
           .for("update");
-        if (
-          settledApproval?.status !== "approved" ||
-          settledApproval.checkpointState !== "resumed"
-        ) {
+        const approvalReady =
+          settledApproval?.status === "approved" &&
+          (settledApproval.action !== RUNNER_STEP_CHECKPOINT_ACTION ||
+            settledApproval.checkpointState === "resumed");
+        if (!approvalReady) {
           throw new ActionError(
             "CONFLICT",
             "Checkpoint approval must be approved and resumed before settling run",
@@ -1672,7 +1863,14 @@ export function installScheduledJobActions(options: {
                     },
                     permissions: ["agents:manage"],
                     tx: sp,
-                  },
+                    [SCHEDULE_LINEAGE_CTX_SYMBOL]: {
+                      scheduleId: job.id,
+                      scheduleRunId: run.id,
+                      scheduleDefinitionHash:
+                        computeScheduleDefinitionHash(job),
+                      triggerKind: toLineageTriggerKind(run.triggerKind),
+                    } satisfies ScheduleLineageContext,
+                  } as ActionContext,
                 ),
               )) as { id?: string } | null;
               if (triggered && typeof triggered.id === "string") {
@@ -2208,11 +2406,12 @@ export function installScheduledJobActions(options: {
           );
       }
 
-      // Mark paused_approval runs whose checkpoint approval was rejected as failed.
+      // Mark paused_approval runs whose checkpoint approval was rejected, vetoed, or expired as failed.
       const rejectedPaused = await ctx.tx
         .select({
           runId: scheduledRuns.id,
           scheduleId: scheduledRuns.scheduleId,
+          approvalStatus: workspaceApprovals.status,
         })
         .from(scheduledRuns)
         .innerJoin(
@@ -2226,16 +2425,22 @@ export function installScheduledJobActions(options: {
           and(
             eq(scheduledRuns.organizationId, ctx.organizationId),
             eq(scheduledRuns.status, "paused_approval"),
-            eq(workspaceApprovals.status, "rejected"),
+            inArray(workspaceApprovals.status, ["rejected", "vetoed", "expired"]),
           ),
         );
 
       for (const row of rejectedPaused) {
+        const failureReason =
+          row.approvalStatus === "vetoed"
+            ? "Checkpoint approval vetoed"
+            : row.approvalStatus === "expired"
+              ? "Checkpoint approval expired"
+              : "Checkpoint approval rejected";
         const [failedRun] = await ctx.tx
           .update(scheduledRuns)
           .set({
             status: "failed",
-            error: "Checkpoint approval rejected",
+            error: failureReason,
             leaseToken: null,
             leaseExpiresAt: null,
             finishedAt: nowIso,
@@ -2294,6 +2499,10 @@ export function registerScheduledJobWorker(options: {
       "automations.schedule.delete",
       "workspace.approval.approve",
       "workspace.approval.reject",
+      "workspace.approval.veto",
+      "workspace.approval.runNow",
+      "workspace.approval.expireSweep",
+      "workspace.approval.expired",
     ],
     nextWakeAt: ({ db, organizationId }) =>
       nextScheduledJobWakeAt({ db, organizationId }),
@@ -2335,7 +2544,7 @@ export async function runScheduledJobsOnce(
         and(
           eq(scheduledRuns.organizationId, organizationId),
           eq(scheduledRuns.status, "paused_approval"),
-          eq(workspaceApprovals.status, "rejected"),
+          inArray(workspaceApprovals.status, ["rejected", "vetoed", "expired"]),
         ),
       )
       .limit(1);
@@ -2413,7 +2622,13 @@ export async function runScheduledJobsOnce(
           },
         },
         permissions: ["agents:manage"],
-      },
+        [SCHEDULE_LINEAGE_CTX_SYMBOL]: {
+          scheduleId: job.id,
+          scheduleRunId: run.id,
+          scheduleDefinitionHash: computeScheduleDefinitionHash(job),
+          triggerKind: toLineageTriggerKind(run.triggerKind),
+        } satisfies ScheduleLineageContext,
+      } as Principal,
       `schedule-agent:${run.id}`,
     )) as { id: string };
     return agentRun.id;

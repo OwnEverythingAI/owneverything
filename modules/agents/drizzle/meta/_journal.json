@@ -50,6 +50,13 @@
       "when": 1797108350302,
       "tag": "0006_lowly_rockslide",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797645893908,
+      "tag": "0007_shiny_satana",
+      "breakpoints": true
     }
   ]
 }

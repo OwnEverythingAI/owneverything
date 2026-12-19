@@ -1,5 +1,6 @@
 import {
   AutomationApprovalPort,
+  ScheduleStandingPort,
   defineEvent,
   PLUGIN_API_VERSION,
   type PluginManifest,
@@ -60,7 +61,7 @@ export const manifest: PluginManifest = {
     "automations.schedule.sweep",
   ],
   publishes: [AutomationsConfigurationPublished.type],
-  provides: [AutomationApprovalPort.key],
+  provides: [AutomationApprovalPort.key, ScheduleStandingPort.key],
   // Subscriptions follow published configuration over the typed events the
   // composition supplies (see createAutomationsPlugin), not a fixed list.
   subscribes: [],

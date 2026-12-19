@@ -162,6 +162,72 @@ test("a resolved card shows the outcome and offers no buttons", () => {
     { resolverName: null, inboxUrl: "https://workspace.test/approvals" },
   );
   assert.equal(rejected.text, "Rejected: inbox.reply.approve");
+
+  const vetoed = slackResolvedApprovalCard(
+    { ...approval, version: 2, status: "vetoed" },
+    { resolverName: "Ada Lovelace", inboxUrl: "https://workspace.test/approvals" },
+  );
+  assert.equal(vetoed.text, "Vetoed by Ada Lovelace: inbox.reply.approve");
+
+  const runNow = slackResolvedApprovalCard(
+    { ...approval, version: 2, status: "approved" },
+    {
+      resolverName: "Ada Lovelace",
+      inboxUrl: "https://workspace.test/approvals",
+      resolutionAction: "run_now",
+    },
+  );
+  assert.equal(
+    runNow.text,
+    "Executed immediately by Ada Lovelace: inbox.reply.approve",
+  );
+});
+
+test("veto-window card renders Cancel / Veto, Run Now, and deep-linked Review in Inbox buttons", () => {
+  const vetoCard = slackApprovalCard(
+    {
+      ...approval,
+      status: "pending_veto",
+      vetoExpiresAt: "2026-12-19T02:30:00.000Z",
+    },
+    {
+      inboxUrl: "https://workspace.test/approvals",
+      kind: "approval-veto-window",
+    },
+  );
+  assert.equal(
+    vetoCard.text,
+    "Auto-runs at 2026-12-19 02:30 UTC unless cancelled: inbox.reply.approve",
+  );
+  const actions = vetoCard.blocks.at(-1) as {
+    type: string;
+    elements: Array<{
+      action_id: string;
+      text: { text: string };
+      style?: string;
+      value: string;
+      url?: string;
+    }>;
+  };
+  assert.equal(actions.type, "actions");
+  assert.deepEqual(
+    actions.elements.map((e) => [e.action_id, e.text.text]),
+    [
+      [SLACK_APPROVAL_ACTIONS.veto, "Cancel / Veto"],
+      [SLACK_APPROVAL_ACTIONS.runNow, "Run Now"],
+      [SLACK_APPROVAL_ACTIONS.open, "Review in Inbox"],
+    ],
+  );
+  assert.equal(
+    actions.elements[2]?.url,
+    `https://workspace.test/approvals?id=${approval.id}`,
+  );
+  for (const element of actions.elements) {
+    assert.deepEqual(decodeApprovalCardValue(element.value), {
+      id: approval.id,
+      expectedVersion: 1,
+    });
+  }
 });
 
 test("handleSlackInteraction refuses other methods and stays off without a signing secret", async () => {
@@ -284,6 +350,31 @@ test("handleSlackInteraction rejects malformed payloads and other installations"
         actions: [
           {
             action_id: SLACK_APPROVAL_ACTIONS.reject,
+            value: encodeApprovalCardValue(approval),
+          },
+        ],
+      },
+    ],
+    [
+      {
+        ...base,
+        type: "block_actions",
+        actions: [
+          {
+            action_id: SLACK_APPROVAL_ACTIONS.veto,
+            value: "bad-json",
+            action_ts: "1800000000.000100",
+          },
+        ],
+      },
+    ],
+    [
+      {
+        ...base,
+        type: "block_actions",
+        actions: [
+          {
+            action_id: SLACK_APPROVAL_ACTIONS.runNow,
             value: encodeApprovalCardValue(approval),
           },
         ],

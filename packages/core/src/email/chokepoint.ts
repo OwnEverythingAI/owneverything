@@ -6,12 +6,14 @@ import {
   EmailBulkPort,
   EmailOutboundPort,
   EmailSendReceipt,
+  ExecutionAuthorizationPort,
   OutboundEmail,
   type BulkEmailRecipient,
   type EmailOutbound,
   type EmailTransportKind,
   type MailLane,
   type OutboundEmailHeaders,
+  type RecordReference,
   type RequesterKind,
   type SuppressionScope,
 } from "@owneverything/contracts";
@@ -21,6 +23,7 @@ import { PostgresOutboxEventBus } from "../events/postgres-outbox.ts";
 import type { PortRegistry } from "../plugins/ports.ts";
 import { loadApprovalPolicyStrict } from "../workspace/approval-policy.ts";
 import { workspaceApprovals } from "../workspace/approval-schema.ts";
+import { verifyExecutionAuthorizationInTx } from "../workspace/approvals.ts";
 import {
   emailDispatches,
   emailSenders,
@@ -177,6 +180,11 @@ export interface DispatchCommonOptions {
   approvalVersion?: number | null;
   approvalContentVersion?: number | null;
   approvalFingerprint?: string | null;
+  executionAuthorizationId?: string | null;
+  expectedAction?: string;
+  expectedActions?: readonly string[];
+  expectedContentFingerprint?: string;
+  expectedTargetRecordRef?: RecordReference | null;
   requesterKind?: RequesterKind;
   requesterId?: string | null;
   approvedBy?: string | null;
@@ -395,25 +403,69 @@ async function checkApprovalGateInTx(
   tx: DbExecutor,
   options: {
     organizationId: string;
+    ports?: PortRegistry;
     requesterKind?: RequesterKind;
     approvedBy?: string | null;
     approvalId?: string | null;
     approvalVersion?: number | null;
     approvalContentVersion?: number | null;
     approvalFingerprint?: string | null;
+    executionAuthorizationId?: string | null;
+    expectedAction?: string;
+    expectedActions?: readonly string[];
+    expectedContentFingerprint?: string;
+    expectedTargetRecordRef?: RecordReference | null;
   },
 ): Promise<string | null> {
-  const { content: policy } = await loadApprovalPolicyStrict(
-    tx,
-    options.organizationId,
-  );
-  if (
-    options.requesterKind &&
-    ["agent", "personal_ai", "automation"].includes(options.requesterKind) &&
-    policy.humanConfirmationForAiSends &&
-    !options.approvedBy
-  ) {
-    return "human_confirmation_required";
+  if (options.executionAuthorizationId) {
+    const hasActionBinding = Boolean(
+      options.expectedAction ||
+        (options.expectedActions && options.expectedActions.length > 0),
+    );
+    const hasScopeBinding = Boolean(
+      options.expectedTargetRecordRef || options.expectedContentFingerprint,
+    );
+    if (!hasActionBinding || !hasScopeBinding) {
+      return "authorization_invalid";
+    }
+    const verifier = options.ports?.get(ExecutionAuthorizationPort) ?? null;
+    const verifyInput = {
+      organizationId: options.organizationId,
+      executionAuthorizationId: options.executionAuthorizationId,
+      requireUnpausedGrant: true,
+      requireBinding: true,
+      ...(options.expectedAction ? { action: options.expectedAction } : {}),
+      ...(options.expectedActions
+        ? { expectedActions: options.expectedActions }
+        : {}),
+      ...(options.expectedContentFingerprint
+        ? { expectedContentFingerprint: options.expectedContentFingerprint }
+        : {}),
+      ...(options.expectedTargetRecordRef !== undefined
+        ? { expectedTargetRecordRef: options.expectedTargetRecordRef }
+        : {}),
+    };
+    const verification = verifier
+      ? await verifier.verifyInTx(tx, verifyInput)
+      : await verifyExecutionAuthorizationInTx(tx, verifyInput);
+    if (!verification.ok) {
+      return verification.policyRevoked
+        ? "authorization_revoked"
+        : "authorization_invalid";
+    }
+  } else {
+    const { content: policy } = await loadApprovalPolicyStrict(
+      tx,
+      options.organizationId,
+    );
+    if (
+      options.requesterKind &&
+      ["agent", "personal_ai", "automation"].includes(options.requesterKind) &&
+      policy.humanConfirmationForAiSends &&
+      !options.approvedBy
+    ) {
+      return "human_confirmation_required";
+    }
   }
 
   if (options.approvalId) {
@@ -981,6 +1033,7 @@ async function runSingleTwoTxDispatch(
       // 7. Human Confirmation & Approval Integrity.
       const approvalBlock = await checkApprovalGateInTx(tx, {
         organizationId: options.organizationId,
+        ports: options.ports,
         ...(options.requesterKind ? { requesterKind: options.requesterKind } : {}),
         ...(options.approvedBy !== undefined
           ? { approvedBy: options.approvedBy }
@@ -996,6 +1049,19 @@ async function runSingleTwoTxDispatch(
           : {}),
         ...(options.approvalFingerprint !== undefined
           ? { approvalFingerprint: options.approvalFingerprint }
+          : {}),
+        ...(options.executionAuthorizationId !== undefined
+          ? { executionAuthorizationId: options.executionAuthorizationId }
+          : {}),
+        ...(options.expectedAction ? { expectedAction: options.expectedAction } : {}),
+        ...(options.expectedActions
+          ? { expectedActions: options.expectedActions }
+          : {}),
+        ...(options.expectedContentFingerprint
+          ? { expectedContentFingerprint: options.expectedContentFingerprint }
+          : {}),
+        ...(options.expectedTargetRecordRef !== undefined
+          ? { expectedTargetRecordRef: options.expectedTargetRecordRef }
           : {}),
       });
       if (approvalBlock) {
@@ -1646,6 +1712,7 @@ export async function dispatchBulkEmail(
       if (!batchBlockReason) {
         batchBlockReason = await checkApprovalGateInTx(tx, {
           organizationId: input.organizationId,
+          ports: input.ports,
           ...(input.requesterKind ? { requesterKind: input.requesterKind } : {}),
           ...(input.approvedBy !== undefined
             ? { approvedBy: input.approvedBy }
@@ -1661,6 +1728,19 @@ export async function dispatchBulkEmail(
             : {}),
           ...(input.approvalFingerprint !== undefined
             ? { approvalFingerprint: input.approvalFingerprint }
+            : {}),
+          ...(input.executionAuthorizationId !== undefined
+            ? { executionAuthorizationId: input.executionAuthorizationId }
+            : {}),
+          ...(input.expectedAction ? { expectedAction: input.expectedAction } : {}),
+          ...(input.expectedActions
+            ? { expectedActions: input.expectedActions }
+            : {}),
+          ...(input.expectedContentFingerprint
+            ? { expectedContentFingerprint: input.expectedContentFingerprint }
+            : {}),
+          ...(input.expectedTargetRecordRef !== undefined
+            ? { expectedTargetRecordRef: input.expectedTargetRecordRef }
             : {}),
         });
       }

@@ -1,5 +1,258 @@
 import { createHmac, randomUUID } from "node:crypto";
+import type {
+  WorkspaceApproval,
+  WorkspaceApprovalPage,
+} from "@owneverything/contracts";
 import type { InvalidationHint } from "./types.ts";
+
+export interface PendingApprovalOutcomePayload {
+  readonly status: "pending_approval";
+  readonly approvalId: string;
+  readonly autoRunsAt?: string;
+}
+
+export interface WorkspaceApprovalResolvedPayload {
+  readonly approvalId: string;
+  readonly agentId?: string;
+  readonly runId?: string | null;
+  readonly action?: string;
+  readonly status: string;
+  readonly resolution?: string;
+  readonly resolvedBy?: string;
+}
+
+export function parsePendingApprovalOutcome(
+  value: unknown,
+): PendingApprovalOutcomePayload | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  if (
+    obj["status"] === "pending_approval" &&
+    typeof obj["approvalId"] === "string" &&
+    obj["approvalId"].trim().length > 0
+  ) {
+    const autoRunsAt =
+      typeof obj["autoRunsAt"] === "string" && obj["autoRunsAt"].trim().length > 0
+        ? obj["autoRunsAt"].trim()
+        : undefined;
+    return {
+      status: "pending_approval",
+      approvalId: obj["approvalId"].trim(),
+      ...(autoRunsAt !== undefined ? { autoRunsAt } : {}),
+    };
+  }
+  return null;
+}
+
+export function isActiveApprovalStatus(status: unknown): boolean {
+  return status === "pending" || status === "pending_veto";
+}
+
+export function isTerminalFailureApprovalStatus(status: unknown): boolean {
+  return (
+    status === "rejected" ||
+    status === "vetoed" ||
+    status === "expired" ||
+    status === "cancelled"
+  );
+}
+
+export function isUnsupportedActionError(err: unknown): boolean {
+  if (err instanceof WorkspaceActionError) {
+    if (err.status === 404 || err.status === 501) return true;
+    if (err.code === "UNKNOWN_ACTION" || err.code === "NOT_IMPLEMENTED") {
+      return true;
+    }
+    return /unknown action|not found|unsupported/i.test(err.message);
+  }
+  if (err instanceof Error) {
+    return /unknown action/i.test(err.message);
+  }
+  return false;
+}
+
+export function normalizeWorkspaceApproval(
+  raw: unknown,
+): WorkspaceApproval | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r["id"] !== "string" ||
+    !r["id"].trim() ||
+    typeof r["action"] !== "string" ||
+    !r["action"].trim() ||
+    typeof r["status"] !== "string" ||
+    !r["status"].trim()
+  ) {
+    return null;
+  }
+  return {
+    ...(r as unknown as WorkspaceApproval),
+    id: r["id"].trim(),
+    action: r["action"].trim(),
+    status: r["status"].trim() as WorkspaceApproval["status"],
+    ...(typeof r["version"] === "number" &&
+    Number.isInteger(r["version"]) &&
+    r["version"] >= 1
+      ? { version: r["version"] }
+      : {}),
+  };
+}
+
+export function normalizeWorkspaceApprovalPage(
+  raw: unknown,
+): WorkspaceApprovalPage {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { rows: [], nextAfter: null };
+  }
+  const r = raw as Record<string, unknown>;
+  const rawRows = Array.isArray(r["rows"]) ? r["rows"] : [];
+  const rows: WorkspaceApproval[] = [];
+  for (const item of rawRows) {
+    const normalized = normalizeWorkspaceApproval(item);
+    if (normalized) {
+      rows.push(normalized);
+    }
+  }
+  return {
+    rows,
+    nextAfter: typeof r["nextAfter"] === "string" ? r["nextAfter"] : null,
+  };
+}
+
+function isPendingVetoFilterUnsupportedError(err: unknown): boolean {
+  if (isUnsupportedActionError(err)) return true;
+  if (err instanceof WorkspaceActionError) {
+    return (
+      err.status === 400 ||
+      err.status === 422 ||
+      err.code === "INVALID_INPUT" ||
+      err.code === "VALIDATION_ERROR"
+    );
+  }
+  return (
+    err instanceof Error &&
+    /pending_veto|invalid.*status|validation/i.test(err.message)
+  );
+}
+
+function pickNewerApproval(
+  current: WorkspaceApproval,
+  candidate: WorkspaceApproval,
+): WorkspaceApproval {
+  const currentVersion =
+    typeof current.version === "number" ? current.version : 0;
+  const candidateVersion =
+    typeof candidate.version === "number" ? candidate.version : 0;
+  if (candidateVersion !== currentVersion) {
+    return candidateVersion > currentVersion ? candidate : current;
+  }
+  const currentResolved = Boolean(current.resolvedAt);
+  const candidateResolved = Boolean(candidate.resolvedAt);
+  if (candidateResolved !== currentResolved) {
+    return candidateResolved ? candidate : current;
+  }
+  if (
+    isActiveApprovalStatus(candidate.status) &&
+    !isActiveApprovalStatus(current.status)
+  ) {
+    return candidate;
+  }
+  return current;
+}
+
+/**
+ * Fetch active (`pending`, `pending_veto`) and recent approvals so older active
+ * items are never crowded out once more than `limit` resolved rows exist.
+ */
+export async function fetchWorkspaceApprovalsMerged(
+  client: Pick<WorkspaceClient, "callAction">,
+  limit = 50,
+): Promise<WorkspaceApproval[]> {
+  const [pendingRes, pendingVetoRes, recentRes] = await Promise.allSettled([
+    client.callAction<WorkspaceApprovalPage>("workspace.approval.list", {
+      status: "pending",
+      limit,
+    }),
+    client.callAction<WorkspaceApprovalPage>("workspace.approval.list", {
+      status: "pending_veto",
+      limit,
+    }),
+    client.callAction<WorkspaceApprovalPage>("workspace.approval.list", {
+      limit,
+    }),
+  ]);
+
+  if (recentRes.status === "rejected") {
+    throw recentRes.reason;
+  }
+  if (pendingRes.status === "rejected") {
+    throw pendingRes.reason;
+  }
+  if (
+    pendingVetoRes.status === "rejected" &&
+    !isPendingVetoFilterUnsupportedError(pendingVetoRes.reason)
+  ) {
+    throw pendingVetoRes.reason;
+  }
+
+  const byId = new Map<string, WorkspaceApproval>();
+  const ingest = (rawPage: unknown) => {
+    const page = normalizeWorkspaceApprovalPage(rawPage);
+    for (const row of page.rows) {
+      const existing = byId.get(row.id);
+      byId.set(row.id, existing ? pickNewerApproval(existing, row) : row);
+    }
+  };
+
+  ingest(recentRes.value);
+  ingest(pendingRes.value);
+  if (pendingVetoRes.status === "fulfilled") {
+    ingest(pendingVetoRes.value);
+  }
+
+  return [...byId.values()].sort((a, b) => {
+    const aMs = typeof a.requestedAt === "string" ? Date.parse(a.requestedAt) : 0;
+    const bMs = typeof b.requestedAt === "string" ? Date.parse(b.requestedAt) : 0;
+    return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0);
+  });
+}
+
+export function parseWorkspaceApprovalResolvedEvent(
+  raw: unknown,
+): WorkspaceApprovalResolvedPayload | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r["approvalId"] !== "string" ||
+    !r["approvalId"].trim() ||
+    typeof r["status"] !== "string" ||
+    !r["status"].trim()
+  ) {
+    return null;
+  }
+  return {
+    approvalId: r["approvalId"].trim(),
+    ...(typeof r["agentId"] === "string" ? { agentId: r["agentId"] } : {}),
+    ...(r["runId"] === null || typeof r["runId"] === "string"
+      ? { runId: r["runId"] }
+      : {}),
+    ...(typeof r["action"] === "string" ? { action: r["action"] } : {}),
+    status: r["status"].trim(),
+    ...(typeof r["resolution"] === "string" && r["resolution"].trim()
+      ? { resolution: r["resolution"].trim() }
+      : {}),
+    ...(typeof r["resolvedBy"] === "string"
+      ? { resolvedBy: r["resolvedBy"] }
+      : {}),
+  };
+}
 
 export class WorkspaceActionError extends Error {
   readonly status: number;
@@ -347,6 +600,16 @@ function parseInvalidationHint(rawData: string): InvalidationHint | null {
   }
 }
 
+export interface CallActionOptions {
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+  readonly pairedScheduleLease?:
+    | {
+        readonly scheduleRunId: string;
+        readonly leaseToken: string;
+      }
+    | undefined;
+}
+
 export class WorkspaceClient {
   readonly workspaceId: string;
   readonly origin: string;
@@ -385,6 +648,7 @@ export class WorkspaceClient {
     input: unknown,
     idempotencyKey?: string,
     signal?: AbortSignal,
+    options?: CallActionOptions,
   ): Promise<TResult> {
     const url = `${this.origin}/api/actions`;
     const body = JSON.stringify({
@@ -393,9 +657,25 @@ export class WorkspaceClient {
       ...(idempotencyKey ? { idempotencyKey } : {}),
     });
 
+    const extraHeaders: Record<string, string> = {};
+    if (options?.headers) {
+      for (const [k, v] of Object.entries(options.headers)) {
+        if (typeof v === "string" && v.length > 0) {
+          extraHeaders[k] = v;
+        }
+      }
+    }
+    if (options?.pairedScheduleLease) {
+      extraHeaders["x-owneverything-schedule-run-id"] =
+        options.pairedScheduleLease.scheduleRunId;
+      extraHeaders["x-owneverything-schedule-lease"] =
+        options.pairedScheduleLease.leaseToken;
+    }
+
     const response = await fetchNoRedirect(this.#fetch, url, {
       method: "POST",
       headers: {
+        ...extraHeaders,
         "Content-Type": "application/json",
         Authorization: `Bearer ${this.#token}`,
       },

@@ -3,18 +3,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type {
-  AgentRun,
-  AgentRunRequest,
-  ClaimApprovalCheckpointResumeResult,
-  ClaimPairedScheduledRunsResult,
-  RequestApprovalCheckpointResult,
-  RunnerStepCheckpoint,
-  ScheduledJob,
-  ScheduledJobRun,
-  ScheduledScriptStep,
-  WorkspaceApproval,
-  WorkspaceApprovalPage,
+import {
+  ReportPairedScheduledRun,
+  type AgentRun,
+  type AgentRunRequest,
+  type ClaimApprovalCheckpointResumeResult,
+  type ClaimPairedScheduledRunsResult,
+  type RequestApprovalCheckpointResult,
+  type RunnerStepCheckpoint,
+  type ScheduledJob,
+  type ScheduledJobRun,
+  type ScheduledScriptStep,
+  type WorkspaceApproval,
 } from "@owneverything/contracts";
 import type { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import {
@@ -40,12 +40,19 @@ import {
   type PausedCheckpointEntry,
   type RunUpdateEvent,
   type ScheduledJobWithWorkspace,
+  type WorkspaceApprovalDecision,
   type WorkspaceSyncState,
 } from "./types.ts";
 import {
   WorkspaceActionError,
   WorkspaceClient,
+  fetchWorkspaceApprovalsMerged,
+  isActiveApprovalStatus,
+  isTerminalFailureApprovalStatus,
+  isUnsupportedActionError,
+  normalizeWorkspaceApproval,
   normalizeWorkspaceOrigin,
+  parsePendingApprovalOutcome,
 } from "./workspace-client.ts";
 import type { WorkspaceConnectionRegistry } from "./workspace-connection.ts";
 
@@ -579,6 +586,74 @@ function resolveRequestedWorkingDir(
     );
   }
   return assertGrantedWorkingDir(explicitWorkingDir.trim(), grantedFolders);
+}
+
+function isExplicitResumeAfterApprovalFieldError(err: unknown): boolean {
+  if (!(err instanceof WorkspaceActionError)) {
+    return false;
+  }
+  return (
+    (err.status === 400 ||
+      err.status === 422 ||
+      err.code === "INVALID_INPUT" ||
+      err.code === "VALIDATION_ERROR") &&
+    /resumeAfterApproval/i.test(err.message) &&
+    /unrecognized|unexpected|unknown|invalid/i.test(err.message)
+  );
+}
+
+function isExplicitRunIdFieldError(err: unknown): boolean {
+  if (!(err instanceof WorkspaceActionError)) {
+    return false;
+  }
+  return (
+    (err.status === 400 ||
+      err.status === 422 ||
+      err.code === "INVALID_INPUT" ||
+      err.code === "VALIDATION_ERROR") &&
+    /\brunId\b/i.test(err.message) &&
+    /unrecognized|unexpected|unknown|invalid/i.test(err.message)
+  );
+}
+
+function isGenericZodBadRequestError(err: unknown): boolean {
+  return (
+    err instanceof WorkspaceActionError &&
+    err.status === 400 &&
+    !err.code &&
+    err.message.trim() === "Check the submitted fields"
+  );
+}
+
+function isTerminalLeaseReactivationError(err: unknown): boolean {
+  if (!(err instanceof WorkspaceActionError)) {
+    return false;
+  }
+  if (
+    err.code === "UNKNOWN_ACTION" ||
+    err.code === "NOT_IMPLEMENTED" ||
+    err.status === 501 ||
+    err.status === 408 ||
+    err.status === 429
+  ) {
+    return false;
+  }
+  if (err.status === 404) {
+    return (
+      err.code === "NOT_FOUND" ||
+      /scheduled run|not found|skipped_offline/i.test(err.message)
+    );
+  }
+  if (err.status >= 400 && err.status < 500) {
+    return true;
+  }
+  return (
+    err.code === "CONFLICT" ||
+    err.code === "FORBIDDEN" ||
+    err.code === "NOT_FOUND" ||
+    err.code === "INVALID_INPUT" ||
+    err.code === "VALIDATION_ERROR"
+  );
 }
 
 export class PairedRunner {
@@ -1309,11 +1384,8 @@ export class PairedRunner {
     const targets = this.#selectWorkspaces(workspaceId);
     const settled = await Promise.allSettled(
       targets.map(async (rt) => {
-        const page = await rt.client.callAction<WorkspaceApprovalPage>(
-          "workspace.approval.list",
-          { status: "pending", limit: 50 },
-        );
-        return page.rows.map((approval) => ({
+        const approvals = await fetchWorkspaceApprovalsMerged(rt.client, 50);
+        return approvals.map((approval) => ({
           workspaceId: rt.config.id,
           workspaceName: rt.config.name,
           approval,
@@ -1341,7 +1413,7 @@ export class PairedRunner {
   async resolveApproval(params: {
     readonly workspaceId: string;
     readonly approvalId: string;
-    readonly decision: "approve" | "reject";
+    readonly decision: WorkspaceApprovalDecision;
     readonly expectedVersion?: number | undefined;
     readonly note?: string | undefined;
   }): Promise<WorkspaceApproval> {
@@ -1352,18 +1424,37 @@ export class PairedRunner {
     const action =
       params.decision === "approve"
         ? "workspace.approval.approve"
-        : "workspace.approval.reject";
-    const resolved = await rt.client.callAction<WorkspaceApproval>(
-      action,
-      {
-        id: params.approvalId,
-        ...(params.expectedVersion !== undefined
-          ? { expectedVersion: params.expectedVersion }
-          : {}),
-        ...(params.note ? { note: params.note } : {}),
-      },
-      `desktop-approval:${params.approvalId}:${params.decision}`,
-    );
+        : params.decision === "reject"
+          ? "workspace.approval.reject"
+          : params.decision === "veto"
+            ? "workspace.approval.veto"
+            : "workspace.approval.runNow";
+    let resolved: WorkspaceApproval;
+    try {
+      resolved = await rt.client.callAction<WorkspaceApproval>(
+        action,
+        {
+          id: params.approvalId,
+          ...(params.expectedVersion !== undefined
+            ? { expectedVersion: params.expectedVersion }
+            : {}),
+          ...(params.note ? { note: params.note } : {}),
+        },
+        `desktop-approval:${params.approvalId}:${params.decision}`,
+      );
+    } catch (err) {
+      if (
+        (params.decision === "veto" || params.decision === "run_now") &&
+        isUnsupportedActionError(err)
+      ) {
+        throw new WorkspaceActionError(
+          err instanceof WorkspaceActionError ? err.status : 404,
+          `Workspace server does not support ${action}; open in the workspace app to manage this approval.`,
+          "UNSUPPORTED_ACTION",
+        );
+      }
+      throw err;
+    }
     await this.#enqueueWorkspaceWork(params.workspaceId, async () => {
       await this.#checkPausedCheckpointsForWorkspace(rt);
     });
@@ -1698,11 +1789,11 @@ export class PairedRunner {
 
   async #syncApprovalsAndCheckpoints(rt: WorkspaceRuntime): Promise<void> {
     try {
-      const page = await rt.client.callAction<WorkspaceApprovalPage>(
-        "workspace.approval.list",
-        { status: "pending", limit: 50 },
-      );
-      for (const item of page.rows) {
+      const approvals = await fetchWorkspaceApprovalsMerged(rt.client, 50);
+      for (const item of approvals) {
+        if (!isActiveApprovalStatus(item.status)) {
+          continue;
+        }
         if (!rt.seenApprovals.has(item.id)) {
           rt.seenApprovals.add(item.id);
           this.#hooks.onApprovalNotification?.({
@@ -1711,6 +1802,10 @@ export class PairedRunner {
             approvalId: item.id,
             action: item.action,
             riskTier: item.riskTier,
+            status: item.status,
+            ...(item.vetoExpiresAt !== undefined
+              ? { vetoExpiresAt: item.vetoExpiresAt }
+              : {}),
             ...(item.checkpoint?.stepTitle
               ? { stepTitle: item.checkpoint.stepTitle }
               : {}),
@@ -1731,6 +1826,85 @@ export class PairedRunner {
     await this.#checkPausedCheckpointsForWorkspace(rt);
   }
 
+  async #reactivatePausedScheduleLease(params: {
+    readonly rt: WorkspaceRuntime;
+    readonly entry: PausedCheckpointEntry;
+    readonly pausedReportRejected: boolean;
+  }): Promise<
+    | { readonly outcome: "reactivated" | "unsupported" }
+    | { readonly outcome: "terminal_failed" | "retry"; readonly error: string }
+  > {
+    const reportPayload = {
+      runId: params.entry.scheduleRunId,
+      leaseToken: params.entry.leaseToken,
+      ...(params.pausedReportRejected
+        ? {}
+        : { approvalId: params.entry.approvalId }),
+      resumeAfterApproval: true,
+    };
+    const parsedReportPayload = ReportPairedScheduledRun.safeParse(reportPayload);
+    if (!parsedReportPayload.success) {
+      const issueMsg = parsedReportPayload.error.issues
+        .map(
+          (issue) => `${issue.path.join(".") || "payload"}: ${issue.message}`,
+        )
+        .join("; ");
+      return {
+        outcome: "terminal_failed",
+        error: `Invalid scheduled run resume payload for ${params.entry.scheduleRunId}: ${issueMsg}`,
+      };
+    }
+
+    try {
+      await params.rt.client.callAction(
+        "automations.schedule.reportPaired",
+        parsedReportPayload.data,
+        `resume-after-approval:${params.entry.scheduleRunId}:${params.entry.approvalId}`,
+      );
+    } catch (err) {
+      if (
+        isExplicitResumeAfterApprovalFieldError(err) ||
+        isGenericZodBadRequestError(err)
+      ) {
+        return { outcome: "unsupported" };
+      }
+      const message =
+        err instanceof Error
+          ? err.message
+          : `Failed to reactivate scheduled run ${params.entry.scheduleRunId} after approval`;
+      if (isTerminalLeaseReactivationError(err)) {
+        return { outcome: "terminal_failed", error: message };
+      }
+      return { outcome: "retry", error: message };
+    }
+
+    if (!params.entry.leaseToken) {
+      return { outcome: "reactivated" };
+    }
+
+    try {
+      await params.rt.client.callAction(
+        "automations.schedule.renewPairedLease",
+        {
+          runId: params.entry.scheduleRunId,
+          leaseToken: params.entry.leaseToken,
+          leaseSeconds: this.#leaseSeconds,
+        },
+        `renew-on-resume:${params.entry.scheduleRunId}:${Date.now()}`,
+      );
+      return { outcome: "reactivated" };
+    } catch (renewErr) {
+      const message =
+        renewErr instanceof Error
+          ? renewErr.message
+          : `Failed to verify live lease for scheduled run ${params.entry.scheduleRunId} on resume`;
+      if (isTerminalLeaseReactivationError(renewErr)) {
+        return { outcome: "terminal_failed", error: message };
+      }
+      return { outcome: "retry", error: message };
+    }
+  }
+
   async #checkPausedCheckpointsForWorkspace(
     rt: WorkspaceRuntime,
   ): Promise<void> {
@@ -1738,17 +1912,29 @@ export class PairedRunner {
       (cp) => cp.workspaceId === rt.config.id,
     );
     for (const entry of entries) {
-      let approval: WorkspaceApproval;
+      let rawApproval: unknown;
       try {
-        approval = await rt.client.callAction<WorkspaceApproval>(
+        rawApproval = await rt.client.callAction<WorkspaceApproval>(
           "workspace.approval.get",
           { id: entry.approvalId },
         );
       } catch {
         continue;
       }
+      const approval = normalizeWorkspaceApproval(rawApproval);
+      if (!approval) {
+        continue;
+      }
 
-      if (approval.status === "pending") {
+      const resumeCtx = entry.checkpoint.resumeContext ?? {};
+      const isActionApproval = resumeCtx["suspensionKind"] === "action_approval";
+      const pausedReportRejected = resumeCtx["reportPausedRejected"] === true;
+      const suspendedStepIndex =
+        typeof resumeCtx["suspendedStepIndex"] === "number"
+          ? resumeCtx["suspendedStepIndex"]
+          : entry.checkpoint.stepIndex;
+
+      if (isActiveApprovalStatus(approval.status)) {
         if (
           typeof approval.version === "number" &&
           approval.version !== entry.expectedVersion
@@ -1771,24 +1957,25 @@ export class PairedRunner {
       }
 
       const approvalStatusStr = String(approval.status);
-      if (
-        approvalStatusStr === "rejected" ||
-        approvalStatusStr === "expired" ||
-        approvalStatusStr === "cancelled"
-      ) {
+      if (isTerminalFailureApprovalStatus(approvalStatusStr)) {
+        const kindLabel = isActionApproval ? "Action approval" : "Checkpoint approval";
         const failReason =
           approvalStatusStr === "rejected"
             ? approval.resolutionNote
-              ? `Checkpoint approval rejected: ${approval.resolutionNote}`
-              : "Checkpoint approval rejected"
-            : `Checkpoint approval ${approvalStatusStr}`;
+              ? `${kindLabel} rejected: ${approval.resolutionNote}`
+              : `${kindLabel} rejected`
+            : approvalStatusStr === "vetoed"
+              ? approval.resolutionNote
+                ? `${kindLabel} vetoed: ${approval.resolutionNote}`
+                : `${kindLabel} vetoed`
+              : `${kindLabel} ${approvalStatusStr}`;
         await rt.client
           .callAction(
             "automations.schedule.reportPaired",
             {
               runId: entry.scheduleRunId,
               leaseToken: entry.leaseToken,
-              approvalId: entry.approvalId,
+              ...(pausedReportRejected ? {} : { approvalId: entry.approvalId }),
               exitCode: 1,
               error: truncateText(failReason, MAX_REPORT_ERROR_CHARS),
             },
@@ -1797,12 +1984,12 @@ export class PairedRunner {
           .catch(() => {});
 
         if (this.#threadHost) {
-          if (approvalStatusStr === "rejected") {
+          if (approvalStatusStr === "rejected" || approvalStatusStr === "vetoed") {
             await this.#threadHost
               .syncResolvedWorkspaceApproval({
                 workspaceId: rt.config.id,
                 approvalId: entry.approvalId,
-                decision: "reject",
+                decision: approvalStatusStr === "vetoed" ? "veto" : "reject",
                 ...(approval.resolutionNote
                   ? { note: approval.resolutionNote }
                   : {}),
@@ -1821,7 +2008,7 @@ export class PairedRunner {
             await this.#threadHost
               .finishProjectedTurn({
                 threadId: entry.threadId,
-                turnId: `turn-${entry.scheduleRunId}-s${entry.checkpoint.stepIndex}`,
+                turnId: `turn-${entry.scheduleRunId}-s${suspendedStepIndex}`,
                 status: "failed",
                 errorMessage: failReason,
               })
@@ -1841,31 +2028,439 @@ export class PairedRunner {
         continue;
       }
 
-      if (
-        approval.status === "approved" &&
-        approval.checkpointState === "ready_to_resume"
-      ) {
-        const resumed =
-          await rt.client.callAction<ClaimApprovalCheckpointResumeResult>(
-            "workspace.approval.claimResume",
-            {
-              id: entry.approvalId,
-              expectedVersion: approval.version,
-            },
-            `claim-resume:${entry.approvalId}:${approval.version}`,
+      if (approvalStatusStr === "approved" && isActionApproval) {
+        let serverRunBlockedReason: string | null = null;
+        let serverRunCheckTransientErr: unknown = null;
+        try {
+          let serverRun: ScheduledJobRun | undefined;
+          let fallbackNeeded = false;
+
+          if (!ReportPairedScheduledRun.shape.runId.safeParse(entry.scheduleRunId).success) {
+            serverRunBlockedReason = `Scheduled run ${entry.scheduleRunId} has invalid runId format; refusing to resume remaining steps`;
+          } else {
+            try {
+              const byIdRes = await rt.client.callAction<{
+                runs?: readonly ScheduledJobRun[];
+              }>("automations.schedule.runs", {
+                scheduleId: entry.scheduleId,
+                runId: entry.scheduleRunId,
+                limit: 1,
+              });
+              const byIdRuns = byIdRes.runs ?? [];
+              const matched = byIdRuns.find((r) => r.id === entry.scheduleRunId);
+              if (matched) {
+                serverRun = matched;
+              } else if (byIdRuns.length === 0) {
+                serverRunBlockedReason = `Scheduled run ${entry.scheduleRunId} was not found in server schedule runs; refusing to resume remaining steps`;
+              } else {
+                // Server/mock returned runs for scheduleId without filtering by runId
+                fallbackNeeded = true;
+              }
+            } catch (byIdErr) {
+              if (
+                isGenericZodBadRequestError(byIdErr) ||
+                isExplicitRunIdFieldError(byIdErr)
+              ) {
+                fallbackNeeded = true;
+              } else {
+                throw byIdErr;
+              }
+            }
+          }
+
+          if (fallbackNeeded && !serverRun && !serverRunBlockedReason) {
+            const pausedRes = await rt.client.callAction<{
+              runs?: readonly ScheduledJobRun[];
+            }>("automations.schedule.runs", {
+              scheduleId: entry.scheduleId,
+              status: "paused_approval",
+              limit: 100,
+            });
+            const pausedRuns = pausedRes.runs ?? [];
+            serverRun = pausedRuns.find((r) => r.id === entry.scheduleRunId);
+            if (!serverRun) {
+              const recentRes = await rt.client.callAction<{
+                runs?: readonly ScheduledJobRun[];
+              }>("automations.schedule.runs", {
+                scheduleId: entry.scheduleId,
+                limit: 100,
+              });
+              const recentRuns = recentRes.runs ?? [];
+              serverRun = recentRuns.find((r) => r.id === entry.scheduleRunId);
+              if (!serverRun) {
+                if (pausedRuns.length < 100 && recentRuns.length < 100) {
+                  serverRunBlockedReason = `Scheduled run ${entry.scheduleRunId} was not found in server schedule runs; refusing to resume remaining steps`;
+                } else {
+                  serverRunCheckTransientErr = new Error(
+                    `Scheduled run ${entry.scheduleRunId} omitted from 100-run fallback pages; deferring resume`,
+                  );
+                }
+              }
+            }
+          }
+
+          if (!serverRunBlockedReason && !serverRunCheckTransientErr && serverRun) {
+            if (
+              serverRun.status !== "paused_approval" &&
+              serverRun.status !== "running"
+            ) {
+              serverRunBlockedReason = `Scheduled run ${entry.scheduleRunId} is no longer active on server (status: ${serverRun.status}); refusing to resume remaining steps`;
+            } else {
+              const serverApprovalId = (
+                serverRun as { approvalId?: unknown }
+              ).approvalId;
+              if (
+                typeof serverApprovalId === "string" &&
+                serverApprovalId.trim().length > 0 &&
+                serverApprovalId !== entry.approvalId
+              ) {
+                serverRunBlockedReason = `Scheduled run ${entry.scheduleRunId} is bound to a different approval (${serverApprovalId}); refusing to resume remaining steps`;
+              }
+            }
+          }
+        } catch (runCheckErr) {
+          if (isUnsupportedActionError(runCheckErr)) {
+            if (pausedReportRejected) {
+              serverRunBlockedReason = `Scheduled run ${entry.scheduleRunId} pause report was rejected and server run state cannot be verified; refusing to resume remaining steps`;
+            }
+          } else {
+            serverRunCheckTransientErr = runCheckErr;
+          }
+        }
+
+        if (serverRunCheckTransientErr) {
+          this.#hooks.onDiagnostic?.(
+            `Deferring action-approval resume for ${entry.scheduleRunId}: failed to verify server run status (${
+              serverRunCheckTransientErr instanceof Error
+                ? serverRunCheckTransientErr.message
+                : String(serverRunCheckTransientErr)
+            })`,
           );
+          continue;
+        }
+
         await this.#threadHost
           ?.syncResolvedWorkspaceApproval({
             workspaceId: rt.config.id,
             approvalId: entry.approvalId,
+            decision: "approve",
+            ...(approval.resolutionNote ? { note: approval.resolutionNote } : {}),
+          })
+          .catch(() => {});
+
+        if (serverRunBlockedReason) {
+          this.#hooks.onDiagnostic?.(serverRunBlockedReason);
+          if (entry.threadId && this.#threadHost) {
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: entry.threadId,
+                turnId: `turn-${entry.scheduleRunId}-s${suspendedStepIndex}`,
+                status: "failed",
+                errorMessage: serverRunBlockedReason,
+              })
+              .catch(() => {});
+          }
+          this.#pausedCheckpoints.delete(entry.approvalId);
+          await this.#removePersistedPausedCheckpoint(entry.approvalId);
+          this.#hooks.onRunUpdate?.({
+            workspaceId: rt.config.id,
+            kind: "scheduled_run",
+            id: entry.scheduleRunId,
+            status: "failed",
+            error: serverRunBlockedReason,
+          });
+          continue;
+        }
+
+        const reactivateResult = await this.#reactivatePausedScheduleLease({
+          rt,
+          entry,
+          pausedReportRejected,
+        });
+        if (reactivateResult.outcome === "retry") {
+          this.#hooks.onDiagnostic?.(
+            `Deferring action-approval resume for ${entry.scheduleRunId} (transient lease reactivation error): ${reactivateResult.error}`,
+          );
+          continue;
+        }
+        if (reactivateResult.outcome === "terminal_failed") {
+          this.#hooks.onDiagnostic?.(reactivateResult.error);
+          if (entry.threadId && this.#threadHost) {
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: entry.threadId,
+                turnId: `turn-${entry.scheduleRunId}-s${suspendedStepIndex}`,
+                status: "failed",
+                errorMessage: reactivateResult.error,
+              })
+              .catch(() => {});
+          }
+          this.#pausedCheckpoints.delete(entry.approvalId);
+          await this.#removePersistedPausedCheckpoint(entry.approvalId);
+          this.#hooks.onRunUpdate?.({
+            workspaceId: rt.config.id,
+            kind: "scheduled_run",
+            id: entry.scheduleRunId,
+            status: "failed",
+            error: reactivateResult.error,
+          });
+          continue;
+        }
+
+        const suspendedAction =
+          typeof resumeCtx["suspendedAction"] === "string"
+            ? resumeCtx["suspendedAction"]
+            : approval.action;
+        const resolutionTag =
+          typeof (approval as { resolution?: unknown }).resolution === "string"
+            ? (approval as { resolution?: string }).resolution
+            : undefined;
+        const stepSummaryText =
+          resolutionTag === "veto_elapsed"
+            ? `Action "${suspendedAction}" auto-executed after veto window elapsed`
+            : `Action "${suspendedAction}" approved`;
+
+        if (entry.threadId && this.#threadHost) {
+          await this.#threadHost
+            .appendProjectedOutput({
+              threadId: entry.threadId,
+              turnId: `turn-${entry.scheduleRunId}-s${suspendedStepIndex}`,
+              toolSummary: {
+                text: stepSummaryText,
+                metadata: {
+                  kind: "action",
+                  stepIndex: suspendedStepIndex,
+                  action: suspendedAction,
+                  approvalId: entry.approvalId,
+                },
+              },
+            })
+            .catch(() => {});
+          await this.#threadHost
+            .finishProjectedTurn({
+              threadId: entry.threadId,
+              turnId: `turn-${entry.scheduleRunId}-s${suspendedStepIndex}`,
+              status: "completed",
+              finalText: stepSummaryText,
+            })
+            .catch(() => {});
+        }
+
+        this.#pausedCheckpoints.delete(entry.approvalId);
+        await this.#removePersistedPausedCheckpoint(entry.approvalId);
+
+        const resumedPriorOutputs = Array.isArray(resumeCtx["outputs"])
+          ? (resumeCtx["outputs"] as unknown[]).filter(
+              (v): v is string => typeof v === "string",
+            )
+          : entry.priorOutputs;
+        const approvalStepOutput = JSON.stringify({
+          approved: true,
+          approvalId: entry.approvalId,
+          ...(resolutionTag ? { resolution: resolutionTag } : {}),
+          ...(approval.executionReceiptKey
+            ? { executionReceiptKey: approval.executionReceiptKey }
+            : {}),
+        });
+        const resumedConfigVersion =
+          typeof resumeCtx["configVersion"] === "string" &&
+          resumeCtx["configVersion"].trim()
+            ? resumeCtx["configVersion"].trim()
+            : undefined;
+        const resumedThreadKey =
+          typeof resumeCtx["threadKey"] === "string" &&
+          resumeCtx["threadKey"].trim()
+            ? resumeCtx["threadKey"].trim()
+            : null;
+        const resumedThreadMode =
+          typeof resumeCtx["threadMode"] === "string" &&
+          resumeCtx["threadMode"].trim()
+            ? resumeCtx["threadMode"].trim()
+            : "fresh";
+        await this.#runPipelineWithLeaseRenewal({
+          rt,
+          scheduleId: entry.scheduleId,
+          scheduleName:
+            typeof resumeCtx["scheduleName"] === "string"
+              ? resumeCtx["scheduleName"]
+              : undefined,
+          scheduleRunId: entry.scheduleRunId,
+          leaseToken: entry.leaseToken,
+          renewLeaseToken:
+            reactivateResult.outcome === "unsupported"
+              ? null
+              : entry.leaseToken,
+          configVersion: resumedConfigVersion,
+          threadMode: resumedThreadMode,
+          threadKey: resumedThreadKey,
+          wakeAgentId: entry.wakeAgentId ?? null,
+          steps: entry.checkpoint.remainingSteps.map((s) => ({
+            stepIndex: s.stepIndex,
+            title: s.title,
+            kind: s.kind,
+            spec: s.spec,
+            requiresApproval: s.spec["requiresApproval"] === true,
+          })),
+          totalSteps: entry.checkpoint.totalSteps,
+          defaultWorkingDir: entry.checkpoint.workingDir,
+          ...(pausedReportRejected ? {} : { approvalId: entry.approvalId }),
+          alreadyApprovedFirstStep: false,
+          priorOutputs: [...resumedPriorOutputs, approvalStepOutput],
+        });
+        continue;
+      }
+
+      if (
+        approvalStatusStr === "approved" &&
+        (approval.checkpointState === "ready_to_resume" ||
+          (approval.checkpointState === "resumed" &&
+            (resumeCtx["checkpointClaimed"] === true ||
+              typeof resumeCtx["claimAttemptVersion"] === "number")))
+      ) {
+        let currentEntry = entry;
+        let currentResumeCtx = resumeCtx;
+        let resumed: ClaimApprovalCheckpointResumeResult;
+        if (currentResumeCtx["checkpointClaimed"] === true) {
+          resumed = {
+            approvalId: currentEntry.approvalId,
+            version: approval.version ?? currentEntry.expectedVersion,
+            checkpoint: currentEntry.checkpoint,
+          };
+        } else {
+          const claimVersion =
+            typeof currentResumeCtx["claimAttemptVersion"] === "number"
+              ? currentResumeCtx["claimAttemptVersion"]
+              : (approval.version ?? currentEntry.expectedVersion);
+          if (typeof currentResumeCtx["claimAttemptVersion"] !== "number") {
+            const nextResumeCtx: Record<string, unknown> = {
+              ...currentResumeCtx,
+              claimAttemptVersion: claimVersion,
+            };
+            currentEntry = {
+              ...currentEntry,
+              checkpoint: {
+                ...currentEntry.checkpoint,
+                resumeContext: nextResumeCtx,
+              },
+            };
+            currentResumeCtx = nextResumeCtx;
+            this.#pausedCheckpoints.set(currentEntry.approvalId, currentEntry);
+            await this.#persistPausedCheckpoint(currentEntry);
+          }
+          try {
+            resumed =
+              await rt.client.callAction<ClaimApprovalCheckpointResumeResult>(
+                "workspace.approval.claimResume",
+                {
+                  id: currentEntry.approvalId,
+                  expectedVersion: claimVersion,
+                },
+                `claim-resume:${currentEntry.approvalId}`,
+              );
+          } catch (claimErr) {
+            const claimMessage =
+              claimErr instanceof Error
+                ? claimErr.message
+                : `Failed to claim checkpoint resume for ${currentEntry.approvalId}`;
+            if (isTerminalLeaseReactivationError(claimErr)) {
+              this.#hooks.onDiagnostic?.(claimMessage);
+              if (currentEntry.threadId && this.#threadHost) {
+                await this.#threadHost
+                  .finishProjectedTurn({
+                    threadId: currentEntry.threadId,
+                    turnId: `turn-${currentEntry.scheduleRunId}-s${suspendedStepIndex}`,
+                    status: "failed",
+                    errorMessage: claimMessage,
+                  })
+                  .catch(() => {});
+              }
+              this.#pausedCheckpoints.delete(currentEntry.approvalId);
+              await this.#removePersistedPausedCheckpoint(currentEntry.approvalId);
+              this.#hooks.onRunUpdate?.({
+                workspaceId: rt.config.id,
+                kind: "scheduled_run",
+                id: currentEntry.scheduleRunId,
+                status: "failed",
+                error: claimMessage,
+              });
+              continue;
+            }
+            this.#hooks.onDiagnostic?.(
+              `Deferring checkpoint claimResume for ${currentEntry.scheduleRunId}: ${claimMessage}`,
+            );
+            continue;
+          }
+        }
+        await this.#threadHost
+          ?.syncResolvedWorkspaceApproval({
+            workspaceId: rt.config.id,
+            approvalId: currentEntry.approvalId,
             decision: "approve",
             ...(approval.resolutionNote
               ? { note: approval.resolutionNote }
               : {}),
           })
           .catch(() => {});
-        this.#pausedCheckpoints.delete(entry.approvalId);
-        await this.#removePersistedPausedCheckpoint(entry.approvalId);
+
+        const reactivateResult = await this.#reactivatePausedScheduleLease({
+          rt,
+          entry: currentEntry,
+          pausedReportRejected,
+        });
+        if (reactivateResult.outcome === "retry") {
+          if (currentResumeCtx["checkpointClaimed"] !== true) {
+            const claimedCheckpoint: RunnerStepCheckpoint = {
+              ...resumed.checkpoint,
+              resumeContext: {
+                ...(resumed.checkpoint.resumeContext ?? {}),
+                ...(typeof currentResumeCtx["claimAttemptVersion"] === "number"
+                  ? {
+                      claimAttemptVersion:
+                        currentResumeCtx["claimAttemptVersion"],
+                    }
+                  : {}),
+                checkpointClaimed: true,
+              },
+            };
+            const updatedEntry: PausedCheckpointEntry = {
+              ...currentEntry,
+              expectedVersion: resumed.version ?? approval.version,
+              checkpoint: claimedCheckpoint,
+            };
+            this.#pausedCheckpoints.set(currentEntry.approvalId, updatedEntry);
+            await this.#persistPausedCheckpoint(updatedEntry);
+          }
+          this.#hooks.onDiagnostic?.(
+            `Deferring checkpoint resume for ${currentEntry.scheduleRunId} (transient lease reactivation error): ${reactivateResult.error}`,
+          );
+          continue;
+        }
+        if (reactivateResult.outcome === "terminal_failed") {
+          this.#hooks.onDiagnostic?.(reactivateResult.error);
+          if (currentEntry.threadId && this.#threadHost) {
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: currentEntry.threadId,
+                turnId: `turn-${currentEntry.scheduleRunId}-s${suspendedStepIndex}`,
+                status: "failed",
+                errorMessage: reactivateResult.error,
+              })
+              .catch(() => {});
+          }
+          this.#pausedCheckpoints.delete(currentEntry.approvalId);
+          await this.#removePersistedPausedCheckpoint(currentEntry.approvalId);
+          this.#hooks.onRunUpdate?.({
+            workspaceId: rt.config.id,
+            kind: "scheduled_run",
+            id: currentEntry.scheduleRunId,
+            status: "failed",
+            error: reactivateResult.error,
+          });
+          continue;
+        }
+
+        this.#pausedCheckpoints.delete(currentEntry.approvalId);
+        await this.#removePersistedPausedCheckpoint(currentEntry.approvalId);
         const resumedPriorOutputs = Array.isArray(
           resumed.checkpoint.resumeContext?.["outputs"],
         )
@@ -1910,7 +2505,10 @@ export class PairedRunner {
               : undefined,
           scheduleRunId: entry.scheduleRunId,
           leaseToken: entry.leaseToken,
-          renewLeaseToken: null,
+          renewLeaseToken:
+            reactivateResult.outcome === "unsupported"
+              ? null
+              : entry.leaseToken,
           configVersion: resumedConfigVersion,
           threadMode: resumedThreadMode,
           threadKey: resumedThreadKey,
@@ -3316,6 +3914,14 @@ export class PairedRunner {
             step.spec["input"] ?? {},
             `step-action:${params.scheduleRunId}:${stepIndex}`,
             stepComposedSignal,
+            params.scheduleRunId && params.leaseToken
+              ? {
+                  pairedScheduleLease: {
+                    scheduleRunId: params.scheduleRunId,
+                    leaseToken: params.leaseToken,
+                  },
+                }
+              : undefined,
           );
           if (runSignal.aborted || stepAbort.signal.aborted) {
             const abortMsg = params.leaseState?.lost
@@ -3352,6 +3958,169 @@ export class PairedRunner {
               status: "failed",
               error: abortMsg,
             });
+            return;
+          }
+          const pendingOutcome = parsePendingApprovalOutcome(res);
+          if (pendingOutcome) {
+            const rawApprovalDetails = await params.rt.client
+              .callAction<WorkspaceApproval>("workspace.approval.get", {
+                id: pendingOutcome.approvalId,
+              })
+              .catch(() => null);
+            const approvalDetails = normalizeWorkspaceApproval(rawApprovalDetails);
+            const expectedVersion =
+              approvalDetails &&
+              typeof approvalDetails.version === "number" &&
+              Number.isInteger(approvalDetails.version) &&
+              approvalDetails.version >= 1
+                ? approvalDetails.version
+                : 1;
+            const remainingSteps = params.steps.slice(i + 1).map((s, offset) => ({
+              stepIndex: s.stepIndex ?? stepIndex + 1 + offset,
+              title: s.title,
+              kind: s.kind,
+              spec: {
+                ...s.spec,
+                ...(s.requiresApproval === true ||
+                s.spec["requiresApproval"] === true
+                  ? { requiresApproval: true }
+                  : {}),
+              },
+            }));
+            const baseResumeContext: Record<string, unknown> = {
+              outputs: [...outputs],
+              suspensionKind: "action_approval",
+              suspendedStepIndex: stepIndex,
+              suspendedStepTitle: step.title,
+              suspendedAction: actionName,
+              ...(pendingOutcome.autoRunsAt
+                ? { autoRunsAt: pendingOutcome.autoRunsAt }
+                : {}),
+              ...(params.configVersion
+                ? { configVersion: params.configVersion }
+                : {}),
+              ...(params.scheduleName ? { scheduleName: params.scheduleName } : {}),
+              ...(params.threadMode ? { threadMode: params.threadMode } : {}),
+              ...(params.threadKey ? { threadKey: params.threadKey } : {}),
+            };
+            let reportPausedAccepted = true;
+            try {
+              await params.rt.client.callAction(
+                "automations.schedule.reportPaired",
+                {
+                  runId: params.scheduleRunId,
+                  leaseToken: params.leaseToken,
+                  approvalId: pendingOutcome.approvalId,
+                  pausedForApproval: true,
+                },
+                `pause-action:${params.scheduleRunId}:${pendingOutcome.approvalId}`,
+              );
+            } catch (reportErr) {
+              reportPausedAccepted = false;
+              this.#hooks.onDiagnostic?.(
+                `reportPaired pause for action approval ${pendingOutcome.approvalId} failed (suspending locally): ${
+                  reportErr instanceof Error ? reportErr.message : String(reportErr)
+                }`,
+              );
+            }
+            const checkpoint: RunnerStepCheckpoint = {
+              pipelineId: `schedule:${params.scheduleId}:${params.scheduleRunId}`,
+              scheduleId: params.scheduleId,
+              scheduleRunId: params.scheduleRunId,
+              stepIndex,
+              totalSteps: params.totalSteps,
+              stepTitle: step.title,
+              commandPreview: buildCommandPreview(step),
+              workingDir: validatedPipelineCwd,
+              remainingSteps,
+              resumeContext: reportPausedAccepted
+                ? baseResumeContext
+                : { ...baseResumeContext, reportPausedRejected: true },
+            };
+            const cpEntry: PausedCheckpointEntry = {
+              workspaceId: params.rt.config.id,
+              approvalId: pendingOutcome.approvalId,
+              expectedVersion,
+              scheduleId: params.scheduleId,
+              scheduleRunId: params.scheduleRunId,
+              leaseToken: params.leaseToken,
+              wakeAgentId: params.wakeAgentId ?? null,
+              ...(pipelineThreadId ? { threadId: pipelineThreadId } : {}),
+              checkpoint,
+              priorOutputs: [...outputs],
+            };
+            await this.#persistPausedCheckpoint(cpEntry);
+
+            if (pipelineThreadId && this.#threadHost && stepProjected) {
+              const rawInputSummary =
+                step.spec["input"] &&
+                typeof step.spec["input"] === "object" &&
+                !Array.isArray(step.spec["input"])
+                  ? (step.spec["input"] as Record<string, unknown>)
+                  : {};
+              await this.#threadHost
+                .attachWorkspaceApprovalLink({
+                  threadId: pipelineThreadId,
+                  sourceTurnId: stepTurnId,
+                  workspaceConnectionId: params.rt.config.id,
+                  workspaceName: params.rt.config.name,
+                  approvalId: pendingOutcome.approvalId,
+                  canonicalAction: actionName,
+                  viaTool: "pipeline.action",
+                  riskTier: approvalDetails?.riskTier ?? "external_effect",
+                  inputSummary: {
+                    stepTitle: step.title,
+                    action: actionName,
+                    ...rawInputSummary,
+                  },
+                  expectedVersion,
+                  approvalStatus:
+                    approvalDetails?.status ??
+                    (pendingOutcome.autoRunsAt ? "pending_veto" : "pending"),
+                  vetoExpiresAt:
+                    approvalDetails?.vetoExpiresAt ??
+                    pendingOutcome.autoRunsAt ??
+                    null,
+                  autoRunsAt: pendingOutcome.autoRunsAt ?? null,
+                })
+                .catch(() => {});
+              await this.#threadHost
+                .finishProjectedTurn({
+                  threadId: pipelineThreadId,
+                  turnId: stepTurnId,
+                  status: "waiting_interaction",
+                })
+                .catch(() => {});
+            }
+
+            const effectiveStatus =
+              approvalDetails?.status ??
+              (pendingOutcome.autoRunsAt ? "pending_veto" : "pending");
+            const effectiveVetoExpiresAt =
+              approvalDetails?.vetoExpiresAt ?? pendingOutcome.autoRunsAt ?? null;
+            this.#hooks.onApprovalNotification?.({
+              workspaceId: params.rt.config.id,
+              workspaceName: params.rt.config.name,
+              approvalId: pendingOutcome.approvalId,
+              action: actionName,
+              riskTier: approvalDetails?.riskTier ?? "external_effect",
+              stepTitle: step.title,
+              ...(pipelineThreadId ? { threadId: pipelineThreadId } : {}),
+              status: effectiveStatus,
+              ...(effectiveVetoExpiresAt !== null
+                ? { vetoExpiresAt: effectiveVetoExpiresAt }
+                : {}),
+              ...(pendingOutcome.autoRunsAt
+                ? { autoRunsAt: pendingOutcome.autoRunsAt }
+                : {}),
+            });
+            this.#hooks.onRunUpdate?.({
+              workspaceId: params.rt.config.id,
+              kind: "scheduled_run",
+              id: params.scheduleRunId,
+              status: "paused_approval",
+            });
+            this.#pausedCheckpoints.set(pendingOutcome.approvalId, cpEntry);
             return;
           }
           const jsonOut = JSON.stringify(res);

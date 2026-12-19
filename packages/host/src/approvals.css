@@ -369,6 +369,24 @@ textarea.approvals-json {
 .approvals-policy-inline-add input {
   flex: 1;
 }
+.approvals-veto-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 4px;
+}
+.approvals-veto-row-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.approvals-veto-banner {
+  margin: 0 0 12px;
+}
+.approvals-veto-banner p {
+  margin: 0;
+}
 
 /* ───────────────────────── Mobile Sticky Bar ───────────────────────── */
 

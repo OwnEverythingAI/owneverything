@@ -25,6 +25,13 @@ import {
 } from "./runner.ts";
 import { ThreadStore } from "./store/thread-store.ts";
 import { ThreadHost } from "./thread-host.ts";
+import {
+  WorkspaceClient,
+  fetchWorkspaceApprovalsMerged,
+  normalizeWorkspaceApprovalPage,
+  parsePendingApprovalOutcome,
+  parseWorkspaceApprovalResolvedEvent,
+} from "./workspace-client.ts";
 import { WorkspaceConnectionRegistry } from "./workspace-connection.ts";
 import { createGrantedWorktree, removeGrantedWorktree } from "./worktree.ts";
 
@@ -427,11 +434,20 @@ describe("PairedRunner SSE wake, silent-tick, and resumable checkpoint", () => {
             reportedSchedules.push(body.input);
             const status = body.input["pausedForApproval"]
               ? "paused_approval"
-              : body.input["stdout"] === "" ||
-                  String(body.input["stdout"] ?? "").includes('"wakeAgent":false')
-                ? "silent_tick"
-                : "succeeded";
+              : body.input["resumeAfterApproval"]
+                ? "running"
+                : body.input["stdout"] === "" ||
+                    String(body.input["stdout"] ?? "").includes('"wakeAgent":false')
+                  ? "silent_tick"
+                  : "succeeded";
             sendResult({ id: body.input["runId"], status });
+            return;
+          }
+          case "automations.schedule.renewPairedLease": {
+            sendResult({
+              scheduleRunId: body.input["runId"],
+              leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+            });
             return;
           }
           case "agents.paired.claimRun": {
@@ -613,11 +629,13 @@ describe("PairedRunner SSE wake, silent-tick, and resumable checkpoint", () => {
         );
       }
 
-      await waitUntil(() => reportedSchedules.length === 3);
+      await waitUntil(() => reportedSchedules.length === 4);
       assert.equal(runner.pausedCheckpointCount, 0);
-      assert.equal(reportedSchedules[2]!["exitCode"], 0);
-      assert.equal(reportedSchedules[2]!["stdout"], "step1-ok\nstep2-ok");
+      assert.equal(reportedSchedules[2]!["resumeAfterApproval"], true);
       assert.equal(reportedSchedules[2]!["approvalId"], checkpointApprovalId);
+      assert.equal(reportedSchedules[3]!["exitCode"], 0);
+      assert.equal(reportedSchedules[3]!["stdout"], "step1-ok\nstep2-ok");
+      assert.equal(reportedSchedules[3]!["approvalId"], checkpointApprovalId);
 
       // 4. Push SSE invalidation for agents -> claims & completes paired CLI run
       queuedAgentRun = true;
@@ -888,7 +906,21 @@ describe("Runner payload truncation and multi-checkpoint resume", () => {
         }
         if (body.action === "automations.schedule.reportPaired") {
           reported.push(body.input);
-          send({ id: body.input["runId"], status: body.input["pausedForApproval"] ? "paused_approval" : "succeeded" });
+          send({
+            id: body.input["runId"],
+            status: body.input["pausedForApproval"]
+              ? "paused_approval"
+              : body.input["resumeAfterApproval"]
+                ? "running"
+                : "succeeded",
+          });
+          return;
+        }
+        if (body.action === "automations.schedule.renewPairedLease") {
+          send({
+            scheduleRunId: body.input["runId"],
+            leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+          });
           return;
         }
       }
@@ -926,9 +958,11 @@ describe("Runner payload truncation and multi-checkpoint resume", () => {
         client.write(`event: invalidation\ndata: ${JSON.stringify({ organizationId: "org-1", module: "approvals", entity: "approval", id: checkpoints[0]!.id, kind: "updated" })}\n\n`);
       }
 
-      await waitUntil(() => checkpoints.length === 2 && reported.length === 2);
-      assert.equal(reported[1]!["pausedForApproval"], true);
-      assert.equal(reported[1]!["approvalId"], checkpoints[1]!.id);
+      await waitUntil(() => checkpoints.length === 2 && reported.length === 3);
+      assert.equal(reported[1]!["resumeAfterApproval"], true);
+      assert.equal(reported[1]!["approvalId"], checkpoints[0]!.id);
+      assert.equal(reported[2]!["pausedForApproval"], true);
+      assert.equal(reported[2]!["approvalId"], checkpoints[1]!.id);
 
       // Approve Step 3 -> finishes cleanly
       checkpoints[1]!.status = "approved";
@@ -937,9 +971,11 @@ describe("Runner payload truncation and multi-checkpoint resume", () => {
         client.write(`event: invalidation\ndata: ${JSON.stringify({ organizationId: "org-1", module: "approvals", entity: "approval", id: checkpoints[1]!.id, kind: "updated" })}\n\n`);
       }
 
-      await waitUntil(() => reported.length === 3);
-      assert.equal(reported[2]!["exitCode"], 0);
-      assert.equal(reported[2]!["stdout"], "s1\ns2\ns3");
+      await waitUntil(() => reported.length === 5);
+      assert.equal(reported[3]!["resumeAfterApproval"], true);
+      assert.equal(reported[3]!["approvalId"], checkpoints[1]!.id);
+      assert.equal(reported[4]!["exitCode"], 0);
+      assert.equal(reported[4]!["stdout"], "s1\ns2\ns3");
     } finally {
       await runner.close();
       for (const client of sseClients) client.end();
@@ -3770,14 +3806,14 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       st.runSeq += 1;
-      const runId = "srun-p4-" + st.runSeq;
+      const runId = "00000000-0000-4000-8000-00000000000" + st.runSeq;
       const run = {
         id: runId,
         scheduleId: sched.id,
         mode: sched.mode,
         executionTarget: sched.executionTarget,
         status: "queued",
-        leaseToken: "lease-" + runId,
+        leaseToken: "00000000-0000-4000-9000-00000000000" + st.runSeq,
         approvalId: null,
         agentRunId: null,
         stdoutSummary: null,
@@ -3822,6 +3858,8 @@ const server = http.createServer(async (req, res) => {
         if (body.input?.pausedForApproval) {
           run.status = "paused_approval";
           run.approvalId = body.input?.approvalId ?? null;
+        } else if (body.input?.resumeAfterApproval) {
+          run.status = "running";
         } else {
           run.status = body.input?.exitCode === 0 ? "succeeded" : "failed";
           run.stdoutSummary = body.input?.stdout ?? null;
@@ -3838,7 +3876,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (body.action === "workspace.approval.requestCheckpoint") {
-      const approvalId = "appr-p4-cp-" + (st.approvals.length + 1);
+      const approvalId = "00000000-0000-4000-a000-00000000000" + (st.approvals.length + 1);
       const entry = {
         id: approvalId,
         agentId: "desktop",
@@ -4028,7 +4066,7 @@ process.on("SIGTERM", () => {
             (m) =>
               m["type"] === "event" &&
               m["event"] === "run_update" &&
-              (m["payload"] as { id?: string; status?: string })?.id === "srun-p4-1" &&
+              (m["payload"] as { id?: string; status?: string })?.id === "00000000-0000-4000-8000-000000000001" &&
               (m["payload"] as { status?: string })?.status === "succeeded",
           ).length === 1,
       );
@@ -4042,7 +4080,7 @@ process.on("SIGTERM", () => {
             (m) =>
               m["type"] === "event" &&
               m["event"] === "run_update" &&
-              (m["payload"] as { id?: string; status?: string })?.id === "srun-p4-2" &&
+              (m["payload"] as { id?: string; status?: string })?.id === "00000000-0000-4000-8000-000000000002" &&
               (m["payload"] as { status?: string })?.status === "succeeded",
           ).length === 1,
       );
@@ -4058,7 +4096,7 @@ process.on("SIGTERM", () => {
             (m) =>
               m["type"] === "event" &&
               m["event"] === "run_update" &&
-              (m["payload"] as { id?: string; status?: string })?.id === "srun-p4-3" &&
+              (m["payload"] as { id?: string; status?: string })?.id === "00000000-0000-4000-8000-000000000003" &&
               (m["payload"] as { status?: string })?.status === "succeeded",
           ).length === 1,
       );
@@ -4072,7 +4110,7 @@ process.on("SIGTERM", () => {
             (m) =>
               m["type"] === "event" &&
               m["event"] === "run_update" &&
-              (m["payload"] as { id?: string; status?: string })?.id === "srun-p4-4" &&
+              (m["payload"] as { id?: string; status?: string })?.id === "00000000-0000-4000-8000-000000000004" &&
               (m["payload"] as { status?: string })?.status === "succeeded",
           ).length === 1,
       );
@@ -4139,7 +4177,7 @@ process.on("SIGTERM", () => {
           (m) =>
             m["type"] === "event" &&
             m["event"] === "run_update" &&
-            (m["payload"] as { id?: string; status?: string })?.id === "srun-p4-5" &&
+            (m["payload"] as { id?: string; status?: string })?.id === "00000000-0000-4000-8000-000000000005" &&
             (m["payload"] as { status?: string })?.status === "paused_approval",
         ),
       );
@@ -4147,7 +4185,7 @@ process.on("SIGTERM", () => {
         (m) =>
           m["type"] === "event" &&
           m["event"] === "approval_notification" &&
-          (m["payload"] as { approvalId?: string })?.approvalId === "appr-p4-cp-1",
+          (m["payload"] as { approvalId?: string })?.approvalId === "00000000-0000-4000-a000-000000000001",
       )!;
       assert.ok(
         typeof (apprNotif["payload"] as { threadId?: unknown }).threadId === "string",
@@ -4158,7 +4196,7 @@ process.on("SIGTERM", () => {
       const stForBump = JSON.parse(fs.readFileSync(statePath, "utf8")) as {
         approvals: Array<{ id: string; version: number }>;
       };
-      stForBump.approvals.find((a) => a.id === "appr-p4-cp-1")!.version = 2;
+      stForBump.approvals.find((a) => a.id === "00000000-0000-4000-a000-000000000001")!.version = 2;
       writeTestState(stForBump);
 
       await waitUntilMsg(async () => {
@@ -4190,7 +4228,7 @@ process.on("SIGTERM", () => {
       // Resolve with refreshed expectedVersion=2 -> runner resumes & completes remaining step
       const pipeResolve = await sendRpc("ra-pipe", "resolve_approval", {
         workspaceId: "local",
-        approvalId: "appr-p4-cp-1",
+        approvalId: "00000000-0000-4000-a000-000000000001",
         decision: "approve",
         expectedVersion: 2,
       });
@@ -4200,7 +4238,7 @@ process.on("SIGTERM", () => {
           (m) =>
             m["type"] === "event" &&
             m["event"] === "run_update" &&
-            (m["payload"] as { id?: string; status?: string })?.id === "srun-p4-5" &&
+            (m["payload"] as { id?: string; status?: string })?.id === "00000000-0000-4000-8000-000000000005" &&
             (m["payload"] as { status?: string })?.status === "succeeded",
         ),
       );
@@ -4242,7 +4280,7 @@ process.on("SIGTERM", () => {
           (m) =>
             m["type"] === "event" &&
             m["event"] === "run_update" &&
-            (m["payload"] as { id?: string; status?: string })?.id === "srun-p4-6" &&
+            (m["payload"] as { id?: string; status?: string })?.id === "00000000-0000-4000-8000-000000000006" &&
             (m["payload"] as { status?: string })?.status === "running",
         ),
       );
@@ -4262,7 +4300,7 @@ process.on("SIGTERM", () => {
           (m) =>
             m["type"] === "event" &&
             m["event"] === "run_update" &&
-            (m["payload"] as { id?: string; status?: string })?.id === "srun-p4-6" &&
+            (m["payload"] as { id?: string; status?: string })?.id === "00000000-0000-4000-8000-000000000006" &&
             (m["payload"] as { status?: string })?.status === "failed",
         ),
       );
@@ -4271,7 +4309,7 @@ process.on("SIGTERM", () => {
         renewCalls: string[];
       };
       assert.ok(stAfterWake.sseConnections > sseBefore);
-      assert.ok(stAfterWake.renewCalls.includes("srun-p4-6"));
+      assert.ok(stAfterWake.renewCalls.includes("00000000-0000-4000-8000-000000000006"));
 
       const sleepRunsResp = await sendRpc("aruns-sleep", "automation.runs", {
         workspaceId: "local",
@@ -4716,7 +4754,10 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
               return replyOk({
                 runs: [
                   {
-                    run: { id: "srun-int-cp", leaseToken: "lt-int-cp" },
+                    run: {
+                      id: "00000000-0000-4000-8000-100000000001",
+                      leaseToken: "00000000-0000-4000-9000-100000000001",
+                    },
                     job: {
                       id: "sched-int-cp",
                       name: "Interruptible Pipeline",
@@ -4743,21 +4784,21 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
           if (action === "workspace.approval.requestCheckpoint") {
             return replyOk({
               status: "pending_approval",
-              approvalId: "appr-int-cp",
+              approvalId: "00000000-0000-4000-a000-100000000001",
               version: 1,
             });
           }
           if (action === "workspace.approval.get") {
             if (!approvedUpstream) {
               return replyOk({
-                id: "appr-int-cp",
+                id: "00000000-0000-4000-a000-100000000001",
                 status: "pending",
                 version: 1,
                 action: "crm.contact.search",
               });
             }
             return replyOk({
-              id: "appr-int-cp",
+              id: "00000000-0000-4000-a000-100000000001",
               status: "approved",
               checkpointState: "ready_to_resume",
               version: 2,
@@ -4857,7 +4898,7 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
       const threadId = resolveScheduledProjectionThreadId({
         workspaceId: "ws-int",
         memberId: "mem-int",
-        runId: "srun-int-cp",
+        runId: "00000000-0000-4000-8000-100000000001",
         scheduleId: "sched-int-cp",
         threadMode: "persistent",
       });
@@ -4868,7 +4909,7 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
         return (
           cps.length === 1 &&
           snap?.turns.some(
-            (t) => t.id === "turn-srun-int-cp-s0" && t.status === "waiting_interaction",
+            (t) => t.id === "turn-00000000-0000-4000-8000-100000000001-s0" && t.status === "waiting_interaction",
           ) === true
         );
       });
@@ -4876,7 +4917,7 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
       await host.interrupt(threadId);
       const afterInterrupt = await host.getThreadSnapshot(threadId);
       assert.equal(
-        afterInterrupt.turns.find((t) => t.id === "turn-srun-int-cp-s0")?.status,
+        afterInterrupt.turns.find((t) => t.id === "turn-00000000-0000-4000-8000-100000000001-s0")?.status,
         "interrupted",
       );
 
@@ -4885,23 +4926,23 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
       await waitUntil(
         async () =>
           reports.some((r) => r["exitCode"] === 1) &&
-          runUpdates.some((u) => u.id === "srun-int-cp" && u.status === "failed") &&
+          runUpdates.some((u) => u.id === "00000000-0000-4000-8000-100000000001" && u.status === "failed") &&
           (await store.listPausedCheckpoints()).length === 0,
       );
 
       assert.equal(gatedActionCalls, 0);
       assert.equal(
-        reports.some((r) => r["runId"] === "srun-int-cp" && r["pausedForApproval"] === true),
+        reports.some((r) => r["runId"] === "00000000-0000-4000-8000-100000000001" && r["pausedForApproval"] === true),
         true,
       );
       const interruptedReport = reports.find(
-        (r) => r["runId"] === "srun-int-cp" && r["exitCode"] === 1,
+        (r) => r["runId"] === "00000000-0000-4000-8000-100000000001" && r["exitCode"] === 1,
       );
       assert.ok(interruptedReport);
       assert.match(String(interruptedReport["error"] ?? ""), /interrupted/i);
       const afterResumeSnap = await host.getThreadSnapshot(threadId);
       assert.equal(
-        afterResumeSnap.turns.find((t) => t.id === "turn-srun-int-cp-s0")?.status,
+        afterResumeSnap.turns.find((t) => t.id === "turn-00000000-0000-4000-8000-100000000001-s0")?.status,
         "interrupted",
       );
     } finally {
@@ -4915,10 +4956,11 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
     }
   });
 
-  it("resumed checkpoint pipeline skips renewPairedLease even across wakeAll and completes with original leaseToken", async () => {
+  it("resumed checkpoint pipeline reactivates lease via resumeAfterApproval and executes renewPairedLease across wakeAll with original leaseToken", async () => {
     const appDataDir = makeTempDir("runner-cp-norenew-");
     let claimed = false;
     let approvedUpstream = false;
+    let runStatus = "running";
     let renewCalls = 0;
     let stepActionCalls = 0;
     const reports: Array<Record<string, unknown>> = [];
@@ -4957,7 +4999,10 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
                 return replyOk({
                   runs: [
                     {
-                      run: { id: "srun-norenew-1", leaseToken: "lt-orig-cp" },
+                      run: {
+                        id: "00000000-0000-4000-8000-200000000001",
+                        leaseToken: "00000000-0000-4000-9000-200000000001",
+                      },
                       job: {
                         id: "sched-norenew-1",
                         name: "Checkpoint Resume NoRenew",
@@ -4984,21 +5029,21 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
             if (action === "workspace.approval.requestCheckpoint") {
               return replyOk({
                 status: "pending_approval",
-                approvalId: "appr-norenew-1",
+                approvalId: "00000000-0000-4000-a000-200000000001",
                 version: 1,
               });
             }
             if (action === "workspace.approval.get") {
               if (!approvedUpstream) {
                 return replyOk({
-                  id: "appr-norenew-1",
+                  id: "00000000-0000-4000-a000-200000000001",
                   status: "pending",
                   version: 1,
                   action: "crm.contact.search",
                 });
               }
               return replyOk({
-                id: "appr-norenew-1",
+                id: "00000000-0000-4000-a000-200000000001",
                 status: "approved",
                 checkpointState: "ready_to_resume",
                 version: 2,
@@ -5032,15 +5077,21 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
               });
             }
             if (action === "automations.schedule.renewPairedLease") {
+              if (runStatus !== "running") {
+                res.writeHead(409, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    code: "CONFLICT",
+                    error: `Run is ${runStatus}, cannot renew lease`,
+                  }),
+                );
+                return;
+              }
               renewCalls += 1;
-              res.writeHead(409, { "content-type": "application/json" });
-              res.end(
-                JSON.stringify({
-                  code: "CONFLICT",
-                  error: "Run is paused_approval, cannot renew lease",
-                }),
-              );
-              return;
+              return replyOk({
+                scheduleRunId: body.input?.["runId"],
+                leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+              });
             }
             if (action === "crm.contact.search") {
               stepActionCalls += 1;
@@ -5049,7 +5100,15 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
             }
             if (action === "automations.schedule.reportPaired") {
               reports.push(body.input ?? {});
-              return replyOk({ status: "succeeded" });
+              if (body.input?.["pausedForApproval"]) {
+                runStatus = "paused_approval";
+              } else if (body.input?.["resumeAfterApproval"]) {
+                runStatus = "running";
+              } else {
+                runStatus =
+                  body.input?.["exitCode"] === 0 ? "succeeded" : "failed";
+              }
+              return replyOk({ status: runStatus });
             }
             if (action === "agents.paired.claimRun") {
               return replyOk({ claim: null });
@@ -5123,11 +5182,22 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
       await waitUntil(
         () =>
           reports.some((r) => r["exitCode"] === 0) &&
-          runUpdates.some((u) => u.id === "srun-norenew-1" && u.status === "succeeded"),
+          runUpdates.some((u) => u.id === "00000000-0000-4000-8000-200000000001" && u.status === "succeeded"),
       );
-      assert.equal(renewCalls, 0);
+      assert.ok(
+        reports.some(
+          (r) =>
+            r["runId"] === "00000000-0000-4000-8000-200000000001" &&
+            r["resumeAfterApproval"] === true &&
+            r["approvalId"] === "00000000-0000-4000-a000-200000000001",
+        ),
+      );
+      assert.ok(
+        renewCalls >= 1,
+        `Expected >=1 renewPairedLease heartbeats on resumed checkpoint run, got ${renewCalls}`,
+      );
       const doneReport = reports.find((r) => r["exitCode"] === 0)!;
-      assert.equal(doneReport["leaseToken"], "lt-orig-cp");
+      assert.equal(doneReport["leaseToken"], "00000000-0000-4000-9000-200000000001");
     } finally {
       await runner.close();
       await host.close();
@@ -5354,7 +5424,10 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
               return replyOk({
                 runs: [
                   {
-                    run: { id: "srun-local-rehyd", leaseToken: "lt-local-rehyd" },
+                    run: {
+                      id: "00000000-0000-4000-8000-300000000001",
+                      leaseToken: "00000000-0000-4000-9000-300000000001",
+                    },
                     job: {
                       id: "sched-local-rehyd",
                       name: "Local Rehydrate Pipeline",
@@ -5381,21 +5454,21 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
           if (action === "workspace.approval.requestCheckpoint") {
             return replyOk({
               status: "pending_approval",
-              approvalId: "appr-local-rehyd",
+              approvalId: "00000000-0000-4000-a000-300000000001",
               version: 1,
             });
           }
           if (action === "workspace.approval.get") {
             if (!approvedUpstream) {
               return replyOk({
-                id: "appr-local-rehyd",
+                id: "00000000-0000-4000-a000-300000000001",
                 status: "pending",
                 version: 1,
                 action: "crm.contact.search",
               });
             }
             return replyOk({
-              id: "appr-local-rehyd",
+              id: "00000000-0000-4000-a000-300000000001",
               status: "approved",
               checkpointState: "ready_to_resume",
               version: 2,
@@ -5509,6 +5582,383 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
           (await store.listPausedCheckpoints()).length === 0,
       );
       assert.equal(stepCalls, 1);
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const c of sseClients) c.end();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("suspends pipeline when step.kind='action' returns PendingApprovalOutcome (pending_veto with autoRunsAt), never runs downstream steps until veto_elapsed, and fails cleanly when vetoed", async () => {
+    const appDataDir = makeTempDir("runner-action-pending-");
+    const futureAutoRunsAt = new Date(Date.now() + 60_000).toISOString();
+    let runCounter = 0;
+    let allowNextClaim = true;
+    let currentApprovalStatus: "pending_veto" | "approved" | "vetoed" = "pending_veto";
+    let currentResolution: string | undefined;
+    let currentVersion = 1;
+    let currentApprovalId = "11111111-1111-4111-8111-111111111111";
+    const step0Calls: string[] = [];
+    const step1Calls: string[] = [];
+    const vetoCalls: Array<Record<string, unknown>> = [];
+    const reports: Array<Record<string, unknown>> = [];
+    const notifications: Array<Record<string, unknown>> = [];
+    const runUpdates: Array<Record<string, unknown>> = [];
+    const sockets = new Set<Socket>();
+    const sseClients = new Set<http.ServerResponse>();
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/api/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(": ok\n\n");
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => (raw += c.toString("utf8")));
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const action = body.action ?? "";
+          const replyOk = (payload: unknown) => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ result: payload }));
+          };
+          if (action === "workspace.member.whoami") {
+            return replyOk({
+              userId: "mem-act-1",
+              role: "owner",
+              installationId: "inst-act-1",
+            });
+          }
+          if (action === "workspace.approval.list") {
+            return replyOk({
+              rows: [
+                {
+                  id: currentApprovalId,
+                  agentId: "agent-1",
+                  runId: null,
+                  action: "crm.deal.update",
+                  riskTier: "external_effect",
+                  input: { dealId: "d-1" },
+                  reason: "Veto window active",
+                  status: currentApprovalStatus,
+                  version: currentVersion,
+                  requestedAt: new Date().toISOString(),
+                  resolvedBy: null,
+                  resolvedAt: null,
+                  resolutionNote: null,
+                  executionReceiptKey: null,
+                  vetoExpiresAt: futureAutoRunsAt,
+                  futureUnknownField: "skew-ok",
+                },
+              ],
+              nextAfter: null,
+            });
+          }
+          if (action === "automations.schedule.claimPaired") {
+            if (allowNextClaim && runCounter < 2) {
+              allowNextClaim = false;
+              runCounter += 1;
+              currentApprovalId =
+                runCounter === 1
+                  ? "11111111-1111-4111-8111-111111111111"
+                  : "22222222-2222-4222-8222-222222222222";
+              return replyOk({
+                runs: [
+                  {
+                    run: {
+                      id: `00000000-0000-4000-8000-40000000000${runCounter}`,
+                      leaseToken: `00000000-0000-4000-9000-40000000000${runCounter}`,
+                    },
+                    job: {
+                      id: "sched-act-1",
+                      name: "Action Suspension Pipeline",
+                      mode: "script",
+                      threadMode: "persistent",
+                      scriptConfig: {
+                        steps: [
+                          {
+                            stepIndex: 0,
+                            title: "External Action Step",
+                            kind: "action",
+                            spec: { action: "crm.deal.update", input: { dealId: "d-1" } },
+                          },
+                          {
+                            stepIndex: 1,
+                            title: "Downstream Step",
+                            kind: "action",
+                            spec: { action: "crm.note.create", input: { text: "done" } },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              });
+            }
+            return replyOk({ runs: [] });
+          }
+          if (action === "crm.deal.update") {
+            step0Calls.push(currentApprovalId);
+            return replyOk({
+              status: "pending_approval",
+              approvalId: currentApprovalId,
+              autoRunsAt: futureAutoRunsAt,
+              extraSkewField: 42,
+            });
+          }
+          if (action === "crm.note.create") {
+            step1Calls.push(String(body.input?.["text"] ?? ""));
+            return replyOk({ id: "note-1", created: true });
+          }
+          if (action === "workspace.approval.get") {
+            return replyOk({
+              id: body.input?.["id"],
+              agentId: "agent-1",
+              runId: null,
+              action: "crm.deal.update",
+              riskTier: "external_effect",
+              input: { dealId: "d-1" },
+              reason: "Veto window",
+              status: currentApprovalStatus,
+              ...(currentResolution ? { resolution: currentResolution } : {}),
+              version: currentVersion,
+              requestedAt: new Date().toISOString(),
+              resolvedBy: currentApprovalStatus === "pending_veto" ? null : "system",
+              resolvedAt:
+                currentApprovalStatus === "pending_veto" ? null : new Date().toISOString(),
+              resolutionNote: null,
+              executionReceiptKey:
+                currentApprovalStatus === "approved" ? "rcpt-veto-1" : null,
+              vetoExpiresAt: futureAutoRunsAt,
+            });
+          }
+          if (action === "workspace.approval.veto") {
+            vetoCalls.push(body.input ?? {});
+            currentApprovalStatus = "vetoed";
+            currentResolution = "vetoed";
+            currentVersion += 1;
+            return replyOk({
+              id: body.input?.["id"],
+              status: "vetoed",
+              version: currentVersion,
+            });
+          }
+          if (action === "workspace.approval.claimResume") {
+            throw new Error("claimResume must NOT be called for action-level pending_approval");
+          }
+          if (action === "automations.schedule.reportPaired") {
+            reports.push(body.input ?? {});
+            return replyOk({
+              id: body.input?.["runId"],
+              status: body.input?.["pausedForApproval"]
+                ? "paused_approval"
+                : body.input?.["resumeAfterApproval"]
+                  ? "running"
+                  : body.input?.["exitCode"] === 0
+                    ? "succeeded"
+                    : "failed",
+            });
+          }
+          if (action === "automations.schedule.renewPairedLease") {
+            return replyOk({
+              scheduleRunId: body.input?.["runId"],
+              leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+            });
+          }
+          if (action === "agents.paired.claimRun") {
+            return replyOk({ claim: null });
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+    });
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: registry,
+      minBackoffMs: 100,
+      maxBackoffMs: 500,
+      hooks: {
+        onApprovalNotification: (ev) => notifications.push(ev as unknown as Record<string, unknown>),
+        onRunUpdate: (ev) => runUpdates.push(ev as unknown as Record<string, unknown>),
+      },
+    });
+
+    try {
+      const wsCfg = [
+        {
+          id: "ws-act-1",
+          name: "Action Cloud",
+          baseUrl,
+          token: "oe_user_action_suspend",
+        },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      await runner.syncWorkspaces(wsCfg, []);
+
+      // 1. Wait for Step 0 pending_approval to suspend pipeline WITHOUT running Step 1
+      await waitUntil(
+        async () =>
+          runner.pausedCheckpointCount === 1 &&
+          reports.some(
+            (r) =>
+              r["runId"] === "00000000-0000-4000-8000-400000000001" &&
+              r["pausedForApproval"] === true &&
+              r["approvalId"] === "11111111-1111-4111-8111-111111111111",
+          ),
+      );
+      assert.equal(step0Calls.length, 1);
+      assert.equal(
+        step1Calls.length,
+        0,
+        "Downstream Step 1 must NOT run while action step is pending_approval",
+      );
+      assert.ok(
+        runUpdates.some(
+          (u) => u["id"] === "00000000-0000-4000-8000-400000000001" && u["status"] === "paused_approval",
+        ),
+      );
+      assert.ok(
+        notifications.some(
+          (n) =>
+            n["approvalId"] === "11111111-1111-4111-8111-111111111111" &&
+            n["status"] === "pending_veto",
+        ),
+      );
+
+      // Verify ThreadHost projected the workspace_approval_link without expiring pending_veto
+      const threads = await host.listThreads({ workspaceConnectionId: "ws-act-1" });
+      assert.equal(threads.length, 1);
+      const snapWhilePaused = await host.getThreadSnapshot(threads[0]!.id);
+      const activeLink = snapWhilePaused.interactions.find(
+        (i) => i.kind === "workspace_approval_link" && i.status === "pending",
+      );
+      assert.ok(activeLink, "Expected active workspace_approval_link for pending_veto");
+      assert.equal(activeLink.payload["approvalStatus"], "pending_veto");
+      assert.equal(activeLink.payload["vetoExpiresAt"], futureAutoRunsAt);
+
+      // Refresh link while still pending_veto must keep interaction pending
+      await host.refreshWorkspaceApprovalLink({
+        workspaceId: "ws-act-1",
+        approval: {
+          id: "11111111-1111-4111-8111-111111111111",
+          agentId: "agent-1",
+          runId: null,
+          action: "crm.deal.update",
+          riskTier: "external_effect",
+          input: { dealId: "d-1" },
+          reason: "Veto window",
+          status: "pending_veto",
+          version: 1,
+          requestedAt: new Date().toISOString(),
+          resolvedBy: null,
+          resolvedAt: null,
+          resolutionNote: null,
+          executionReceiptKey: null,
+          vetoExpiresAt: futureAutoRunsAt,
+        },
+      });
+      const snapAfterRefresh = await host.getThreadSnapshot(threads[0]!.id);
+      assert.equal(
+        snapAfterRefresh.interactions.filter(
+          (i) => i.kind === "workspace_approval_link" && i.status === "pending",
+        ).length,
+        1,
+      );
+
+      // Waking while still pending_veto must NOT execute Step 1
+      await runner.wakeWorkspace("ws-act-1");
+      assert.equal(step1Calls.length, 0);
+      assert.equal(runner.pausedCheckpointCount, 1);
+
+      // 2. Veto elapsed -> status becomes approved with resolution="veto_elapsed" -> Step 1 runs & completes!
+      currentApprovalStatus = "approved";
+      currentResolution = "veto_elapsed";
+      currentVersion = 2;
+      await runner.wakeWorkspace("ws-act-1");
+      await waitUntil(
+        () =>
+          step1Calls.length === 1 &&
+          reports.some((r) => r["runId"] === "00000000-0000-4000-8000-400000000001" && r["exitCode"] === 0),
+      );
+      assert.equal(step0Calls.length, 1, "Suspended action Step 0 must NOT be re-invoked on resume");
+      assert.equal(runner.pausedCheckpointCount, 0);
+
+      // 3. Second pipeline run: pending_veto -> explicitly vetoed via runner.resolveApproval({ decision: "veto" }) -> fails cleanly without running Step 1
+      currentApprovalStatus = "pending_veto";
+      currentResolution = undefined;
+      currentVersion = 1;
+      allowNextClaim = true;
+      await runner.wakeWorkspace("ws-act-1");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 1 &&
+          reports.some(
+            (r) =>
+              r["runId"] === "00000000-0000-4000-8000-400000000002" &&
+              r["pausedForApproval"] === true &&
+              r["approvalId"] === "22222222-2222-4222-8222-222222222222",
+          ),
+      );
+      assert.equal(step1Calls.length, 1);
+
+      await runner.resolveApproval({
+        workspaceId: "ws-act-1",
+        approvalId: "22222222-2222-4222-8222-222222222222",
+        decision: "veto",
+        expectedVersion: 1,
+      });
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          reports.some((r) => r["runId"] === "00000000-0000-4000-8000-400000000002" && r["exitCode"] === 1),
+      );
+      assert.equal(vetoCalls.length, 1);
+      assert.equal(step1Calls.length, 1, "Vetoed pipeline must NEVER execute Step 1");
+      assert.ok(
+        runUpdates.some(
+          (u) =>
+            u["id"] === "00000000-0000-4000-8000-400000000002" &&
+            u["status"] === "failed" &&
+            typeof u["error"] === "string" &&
+            u["error"].toLowerCase().includes("vetoed"),
+        ),
+      );
     } finally {
       await runner.close();
       await host.close();
@@ -5935,6 +6385,2851 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
       assert.equal(await closePromise, 0);
     } finally {
       if (child.exitCode === null) child.kill("SIGKILL");
+    }
+  });
+});
+
+describe("Wave 2 Track D: Sidecar approval veto, runNow, and version-skew tolerance", () => {
+  it("parses PendingApprovalOutcome, ApprovalPage, and workspace.approval.resolved with version-skew fields safely", () => {
+    assert.deepEqual(
+      parsePendingApprovalOutcome({
+        status: "pending_approval",
+        approvalId: "11111111-1111-4111-8111-111111111111",
+        autoRunsAt: "2026-12-19T03:00:00.000Z",
+        newerProtocolField: { nested: true },
+      }),
+      {
+        status: "pending_approval",
+        approvalId: "11111111-1111-4111-8111-111111111111",
+        autoRunsAt: "2026-12-19T03:00:00.000Z",
+      },
+    );
+    assert.equal(parsePendingApprovalOutcome({ status: "ok" }), null);
+
+    const page = normalizeWorkspaceApprovalPage({
+      rows: [
+        {
+          id: "appr-skew-1",
+          action: "crm.deal.update",
+          status: "pending_veto",
+          version: 2,
+          vetoExpiresAt: "2026-12-19T03:00:00.000Z",
+          extraFutureField: 123,
+        },
+        {
+          id: "appr-skew-2",
+          action: "crm.note.create",
+          status: "future_status_v2",
+          version: 1,
+        },
+        { invalid: true },
+      ],
+      nextAfter: null,
+    });
+    assert.equal(page.rows.length, 2);
+    assert.equal(page.rows[0]?.status, "pending_veto");
+    assert.equal(page.rows[1]?.status, "future_status_v2" as never);
+
+    assert.deepEqual(
+      parseWorkspaceApprovalResolvedEvent({
+        approvalId: "appr-1",
+        status: "approved",
+        resolution: "veto_elapsed",
+        unknownFutureFlag: true,
+      }),
+      {
+        approvalId: "appr-1",
+        status: "approved",
+        resolution: "veto_elapsed",
+      },
+    );
+  });
+
+  it("routes list_approvals (pending_veto/vetoed/expired), resolve_approval (veto/run_now), and handles older backends without veto/runNow", async () => {
+    const appDataDir = makeTempDir("w2d-sidecar-ndjson-");
+    const observedActions: Array<{ action: string; input: Record<string, unknown> }> = [];
+    let simulateOldServer = false;
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/api/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => (raw += c.toString("utf8")));
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const action = body.action ?? "";
+          observedActions.push({ action, input: body.input ?? {} });
+          const reply = (payload: unknown) => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ result: payload }));
+          };
+          if (action === "workspace.member.whoami") {
+            return reply({
+              userId: "mem-ndjson",
+              role: "owner",
+              installationId: "inst-ndjson",
+            });
+          }
+          if (action === "workspace.approval.list") {
+            return reply({
+              rows: [
+                {
+                  id: "appr-pv-1",
+                  agentId: "agent-1",
+                  runId: null,
+                  action: "crm.deal.update",
+                  riskTier: "external_effect",
+                  input: {},
+                  reason: "Veto window",
+                  status: "pending_veto",
+                  version: 1,
+                  requestedAt: "2026-12-19T00:00:00.000Z",
+                  resolvedBy: null,
+                  resolvedAt: null,
+                  resolutionNote: null,
+                  executionReceiptKey: null,
+                  vetoExpiresAt: "2026-12-19T03:00:00.000Z",
+                },
+                {
+                  id: "appr-vetoed-1",
+                  agentId: "agent-1",
+                  runId: null,
+                  action: "email.send",
+                  riskTier: "external_effect",
+                  input: {},
+                  reason: null,
+                  status: "vetoed",
+                  version: 2,
+                  requestedAt: "2026-12-19T00:00:00.000Z",
+                  resolvedBy: "mem-ndjson",
+                  resolvedAt: "2026-12-19T00:05:00.000Z",
+                  resolutionNote: null,
+                  executionReceiptKey: null,
+                },
+              ],
+              nextAfter: null,
+            });
+          }
+          if (action === "workspace.approval.veto" || action === "workspace.approval.runNow") {
+            if (simulateOldServer) {
+              res.writeHead(404, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  code: "UNKNOWN_ACTION",
+                  error: `Unknown action: ${action}`,
+                }),
+              );
+              return;
+            }
+            return reply({
+              id: body.input?.["id"],
+              action: "crm.deal.update",
+              status: action === "workspace.approval.veto" ? "vetoed" : "approved",
+              version: Number(body.input?.["expectedVersion"] ?? 1) + 1,
+            });
+          }
+          if (action === "automations.schedule.claimPaired") {
+            return reply({ runs: [] });
+          }
+          if (action === "agents.paired.claimRun") {
+            return reply({ claim: null });
+          }
+          res.writeHead(404).end();
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const sidecarEntry = path.resolve(import.meta.dirname, "index.ts");
+    const child = spawn(process.execPath, [sidecarEntry], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, NODE_TEST_CONTEXT: "1" },
+    });
+
+    const messages: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    const sendRpc = async (
+      id: string,
+      method: string,
+      params: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const startIdx = messages.length;
+      child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+      const deadline = Date.now() + 8_000;
+      for (;;) {
+        const hit = messages.slice(startIdx).find((m) => m["id"] === id);
+        if (hit) return hit;
+        if (Date.now() > deadline) throw new Error(`RPC timeout for ${method}`);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+
+    try {
+      const deadline = Date.now() + 8_000;
+      while (!messages.some((m) => m["type"] === "ready")) {
+        if (Date.now() > deadline) throw new Error("Timed out waiting for ready");
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const init = await sendRpc("init-1", "initialize", {
+        protocolVersion: 1,
+        appDataDir,
+        workspaces: [
+          {
+            id: "ws-w2d",
+            name: "Wave2D",
+            baseUrl,
+            token: "oe_user_w2d_1",
+          },
+        ],
+      });
+      assert.equal(init["ok"], true);
+
+      const listRes = await sendRpc("list-1", "list_approvals", {
+        workspaceId: "ws-w2d",
+      });
+      assert.equal(listRes["ok"], true);
+      const listed = listRes["result"] as Array<{ approval: { id: string; status: string } }>;
+      assert.equal(listed.length, 2);
+      assert.equal(listed[0]?.approval.status, "pending_veto");
+      assert.equal(listed[1]?.approval.status, "vetoed");
+
+      const vetoRes = await sendRpc("veto-1", "resolve_approval", {
+        workspaceId: "ws-w2d",
+        approvalId: "appr-pv-1",
+        decision: "veto",
+        expectedVersion: 1,
+      });
+      assert.equal(vetoRes["ok"], true);
+      assert.ok(
+        observedActions.some(
+          (c) =>
+            c.action === "workspace.approval.veto" &&
+            c.input["id"] === "appr-pv-1" &&
+            c.input["expectedVersion"] === 1,
+        ),
+      );
+
+      const runNowRes = await sendRpc("runnow-1", "resolve_approval", {
+        workspaceId: "ws-w2d",
+        approvalId: "appr-pv-1",
+        decision: "run_now",
+        expectedVersion: 2,
+      });
+      assert.equal(runNowRes["ok"], true);
+      assert.ok(
+        observedActions.some(
+          (c) =>
+            c.action === "workspace.approval.runNow" &&
+            c.input["id"] === "appr-pv-1" &&
+            c.input["expectedVersion"] === 2,
+        ),
+      );
+
+      // Older backend without workspace.approval.veto returns clean UNSUPPORTED_ACTION without crashing
+      simulateOldServer = true;
+      const oldServerRes = await sendRpc("veto-old-1", "resolve_approval", {
+        workspaceId: "ws-w2d",
+        approvalId: "appr-pv-1",
+        decision: "veto",
+        expectedVersion: 3,
+      });
+      assert.equal(oldServerRes["ok"], false);
+      assert.equal(oldServerRes["code"], "UNSUPPORTED_ACTION");
+
+      const closePromise = new Promise<number | null>((resolve) => {
+        if (child.exitCode !== null) resolve(child.exitCode);
+        else child.once("close", resolve);
+      });
+      await sendRpc("shut-2", "shutdown", {});
+      assert.equal(await closePromise, 0);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("preserves older pending and pending_veto approvals when >50 newer resolved rows exist and tolerates older-server pending_veto filter rejection", async () => {
+    const appDataDir = makeTempDir("oe-p15-approvals-");
+    const sockets = new Set<Socket>();
+    let rejectPendingVetoFilter = false;
+
+    const baseTimeMs = Date.parse("2026-12-18T12:00:00.000Z");
+    const oldPending = {
+      id: "appr-old-pending",
+      agentId: "agent-1",
+      runId: null,
+      action: "crm.deal.update",
+      riskTier: "external_effect",
+      input: { dealId: "d-old-1" },
+      reason: "Older pending approval",
+      status: "pending",
+      version: 1,
+      requestedAt: new Date(baseTimeMs - 120_000).toISOString(),
+      resolvedBy: null,
+      resolvedAt: null,
+      resolutionNote: null,
+      executionReceiptKey: null,
+    };
+    const oldPendingVeto = {
+      id: "appr-old-veto",
+      agentId: "agent-1",
+      runId: null,
+      action: "crm.deal.update",
+      riskTier: "external_effect",
+      input: { dealId: "d-old-2" },
+      reason: "Older pending_veto approval",
+      status: "pending_veto",
+      vetoExpiresAt: new Date(baseTimeMs + 300_000).toISOString(),
+      version: 1,
+      requestedAt: new Date(baseTimeMs - 60_000).toISOString(),
+      resolvedBy: null,
+      resolvedAt: null,
+      resolutionNote: null,
+      executionReceiptKey: null,
+    };
+    const resolvedRows = Array.from({ length: 60 }, (_, idx) => ({
+      id: `appr-resolved-${String(idx).padStart(2, "0")}`,
+      agentId: "agent-1",
+      runId: null,
+      action: "crm.note.create",
+      riskTier: "external_effect",
+      input: { idx },
+      reason: `Resolved ${idx}`,
+      status: "approved",
+      version: 2,
+      requestedAt: new Date(baseTimeMs + idx * 1000).toISOString(),
+      resolvedBy: "user-1",
+      resolvedAt: new Date(baseTimeMs + idx * 1000 + 500).toISOString(),
+      resolutionNote: null,
+      executionReceiptKey: `rcpt-${idx}`,
+    })).reverse();
+
+    const allRows = [...resolvedRows, oldPendingVeto, oldPending];
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (chunk) => {
+          raw += chunk;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const replyOk = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          if (body.action === "workspace.approval.list") {
+            const limit =
+              typeof body.input?.["limit"] === "number"
+                ? body.input["limit"]
+                : 50;
+            const status = body.input?.["status"];
+            if (status === "pending_veto" && rejectPendingVetoFilter) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  error: "Invalid approval status: pending_veto",
+                  code: "INVALID_INPUT",
+                }),
+              );
+              return;
+            }
+            const filtered =
+              typeof status === "string"
+                ? allRows.filter((r) => r.status === status)
+                : allRows;
+            replyOk({ rows: filtered.slice(0, limit), nextAfter: null });
+            return;
+          }
+          if (
+            body.action === "automations.schedule.claimPaired" ||
+            body.action === "agents.paired.claimRun"
+          ) {
+            replyOk({
+              claims: [],
+              claim: null,
+              schedules: [],
+            });
+            return;
+          }
+          if (body.action === "automations.schedule.list") {
+            replyOk([]);
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const notifications: Array<Record<string, unknown>> = [];
+    const runner = new PairedRunner({
+      store,
+      minBackoffMs: 80,
+      maxBackoffMs: 250,
+      hooks: {
+        onApprovalNotification: (ev) =>
+          notifications.push(ev as unknown as Record<string, unknown>),
+      },
+    });
+
+    try {
+      await runner.syncWorkspaces(
+        [
+          {
+            id: "ws-p15",
+            name: "P15 Cloud",
+            baseUrl,
+            token: "oe_user_p15",
+          },
+        ],
+        [],
+      );
+
+      // Polling sync must notify both older active items even though >50 resolved items are newer
+      await waitUntil(
+        () =>
+          notifications.some((n) => n["approvalId"] === "appr-old-pending") &&
+          notifications.some((n) => n["approvalId"] === "appr-old-veto"),
+      );
+
+      const listed = await runner.listApprovals("ws-p15");
+      assert.equal(listed.length, 52);
+      assert.ok(
+        listed.some(
+          (item) =>
+            item.approval.id === "appr-old-pending" &&
+            item.approval.status === "pending",
+        ),
+        "Older pending approval must not be crowded out by >50 newer resolved rows",
+      );
+      assert.ok(
+        listed.some(
+          (item) =>
+            item.approval.id === "appr-old-veto" &&
+            item.approval.status === "pending_veto",
+        ),
+        "Older pending_veto approval must not be crowded out by >50 newer resolved rows",
+      );
+
+      // Older backend rejecting status="pending_veto" falls back cleanly to pending + recent
+      rejectPendingVetoFilter = true;
+      const client = new WorkspaceClient({
+        workspaceId: "ws-p15",
+        baseUrl,
+        token: "oe_user_p15",
+      });
+      const fallbackMerged = await fetchWorkspaceApprovalsMerged(client, 50);
+      assert.equal(fallbackMerged.length, 51);
+      assert.ok(
+        fallbackMerged.some((a) => a.id === "appr-old-pending"),
+        "Fallback merge must still preserve older pending approvals",
+      );
+    } finally {
+      await runner.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("refuses resuming an action-step suspension if server run transitioned to skipped_offline", async () => {
+    const appDataDir = makeTempDir("oe-p17-lease-lost-");
+    const sockets = new Set<Socket>();
+    const step1Calls: string[] = [];
+    const runUpdates: Array<Record<string, unknown>> = [];
+
+    let claimedOnce = false;
+    let approvalStatus = "pending";
+    let serverRunStatus = "running";
+    const approvalId = "22222222-2222-4222-8222-222222222222";
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (chunk) => {
+          raw += chunk;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const replyOk = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              replyOk({
+                userId: "mem-lost-1",
+                role: "owner",
+                installationId: "inst-lost-1",
+              });
+              return;
+            case "workspace.approval.list":
+              replyOk({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              replyOk([]);
+              return;
+            case "agents.paired.claimRun":
+              replyOk({ claim: null });
+              return;
+            case "automations.schedule.claimPaired":
+              if (claimedOnce) {
+                replyOk({ runs: [] });
+                return;
+              }
+              claimedOnce = true;
+              replyOk({
+                runs: [
+                  {
+                    run: {
+                      id: "00000000-0000-4000-8000-d00000000001",
+                      leaseToken: "00000000-0000-4000-9000-d00000000001",
+                    },
+                    job: {
+                      id: "sched-lost-1",
+                      name: "Action Lease Check",
+                      mode: "script",
+                      threadMode: "persistent",
+                      scriptConfig: {
+                        steps: [
+                          {
+                            stepIndex: 0,
+                            title: "External update",
+                            kind: "action",
+                            spec: {
+                              action: "crm.deal.update",
+                              input: { dealId: "d-lost" },
+                            },
+                          },
+                          {
+                            stepIndex: 1,
+                            title: "Downstream note",
+                            kind: "action",
+                            spec: {
+                              action: "crm.note.create",
+                              input: { text: "Must not run" },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              });
+              return;
+            case "crm.deal.update":
+              replyOk({
+                status: "pending_approval",
+                approvalId,
+              });
+              return;
+            case "crm.note.create":
+              step1Calls.push(String(body.input?.["text"] ?? ""));
+              replyOk({ id: "note-unexpected" });
+              return;
+            case "automations.schedule.reportPaired":
+              if (body.input?.["pausedForApproval"]) {
+                serverRunStatus = "paused_approval";
+              }
+              replyOk({ id: body.input?.["runId"], status: serverRunStatus });
+              return;
+            case "automations.schedule.runs":
+              replyOk({
+                runs: [
+                  {
+                    id: "00000000-0000-4000-8000-d00000000001",
+                    organizationId: "org-1",
+                    scheduleId: "sched-lost-1",
+                    mode: "script",
+                    executionTarget: "paired_desktop",
+                    status: serverRunStatus,
+                    leaseToken: null,
+                    leaseExpiresAt: null,
+                    startedAt: new Date().toISOString(),
+                    finishedAt:
+                      serverRunStatus === "skipped_offline"
+                        ? new Date().toISOString()
+                        : null,
+                    exitCode: null,
+                    stdoutSummary: null,
+                    error:
+                      serverRunStatus === "skipped_offline"
+                        ? "Lease expired"
+                        : null,
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                  },
+                ],
+              });
+              return;
+            case "workspace.approval.get":
+              replyOk({
+                id: approvalId,
+                agentId: "agent-1",
+                runId: null,
+                action: "crm.deal.update",
+                riskTier: "external_effect",
+                input: { dealId: "d-lost" },
+                reason: "Needs approval",
+                status: approvalStatus,
+                version: approvalStatus === "approved" ? 2 : 1,
+                requestedAt: new Date().toISOString(),
+                resolvedBy: approvalStatus === "approved" ? "user-1" : null,
+                resolvedAt:
+                  approvalStatus === "approved"
+                    ? new Date().toISOString()
+                    : null,
+                resolutionNote: null,
+                executionReceiptKey: null,
+              });
+              return;
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+    });
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: registry,
+      minBackoffMs: 80,
+      maxBackoffMs: 250,
+      hooks: {
+        onRunUpdate: (ev) =>
+          runUpdates.push(ev as unknown as Record<string, unknown>),
+      },
+    });
+
+    try {
+      const wsCfg = [
+        {
+          id: "ws-lost-1",
+          name: "Lost Lease Cloud",
+          baseUrl,
+          token: "oe_user_lost",
+        },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      await runner.syncWorkspaces(wsCfg, []);
+
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      assert.equal(step1Calls.length, 0);
+
+      // Server run transitions to skipped_offline before approval is approved
+      serverRunStatus = "skipped_offline";
+      approvalStatus = "approved";
+      await runner.wakeWorkspace("ws-lost-1");
+
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some(
+            (u) => u["id"] === "00000000-0000-4000-8000-d00000000001" && u["status"] === "failed",
+          ),
+      );
+      assert.equal(
+        step1Calls.length,
+        0,
+        "Downstream Step 1 must NOT execute after server run became skipped_offline",
+      );
+      const failUpdate = runUpdates.find(
+        (u) => u["id"] === "00000000-0000-4000-8000-d00000000001" && u["status"] === "failed",
+      );
+      assert.ok(failUpdate);
+      assert.match(String(failUpdate["error"] ?? ""), /skipped_offline/);
+
+      const threads = await host.listThreads({
+        workspaceConnectionId: "ws-lost-1",
+      });
+      assert.equal(threads.length, 1);
+      const snap = await host.getThreadSnapshot(threads[0]!.id);
+      const failedTurn = snap.turns.find(
+        (t) => t.id === "turn-00000000-0000-4000-8000-d00000000001-s0",
+      );
+      assert.equal(failedTurn?.status, "failed");
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("Paired runner fails closed when scheduleRunId is absent from server runs, sends paired schedule lease headers on action steps, and keeps lease renewal active during action-approval resume", async () => {
+    const appDataDir = makeTempDir("oe-p12-fail-closed-");
+    const sockets = new Set<Socket>();
+    const actionHeaders: Array<{
+      action: string;
+      runIdHeader: string | string[] | undefined;
+      leaseHeader: string | string[] | undefined;
+    }> = [];
+    const renewCalls: Array<{ runId: unknown; leaseToken: unknown }> = [];
+    const step1Calls: string[] = [];
+    const reports: Array<Record<string, unknown>> = [];
+    const runUpdates: Array<Record<string, unknown>> = [];
+
+    let claimIndex = 0;
+    let allowNextClaim = true;
+    let includeRunInList = true;
+    const runStates: Record<string, string> = {
+      "00000000-0000-4000-8000-500000000001": "running",
+      "00000000-0000-4000-8000-500000000002": "running",
+    };
+    const approvalStatuses: Record<string, string> = {
+      "33333333-3333-4333-8333-333333333331": "pending",
+      "33333333-3333-4333-8333-333333333332": "pending",
+    };
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (chunk) => {
+          raw += chunk;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const replyOk = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              replyOk({
+                userId: "mem-p12",
+                role: "owner",
+                installationId: "inst-p12",
+              });
+              return;
+            case "workspace.approval.list":
+              replyOk({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              replyOk([]);
+              return;
+            case "agents.paired.claimRun":
+              replyOk({ claim: null });
+              return;
+            case "automations.schedule.claimPaired":
+              if (!allowNextClaim || claimIndex >= 4) {
+                replyOk({ runs: [] });
+                return;
+              }
+              allowNextClaim = false;
+              claimIndex += 1;
+              replyOk({
+                runs: [
+                  {
+                    run: {
+                      id: `00000000-0000-4000-8000-50000000000${claimIndex}`,
+                      leaseToken: `00000000-0000-4000-9000-50000000000${claimIndex}`,
+                    },
+                    job: {
+                      id: "sched-p12",
+                      name: "Action Lease & Fail-Closed",
+                      mode: "script",
+                      threadMode: "persistent",
+                      scriptConfig: {
+                        steps: [
+                          {
+                            stepIndex: 0,
+                            title: "External update",
+                            kind: "action",
+                            spec: {
+                              action: "crm.deal.update",
+                              input: { dealId: `d-p12-${claimIndex}` },
+                            },
+                          },
+                          {
+                            stepIndex: 1,
+                            title: "Downstream note",
+                            kind: "action",
+                            spec: {
+                              action: "crm.note.create",
+                              input: { text: `note-p12-${claimIndex}` },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              });
+              return;
+            case "crm.deal.update": {
+              actionHeaders.push({
+                action: "crm.deal.update",
+                runIdHeader: req.headers["x-owneverything-schedule-run-id"],
+                leaseHeader: req.headers["x-owneverything-schedule-lease"],
+              });
+              const approvalId =
+                body.input?.["dealId"] === "d-p12-1"
+                  ? "33333333-3333-4333-8333-333333333331"
+                  : "33333333-3333-4333-8333-333333333332";
+              replyOk({
+                status: "pending_approval",
+                approvalId,
+              });
+              return;
+            }
+            case "crm.note.create": {
+              actionHeaders.push({
+                action: "crm.note.create",
+                runIdHeader: req.headers["x-owneverything-schedule-run-id"],
+                leaseHeader: req.headers["x-owneverything-schedule-lease"],
+              });
+              step1Calls.push(String(body.input?.["text"] ?? ""));
+              setTimeout(() => {
+                replyOk({ id: "note-p12-ok" });
+              }, 140);
+              return;
+            }
+            case "automations.schedule.reportPaired": {
+              reports.push(body.input ?? {});
+              const rId = String(body.input?.["runId"] ?? "");
+              if (body.input?.["pausedForApproval"]) {
+                runStates[rId] = "paused_approval";
+              } else if (body.input?.["resumeAfterApproval"]) {
+                runStates[rId] = "running";
+              } else {
+                runStates[rId] =
+                  body.input?.["exitCode"] === 0 ? "succeeded" : "failed";
+              }
+              replyOk({
+                id: rId,
+                status: runStates[rId],
+              });
+              return;
+            }
+            case "automations.schedule.renewPairedLease": {
+              const rId = String(body.input?.["runId"] ?? "");
+              const st = runStates[rId] ?? "running";
+              if (st !== "running") {
+                res.writeHead(409, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    code: "CONFLICT",
+                    error: `Scheduled run is ${st}, not running`,
+                  }),
+                );
+                return;
+              }
+              renewCalls.push({
+                runId: body.input?.["runId"],
+                leaseToken: body.input?.["leaseToken"],
+              });
+              replyOk({
+                scheduleRunId: body.input?.["runId"],
+                leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+              });
+              return;
+            }
+            case "automations.schedule.runs":
+              if (!includeRunInList) {
+                replyOk({ runs: [] });
+                return;
+              }
+              replyOk({
+                runs: [
+                  {
+                    id: "00000000-0000-4000-8000-500000000002",
+                    organizationId: "org-1",
+                    scheduleId: "sched-p12",
+                    idempotencyKey: "k-p12-2",
+                    triggerKind: "cron",
+                    scheduledFor: new Date().toISOString(),
+                    mode: "script",
+                    executionTarget: "paired_desktop",
+                    status: "paused_approval",
+                    agentRunId: null,
+                    approvalId: "33333333-3333-4333-8333-333333333332",
+                    leaseToken: null,
+                    leaseExpiresAt: null,
+                    startedAt: new Date().toISOString(),
+                    finishedAt: null,
+                    exitCode: null,
+                    stdoutSummary: null,
+                    error: null,
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                  },
+                ],
+              });
+              return;
+            case "workspace.approval.get": {
+              const id = String(body.input?.["id"] ?? "");
+              const st = approvalStatuses[id] ?? "pending";
+              replyOk({
+                id,
+                agentId: "agent-1",
+                runId: null,
+                action: "crm.deal.update",
+                riskTier: "external_effect",
+                input: {},
+                reason: "Needs approval",
+                status: st,
+                version: st === "approved" ? 2 : 1,
+                requestedAt: new Date().toISOString(),
+                resolvedBy: st === "approved" ? "user-1" : null,
+                resolvedAt: st === "approved" ? new Date().toISOString() : null,
+                resolutionNote: null,
+                executionReceiptKey: null,
+              });
+              return;
+            }
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+    });
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: registry,
+      minBackoffMs: 80,
+      maxBackoffMs: 250,
+      leaseRenewIntervalMs: 30,
+      hooks: {
+        onRunUpdate: (ev) =>
+          runUpdates.push(ev as unknown as Record<string, unknown>),
+      },
+    });
+
+    try {
+      const wsCfg = [
+        {
+          id: "ws-p12",
+          name: "P12 Cloud",
+          baseUrl,
+          token: "oe_user_p12",
+        },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      await runner.syncWorkspaces(wsCfg, []);
+
+      // 1. Run 1 suspends with paired schedule lease headers attached on step 0 action call
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      const step0Header = actionHeaders.find(
+        (h) =>
+          h.action === "crm.deal.update" &&
+          h.runIdHeader === "00000000-0000-4000-8000-500000000001",
+      );
+      assert.ok(step0Header);
+      assert.equal(step0Header.leaseHeader, "00000000-0000-4000-9000-500000000001");
+
+      // Missing run in automations.schedule.runs must fail closed on approval resolution
+      includeRunInList = false;
+      approvalStatuses["33333333-3333-4333-8333-333333333331"] = "approved";
+      await runner.wakeWorkspace("ws-p12");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some(
+            (u) => u["id"] === "00000000-0000-4000-8000-500000000001" && u["status"] === "failed",
+          ),
+      );
+      assert.equal(
+        step1Calls.length,
+        0,
+        "Missing scheduleRunId in automations.schedule.runs must fail closed without executing remaining steps",
+      );
+      const missingRunFail = runUpdates.find(
+        (u) => u["id"] === "00000000-0000-4000-8000-500000000001" && u["status"] === "failed",
+      );
+      assert.match(String(missingRunFail?.["error"] ?? ""), /not found/i);
+
+      // 2. Run 2 suspends, resumes with positive run confirmation, renews lease, and sends headers on Step 1
+      includeRunInList = true;
+      allowNextClaim = true;
+      await runner.wakeWorkspace("ws-p12");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 1 &&
+          reports.some(
+            (r) =>
+              r["runId"] === "00000000-0000-4000-8000-500000000002" && r["pausedForApproval"] === true,
+          ),
+      );
+
+      renewCalls.length = 0;
+      approvalStatuses["33333333-3333-4333-8333-333333333332"] = "approved";
+      await runner.wakeWorkspace("ws-p12");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          reports.some(
+            (r) => r["runId"] === "00000000-0000-4000-8000-500000000002" && r["exitCode"] === 0,
+          ),
+      );
+      assert.deepEqual(step1Calls, ["note-p12-2"]);
+      assert.ok(
+        reports.some(
+          (r) =>
+            r["runId"] === "00000000-0000-4000-8000-500000000002" &&
+            r["resumeAfterApproval"] === true &&
+            r["approvalId"] === "33333333-3333-4333-8333-333333333332",
+        ),
+        "Runner must reactivate paused lease via reportPaired({ resumeAfterApproval: true }) before resuming steps",
+      );
+      const step1Header = actionHeaders.find(
+        (h) =>
+          h.action === "crm.note.create" &&
+          h.runIdHeader === "00000000-0000-4000-8000-500000000002",
+      );
+      assert.ok(step1Header);
+      assert.equal(step1Header.leaseHeader, "00000000-0000-4000-9000-500000000002");
+      assert.ok(
+        renewCalls.some(
+          (c) =>
+            c.runId === "00000000-0000-4000-8000-500000000002" &&
+            c.leaseToken === "00000000-0000-4000-9000-500000000002",
+        ),
+        "Lease renewal (renewPairedLease) must stay active while resumed action-approval steps execute",
+      );
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("fails closed when reportPaired resumeAfterApproval returns CONFLICT or local payload fails ReportPairedScheduledRun schema, while falling back cleanly on older v0.8.x servers", async () => {
+    const appDataDir = makeTempDir("oe-resume-reactivate-");
+    const sockets = new Set<Socket>();
+    const step1Calls: string[] = [];
+    const runUpdates: Array<Record<string, unknown>> = [];
+    const reportResumeAttempts: Array<Record<string, unknown>> = [];
+
+    let claimIndex = 0;
+    let allowNextClaim = true;
+    let resumeBehavior:
+      | "conflict"
+      | "older_v0_8_server"
+      | "older_schema_400" = "conflict";
+    const approvalStatuses: Record<string, string> = {
+      "44444444-4444-4444-8444-444444444441": "pending",
+      "44444444-4444-4444-8444-444444444442": "pending",
+      "44444444-4444-4444-8444-444444444443": "pending",
+      "44444444-4444-4444-8444-444444444444": "pending",
+    };
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (chunk) => {
+          raw += chunk;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const replyOk = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              replyOk({ userId: "mem-r", role: "owner", installationId: "inst-r" });
+              return;
+            case "workspace.approval.list":
+              replyOk({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              replyOk([]);
+              return;
+            case "agents.paired.claimRun":
+              replyOk({ claim: null });
+              return;
+            case "automations.schedule.claimPaired":
+              if (!allowNextClaim || claimIndex >= 4) {
+                replyOk({ runs: [] });
+                return;
+              }
+              allowNextClaim = false;
+              claimIndex += 1;
+              replyOk({
+                runs: [
+                  {
+                    run: {
+                      id:
+                        claimIndex === 4
+                          ? "corrupt-non-uuid-run"
+                          : `00000000-0000-4000-8000-60000000000${claimIndex}`,
+                      leaseToken:
+                        claimIndex === 4
+                          ? "corrupt-non-uuid-lease"
+                          : `00000000-0000-4000-9000-60000000000${claimIndex}`,
+                    },
+                    job: {
+                      id: "sched-ra",
+                      name: "Reactivate Lease Check",
+                      mode: "script",
+                      threadMode: "persistent",
+                      scriptConfig: {
+                        steps: [
+                          {
+                            stepIndex: 0,
+                            title: "External step",
+                            kind: "action",
+                            spec: { action: "crm.deal.update", input: { idx: claimIndex } },
+                          },
+                          {
+                            stepIndex: 1,
+                            title: "Followup step",
+                            kind: "action",
+                            spec: { action: "crm.note.create", input: { idx: claimIndex } },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              });
+              return;
+            case "crm.deal.update": {
+              const idx = Number(body.input?.["idx"] ?? 1);
+              replyOk({
+                status: "pending_approval",
+                approvalId: `44444444-4444-4444-8444-44444444444${idx}`,
+              });
+              return;
+            }
+            case "crm.note.create":
+              step1Calls.push(String(body.input?.["idx"] ?? ""));
+              replyOk({ ok: true });
+              return;
+            case "automations.schedule.reportPaired":
+              if (body.input?.["resumeAfterApproval"]) {
+                reportResumeAttempts.push(body.input);
+                if (resumeBehavior === "conflict") {
+                  res.writeHead(409, { "Content-Type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      code: "CONFLICT",
+                      error: "Scheduled run is already skipped_offline",
+                    }),
+                  );
+                  return;
+                }
+                if (resumeBehavior === "older_v0_8_server") {
+                  res.writeHead(400, { "Content-Type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      error: "Check the submitted fields",
+                    }),
+                  );
+                  return;
+                }
+                res.writeHead(400, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    code: "INVALID_INPUT",
+                    error: "Unrecognized key(s) in object: 'resumeAfterApproval'",
+                  }),
+                );
+                return;
+              }
+              replyOk({
+                id: body.input?.["runId"],
+                status: body.input?.["pausedForApproval"]
+                  ? "paused_approval"
+                  : "succeeded",
+              });
+              return;
+            case "automations.schedule.renewPairedLease":
+              // v0.8.x server already implements renewPairedLease and returns 409 when run is paused_approval
+              res.writeHead(409, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  error: `Scheduled run ${String(body.input?.["runId"] ?? "")} is paused_approval, not running`,
+                }),
+              );
+              return;
+            case "automations.schedule.runs":
+              replyOk({
+                runs: [1, 2, 3, 4].map((n) => ({
+                  id:
+                    n === 4
+                      ? "corrupt-non-uuid-run"
+                      : `00000000-0000-4000-8000-60000000000${n}`,
+                  organizationId: "org-1",
+                  scheduleId: "sched-ra",
+                  idempotencyKey: `k-ra-${n}`,
+                  triggerKind: "cron",
+                  scheduledFor: new Date().toISOString(),
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  status: "paused_approval",
+                  agentRunId: null,
+                  approvalId: `44444444-4444-4444-8444-44444444444${n}`,
+                  leaseToken: null,
+                  leaseExpiresAt: null,
+                  startedAt: new Date().toISOString(),
+                  finishedAt: null,
+                  exitCode: null,
+                  stdoutSummary: null,
+                  error: null,
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                })),
+              });
+              return;
+            case "workspace.approval.get": {
+              const id = String(body.input?.["id"] ?? "");
+              const st = approvalStatuses[id] ?? "pending";
+              replyOk({
+                id,
+                agentId: "agent-1",
+                runId: null,
+                action: "crm.deal.update",
+                riskTier: "external_effect",
+                input: {},
+                reason: "Needs approval",
+                status: st,
+                version: st === "approved" ? 2 : 1,
+                requestedAt: new Date().toISOString(),
+                resolvedBy: st === "approved" ? "user-1" : null,
+                resolvedAt: st === "approved" ? new Date().toISOString() : null,
+                resolutionNote: null,
+                executionReceiptKey: null,
+              });
+              return;
+            }
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+    });
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: registry,
+      minBackoffMs: 80,
+      maxBackoffMs: 250,
+      hooks: {
+        onRunUpdate: (ev) =>
+          runUpdates.push(ev as unknown as Record<string, unknown>),
+      },
+    });
+
+    try {
+      const wsCfg = [
+        { id: "ws-ra", name: "Reactivate Cloud", baseUrl, token: "oe_user_ra" },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      await runner.syncWorkspaces(wsCfg, []);
+
+      // 1. 409 CONFLICT on resumeAfterApproval fails closed without executing Step 1
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      resumeBehavior = "conflict";
+      approvalStatuses["44444444-4444-4444-8444-444444444441"] = "approved";
+      await runner.wakeWorkspace("ws-ra");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some((u) => u["id"] === "00000000-0000-4000-8000-600000000001" && u["status"] === "failed"),
+      );
+      assert.deepEqual(step1Calls, []);
+
+      // 2. Older v0.8.x server: reportPaired returns 400 "Check the submitted fields" while renewPairedLease returns 409 "paused_approval, not running" -> falls back cleanly to unsupported and finishes
+      resumeBehavior = "older_v0_8_server";
+      allowNextClaim = true;
+      await runner.wakeWorkspace("ws-ra");
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      approvalStatuses["44444444-4444-4444-8444-444444444442"] = "approved";
+      await runner.wakeWorkspace("ws-ra");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some((u) => u["id"] === "00000000-0000-4000-8000-600000000002" && u["status"] === "succeeded"),
+      );
+      assert.deepEqual(step1Calls, ["2"]);
+
+      // 3. Older-backend explicit field-level 400 INVALID_INPUT rejecting resumeAfterApproval falls back cleanly
+      resumeBehavior = "older_schema_400";
+      allowNextClaim = true;
+      await runner.wakeWorkspace("ws-ra");
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      approvalStatuses["44444444-4444-4444-8444-444444444443"] = "approved";
+      await runner.wakeWorkspace("ws-ra");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some((u) => u["id"] === "00000000-0000-4000-8000-600000000003" && u["status"] === "succeeded"),
+      );
+      assert.deepEqual(step1Calls, ["2", "3"]);
+
+      // 4. Corrupted local non-UUID runId/leaseToken fails ReportPairedScheduledRun.safeParse immediately without calling reportPaired!
+      const attemptsBeforeCorrupt = reportResumeAttempts.length;
+      allowNextClaim = true;
+      await runner.wakeWorkspace("ws-ra");
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      approvalStatuses["44444444-4444-4444-8444-444444444444"] = "approved";
+      await runner.wakeWorkspace("ws-ra");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some((u) => u["id"] === "corrupt-non-uuid-run" && u["status"] === "failed"),
+      );
+      assert.equal(reportResumeAttempts.length, attemptsBeforeCorrupt);
+      assert.deepEqual(step1Calls, ["2", "3"]);
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("retains paused checkpoint across 503 transient resumeAfterApproval failure and completes cleanly on retry with identical idempotency key", async () => {
+    const appDataDir = makeTempDir("oe-retry-reactivate-");
+    const sockets = new Set<Socket>();
+    const step1Calls: string[] = [];
+    const runUpdates: Array<Record<string, unknown>> = [];
+    const resumeIdempotencyKeys: string[] = [];
+    let claimResumeCalls = 0;
+
+    let claimIndex = 0;
+    let allowNextClaim = true;
+    let failResumeWith503 = true;
+    let reportStatusOverride: null | 404 | 501 = null;
+    let renewStatusOverride: null | 404 | 501 = null;
+    let renewProbeCount = 0;
+    let cpClaimed = false;
+    const approvalStatuses: Record<string, string> = {
+      "55555555-5555-4555-8555-555555555551": "pending",
+      "55555555-5555-4555-8555-555555555552": "pending",
+    };
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (chunk) => {
+          raw += chunk;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+            idempotencyKey?: string;
+          };
+          const replyOk = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              replyOk({ userId: "mem-tr", role: "owner", installationId: "inst-tr" });
+              return;
+            case "workspace.approval.list":
+              replyOk({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              replyOk([]);
+              return;
+            case "agents.paired.claimRun":
+              replyOk({ claim: null });
+              return;
+            case "automations.schedule.claimPaired":
+              if (!allowNextClaim || claimIndex >= 4) {
+                replyOk({ runs: [] });
+                return;
+              }
+              allowNextClaim = false;
+              claimIndex += 1;
+              if (claimIndex === 1) {
+                replyOk({
+                  runs: [
+                    {
+                      run: {
+                      id: "00000000-0000-4000-8000-700000000001",
+                      leaseToken: "00000000-0000-4000-9000-700000000001",
+                    },
+                      job: {
+                        id: "sched-tr",
+                        name: "Transient Reactivation Action",
+                        mode: "script",
+                        threadMode: "persistent",
+                        scriptConfig: {
+                          steps: [
+                            {
+                              stepIndex: 0,
+                              title: "External step",
+                              kind: "action",
+                              spec: { action: "crm.deal.update", input: { idx: 1 } },
+                            },
+                            {
+                              stepIndex: 1,
+                              title: "Followup step",
+                              kind: "action",
+                              spec: { action: "crm.note.create", input: { idx: 1 } },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  ],
+                });
+              } else {
+                replyOk({
+                  runs: [
+                    {
+                      run: {
+                      id: "00000000-0000-4000-8000-700000000002",
+                      leaseToken: "00000000-0000-4000-9000-700000000002",
+                    },
+                      job: {
+                        id: "sched-tr",
+                        name: "Transient Reactivation Checkpoint",
+                        mode: "script",
+                        threadMode: "persistent",
+                        scriptConfig: {
+                          steps: [
+                            {
+                              stepIndex: 0,
+                              title: "Gated step",
+                              kind: "action",
+                              requiresApproval: true,
+                              spec: {
+                                action: "crm.note.create",
+                                input: { idx: 2 },
+                                requiresApproval: true,
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  ],
+                });
+              }
+              return;
+            case "crm.deal.update":
+              replyOk({
+                status: "pending_approval",
+                approvalId: "55555555-5555-4555-8555-555555555551",
+              });
+              return;
+            case "workspace.approval.requestCheckpoint":
+              replyOk({
+                status: "pending_approval",
+                approvalId: "55555555-5555-4555-8555-555555555552",
+                version: 1,
+              });
+              return;
+            case "workspace.approval.claimResume":
+              claimResumeCalls += 1;
+              cpClaimed = true;
+              replyOk({
+                approvalId: "55555555-5555-4555-8555-555555555552",
+                version: 3,
+                checkpointState: "resumed",
+                checkpoint: {
+                  pipelineId: "schedule:sched-tr:00000000-0000-4000-8000-700000000002",
+                  scheduleId: "sched-tr",
+                  scheduleRunId: "00000000-0000-4000-8000-700000000002",
+                  stepIndex: 0,
+                  totalSteps: 1,
+                  stepTitle: "Gated step",
+                  commandPreview: "crm.note.create",
+                  workingDir: null,
+                  remainingSteps: [
+                    {
+                      stepIndex: 0,
+                      title: "Gated step",
+                      kind: "action",
+                      spec: {
+                        action: "crm.note.create",
+                        input: { idx: 2 },
+                        requiresApproval: true,
+                      },
+                    },
+                  ],
+                  resumeContext: {
+                    outputs: [],
+                    threadMode: "persistent",
+                  },
+                },
+              });
+              return;
+            case "crm.note.create":
+              step1Calls.push(String(body.input?.["idx"] ?? ""));
+              replyOk({ ok: true });
+              return;
+            case "automations.schedule.reportPaired":
+              if (body.input?.["resumeAfterApproval"]) {
+                if (typeof body.idempotencyKey === "string") {
+                  resumeIdempotencyKeys.push(body.idempotencyKey);
+                }
+                if (failResumeWith503) {
+                  res.writeHead(503, { "Content-Type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      code: "SERVICE_UNAVAILABLE",
+                      error: "Temporary database outage",
+                    }),
+                  );
+                  return;
+                }
+                if (reportStatusOverride === 404) {
+                  res.writeHead(404);
+                  res.end();
+                  return;
+                }
+                if (reportStatusOverride === 501) {
+                  res.writeHead(501, { "Content-Type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      code: "NOT_IMPLEMENTED",
+                      error: "Not implemented",
+                    }),
+                  );
+                  return;
+                }
+                replyOk({ id: body.input?.["runId"], status: "running" });
+                return;
+              }
+              replyOk({
+                id: body.input?.["runId"],
+                status: body.input?.["pausedForApproval"]
+                  ? "paused_approval"
+                  : "succeeded",
+              });
+              return;
+            case "automations.schedule.renewPairedLease":
+              renewProbeCount += 1;
+              if (renewStatusOverride === 404) {
+                res.writeHead(404);
+                res.end();
+                return;
+              }
+              if (renewStatusOverride === 501) {
+                res.writeHead(501, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    code: "NOT_IMPLEMENTED",
+                    error: "Not implemented",
+                  }),
+                );
+                return;
+              }
+              replyOk({
+                ok: true,
+                scheduleRunId: body.input?.["runId"],
+                leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+              });
+              return;
+            case "automations.schedule.runs":
+              replyOk({
+                runs: [1, 2].map((n) => ({
+                  id: `00000000-0000-4000-8000-70000000000${n}`,
+                  organizationId: "org-1",
+                  scheduleId: "sched-tr",
+                  idempotencyKey: `k-tr-${n}`,
+                  triggerKind: "cron",
+                  scheduledFor: new Date().toISOString(),
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  status: "paused_approval",
+                  agentRunId: null,
+                  approvalId: `55555555-5555-4555-8555-55555555555${n}`,
+                  leaseToken: null,
+                  leaseExpiresAt: null,
+                  startedAt: new Date().toISOString(),
+                  finishedAt: null,
+                  exitCode: null,
+                  stdoutSummary: null,
+                  error: null,
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                })),
+              });
+              return;
+            case "workspace.approval.get": {
+              const id = String(body.input?.["id"] ?? "");
+              const st = approvalStatuses[id] ?? "pending";
+              const isCp = id.endsWith("552");
+              replyOk({
+                id,
+                agentId: "agent-1",
+                runId: null,
+                action: isCp ? "runner.step.checkpoint" : "crm.deal.update",
+                riskTier: "external_effect",
+                input: {},
+                reason: "Needs approval",
+                status: st,
+                ...(isCp
+                  ? {
+                      checkpointState:
+                        st === "approved"
+                          ? cpClaimed
+                            ? "resumed"
+                            : "ready_to_resume"
+                          : "awaiting_approval",
+                    }
+                  : {}),
+                version: st === "approved" ? (cpClaimed ? 3 : 2) : 1,
+                requestedAt: new Date().toISOString(),
+                resolvedBy: st === "approved" ? "user-1" : null,
+                resolvedAt: st === "approved" ? new Date().toISOString() : null,
+                resolutionNote: null,
+                executionReceiptKey: null,
+              });
+              return;
+            }
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+    });
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: registry,
+      minBackoffMs: 80,
+      maxBackoffMs: 250,
+      hooks: {
+        onRunUpdate: (ev) =>
+          runUpdates.push(ev as unknown as Record<string, unknown>),
+      },
+    });
+
+    try {
+      const wsCfg = [
+        { id: "ws-tr", name: "Retry Cloud", baseUrl, token: "oe_user_tr" },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      await runner.syncWorkspaces(wsCfg, []);
+
+      // 1. Action-approval run hits 503 on resumeAfterApproval -> retains checkpoint in memory & SQLite
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      failResumeWith503 = true;
+      approvalStatuses["55555555-5555-4555-8555-555555555551"] = "approved";
+      await runner.wakeWorkspace("ws-tr");
+      await waitUntil(() => resumeIdempotencyKeys.length === 1);
+
+      assert.equal(runner.pausedCheckpointCount, 1);
+      assert.equal((await store.listPausedCheckpoints()).length, 1);
+      assert.equal(step1Calls.length, 0);
+      assert.equal(
+        runUpdates.some((u) => u["id"] === "00000000-0000-4000-8000-700000000001" && u["status"] === "failed"),
+        false,
+        "Transient 503 must NOT fail the scheduled run or discard its checkpoint",
+      );
+
+      // Bare HTTP 404 and 501 on reportPaired({ resumeAfterApproval: true }) must also classify as retry (keep checkpoint, execute 0 steps)
+      failResumeWith503 = false;
+      reportStatusOverride = 404;
+      await runner.wakeWorkspace("ws-tr");
+      await waitUntil(() => resumeIdempotencyKeys.length === 2);
+      assert.equal(runner.pausedCheckpointCount, 1);
+      assert.equal((await store.listPausedCheckpoints()).length, 1);
+      assert.equal(step1Calls.length, 0);
+      assert.equal(renewProbeCount, 0);
+
+      reportStatusOverride = 501;
+      await runner.wakeWorkspace("ws-tr");
+      await waitUntil(() => resumeIdempotencyKeys.length === 3);
+      assert.equal(runner.pausedCheckpointCount, 1);
+      assert.equal((await store.listPausedCheckpoints()).length, 1);
+      assert.equal(step1Calls.length, 0);
+      assert.equal(renewProbeCount, 0);
+
+      // Server recovers -> retry uses exact same deterministic idempotency key and completes
+      reportStatusOverride = null;
+      await runner.wakeWorkspace("ws-tr");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some((u) => u["id"] === "00000000-0000-4000-8000-700000000001" && u["status"] === "succeeded"),
+      );
+      assert.equal(resumeIdempotencyKeys.length, 4);
+      assert.equal(
+        resumeIdempotencyKeys[0],
+        "resume-after-approval:00000000-0000-4000-8000-700000000001:55555555-5555-4555-8555-555555555551",
+      );
+      assert.equal(resumeIdempotencyKeys[3], resumeIdempotencyKeys[0]);
+      assert.deepEqual(step1Calls, ["1"]);
+      assert.equal((await store.listPausedCheckpoints()).length, 0);
+
+      // 2. Checkpoint-resume run hits 503 after claimResume -> retains claimed checkpoint and completes on retry without re-claiming
+      resumeIdempotencyKeys.length = 0;
+      failResumeWith503 = true;
+      allowNextClaim = true;
+      await runner.wakeWorkspace("ws-tr");
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+
+      approvalStatuses["55555555-5555-4555-8555-555555555552"] = "approved";
+      await runner.wakeWorkspace("ws-tr");
+      await waitUntil(() => resumeIdempotencyKeys.length === 1);
+
+      assert.equal(claimResumeCalls, 1);
+      assert.equal(runner.pausedCheckpointCount, 1);
+      assert.equal((await store.listPausedCheckpoints()).length, 1);
+      assert.deepEqual(step1Calls, ["1"]);
+
+      // 404 and 501 on renewPairedLease must also trigger retry (keep checkpoint, execute 0 steps), never fail open
+      failResumeWith503 = false;
+      renewProbeCount = 0;
+      renewStatusOverride = 404;
+      await runner.wakeWorkspace("ws-tr");
+      await waitUntil(() => renewProbeCount >= 1 && resumeIdempotencyKeys.length === 2);
+      assert.equal(runner.pausedCheckpointCount, 1);
+      assert.equal((await store.listPausedCheckpoints()).length, 1);
+      assert.deepEqual(step1Calls, ["1"]);
+
+      renewStatusOverride = 501;
+      await runner.wakeWorkspace("ws-tr");
+      await waitUntil(() => renewProbeCount >= 2 && resumeIdempotencyKeys.length === 3);
+      assert.equal(runner.pausedCheckpointCount, 1);
+      assert.equal((await store.listPausedCheckpoints()).length, 1);
+      assert.deepEqual(step1Calls, ["1"]);
+
+      // Now renewPairedLease confirms active running lease -> completes
+      renewStatusOverride = null;
+      await runner.wakeWorkspace("ws-tr");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some((u) => u["id"] === "00000000-0000-4000-8000-700000000002" && u["status"] === "succeeded"),
+      );
+      assert.equal(claimResumeCalls, 1, "Retry must reuse already-claimed checkpoint without calling claimResume twice");
+      assert.equal(resumeIdempotencyKeys.length, 4);
+      assert.equal(
+        resumeIdempotencyKeys[0],
+        "resume-after-approval:00000000-0000-4000-8000-700000000002:55555555-5555-4555-8555-555555555552",
+      );
+      assert.equal(resumeIdempotencyKeys[3], resumeIdempotencyKeys[0]);
+      assert.deepEqual(step1Calls, ["1", "2"]);
+      assert.equal((await store.listPausedCheckpoints()).length, 0);
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("recovers lost claimResume HTTP response via persisted claimAttemptVersion and deterministic idempotency key", async () => {
+    const appDataDir = makeTempDir("oe-claim-resume-recover-");
+    const sockets = new Set<Socket>();
+    const stepCalls: string[] = [];
+    const runUpdates: Array<Record<string, unknown>> = [];
+    const claimResumeAttempts: Array<{
+      expectedVersion: unknown;
+      idempotencyKey: string | undefined;
+    }> = [];
+
+    let claimed = false;
+    let approvalStatus = "pending";
+    let approvalVersion = 1;
+    let checkpointState: "awaiting_approval" | "ready_to_resume" | "resumed" =
+      "awaiting_approval";
+    let runStatus = "running";
+    let dropFirstClaimResumeResponse = true;
+    const receiptByIdempotencyKey = new Map<string, unknown>();
+    const approvalId = "66666666-6666-4666-8666-666666666661";
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (chunk) => {
+          raw += chunk;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+            idempotencyKey?: string;
+          };
+          const replyOk = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              replyOk({ userId: "mem-cr", role: "owner", installationId: "inst-cr" });
+              return;
+            case "workspace.approval.list":
+              replyOk({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              replyOk([]);
+              return;
+            case "agents.paired.claimRun":
+              replyOk({ claim: null });
+              return;
+            case "automations.schedule.claimPaired":
+              if (claimed) {
+                replyOk({ runs: [] });
+                return;
+              }
+              claimed = true;
+              replyOk({
+                runs: [
+                  {
+                    run: {
+                      id: "00000000-0000-4000-8000-800000000001",
+                      leaseToken: "00000000-0000-4000-9000-800000000001",
+                    },
+                    job: {
+                      id: "sched-cr",
+                      name: "ClaimResume Recovery",
+                      mode: "script",
+                      threadMode: "persistent",
+                      scriptConfig: {
+                        steps: [
+                          {
+                            stepIndex: 0,
+                            title: "Gated step",
+                            kind: "action",
+                            requiresApproval: true,
+                            spec: {
+                              action: "crm.note.create",
+                              input: { text: "recovered-ok" },
+                              requiresApproval: true,
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              });
+              return;
+            case "workspace.approval.requestCheckpoint":
+              replyOk({
+                status: "pending_approval",
+                approvalId,
+                version: 1,
+              });
+              return;
+            case "workspace.approval.claimResume": {
+              const key = body.idempotencyKey ?? "";
+              claimResumeAttempts.push({
+                expectedVersion: body.input?.["expectedVersion"],
+                idempotencyKey: body.idempotencyKey,
+              });
+              const cached = receiptByIdempotencyKey.get(key);
+              if (cached) {
+                replyOk(cached);
+                return;
+              }
+              // Commit on server (checkpointState -> "resumed", version increments), then drop ACK
+              checkpointState = "resumed";
+              approvalVersion += 1;
+              const payload = {
+                approvalId,
+                version: approvalVersion,
+                checkpoint: {
+                  pipelineId: "schedule:sched-cr:00000000-0000-4000-8000-800000000001",
+                  scheduleId: "sched-cr",
+                  scheduleRunId: "00000000-0000-4000-8000-800000000001",
+                  stepIndex: 0,
+                  totalSteps: 1,
+                  stepTitle: "Gated step",
+                  commandPreview: "crm.note.create",
+                  workingDir: null,
+                  remainingSteps: [
+                    {
+                      stepIndex: 0,
+                      title: "Gated step",
+                      kind: "action",
+                      spec: {
+                        action: "crm.note.create",
+                        input: { text: "recovered-ok" },
+                        requiresApproval: true,
+                      },
+                    },
+                  ],
+                  resumeContext: {
+                    outputs: [],
+                    threadMode: "persistent",
+                  },
+                },
+              };
+              receiptByIdempotencyKey.set(key, payload);
+              if (dropFirstClaimResumeResponse) {
+                dropFirstClaimResumeResponse = false;
+                res.writeHead(503, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    code: "SERVICE_UNAVAILABLE",
+                    error: "Connection dropped after commit",
+                  }),
+                );
+                return;
+              }
+              replyOk(payload);
+              return;
+            }
+            case "crm.note.create":
+              stepCalls.push(String(body.input?.["text"] ?? ""));
+              replyOk({ id: "note-cr-1" });
+              return;
+            case "automations.schedule.reportPaired":
+              if (body.input?.["pausedForApproval"]) {
+                runStatus = "paused_approval";
+              } else if (body.input?.["resumeAfterApproval"]) {
+                runStatus = "running";
+              } else {
+                runStatus = body.input?.["exitCode"] === 0 ? "succeeded" : "failed";
+              }
+              replyOk({ id: "00000000-0000-4000-8000-800000000001", status: runStatus });
+              return;
+            case "automations.schedule.renewPairedLease":
+              if (runStatus !== "running") {
+                res.writeHead(409, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    code: "CONFLICT",
+                    error: `Scheduled run is ${runStatus}, not running`,
+                  }),
+                );
+                return;
+              }
+              replyOk({
+                scheduleRunId: "00000000-0000-4000-8000-800000000001",
+                leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+              });
+              return;
+            case "workspace.approval.get":
+              replyOk({
+                id: approvalId,
+                agentId: "agent-1",
+                runId: null,
+                action: "runner.step.checkpoint",
+                riskTier: "external_effect",
+                input: {},
+                reason: "Needs approval",
+                status: approvalStatus,
+                checkpointState,
+                version: approvalVersion,
+                requestedAt: new Date().toISOString(),
+                resolvedBy: approvalStatus === "approved" ? "user-1" : null,
+                resolvedAt:
+                  approvalStatus === "approved"
+                    ? new Date().toISOString()
+                    : null,
+                resolutionNote: null,
+                executionReceiptKey: null,
+              });
+              return;
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+    });
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: registry,
+      minBackoffMs: 80,
+      maxBackoffMs: 250,
+      hooks: {
+        onRunUpdate: (ev) =>
+          runUpdates.push(ev as unknown as Record<string, unknown>),
+      },
+    });
+
+    try {
+      const wsCfg = [
+        { id: "ws-cr", name: "ClaimRecover Cloud", baseUrl, token: "oe_user_cr" },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      await runner.syncWorkspaces(wsCfg, []);
+
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+
+      // Approve checkpoint; first claimResume commits on server (checkpointState -> "resumed", version -> 3) then drops ACK
+      approvalStatus = "approved";
+      approvalVersion = 2;
+      checkpointState = "ready_to_resume";
+      await runner.wakeWorkspace("ws-cr");
+      await waitUntil(() => claimResumeAttempts.length === 1);
+
+      // Checkpoint stays persisted with claimAttemptVersion=2 while server already moved to checkpointState="resumed", version=3
+      assert.equal(checkpointState, "resumed");
+      assert.equal(approvalVersion, 3);
+      assert.equal(runner.pausedCheckpointCount, 1);
+      const persistedAfterDrop = await store.listPausedCheckpoints();
+      assert.equal(persistedAfterDrop.length, 1);
+      assert.equal(
+        persistedAfterDrop[0]!.checkpoint.resumeContext?.["claimAttemptVersion"],
+        2,
+      );
+
+      // Next wakeAll replays claimResume with identical idempotency key + claimAttemptVersion=2 and completes!
+      await runner.wakeAll();
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some((u) => u["id"] === "00000000-0000-4000-8000-800000000001" && u["status"] === "succeeded"),
+      );
+      assert.equal(claimResumeAttempts.length, 2);
+      assert.equal(claimResumeAttempts[0]!.idempotencyKey, `claim-resume:${approvalId}`);
+      assert.equal(claimResumeAttempts[1]!.idempotencyKey, `claim-resume:${approvalId}`);
+      assert.equal(claimResumeAttempts[0]!.expectedVersion, 2);
+      assert.equal(claimResumeAttempts[1]!.expectedVersion, 2);
+      assert.deepEqual(stepCalls, ["recovered-ok"]);
+      assert.equal((await store.listPausedCheckpoints()).length, 0);
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("refuses executing resumed steps if replayed resumeAfterApproval succeeds after run became skipped_offline, failing closed on pre-execution renewPairedLease", async () => {
+    const appDataDir = makeTempDir("oe-replayed-lease-check-");
+    const sockets = new Set<Socket>();
+    const step1Calls: string[] = [];
+    const runUpdates: Array<Record<string, unknown>> = [];
+
+    let claimed = false;
+    let approvalStatus = "pending";
+    let serverRunStatus = "running";
+    let resumeCalls = 0;
+    const approvalId = "77777777-7777-4777-8777-777777777771";
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (chunk) => {
+          raw += chunk;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const replyOk = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              replyOk({ userId: "mem-rl", role: "owner", installationId: "inst-rl" });
+              return;
+            case "workspace.approval.list":
+              replyOk({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              replyOk([]);
+              return;
+            case "agents.paired.claimRun":
+              replyOk({ claim: null });
+              return;
+            case "automations.schedule.claimPaired":
+              if (claimed) {
+                replyOk({ runs: [] });
+                return;
+              }
+              claimed = true;
+              replyOk({
+                runs: [
+                  {
+                    run: {
+                      id: "00000000-0000-4000-8000-900000000001",
+                      leaseToken: "00000000-0000-4000-9000-900000000001",
+                    },
+                    job: {
+                      id: "sched-rl",
+                      name: "Replayed Resume Guard",
+                      mode: "script",
+                      threadMode: "persistent",
+                      scriptConfig: {
+                        steps: [
+                          {
+                            stepIndex: 0,
+                            title: "External step",
+                            kind: "action",
+                            spec: { action: "crm.deal.update", input: {} },
+                          },
+                          {
+                            stepIndex: 1,
+                            title: "Must not run",
+                            kind: "action",
+                            spec: { action: "crm.note.create", input: { text: "stale" } },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              });
+              return;
+            case "crm.deal.update":
+              replyOk({ status: "pending_approval", approvalId });
+              return;
+            case "crm.note.create":
+              step1Calls.push(String(body.input?.["text"] ?? ""));
+              replyOk({ id: "unexpected" });
+              return;
+            case "automations.schedule.reportPaired":
+              if (body.input?.["pausedForApproval"]) {
+                serverRunStatus = "paused_approval";
+                replyOk({ id: "00000000-0000-4000-8000-900000000001", status: "paused_approval" });
+                return;
+              }
+              if (body.input?.["resumeAfterApproval"]) {
+                resumeCalls += 1;
+                if (resumeCalls === 1) {
+                  // Server committed running briefly, dropped ACK, then lease swept to skipped_offline before retry
+                  serverRunStatus = "skipped_offline";
+                  res.writeHead(503, { "Content-Type": "application/json" });
+                  res.end(JSON.stringify({ code: "SERVICE_UNAVAILABLE", error: "ACK dropped" }));
+                  return;
+                }
+                // Replay cached receipt returns 200 even though serverRunStatus is now skipped_offline!
+                replyOk({ id: "00000000-0000-4000-8000-900000000001", status: "running" });
+                return;
+              }
+              replyOk({ id: "00000000-0000-4000-8000-900000000001", status: serverRunStatus });
+              return;
+            case "automations.schedule.runs":
+              replyOk({
+                runs: [
+                  {
+                    id: "00000000-0000-4000-8000-900000000001",
+                    organizationId: "org-1",
+                    scheduleId: "sched-rl",
+                    idempotencyKey: "k-rl-1",
+                    triggerKind: "cron",
+                    scheduledFor: new Date().toISOString(),
+                    mode: "script",
+                    executionTarget: "paired_desktop",
+                    // First attempt sees paused_approval; by retry it's still seen as running unless renewPairedLease catches skipped_offline (or even if runs list lagged!)
+                    status: resumeCalls === 0 ? "paused_approval" : "running",
+                    agentRunId: null,
+                    approvalId,
+                    leaseToken: null,
+                    leaseExpiresAt: null,
+                    startedAt: new Date().toISOString(),
+                    finishedAt: null,
+                    exitCode: null,
+                    stdoutSummary: null,
+                    error: null,
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                  },
+                ],
+              });
+              return;
+            case "automations.schedule.renewPairedLease":
+              // Authoritative live lease check catches actual skipped_offline state!
+              res.writeHead(409, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  code: "CONFLICT",
+                  error: `Scheduled run is ${serverRunStatus}, not running`,
+                }),
+              );
+              return;
+            case "workspace.approval.get":
+              replyOk({
+                id: approvalId,
+                agentId: "agent-1",
+                runId: null,
+                action: "crm.deal.update",
+                riskTier: "external_effect",
+                input: {},
+                reason: "Needs approval",
+                status: approvalStatus,
+                version: approvalStatus === "approved" ? 2 : 1,
+                requestedAt: new Date().toISOString(),
+                resolvedBy: approvalStatus === "approved" ? "user-1" : null,
+                resolvedAt:
+                  approvalStatus === "approved"
+                    ? new Date().toISOString()
+                    : null,
+                resolutionNote: null,
+                executionReceiptKey: null,
+              });
+              return;
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+    });
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: registry,
+      minBackoffMs: 80,
+      maxBackoffMs: 250,
+      hooks: {
+        onRunUpdate: (ev) =>
+          runUpdates.push(ev as unknown as Record<string, unknown>),
+      },
+    });
+
+    try {
+      const wsCfg = [
+        { id: "ws-rl", name: "Replayed Lease Cloud", baseUrl, token: "oe_user_rl" },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      await runner.syncWorkspaces(wsCfg, []);
+
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+
+      // 1. Approve; first resumeAfterApproval drops ACK (503) -> retains checkpoint
+      approvalStatus = "approved";
+      await runner.wakeWorkspace("ws-rl");
+      await waitUntil(() => resumeCalls === 1);
+      assert.equal(runner.pausedCheckpointCount, 1);
+
+      // 2. Retry receives replayed 200 on reportPaired, but pre-execution renewPairedLease rejects skipped_offline!
+      await runner.wakeWorkspace("ws-rl");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some((u) => u["id"] === "00000000-0000-4000-8000-900000000001" && u["status"] === "failed"),
+      );
+      assert.equal(resumeCalls, 2);
+      assert.deepEqual(
+        step1Calls,
+        [],
+        "Resumed Step 1 must NOT execute when pre-execution renewPairedLease rejects skipped_offline",
+      );
+      const failUp = runUpdates.find(
+        (u) => u["id"] === "00000000-0000-4000-8000-900000000001" && u["status"] === "failed",
+      );
+      assert.match(String(failUp?.["error"] ?? ""), /skipped_offline/);
+      assert.equal((await store.listPausedCheckpoints()).length, 0);
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("verifies approved action checkpoint behind >100 newer runs via runId lookup and preserves checkpoint across truncated legacy fallback", async () => {
+    const appDataDir = makeTempDir("oe-runs-pagination-");
+    const sockets = new Set<Socket>();
+    const step1Calls: string[] = [];
+    const runUpdates: Array<Record<string, unknown>> = [];
+    const runsQueries: Array<Record<string, unknown>> = [];
+
+    let claimIndex = 0;
+    let allowNextClaim = true;
+    let serverMode: "current_run_id" | "legacy_truncated" | "legacy_paused_filter" =
+      "current_run_id";
+    const runStatuses: Record<string, string> = {
+      "00000000-0000-4000-8000-a00000000001": "running",
+      "00000000-0000-4000-8000-a00000000002": "running",
+    };
+    const approvalStatuses: Record<string, string> = {
+      "88888888-8888-4888-8888-888888888881": "pending",
+      "88888888-8888-4888-8888-888888888882": "pending",
+    };
+
+    const makeRunRow = (
+      id: string,
+      status: string,
+      approvalId: string | null,
+      offsetMs = 0,
+    ) => ({
+      id,
+      organizationId: "org-1",
+      scheduleId: "sched-pg",
+      idempotencyKey: `k-${id}`,
+      triggerKind: "cron",
+      scheduledFor: new Date(Date.now() + offsetMs).toISOString(),
+      mode: "script",
+      executionTarget: "paired_desktop",
+      status,
+      agentRunId: null,
+      approvalId,
+      leaseToken: null,
+      leaseExpiresAt: null,
+      startedAt: new Date(Date.now() + offsetMs).toISOString(),
+      finishedAt: null,
+      exitCode: null,
+      stdoutSummary: null,
+      error: null,
+      createdAt: new Date(Date.now() + offsetMs).toISOString(),
+      updatedAt: new Date(Date.now() + offsetMs).toISOString(),
+    });
+
+    const newerCompletedRuns = Array.from({ length: 105 }, (_, i) =>
+      makeRunRow(
+        `00000000-0000-4000-8000-b00000000${String(i + 1).padStart(3, "0")}`,
+        "succeeded",
+        null,
+        (i + 1) * 1000,
+      ),
+    ).reverse();
+
+    const newerPausedRuns = Array.from({ length: 100 }, (_, i) =>
+      makeRunRow(
+        `00000000-0000-4000-8000-c00000000${String(i + 1).padStart(3, "0")}`,
+        "paused_approval",
+        null,
+        (i + 1) * 1000,
+      ),
+    ).reverse();
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (chunk) => {
+          raw += chunk;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const replyOk = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              replyOk({ userId: "mem-pg", role: "owner", installationId: "inst-pg" });
+              return;
+            case "workspace.approval.list":
+              replyOk({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              replyOk([]);
+              return;
+            case "agents.paired.claimRun":
+              replyOk({ claim: null });
+              return;
+            case "automations.schedule.claimPaired":
+              if (!allowNextClaim || claimIndex >= 2) {
+                replyOk({ runs: [] });
+                return;
+              }
+              allowNextClaim = false;
+              claimIndex += 1;
+              replyOk({
+                runs: [
+                  {
+                    run: {
+                      id: `00000000-0000-4000-8000-a0000000000${claimIndex}`,
+                      leaseToken: `00000000-0000-4000-9000-a0000000000${claimIndex}`,
+                    },
+                    job: {
+                      id: "sched-pg",
+                      name: "Pagination Lookup Pipeline",
+                      mode: "script",
+                      threadMode: "persistent",
+                      scriptConfig: {
+                        steps: [
+                          {
+                            stepIndex: 0,
+                            title: "External step",
+                            kind: "action",
+                            spec: {
+                              action: "crm.deal.update",
+                              input: { idx: claimIndex },
+                            },
+                          },
+                          {
+                            stepIndex: 1,
+                            title: "Followup step",
+                            kind: "action",
+                            spec: {
+                              action: "crm.note.create",
+                              input: {
+                                tag: claimIndex === 1 ? "current-ok" : "legacy-ok",
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              });
+              return;
+            case "crm.deal.update": {
+              const idx = Number(body.input?.["idx"] ?? 1);
+              replyOk({
+                status: "pending_approval",
+                approvalId: `88888888-8888-4888-8888-88888888888${idx}`,
+              });
+              return;
+            }
+            case "crm.note.create":
+              step1Calls.push(String(body.input?.["tag"] ?? ""));
+              replyOk({ ok: true });
+              return;
+            case "automations.schedule.reportPaired": {
+              const rId = String(body.input?.["runId"] ?? "");
+              if (body.input?.["pausedForApproval"]) {
+                runStatuses[rId] = "paused_approval";
+              } else if (body.input?.["resumeAfterApproval"]) {
+                if (serverMode !== "current_run_id") {
+                  res.writeHead(400, { "Content-Type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      error: "Check the submitted fields",
+                    }),
+                  );
+                  return;
+                }
+                runStatuses[rId] = "running";
+              } else {
+                runStatuses[rId] =
+                  body.input?.["exitCode"] === 0 ? "succeeded" : "failed";
+              }
+              replyOk({ id: rId, status: runStatuses[rId] });
+              return;
+            }
+            case "automations.schedule.renewPairedLease": {
+              const rId = String(body.input?.["runId"] ?? "");
+              if (runStatuses[rId] !== "running") {
+                res.writeHead(409, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    code: "CONFLICT",
+                    error: `Scheduled run ${rId} is ${runStatuses[rId]}, not running`,
+                  }),
+                );
+                return;
+              }
+              replyOk({
+                scheduleRunId: rId,
+                leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+              });
+              return;
+            }
+            case "automations.schedule.runs": {
+              const input = body.input ?? {};
+              runsQueries.push(input);
+              if (typeof input["runId"] === "string") {
+                if (serverMode !== "current_run_id") {
+                  res.writeHead(400, { "Content-Type": "application/json" });
+                  res.end(
+                    JSON.stringify({
+                      error: "Check the submitted fields",
+                    }),
+                  );
+                  return;
+                }
+                const targetId = input["runId"];
+                const status = runStatuses[targetId];
+                const apId =
+                  targetId.endsWith("1")
+                    ? "88888888-8888-4888-8888-888888888881"
+                    : "88888888-8888-4888-8888-888888888882";
+                replyOk({
+                  runs: status ? [makeRunRow(targetId, status, apId)] : [],
+                });
+                return;
+              }
+              if (input["status"] === "paused_approval") {
+                if (serverMode === "legacy_truncated") {
+                  replyOk({ runs: newerPausedRuns });
+                  return;
+                }
+                replyOk({
+                  runs: [
+                    makeRunRow(
+                      "00000000-0000-4000-8000-a00000000002",
+                      runStatuses["00000000-0000-4000-8000-a00000000002"]!,
+                      "88888888-8888-4888-8888-888888888882",
+                    ),
+                  ],
+                });
+                return;
+              }
+              // Unfiltered limit: 100 omits the older paused run behind 105 newer completed runs!
+              replyOk({ runs: newerCompletedRuns.slice(0, 100) });
+              return;
+            }
+            case "workspace.approval.get": {
+              const id = String(body.input?.["id"] ?? "");
+              const st = approvalStatuses[id] ?? "pending";
+              replyOk({
+                id,
+                agentId: "agent-1",
+                runId: null,
+                action: "crm.deal.update",
+                riskTier: "external_effect",
+                input: {},
+                reason: "Needs approval",
+                status: st,
+                version: st === "approved" ? 2 : 1,
+                requestedAt: new Date().toISOString(),
+                resolvedBy: st === "approved" ? "user-1" : null,
+                resolvedAt: st === "approved" ? new Date().toISOString() : null,
+                resolutionNote: null,
+                executionReceiptKey: null,
+              });
+              return;
+            }
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+    });
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: registry,
+      minBackoffMs: 80,
+      maxBackoffMs: 250,
+      hooks: {
+        onRunUpdate: (ev) =>
+          runUpdates.push(ev as unknown as Record<string, unknown>),
+      },
+    });
+
+    try {
+      const wsCfg = [
+        { id: "ws-pg", name: "Pagination Cloud", baseUrl, token: "oe_user_pg" },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      await runner.syncWorkspaces(wsCfg, []);
+
+      // 1. Current server supports runId filter -> finds run 1 despite >100 newer completed runs and completes
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      serverMode = "current_run_id";
+      approvalStatuses["88888888-8888-4888-8888-888888888881"] = "approved";
+      await runner.wakeWorkspace("ws-pg");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some(
+            (u) =>
+              u["id"] === "00000000-0000-4000-8000-a00000000001" &&
+              u["status"] === "succeeded",
+          ),
+      );
+      assert.deepEqual(step1Calls, ["current-ok"]);
+      assert.ok(
+        runsQueries.some(
+          (q) => q["runId"] === "00000000-0000-4000-8000-a00000000001",
+        ),
+      );
+
+      // 2. Legacy server rejects runId filter AND fallback pages hit 100-row limit without finding run -> MUST retain persisted checkpoint!
+      runsQueries.length = 0;
+      serverMode = "legacy_truncated";
+      allowNextClaim = true;
+      await runner.wakeWorkspace("ws-pg");
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+
+      approvalStatuses["88888888-8888-4888-8888-888888888882"] = "approved";
+      await runner.wakeWorkspace("ws-pg");
+      await waitUntil(
+        () =>
+          runsQueries.some((q) => q["status"] === "paused_approval") &&
+          runsQueries.some((q) => !q["runId"] && !q["status"]),
+      );
+      assert.equal(runner.pausedCheckpointCount, 1);
+      assert.equal((await store.listPausedCheckpoints()).length, 1);
+      assert.equal(
+        runUpdates.some(
+          (u) =>
+            u["id"] === "00000000-0000-4000-8000-a00000000002" &&
+            u["status"] === "failed",
+        ),
+        false,
+        "Truncated 100-run fallback pages must NOT falsely fail or delete the persisted checkpoint",
+      );
+      assert.deepEqual(step1Calls, ["current-ok"]);
+
+      // 3. Legacy server finds run 2 via status="paused_approval" fallback (even while unfiltered limit=100 has >100 newer completed runs) -> completes!
+      serverMode = "legacy_paused_filter";
+      await runner.wakeWorkspace("ws-pg");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          runUpdates.some(
+            (u) =>
+              u["id"] === "00000000-0000-4000-8000-a00000000002" &&
+              u["status"] === "succeeded",
+          ),
+      );
+      assert.deepEqual(step1Calls, ["current-ok", "legacy-ok"]);
+      assert.equal((await store.listPausedCheckpoints()).length, 0);
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
     }
   });
 });

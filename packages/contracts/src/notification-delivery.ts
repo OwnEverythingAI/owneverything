@@ -8,7 +8,10 @@ import { definePort } from "./ports.ts";
  * destination and a worker hands each to the installed `notifications.delivery`
  * adapter outside any transaction. `approval-requested` is a pending approval.
  */
-export const NotificationDeliveryKind = z.enum(["approval-requested"]);
+export const NotificationDeliveryKind = z.enum([
+  "approval-requested",
+  "approval-veto-window",
+]);
 export type NotificationDeliveryKind = z.infer<typeof NotificationDeliveryKind>;
 
 /**
@@ -71,7 +74,7 @@ export type ListNotificationDeliveries = z.infer<
 >;
 
 export const EnqueueNotificationDeliveries = z.strictObject({
-  kind: z.literal("approval-requested"),
+  kind: NotificationDeliveryKind,
   subjectId: z.uuid(),
 });
 export type EnqueueNotificationDeliveries = z.infer<
@@ -103,6 +106,8 @@ export interface NotificationDeliveryApproval {
   riskTier: ActionRiskTier;
   agentId: string;
   reason: string | null;
+  status?: "pending" | "pending_veto";
+  vetoExpiresAt?: string | null;
 }
 
 interface NotificationDeliveryRequestBase {
@@ -121,7 +126,7 @@ interface NotificationDeliveryRequestBase {
 }
 
 export type NotificationDeliveryRequest = NotificationDeliveryRequestBase & {
-  kind: "approval-requested";
+  kind: NotificationDeliveryKind;
   approval: NotificationDeliveryApproval;
 };
 

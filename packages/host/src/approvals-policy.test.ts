@@ -7,18 +7,26 @@ import {
   ApprovalPolicyPanel,
   PinnedExternalToolsFieldset,
   PreservedActorSelectorsNotice,
+  TrustGrantsSection,
+  VetoWindowChannelNotice,
   buildExtraCheckRuleFromDraft,
   buildSimulateInput,
+  buildTrustGrantRuleFromDraft,
   collectModuleOptions,
   computeApproverWarnings,
+  computeTrustGrantStatus,
   emptyExtraCheckDraft,
+  emptyTrustGrantDraft,
   extraCheckToDraft,
   removeExternalToolPin,
+  shouldLoadPersonalAiTokens,
   toggleExternalToolPin,
+  trustGrantFromPrefill,
+  trustGrantToDraft,
   updateExternalToolPinToCurrentSchema,
 } from "./approvals-policy.tsx";
 
-test("ApprovalPolicyPanel SSR renders guardrails, emergency pause, locked floor, explorer links, simulator, history, and NO trust grants UI", () => {
+test("ApprovalPolicyPanel SSR renders guardrails, emergency pause, locked floor, bounded Trust Grants (30d/90d only), explorer, simulator, and history", () => {
   const client: ActionClient = {
     permissions: [
       "approval:read",
@@ -41,6 +49,9 @@ test("ApprovalPolicyPanel SSR renders guardrails, emergency pause, locked floor,
   assert.match(html, /Human confirmation for AI sends/);
   assert.match(html, /Four-Eyes approval/);
   assert.match(html, /Extra Checks/);
+  assert.match(html, /Bounded Trust Grants/);
+  assert.match(html, /30-day or 90-day/);
+  assert.doesNotMatch(html, /value="ongoing"/);
   assert.match(html, /Effective Policy Explorer/);
   assert.match(html, /href="\/agents\?tab=registered"/);
   assert.match(html, /href="\/catalog"/);
@@ -50,9 +61,6 @@ test("ApprovalPolicyPanel SSR renders guardrails, emergency pause, locked floor,
     html,
     /never clears an active Emergency Pause/,
   );
-  // Critical Phase 1 invariant: no Trust Grants creation/editing UI in Phase 1.
-  assert.doesNotMatch(html, /Trust Grant/i);
-  assert.doesNotMatch(html, /trustGrants/i);
 });
 
 test("computeApproverWarnings detects zero total approvers and zero owners on owner_only extra checks", () => {
@@ -406,4 +414,315 @@ test("PinnedExternalToolsFieldset surfaces schema drift, allows updating pin to 
   );
   assert.match(emptyCatalogMissingHtml, /Missing\/uninstalled tool pin/);
   assert.match(emptyCatalogMissingHtml, /deleted_tool/);
+});
+
+test("Bounded Trust Grants draft builders enforce 30d/90d durations, round-trip actors/budgets/scopes, and support prefill", () => {
+  const nowMs = Date.parse("2026-12-19T00:00:00.000Z");
+  const draft = emptyTrustGrantDraft({
+    createId: () => "grant-broadcast-1",
+    defaultAction: "broadcasts.campaign.schedule",
+    createdByUserId: "user-owner-1",
+    nowMs,
+  });
+  draft.name = "Newsletter scheduling veto window";
+  draft.actorKind = "personal_ai";
+  draft.personalTokenId = "tok_desktop_1";
+  draft.mode = "veto_window";
+  draft.vetoWindowMinutes = "20";
+  draft.duration = "90d";
+  draft.expiresAt = "";
+  draft.maxExecutionsPerWindow = "5";
+  draft.windowHours = "24";
+  draft.maxRecipientsPerExecution = "500";
+  draft.maxRecipientsPerWindow = "2000";
+  draft.audienceDefinitionHash = "audhash_1234567890abcdef";
+  draft.senderIdsText = "sender-1, sender-2";
+  draft.allowedRecipientScope = "pinned_audience";
+
+  const built = buildTrustGrantRuleFromDraft(draft, nowMs);
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+
+  assert.equal(built.rule.duration, "90d");
+  assert.equal(built.rule.mode, "veto_window");
+  assert.equal(built.rule.vetoWindowMinutes, 20);
+  assert.equal(built.rule.expiresAt, "2027-03-19T00:00:00.000Z");
+  assert.deepEqual(built.rule.actor, {
+    kind: "personal_ai",
+    tokenId: "tok_desktop_1",
+  });
+  assert.deepEqual(built.rule.budget, {
+    maxExecutionsPerWindow: 5,
+    windowHours: 24,
+    maxRecipientsPerExecution: 500,
+    maxRecipientsPerWindow: 2000,
+  });
+  assert.deepEqual(built.rule.pinnedScope, {
+    audienceDefinitionHash: "audhash_1234567890abcdef",
+    senderIds: ["sender-1", "sender-2"],
+    allowedRecipientScope: "pinned_audience",
+  });
+
+  const roundTripped = trustGrantToDraft(built.rule);
+  assert.equal(roundTripped.duration, "90d");
+  assert.equal(roundTripped.vetoWindowMinutes, "20");
+  assert.equal(roundTripped.senderIdsText, "sender-1, sender-2");
+
+  // Phase 3 "ongoing" duration is strictly rejected in Phase 2
+  const ongoingRejected = buildTrustGrantRuleFromDraft({
+    ...draft,
+    duration: "ongoing" as never,
+  });
+  assert.equal(ongoingRejected.ok, false);
+
+  const prefilled = trustGrantFromPrefill(
+    {
+      name: "Trust grant for broadcasts.campaign.schedule",
+      action: "broadcasts.campaign.schedule",
+      actor: {
+        kind: "automation_rule",
+        ruleId: "rule-weekly",
+        definitionHash: "autohash_1234567890abcdef",
+      },
+      budget: { maxRecipientsPerExecution: 250 },
+      pinnedScope: {
+        audienceDefinitionHash: "audhash_1234567890abcdef",
+        senderIds: ["sender-1"],
+        allowedRecipientScope: "pinned_audience",
+      },
+    },
+    { createId: () => "grant-prefill-1", createdByUserId: "user-owner-1", nowMs },
+  );
+  assert.equal(prefilled.actorKind, "automation_rule");
+  assert.equal(prefilled.automationRuleId, "rule-weekly");
+  assert.equal(prefilled.automationDefinitionHash, "autohash_1234567890abcdef");
+  assert.equal(prefilled.maxRecipientsPerExecution, "250");
+  assert.equal(prefilled.action, "broadcasts.campaign.schedule");
+  assert.equal(prefilled.audienceDefinitionHash, "audhash_1234567890abcdef");
+  assert.equal(prefilled.senderIdsText, "sender-1");
+});
+
+test("buildTrustGrantRuleFromDraft enforces budget caps, schedule/automation hashes, and broadcast pins", () => {
+  const nowMs = Date.parse("2026-12-19T00:00:00.000Z");
+  const validBase = emptyTrustGrantDraft({
+    createId: () => "grant-valid",
+    defaultAction: "broadcasts.campaign.schedule",
+    createdByUserId: "user-owner-1",
+    nowMs,
+  });
+  validBase.name = "Pinned broadcast grant";
+  validBase.personalTokenId = "tok_1";
+  validBase.maxExecutionsPerWindow = "5";
+  validBase.windowHours = "24";
+  validBase.maxRecipientsPerExecution = "100";
+  validBase.audienceDefinitionHash = "audhash_1234567890abcdef";
+  validBase.senderIdsText = "sender-1";
+  validBase.allowedRecipientScope = "pinned_audience";
+
+  assert.equal(buildTrustGrantRuleFromDraft(validBase, nowMs).ok, true);
+
+  // 1. Empty budget is rejected
+  const emptyBudget = buildTrustGrantRuleFromDraft(
+    {
+      ...validBase,
+      action: "support.ticket.reply",
+      maxExecutionsPerWindow: "",
+      maxRecipientsPerExecution: "",
+      maxRecipientsPerWindow: "",
+      maxAmountMinorPerWindow: "",
+    },
+    nowMs,
+  );
+  assert.equal(emptyBudget.ok, false);
+
+  // 2. Agent with scheduleId requires scheduleDefinitionHash
+  const missingAgentSchedHash = buildTrustGrantRuleFromDraft(
+    {
+      ...validBase,
+      actorKind: "agent",
+      agentId: "agent:newsletter",
+      agentScheduleId: "22222222-2222-4222-8222-222222222222",
+      agentScheduleDefinitionHash: "",
+    },
+    nowMs,
+  );
+  assert.equal(missingAgentSchedHash.ok, false);
+
+  // 3. Automation rule requires definitionHash (>= 16 chars) and round-trips it
+  const missingAutoHash = buildTrustGrantRuleFromDraft(
+    {
+      ...validBase,
+      actorKind: "automation_rule",
+      automationRuleId: "rule-1",
+      automationDefinitionHash: "",
+    },
+    nowMs,
+  );
+  assert.equal(missingAutoHash.ok, false);
+
+  const builtAuto = buildTrustGrantRuleFromDraft(
+    {
+      ...validBase,
+      actorKind: "automation_rule",
+      automationRuleId: "rule-1",
+      automationDefinitionHash: "autohash_1234567890abcdef",
+    },
+    nowMs,
+  );
+  assert.equal(builtAuto.ok, true);
+  if (builtAuto.ok) {
+    assert.deepEqual(builtAuto.rule.actor, {
+      kind: "automation_rule",
+      ruleId: "rule-1",
+      definitionHash: "autohash_1234567890abcdef",
+    });
+    assert.equal(
+      trustGrantToDraft(builtAuto.rule).automationDefinitionHash,
+      "autohash_1234567890abcdef",
+    );
+  }
+
+  // 4. broadcasts.campaign.schedule requires maxRecipientsPerExecution, pinned_audience, audienceDefinitionHash, senderIds
+  assert.equal(
+    buildTrustGrantRuleFromDraft(
+      { ...validBase, maxRecipientsPerExecution: "" },
+      nowMs,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    buildTrustGrantRuleFromDraft(
+      { ...validBase, allowedRecipientScope: "workspace_members" },
+      nowMs,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    buildTrustGrantRuleFromDraft(
+      { ...validBase, audienceDefinitionHash: "" },
+      nowMs,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    buildTrustGrantRuleFromDraft({ ...validBase, senderIdsText: "" }, nowMs).ok,
+    false,
+  );
+});
+
+test("shouldLoadPersonalAiTokens restricts personalTokens.list to owners and VetoWindowChannelNotice explains escalation", () => {
+  assert.equal(shouldLoadPersonalAiTokens("owner", true), true);
+  assert.equal(shouldLoadPersonalAiTokens("owner", false), false);
+  assert.equal(shouldLoadPersonalAiTokens("editor", true), false);
+  assert.equal(shouldLoadPersonalAiTokens("viewer", true), false);
+  assert.equal(shouldLoadPersonalAiTokens(null, false), false);
+  assert.equal(shouldLoadPersonalAiTokens(null, true), true);
+
+  const noticeHtml = renderToStaticMarkup(createElement(VetoWindowChannelNotice));
+  assert.match(noticeHtml, /out-of-app notification channel/);
+  assert.match(noticeHtml, /Slack/);
+  assert.match(noticeHtml, /escalate automatically to manual review/);
+});
+
+test("TrustGrantsSection SSR renders live state badges, Pause/Resume controls, revocationGeneration, and empty grantable notice", () => {
+  const nowMs = Date.parse("2026-12-19T00:00:00.000Z");
+  const activeGrant = {
+    id: "grant-active",
+    name: "Active Newsletter Grant",
+    enabled: true,
+    actor: { kind: "personal_ai" as const, tokenId: "tok_1" },
+    action: "broadcasts.campaign.schedule",
+    mode: "veto_window" as const,
+    vetoWindowMinutes: 15,
+    duration: "30d" as const,
+    expiresAt: "2027-01-18T00:00:00.000Z",
+    budget: { maxExecutionsPerWindow: 3, windowHours: 24 },
+    pinnedScope: { allowedRecipientScope: "pinned_audience" as const },
+    createdByUserId: "owner-1",
+  };
+  const pausedGrant = {
+    ...activeGrant,
+    id: "grant-paused",
+    name: "Breaker Paused Grant",
+  };
+
+  assert.equal(
+    computeTrustGrantStatus(activeGrant, undefined, nowMs).label,
+    "Active",
+  );
+  assert.equal(
+    computeTrustGrantStatus(
+      pausedGrant,
+      {
+        grantId: "grant-paused",
+        pausedAt: "2026-12-18T12:00:00.000Z",
+        pauseReason: "Circuit breaker tripped",
+        autoPausedByBreaker: true,
+        revocationGeneration: 3,
+        lastCheckedInAt: null,
+        lastExecutedAt: "2026-12-18T11:55:00.000Z",
+        updatedAt: "2026-12-18T12:00:00.000Z",
+      },
+      nowMs,
+    ).label,
+    "Auto-paused by breaker",
+  );
+
+  const states = new Map([
+    [
+      "grant-active",
+      {
+        grantId: "grant-active",
+        pausedAt: null,
+        pauseReason: null,
+        autoPausedByBreaker: false,
+        revocationGeneration: 1,
+        lastCheckedInAt: null,
+        lastExecutedAt: "2026-12-18T10:00:00.000Z",
+        updatedAt: "2026-12-18T10:00:00.000Z",
+      },
+    ],
+    [
+      "grant-paused",
+      {
+        grantId: "grant-paused",
+        pausedAt: "2026-12-18T12:00:00.000Z",
+        pauseReason: "Circuit breaker tripped",
+        autoPausedByBreaker: true,
+        revocationGeneration: 3,
+        lastCheckedInAt: null,
+        lastExecutedAt: null,
+        updatedAt: "2026-12-18T12:00:00.000Z",
+      },
+    ],
+  ]);
+
+  const html = renderToStaticMarkup(
+    createElement(TrustGrantsSection, {
+      trustGrants: [activeGrant, pausedGrant],
+      savedGrantIds: new Set(["grant-active", "grant-paused"]),
+      grantStates: states,
+      grantableActions: [],
+      isOwner: true,
+      canManageApproval: true,
+      loading: false,
+      busy: false,
+      onAddGrant: () => {},
+      onToggleEnabled: () => {},
+      onEditGrant: () => {},
+      onRemoveGrant: () => {},
+      onPauseGrant: () => {},
+      onResumeGrant: () => {},
+    }),
+  );
+
+  assert.match(html, /No grant-eligible actions are currently enabled/);
+  assert.match(html, /Active Newsletter Grant/);
+  assert.match(html, /Breaker Paused Grant/);
+  assert.match(html, /Auto-paused by breaker/);
+  assert.match(html, /Gen v1/);
+  assert.match(html, /Gen v3/);
+  assert.match(html, /Pause reason: Circuit breaker tripped/);
+  assert.match(html, /Pause grant/);
+  assert.match(html, /Resume grant/);
 });

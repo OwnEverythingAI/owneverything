@@ -87,39 +87,106 @@ function clampDelayMs(targetMs: number, nowMs = Date.now()): number {
   return Math.min(MAX_TIMER_DELAY_MS, Math.max(1, targetMs - nowMs));
 }
 
-function collectWakeActionNames(event: CommittedMutationEvent): string[] {
+export function collectWakeActionNames(event: CommittedMutationEvent): string[] {
   const names = [event.action];
-  if (event.action === "workspace.approval.approve") {
-    const approvedAction = (event.result as { action?: unknown } | null)?.action;
+  const resultObj =
+    event.result && typeof event.result === "object"
+      ? (event.result as Record<string, unknown>)
+      : null;
+
+  if (
+    event.action === "workspace.approval.approve" ||
+    event.action === "workspace.approval.runNow"
+  ) {
+    const approvedAction = resultObj?.["action"];
     if (typeof approvedAction === "string") {
       names.push(approvedAction);
+    } else {
+      for (const ref of event.touched) {
+        if (ref.module && ref.module !== "workspace") {
+          names.push(`${ref.module}.${ref.type}.approvalResolved`);
+        }
+      }
     }
   } else if (event.action === "workspace.approval.batchApprove") {
-    const results = (
-      event.result as {
-        results?: Array<{ ok?: boolean; approval?: { action?: unknown } }>;
-      } | null
-    )?.results;
+    const results = resultObj?.["results"];
     if (Array.isArray(results)) {
       for (const item of results) {
-        if (item?.ok && typeof item.approval?.action === "string") {
-          names.push(item.approval.action);
+        if (
+          item &&
+          typeof item === "object" &&
+          (item as { ok?: unknown }).ok === true &&
+          typeof (item as { approval?: { action?: unknown } }).approval?.action ===
+            "string"
+        ) {
+          names.push(
+            (item as { approval: { action: string } }).approval.action,
+          );
         }
+      }
+    }
+  } else if (event.action === "workspace.approval.expireSweep") {
+    const expiredCount = Number(resultObj?.["expiredCount"] ?? 0);
+    const vetoEscalatedCount = Number(resultObj?.["vetoEscalatedCount"] ?? 0);
+    if (
+      (Number.isFinite(expiredCount) && expiredCount > 0) ||
+      (Number.isFinite(vetoEscalatedCount) && vetoEscalatedCount > 0)
+    ) {
+      names.push("workspace.approval.expired");
+    }
+    const executedActions = resultObj?.["executedActions"];
+    if (Array.isArray(executedActions)) {
+      for (const actionName of executedActions) {
+        if (typeof actionName === "string" && actionName.length > 0) {
+          names.push(actionName);
+        }
+      }
+    }
+    const actionsList = resultObj?.["actions"];
+    if (Array.isArray(actionsList)) {
+      for (const actionName of actionsList) {
+        if (typeof actionName === "string" && actionName.length > 0) {
+          names.push(actionName);
+        }
+      }
+    }
+    const results = resultObj?.["results"];
+    if (Array.isArray(results)) {
+      for (const item of results) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as {
+          ok?: unknown;
+          action?: unknown;
+          approval?: { action?: unknown };
+        };
+        if (rec.ok === false) continue;
+        if (typeof rec.action === "string" && rec.action.length > 0) {
+          names.push(rec.action);
+        } else if (
+          typeof rec.approval?.action === "string" &&
+          rec.approval.action.length > 0
+        ) {
+          names.push(rec.approval.action);
+        }
+      }
+    }
+    for (const ref of event.touched) {
+      if (ref.module && ref.module !== "workspace") {
+        names.push(`${ref.module}.${ref.type}.vetoElapsed`);
       }
     }
   } else if (
     event.action === "automations.schedule.reportPaired" &&
-    typeof (event.result as { agentRunId?: unknown } | null)?.agentRunId ===
-      "string"
+    typeof resultObj?.["agentRunId"] === "string"
   ) {
     names.push("agents.run.trigger");
   }
   if (
     event.pendingApprovalId ||
-    (event.result as { status?: unknown; pendingApprovalId?: unknown } | null)
-      ?.status === "pending_approval" ||
-    typeof (event.result as { pendingApprovalId?: unknown } | null)
-      ?.pendingApprovalId === "string"
+    resultObj?.["status"] === "pending_approval" ||
+    resultObj?.["status"] === "pending_veto" ||
+    typeof resultObj?.["pendingApprovalId"] === "string" ||
+    typeof resultObj?.["vetoExpiresAt"] === "string"
   ) {
     names.push("workspace.approval.requested");
   }

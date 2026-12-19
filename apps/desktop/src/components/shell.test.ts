@@ -1108,6 +1108,86 @@ describe("True Single-Rail Desktop Shell", () => {
       (midStreamReconnectHtml.match(/<div class="a">/g) ?? []).length,
       1,
     );
+
+    // 10. pending_veto workspace_approval_link card surfaces Auto-runs soon + countdown + Run now / Cancel / Veto
+    const futureVetoAt = new Date(Date.now() + 90_000).toISOString();
+    const pendingVetoHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseProps({
+          interactions: [
+            {
+              id: "int-veto-1",
+              threadId: "th_ssr",
+              turnId: null,
+              kind: "workspace_approval_link",
+              title: "Approval required: crm.deal.update",
+              payload: {
+                workspaceId: "ws_north",
+                approvalId: "appr-veto-link-1",
+                canonicalAction: "crm.deal.update",
+                riskTier: "external_effect",
+                expectedVersion: 1,
+                approvalStatus: "pending_veto",
+                vetoExpiresAt: futureVetoAt,
+              },
+              status: "pending",
+              resolution: null,
+              createdAt: "2026-12-19T00:00:00.000Z",
+              resolvedAt: null,
+            },
+            {
+              id: "int-veto-human",
+              threadId: "th_ssr",
+              turnId: null,
+              kind: "workspace_approval_link",
+              title: "Approval required: email.send",
+              payload: {
+                workspaceId: "ws_north",
+                approvalId: "appr-veto-link-2",
+                canonicalAction: "email.send",
+                riskTier: "external_effect",
+                expectedVersion: 1,
+                approvalStatus: "pending_veto",
+                vetoExpiresAt: futureVetoAt,
+                externalSend: true,
+              },
+              status: "pending",
+              resolution: null,
+              createdAt: "2026-12-19T00:00:00.000Z",
+              resolvedAt: null,
+            },
+            {
+              id: "int-veto-done",
+              threadId: "th_ssr",
+              turnId: null,
+              kind: "workspace_approval_link",
+              title: "Approval required: crm.note.create",
+              payload: {},
+              status: "resolved",
+              resolution: { decision: "veto", resolution: "vetoed" },
+              createdAt: "2026-12-19T00:00:00.000Z",
+              resolvedAt: "2026-12-19T00:01:00.000Z",
+            },
+          ],
+        }),
+      ),
+    );
+    assert.match(pendingVetoHtml, /Auto-runs soon/);
+    assert.match(pendingVetoHtml, /Runs in /);
+    assert.match(pendingVetoHtml, />Run now</);
+    assert.match(pendingVetoHtml, />Cancel \/ Veto</);
+    assert.match(
+      pendingVetoHtml,
+      /Auto-executes when the veto window expires unless vetoed\./,
+    );
+    assert.match(
+      pendingVetoHtml,
+      /Direct human confirmation is required in the workspace app to run now\./,
+    );
+    assert.match(pendingVetoHtml, /crm\.note\.create[\s\S]*Vetoed/);
+    assert.equal(pendingVetoHtml.includes("Needs your approval"), false);
+    assert.equal(pendingVetoHtml.includes("Only you can approve this."), false);
   });
 
   it("Stage 2 M3: Sidebar hides legacy empty New thread rows, + New thread stays enabled, Permission pill respects driver/environment, and optimistic/escalation UI renders cleanly", () => {

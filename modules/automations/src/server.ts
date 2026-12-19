@@ -35,6 +35,7 @@ import {
   PublishAutomations,
   PublishedAutomation,
   RevertAutomations,
+  ScheduleStandingPort,
   SearchAutomationActions,
   UpdateAutomation,
   automationsConfigurationKey as key,
@@ -44,7 +45,7 @@ import {
 } from "@owneverything/contracts";
 import { createAutomationPrompt } from "./ask-ai.ts";
 import { manifest, events, serviceId } from "./index.ts";
-import { runs } from "./schema.ts";
+import { runs, scheduledJobs, scheduledRuns } from "./schema.ts";
 import { migrateAutomations } from "./migrate.ts";
 import {
   automationDraftFromStarterRecipe,
@@ -59,6 +60,7 @@ import {
 } from "./rules.ts";
 
 import {
+  computeScheduleDefinitionHash,
   installScheduledJobActions,
   nextScheduledJobWakeAt,
   parseGatekeeperOutput,
@@ -72,6 +74,7 @@ export {
   buildAutomationExecutionCall,
   buildCatalog,
   checkAutomation,
+  computeScheduleDefinitionHash,
   events,
   manifest,
   nextScheduledJobWakeAt,
@@ -262,6 +265,109 @@ export function createAutomationsPlugin(
       // Inbox, it asks whether that rule may still act. Only a rule that is
       // still published, enabled and unchanged since it asked, under a
       // responsible member who still has access, may.
+      const evaluateScheduleStanding = async (
+        tx: ActionContext["tx"],
+        params: {
+          organizationId: string;
+          scheduleId: string;
+          expectedDefinitionHash?: string | null | undefined;
+          allowOneShotDisabled?: boolean | undefined;
+        },
+      ) => {
+        const refuse = (reason: string) => ({ ok: false, reason }) as const;
+        if (!z.uuid().safeParse(params.scheduleId).success) {
+          return refuse("Invalid schedule identifier.");
+        }
+        const [job] = await tx
+          .select()
+          .from(scheduledJobs)
+          .where(
+            and(
+              eq(scheduledJobs.organizationId, params.organizationId),
+              eq(scheduledJobs.id, params.scheduleId),
+            ),
+          )
+          .limit(1);
+        if (!job) {
+          return refuse("The scheduled job no longer exists.");
+        }
+        if (job.pausedAt !== null) {
+          return refuse("The scheduled job is paused.");
+        }
+        if (!job.enabled) {
+          let oneShotDispatched = false;
+          if (params.allowOneShotDisabled === true && job.scheduleKind === "once") {
+            if (job.lastRunAt !== null) {
+              oneShotDispatched = true;
+            } else {
+              const [dispatchedRun] = await tx
+                .select({ id: scheduledRuns.id })
+                .from(scheduledRuns)
+                .where(
+                  and(
+                    eq(scheduledRuns.organizationId, params.organizationId),
+                    eq(scheduledRuns.scheduleId, job.id),
+                  ),
+                )
+                .limit(1);
+              oneShotDispatched = Boolean(dispatchedRun);
+            }
+          }
+          if (!oneShotDispatched) {
+            return refuse("The scheduled job is disabled.");
+          }
+        }
+        const definitionHash = computeScheduleDefinitionHash(job);
+        if (
+          params.expectedDefinitionHash &&
+          definitionHash !== params.expectedDefinitionHash
+        ) {
+          return refuse(
+            "The scheduled job definition changed after authorization.",
+          );
+        }
+        const role = await workspaceRole(
+          tx,
+          params.organizationId,
+          job.responsibleMemberId,
+        );
+        if (!role || !grants) {
+          return refuse(
+            "The schedule's responsible member no longer has workspace access.",
+          );
+        }
+        const memberPermissions = grants[role];
+        if (!memberPermissions.includes("configuration:publish")) {
+          return refuse(
+            "The schedule's responsible member no longer has schedule publish permission.",
+          );
+        }
+        if (
+          (job.mode === "agent" || Boolean(job.agentId)) &&
+          !memberPermissions.includes("agents:manage")
+        ) {
+          return refuse(
+            "The schedule's responsible member no longer has agents:manage permission.",
+          );
+        }
+        if (
+          job.executionTarget === "paired_desktop" &&
+          !memberPermissions.includes("automations:paired")
+        ) {
+          return refuse(
+            "The schedule's responsible member no longer has automations:paired permission.",
+          );
+        }
+        return {
+          ok: true,
+          scheduleId: job.id,
+          scheduleDefinitionHash: definitionHash,
+          responsibleMemberId: job.responsibleMemberId,
+          permissions: memberPermissions,
+          agentId: job.agentId ?? null,
+        } as const;
+      };
+
       ports?.provide(manifest.name, AutomationApprovalPort, {
         async standing(
           db,
@@ -270,6 +376,46 @@ export function createAutomationsPlugin(
           const tx = db as ActionContext["tx"];
           const refuse = (reason: string) =>
             ({ ok: false, reason: `${reason} Reject the request.` }) as const;
+          if (
+            allowMissingRetryKey !== true &&
+            retryKey &&
+            retryKey.startsWith("schedule-agent:")
+          ) {
+            const scheduleRunId = retryKey.slice("schedule-agent:".length);
+            if (
+              z.uuid().safeParse(scheduleRunId).success &&
+              z.uuid().safeParse(automationId).success
+            ) {
+              const [runningScheduleRun] = await tx
+                .select({ id: scheduledRuns.id })
+                .from(scheduledRuns)
+                .where(
+                  and(
+                    eq(scheduledRuns.organizationId, organizationId),
+                    eq(scheduledRuns.id, scheduleRunId),
+                    eq(scheduledRuns.scheduleId, automationId),
+                    eq(scheduledRuns.status, "running"),
+                  ),
+                )
+                .limit(1);
+              if (runningScheduleRun) {
+                const scheduleStanding = await evaluateScheduleStanding(tx, {
+                  organizationId,
+                  scheduleId: automationId,
+                  allowOneShotDisabled: true,
+                });
+                if (!scheduleStanding.ok) {
+                  return refuse(scheduleStanding.reason);
+                }
+                return {
+                  ok: true,
+                  responsibleMemberId: scheduleStanding.responsibleMemberId,
+                  permissions: scheduleStanding.permissions,
+                  definitionHash: scheduleStanding.scheduleDefinitionHash,
+                };
+              }
+            }
+          }
           const current = await currentConfiguration(tx, organizationId, key);
           const rule = current
             ? AutomationsConfiguration.parse(current.content).automations.find(
@@ -318,6 +464,119 @@ export function createAutomationsPlugin(
             ok: true,
             responsibleMemberId: rule.responsibleMemberId,
             permissions: grants[role],
+            definitionHash: createHash("sha256")
+              .update(ruleDefinition(rule))
+              .digest("hex"),
+          };
+        },
+      });
+      ports?.provide(manifest.name, ScheduleStandingPort, {
+        async standing(
+          db,
+          {
+            organizationId,
+            scheduleId,
+            expectedDefinitionHash,
+            allowOneShotDisabled,
+          },
+        ) {
+          return evaluateScheduleStanding(db as ActionContext["tx"], {
+            organizationId,
+            scheduleId,
+            ...(expectedDefinitionHash !== undefined
+              ? { expectedDefinitionHash }
+              : {}),
+            ...(allowOneShotDisabled !== undefined
+              ? { allowOneShotDisabled }
+              : {}),
+          });
+        },
+        async verifyPairedRunLease(
+          db,
+          { organizationId, scheduleRunId, leaseToken, callerUserId },
+        ) {
+          if (
+            !z.uuid().safeParse(scheduleRunId).success ||
+            !leaseToken ||
+            !callerUserId
+          ) {
+            return { ok: false };
+          }
+          const tx = db as ActionContext["tx"];
+          const [row] = await tx
+            .select({
+              runStatus: scheduledRuns.status,
+              runLeaseToken: scheduledRuns.leaseToken,
+              runLeaseExpiresAt: scheduledRuns.leaseExpiresAt,
+              job: scheduledJobs,
+            })
+            .from(scheduledRuns)
+            .innerJoin(
+              scheduledJobs,
+              and(
+                eq(scheduledJobs.organizationId, scheduledRuns.organizationId),
+                eq(scheduledJobs.id, scheduledRuns.scheduleId),
+              ),
+            )
+            .where(
+              and(
+                eq(scheduledRuns.organizationId, organizationId),
+                eq(scheduledRuns.id, scheduleRunId),
+              ),
+            )
+            .limit(1);
+          if (
+            !row ||
+            row.runStatus !== "running" ||
+            row.runLeaseToken !== leaseToken ||
+            !row.runLeaseExpiresAt ||
+            Number.isNaN(Date.parse(row.runLeaseExpiresAt)) ||
+            Date.parse(row.runLeaseExpiresAt) <= Date.now() ||
+            row.job.executionTarget !== "paired_desktop" ||
+            row.job.ownerUserId !== callerUserId ||
+            row.job.pausedAt !== null
+          ) {
+            return { ok: false };
+          }
+          return {
+            ok: true,
+            scheduleId: row.job.id,
+            scheduleDefinitionHash: computeScheduleDefinitionHash(row.job),
+          };
+        },
+        async lookupScheduledRunLineage(db, { organizationId, scheduleRunId }) {
+          if (!z.uuid().safeParse(scheduleRunId).success) {
+            return null;
+          }
+          const tx = db as ActionContext["tx"];
+          const [row] = await tx
+            .select({
+              runId: scheduledRuns.id,
+              job: scheduledJobs,
+            })
+            .from(scheduledRuns)
+            .innerJoin(
+              scheduledJobs,
+              and(
+                eq(scheduledJobs.organizationId, scheduledRuns.organizationId),
+                eq(scheduledJobs.id, scheduledRuns.scheduleId),
+              ),
+            )
+            .where(
+              and(
+                eq(scheduledRuns.organizationId, organizationId),
+                eq(scheduledRuns.id, scheduleRunId),
+              ),
+            )
+            .limit(1);
+          if (!row) {
+            return null;
+          }
+          return {
+            scheduleId: row.job.id,
+            scheduleRunId: row.runId,
+            scheduleDefinitionHash: computeScheduleDefinitionHash(row.job),
+            responsibleMemberId: row.job.responsibleMemberId,
           };
         },
       });
