@@ -667,7 +667,9 @@ function resolveScopedActionsForPrincipal(
   const callableAll = isPersonalAi
     ? personalAiCallableActions(platform.actions)
     : agentActions(platform.actions).filter(
-        (action) => !principal.managedAgent || action.managedAgentCallable,
+        (action) =>
+          action.agentInvocable &&
+          (!principal.managedAgent || action.managedAgentCallable),
       );
   const toolToAction = buildToolNameMap(callableAll);
   const scopedActions = isPersonalAi

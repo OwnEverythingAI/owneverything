@@ -279,6 +279,26 @@ async function findModuleBySlug(
   return row;
 }
 
+async function customModuleApprovalPolicyFacts(
+  input: { moduleSlug: string },
+  ctx: ActionContext,
+): Promise<Record<string, unknown>> {
+  const [mod] = await ctx.tx
+    .select({
+      id: workspaceCustomModules.id,
+      slug: workspaceCustomModules.slug,
+    })
+    .from(workspaceCustomModules)
+    .where(
+      and(
+        eq(workspaceCustomModules.organizationId, ctx.organizationId),
+        eq(workspaceCustomModules.slug, input.moduleSlug),
+      ),
+    )
+    .limit(1);
+  return mod ? { customModuleId: mod.id, customModuleSlug: mod.slug } : {};
+}
+
 function isCustomFieldEmpty(value: unknown): boolean {
   return (
     value === undefined ||
@@ -789,6 +809,7 @@ export function registerCustomModuleActions(
     permission: "app:manage",
     mutation: true,
     riskTier: "admin",
+    governanceCategories: ["destructive"],
     agentInvocable: false,
     personalAiCallable: false,
     input: DeleteCustomModuleInput,
@@ -1009,6 +1030,7 @@ export function registerCustomModuleActions(
     agentInvocable: true,
     managedAgentCallable: true,
     riskTier: "internal_write",
+    approvalPolicyFacts: customModuleApprovalPolicyFacts,
     input: CreateCustomRecordInput,
     output: CustomModuleRecordView,
     authorize: liveMember,
@@ -1140,6 +1162,7 @@ export function registerCustomModuleActions(
     agentInvocable: true,
     managedAgentCallable: true,
     riskTier: "internal_write",
+    approvalPolicyFacts: customModuleApprovalPolicyFacts,
     input: UpdateCustomRecordInput,
     output: CustomModuleRecordView,
     authorize: liveMember,
@@ -1303,6 +1326,8 @@ export function registerCustomModuleActions(
     agentInvocable: true,
     managedAgentCallable: false,
     riskTier: "internal_write",
+    governanceCategories: ["destructive"],
+    approvalPolicyFacts: customModuleApprovalPolicyFacts,
     input: DeleteCustomRecordInput,
     output: z.object({ id: z.string(), key: z.string(), deleted: z.boolean() }),
     authorize: liveMember,

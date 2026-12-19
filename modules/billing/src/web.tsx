@@ -22,8 +22,10 @@ import {
   errorText,
   formatDateTime,
   formatDay,
+  parsePendingApprovalOutcome,
   type ActionClient,
   type ModulePageProps,
+  type PendingApprovalOutcomeDescriptor,
   type WebModule,
 } from "@owneverything/core/web";
 import {
@@ -149,6 +151,8 @@ function LiveBilling({
   const [selected, setSelected] = useState<InvoiceDetail | null>(null);
   const [detailBusy, setDetailBusy] = useState(false);
   const [detailError, setDetailError] = useState("");
+  const [pendingApproval, setPendingApproval] =
+    useState<PendingApprovalOutcomeDescriptor | null>(null);
   const [companies, setCompanies] = useState<{ id: string; name: string }[]>([]);
   const [unappliedPayments, setUnappliedPayments] = useState<UnappliedPayment[]>(
     [],
@@ -266,11 +270,13 @@ function LiveBilling({
     if (!activeInvoiceId) {
       setSelected(null);
       setDetailError("");
+      setPendingApproval(null);
       return;
     }
     let cancelled = false;
     setDetailBusy(true);
     setDetailError("");
+    setPendingApproval(null);
     void actions
       .execute("billing.invoice.get", { id: activeInvoiceId })
       .then((value) => {
@@ -335,12 +341,18 @@ function LiveBilling({
     if (saving) return;
     setSaving(true);
     setDetailError("");
+    setPendingApproval(null);
     try {
-      await actions.execute(
+      const result = await actions.execute(
         "billing.invoice.createPaymentLink",
         { id: invoice.id, expectedVersion: invoice.version },
         crypto.randomUUID(),
       );
+      const pending = parsePendingApprovalOutcome(result);
+      if (pending) {
+        setPendingApproval(pending);
+        return;
+      }
       refresh();
     } catch (cause) {
       setDetailError(errorText(cause));
@@ -363,12 +375,18 @@ function LiveBilling({
     if (!confirmed) return;
     setSaving(true);
     setDetailError("");
+    setPendingApproval(null);
     try {
-      await actions.execute(
+      const result = await actions.execute(
         "billing.invoice.void",
         { id: invoice.id, expectedVersion: invoice.version },
         crypto.randomUUID(),
       );
+      const pending = parsePendingApprovalOutcome(result);
+      if (pending) {
+        setPendingApproval(pending);
+        return;
+      }
       refresh();
     } catch (cause) {
       setDetailError(errorText(cause));
@@ -478,6 +496,14 @@ function LiveBilling({
             <p className="notice danger" role="alert">
               {detailError}
             </p>
+          )}
+          {pendingApproval && (
+            <div className="notice warn" role="status">
+              <span>
+                {pendingApproval.message}{" "}
+                <a href={pendingApproval.approvalUrl}>Review in Approvals</a>
+              </span>
+            </div>
           )}
           {detailBusy && !selected && (
             <p role="status" className="module-status">
@@ -1141,6 +1167,8 @@ function SendInvoiceForm({
   );
   const [createPaymentLink, setCreatePaymentLink] = useState(true);
   const [error, setError] = useState("");
+  const [pendingApproval, setPendingApproval] =
+    useState<PendingApprovalOutcomeDescriptor | null>(null);
   const [retryKey] = useState(() => crypto.randomUUID());
 
   async function submit(e: React.FormEvent) {
@@ -1148,8 +1176,9 @@ function SendInvoiceForm({
     if (busy) return;
     setBusy(true);
     setError("");
+    setPendingApproval(null);
     try {
-      await actions.execute(
+      const result = await actions.execute(
         "billing.invoice.send",
         {
           id: invoice.id,
@@ -1162,6 +1191,11 @@ function SendInvoiceForm({
         },
         retryKey,
       );
+      const pending = parsePendingApprovalOutcome(result);
+      if (pending) {
+        setPendingApproval(pending);
+        return;
+      }
       onDone(true);
     } catch (cause) {
       setError(errorText(cause));
@@ -1207,6 +1241,14 @@ function SendInvoiceForm({
           {error}
         </p>
       )}
+      {pendingApproval && (
+        <div className="notice warn" role="status">
+          <span>
+            {pendingApproval.message}{" "}
+            <a href={pendingApproval.approvalUrl}>Review in Approvals</a>
+          </span>
+        </div>
+      )}
       <div className="dialog-actions">
         <button
           type="button"
@@ -1245,6 +1287,8 @@ function RecordPaymentForm({
   const [externalRef, setExternalRef] = useState("");
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
+  const [pendingApproval, setPendingApproval] =
+    useState<PendingApprovalOutcomeDescriptor | null>(null);
   const [retryKey] = useState(() => crypto.randomUUID());
 
   async function submit(e: React.FormEvent) {
@@ -1257,8 +1301,9 @@ function RecordPaymentForm({
     }
     setBusy(true);
     setError("");
+    setPendingApproval(null);
     try {
-      await actions.execute(
+      const result = await actions.execute(
         "billing.invoice.recordPayment",
         {
           invoiceId: invoice.id,
@@ -1271,6 +1316,11 @@ function RecordPaymentForm({
         },
         retryKey,
       );
+      const pending = parsePendingApprovalOutcome(result);
+      if (pending) {
+        setPendingApproval(pending);
+        return;
+      }
       onDone(true);
     } catch (cause) {
       setError(errorText(cause));
@@ -1329,6 +1379,14 @@ function RecordPaymentForm({
         <p className="notice danger" role="alert">
           {error}
         </p>
+      )}
+      {pendingApproval && (
+        <div className="notice warn" role="status">
+          <span>
+            {pendingApproval.message}{" "}
+            <a href={pendingApproval.approvalUrl}>Review in Approvals</a>
+          </span>
+        </div>
       )}
       <div className="dialog-actions">
         <button

@@ -1,0 +1,1 @@
+ALTER TABLE "workspace_approvals" ADD COLUMN "retry_attempts" integer DEFAULT 0 NOT NULL;

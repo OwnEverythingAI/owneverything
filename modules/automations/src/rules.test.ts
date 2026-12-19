@@ -22,6 +22,7 @@ import {
 } from "@owneverything/core";
 import { workspacePlugin } from "@owneverything/core/workspace";
 import {
+  AutomationApprovalPort,
   BUNDLED_INTEGRATION_PACKS,
   ExternalToolPort,
   defineEvent,
@@ -1206,6 +1207,175 @@ test(
             ),
           (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
         );
+      } finally {
+        await connection.db
+          .delete(coreSchema.configurationRevisions)
+          .where(eq(coreSchema.configurationRevisions.organizationId, orgId));
+        await connection.db
+          .delete(coreSchema.workspaceApps)
+          .where(eq(coreSchema.workspaceApps.organizationId, orgId));
+        await connection.db
+          .delete(coreSchema.memberships)
+          .where(eq(coreSchema.memberships.organizationId, orgId));
+        await connection.db
+          .delete(coreSchema.user)
+          .where(eq(coreSchema.user.id, ownerId));
+      }
+    } finally {
+      await connection.close();
+    }
+  },
+);
+
+test(
+  "AutomationApprovalPort standing allows missing retryKey only when allowMissingRetryKey is true",
+  { skip: !process.env["DATABASE_URL"] },
+  async () => {
+    const connection = createDb(process.env["DATABASE_URL"]!);
+    try {
+      await migrateCore(connection.db);
+      const plugins = new PluginRegistry();
+      const actions = new ActionRegistry(plugins);
+      const configurationsRegistry = new ConfigurationRegistry();
+      const attributes = new AttributeRegistry(plugins);
+      const bus = new InMemoryEventBus();
+      const ports = new PortRegistry(plugins);
+
+      const automations = createAutomationsPlugin({
+        rolePermissions: {
+          owner: ["automations:read", "configuration:publish", "demo:write"],
+          editor: ["automations:read"],
+          viewer: [],
+        },
+        events: [happened],
+      });
+      const demoPlugin: ServerPlugin = {
+        manifest: {
+          name: "demo",
+          version: "1.0.0",
+          apiVersion: "*",
+          entities: [],
+          permissions: ["demo:write"],
+          publishes: [happened.type],
+          subscribes: [],
+          actions: ["demo.note.create"],
+        },
+        install(ctx: Parameters<typeof automations.install>[0]) {
+          ctx.actions.register("demo", {
+            name: "demo.note.create",
+            description: "Create a note",
+            permission: "demo:write",
+            mutation: true,
+            input: z.strictObject({ title: z.string() }),
+            output: z.strictObject({ ok: z.literal(true) }),
+            handler: async () => ({ ok: true as const }),
+          });
+        },
+      };
+
+      const runtime = new ActionRuntime(
+        connection.db,
+        actions,
+        bus,
+        ports,
+      );
+      for (const plugin of [workspacePlugin, automations, demoPlugin]) {
+        plugins.register(plugin.manifest);
+      }
+      for (const plugin of [workspacePlugin, automations, demoPlugin]) {
+        await plugin.migrate?.(connection.db);
+      }
+      for (const plugin of [workspacePlugin, automations, demoPlugin]) {
+        plugin.install({
+          actions,
+          configurations: configurationsRegistry,
+          attributes,
+          bus,
+          ports,
+          execute: (action, input, principal, idempotencyKey) =>
+            runtime.execute(action, input, principal, idempotencyKey),
+        });
+      }
+
+      const orgId = `auto-standing-${randomUUID()}`;
+      const ownerId = `usr-standing-${randomUUID()}`;
+      try {
+        const now = new Date();
+        await connection.db.insert(coreSchema.user).values({
+          id: ownerId,
+          name: "Standing Owner",
+          email: `${ownerId}@example.test`,
+          emailVerified: true,
+          createdAt: now,
+          updatedAt: now,
+        });
+        await connection.db.insert(coreSchema.memberships).values({
+          organizationId: orgId,
+          userId: ownerId,
+          role: "owner",
+        });
+        await setWorkspaceAppEnabled(connection.db, orgId, "automations", true);
+
+        const ownerPrincipal: Principal = {
+          organizationId: orgId,
+          actor: { kind: "user", id: ownerId },
+          permissions: ["automations:read", "configuration:publish"],
+        };
+
+        const ruleId = randomUUID();
+        await runtime.execute(
+          "automations.configuration.publish",
+          {
+            expectedRevision: null,
+            content: {
+              automations: [
+                {
+                  id: ruleId,
+                  name: "Standing rule",
+                  enabled: true,
+                  event: happened.type,
+                  conditions: [],
+                  action: "demo.note.create",
+                  input: [{ property: "title", value: "hello" }],
+                },
+              ],
+            },
+          },
+          ownerPrincipal,
+          randomUUID(),
+        );
+
+        const standingSvc = ports.get(AutomationApprovalPort);
+        assert.ok(standingSvc);
+
+        await connection.db.transaction(async (tx) => {
+          const omitted = await standingSvc.standing(tx, {
+            organizationId: orgId,
+            automationId: ruleId,
+            retryKey: null,
+          });
+          assert.equal(omitted.ok, false);
+
+          const explicitFalse = await standingSvc.standing(tx, {
+            organizationId: orgId,
+            automationId: ruleId,
+            retryKey: null,
+            allowMissingRetryKey: false,
+          });
+          assert.equal(explicitFalse.ok, false);
+
+          const simulated = await standingSvc.standing(tx, {
+            organizationId: orgId,
+            automationId: ruleId,
+            retryKey: null,
+            allowMissingRetryKey: true,
+          });
+          assert.equal(simulated.ok, true);
+          if (simulated.ok) {
+            assert.equal(simulated.responsibleMemberId, ownerId);
+            assert.ok(simulated.permissions.includes("demo:write"));
+          }
+        });
       } finally {
         await connection.db
           .delete(coreSchema.configurationRevisions)

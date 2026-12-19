@@ -1,15 +1,27 @@
 import "./approvals.css";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  defaultStringifySearch,
+  useRouter,
+  type AnyRouter,
+} from "@tanstack/react-router";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { Clock } from "@phosphor-icons/react/Clock";
 import { FunnelSimple } from "@phosphor-icons/react/FunnelSimple";
 import { Hourglass } from "@phosphor-icons/react/Hourglass";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
+import { SlidersHorizontal } from "@phosphor-icons/react/SlidersHorizontal";
 import { SlackLogo } from "@phosphor-icons/react/SlackLogo";
 import { Tray } from "@phosphor-icons/react/Tray";
+import { UserCheck } from "@phosphor-icons/react/UserCheck";
 import { XCircle } from "@phosphor-icons/react/XCircle";
+import { z } from "zod";
 import {
+  ApprovalPolicyCatalogResult,
+  ApprovalRenderedPreview,
   BatchApproveWorkspaceApprovalsResult,
   BatchRejectWorkspaceApprovalsResult,
+  CreateMemoryEntry,
   PLUGIN_API_VERSION,
   WorkspaceApproval,
   WorkspaceApprovalPage,
@@ -17,6 +29,8 @@ import {
   WorkspaceMember,
   type ActionRiskTier,
   type ApprovalStatus,
+  type MemoryEntryKind,
+  type MemoryScopeKind,
   type PluginManifest,
   type RequesterKind,
 } from "@owneverything/contracts";
@@ -24,12 +38,20 @@ import {
   BADGE_REFRESH_EVENT,
   errorText,
   formatDateTime,
+  formatPendingApprovalNotice,
+  parsePendingApprovalOutcome,
   type ActionClient,
   type ModulePageProps,
+  type PendingApprovalOutcomeDescriptor,
   type WebModule,
 } from "@owneverything/core/web";
 import { Avatar } from "@owneverything/ui";
+import {
+  ApprovalPolicyPanel,
+  DECIDING_LAYER_LABELS,
+} from "./approvals-policy.tsx";
 import { SlackApprovalSettings } from "./approvals-slack.tsx";
+import { replaceViewState } from "./view-state.ts";
 
 export const approvalsManifest: PluginManifest = {
   name: "approvals",
@@ -51,14 +73,35 @@ const RISK_LABELS: Record<ActionRiskTier, string> = {
   external_effect: "External effect",
   admin: "Admin",
 };
-const STATUS_LABELS: Record<ApprovalStatus, string> = {
+export const STATUS_LABELS: Record<ApprovalStatus, string> = {
   pending: "Pending",
   approved: "Approved",
   rejected: "Rejected",
+  expired: "Expired",
 };
 const short = (id: string) => (id.length > 14 ? `${id.slice(0, 12)}…` : id);
 
 export type StatusFilter = ApprovalStatus | "all";
+export type ApprovalViewTab = "needs_me" | StatusFilter;
+/** The settings/policy views beside the request lists. */
+export const POLICY_VIEW = "policy";
+export const SLACK_VIEW = "slack";
+export type ApprovalPanelView =
+  | ApprovalViewTab
+  | typeof POLICY_VIEW
+  | typeof SLACK_VIEW;
+
+export const ALL_APPROVAL_VIEWS: readonly ApprovalPanelView[] = [
+  "needs_me",
+  "pending",
+  "approved",
+  "rejected",
+  "expired",
+  "all",
+  POLICY_VIEW,
+  SLACK_VIEW,
+];
+
 type RiskFilter = ActionRiskTier | "";
 type RequesterKindFilter = RequesterKind | "";
 
@@ -76,6 +119,72 @@ export function approvalRequesterLabel(
   if (row.agentId.startsWith("personal-ai:")) return "Personal AI";
   if (row.agentId.startsWith("user:")) return "User";
   return row.agentId.startsWith("automation:") ? "Automation" : "Agent";
+}
+
+function isValidApprovalPanelView(value: unknown): value is ApprovalPanelView {
+  return (
+    typeof value === "string" &&
+    (ALL_APPROVAL_VIEWS as readonly string[]).includes(value)
+  );
+}
+
+export function resolveRequestedApprovalView(
+  viewStateValue: Readonly<Record<string, unknown>> | undefined,
+  search: string,
+  routerSearch?: Readonly<Record<string, unknown>>,
+): ApprovalPanelView {
+  if (search) {
+    const params = new URLSearchParams(
+      search.startsWith("?") ? search.slice(1) : search,
+    );
+    const topLevelView = params.get("view");
+    if (isValidApprovalPanelView(topLevelView)) return topLevelView;
+  }
+  const fromRouterSearch = routerSearch?.["view"];
+  if (isValidApprovalPanelView(fromRouterSearch)) return fromRouterSearch;
+  const fromViewState = viewStateValue?.["view"];
+  if (isValidApprovalPanelView(fromViewState)) return fromViewState;
+  return "pending";
+}
+
+export function resolveDeepLinkedApprovalId(
+  search: string,
+  viewStateValue?: Readonly<Record<string, unknown>>,
+  routerSearch?: Readonly<Record<string, unknown>>,
+): string | null {
+  if (search) {
+    const params = new URLSearchParams(
+      search.startsWith("?") ? search.slice(1) : search,
+    );
+    const rawId = params.get("id");
+    if (rawId && z.uuid().safeParse(rawId).success) return rawId;
+  }
+  const fromRouter = routerSearch?.["id"];
+  if (typeof fromRouter === "string" && z.uuid().safeParse(fromRouter).success) {
+    return fromRouter;
+  }
+  const fromState = viewStateValue?.["id"];
+  if (typeof fromState === "string" && z.uuid().safeParse(fromState).success) {
+    return fromState;
+  }
+  return null;
+}
+
+export function buildApprovalNavigationSearch(
+  currentSearch: Record<string, unknown>,
+  view: ApprovalPanelView,
+  inspectingId: string | null,
+): Record<string, unknown> {
+  const nextViewState: Record<string, unknown> = {};
+  if (view !== "pending") nextViewState["view"] = view;
+  if (inspectingId) nextViewState["id"] = inspectingId;
+
+  const updated = replaceViewState(currentSearch, "approvals", nextViewState);
+  if (view !== "pending") updated["view"] = view;
+  else delete updated["view"];
+  if (inspectingId) updated["id"] = inspectingId;
+  else delete updated["id"];
+  return updated;
 }
 
 export function buildBatchApproveInput(
@@ -117,13 +226,131 @@ export function nextBatchApproveKey(
   return { signature, key: createKey() };
 }
 
+export function buildMemoryEntryFromApproval(input: {
+  approvalId: string;
+  kind: MemoryEntryKind;
+  title: string;
+  humanGuidance: string;
+  scopeKind: MemoryScopeKind;
+  tagsText: string;
+}) {
+  const tags = input.tagsText
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 30);
+
+  return CreateMemoryEntry.safeParse({
+    kind: input.kind,
+    title: input.title,
+    body: input.humanGuidance,
+    scopeKind: input.scopeKind,
+    tags,
+    sourceKind: "manual",
+    sourceRef: `approval:${input.approvalId}`,
+  });
+}
+
+export type SaveApprovalMemoryOutcome =
+  | { kind: "saved" }
+  | {
+      kind: "pending_approval";
+      pendingApproval: PendingApprovalOutcomeDescriptor;
+    };
+
+export async function saveApprovalMemoryEntry(
+  actions: ActionClient,
+  input: z.infer<typeof CreateMemoryEntry>,
+  idempotencyKey: string = crypto.randomUUID(),
+): Promise<SaveApprovalMemoryOutcome> {
+  const result = await actions.execute(
+    "memory.entry.create",
+    input,
+    idempotencyKey,
+  );
+  const pendingApproval = parsePendingApprovalOutcome(result);
+  if (pendingApproval) {
+    return { kind: "pending_approval", pendingApproval };
+  }
+  return { kind: "saved" };
+}
+
+export function MemoryCaptureOutcomeNotice({
+  successMessage,
+  pendingApproval,
+}: {
+  successMessage: string;
+  pendingApproval: PendingApprovalOutcomeDescriptor | null;
+}) {
+  if (pendingApproval) {
+    return (
+      <div className="notice warn" role="status">
+        <span>
+          {formatPendingApprovalNotice(pendingApproval)}{" "}
+          <a href={pendingApproval.approvalUrl}>Review in Approvals</a>
+        </span>
+      </div>
+    );
+  }
+  if (successMessage) {
+    return (
+      <p role="status" className="notice success">
+        {successMessage}
+      </p>
+    );
+  }
+  return null;
+}
+
+export async function saveApprovalDraftEdit(
+  actions: ActionClient,
+  target: Pick<WorkspaceApproval, "id" | "version">,
+  input: unknown,
+  note?: string,
+  idempotencyKey: string = crypto.randomUUID(),
+): Promise<{ saved: WorkspaceApproval; refreshed: WorkspaceApproval | null }> {
+  const trimmed = note?.trim();
+  const updated = WorkspaceApproval.parse(
+    await actions.execute(
+      "workspace.approval.edit",
+      {
+        id: target.id,
+        expectedVersion: target.version,
+        input,
+        ...(trimmed ? { note: trimmed } : {}),
+      },
+      idempotencyKey,
+    ),
+  );
+  // Do NOT carry forward stale target.summary or target.renderedPreview!
+  const saved: WorkspaceApproval = {
+    ...updated,
+    summary: updated.summary ?? null,
+    renderedPreview: updated.renderedPreview ?? null,
+  };
+  if (
+    updated.summary === undefined ||
+    updated.renderedPreview === undefined
+  ) {
+    try {
+      const fresh = WorkspaceApproval.parse(
+        await actions.execute("workspace.approval.get", { id: updated.id }),
+      );
+      return { saved, refreshed: fresh };
+    } catch {
+      return { saved, refreshed: null };
+    }
+  }
+  return { saved, refreshed: null };
+}
+
 export function applyResolvedRows(
   rows: readonly WorkspaceApproval[],
   updated: readonly WorkspaceApproval[],
-  currentStatus: StatusFilter,
+  currentView: ApprovalViewTab,
 ): WorkspaceApproval[] {
   const byId = new Map(updated.map((item) => [item.id, item]));
-  if (currentStatus === "pending") {
+  if (currentView === "pending" || currentView === "needs_me") {
     return rows.filter((row) => !byId.has(row.id));
   }
   return rows.map((row) => byId.get(row.id) ?? row);
@@ -175,8 +402,6 @@ function approvalDisplayLabel(
     : row.action;
 }
 
-
-
 const clip = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max)}…` : text;
 
@@ -201,21 +426,25 @@ export function inputPreview(
 }
 
 const VIEWS = [
+  ["needs_me", "Needs me", "Needs my approval", UserCheck],
   ["pending", "Pending", "Pending approvals", Hourglass],
   ["approved", "Approved", "Approved", CheckCircle],
   ["rejected", "Rejected", "Rejected", XCircle],
+  ["expired", "Expired", "Expired approvals", Clock],
   ["all", "All", "All approvals", Tray],
 ] as const;
+
 const TIER_TONE: Record<ActionRiskTier, string> = {
   read: "",
   internal_write: "",
   external_effect: " warn",
   admin: " warn",
 };
-const STATUS_TONE: Record<ApprovalStatus, string> = {
+export const STATUS_TONE: Record<ApprovalStatus, string> = {
   pending: "",
   approved: " success",
   rejected: " danger",
+  expired: " warn",
 };
 
 async function countPending(actions: ActionClient) {
@@ -223,6 +452,301 @@ async function countPending(actions: ActionClient) {
     await actions.execute("workspace.approval.count", { limit: 99 }),
   );
   return { value: value.pending, more: value.more };
+}
+
+async function countNeedsMe(actions: ActionClient) {
+  const value = WorkspaceApprovalPendingCount.parse(
+    await actions.execute("workspace.approval.count", {
+      needsMe: true,
+      limit: 99,
+    }),
+  );
+  return { value: value.pending, more: value.more };
+}
+
+export function formatExpiryCountdown(
+  expiresAt: string,
+  nowMs: number = Date.now(),
+): string {
+  const targetMs = Date.parse(expiresAt);
+  if (!Number.isFinite(targetMs)) return expiresAt;
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return "Expired";
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  if (totalMinutes < 60) return `Expires in ${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours < 24) {
+    return minutes > 0
+      ? `Expires in ${hours}h ${minutes}m`
+      : `Expires in ${hours}h`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `Expires in ${days}d ${remHours}h` : `Expires in ${days}d`;
+}
+
+export function ApprovalPolicyBadges({
+  approval,
+  nowMs = Date.now(),
+  compact = false,
+}: {
+  approval: WorkspaceApproval;
+  nowMs?: number;
+  compact?: boolean;
+}) {
+  const trace = approval.policyDecision ?? null;
+  const requiredRole =
+    approval.requiredApproverRole ?? trace?.requiredApproverRole ?? null;
+  const requireFourEyes = Boolean(
+    approval.requireFourEyes || trace?.requireFourEyes,
+  );
+  const matchedChecks = trace?.matchedExtraCheckIds ?? [];
+  const hasAny =
+    Boolean(trace) ||
+    requiredRole === "owner_only" ||
+    requireFourEyes ||
+    (approval.status === "pending" && Boolean(approval.expiresAt));
+  if (!hasAny) return null;
+
+  return (
+    <div
+      className={
+        compact ? "approvals-policy-badges" : "approvals-policy-detail-badges"
+      }
+    >
+      {trace && (
+        <span
+          className="badge"
+          title={`Deciding layer: ${trace.decidingLayer}`}
+        >
+          {DECIDING_LAYER_LABELS[trace.decidingLayer]}
+        </span>
+      )}
+      {matchedChecks.length > 0 && (
+        <span
+          className="badge warn"
+          title={`Matched extra checks: ${matchedChecks.join(", ")}`}
+        >
+          {compact && matchedChecks.length > 1
+            ? `${matchedChecks.length} extra checks`
+            : `Check: ${matchedChecks.join(", ")}`}
+        </span>
+      )}
+      {requiredRole === "owner_only" && (
+        <span className="badge warn">Owner only</span>
+      )}
+      {requireFourEyes && <span className="badge">Four-eyes</span>}
+      {approval.status === "pending" && approval.expiresAt && (
+        <span className="badge" title={formatDateTime(approval.expiresAt)}>
+          <time dateTime={approval.expiresAt}>
+            {formatExpiryCountdown(approval.expiresAt, nowMs)}
+          </time>
+        </span>
+      )}
+    </div>
+  );
+}
+
+const STRICT_EMAIL_CSP_META =
+  `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">`;
+const META_TAG_RE =
+  /<meta(?=\s|\/|>)(?:(?:[^>"']|"[^"]*"|'[^']*')*>|[^>]*>)/gi;
+const BASE_TAG_RE =
+  /<base(?=\s|\/|>)(?:(?:[^>"']|"[^"]*"|'[^']*')*>|[^>]*>)/gi;
+const CSP_HTTP_EQUIV_RE =
+  /\bhttp-equiv\s*=\s*(?:"\s*content-security-policy(?:-report-only)?\s*"|'\s*content-security-policy(?:-report-only)?\s*'|content-security-policy(?:-report-only)?(?=\s|\/|>|$))/i;
+
+/**
+ * Neutralize attacker-supplied CSP/base tags in email HTML and wrap inside a
+ * clean document whose `<head>` leads with a strict Content-Security-Policy.
+ */
+export function buildSandboxedEmailSrcDoc(rawHtml: string): string {
+  let sanitized = rawHtml;
+  let previous: string;
+  do {
+    previous = sanitized;
+    sanitized = sanitized
+      .replace(BASE_TAG_RE, "")
+      .replace(META_TAG_RE, (tag) => (CSP_HTTP_EQUIV_RE.test(tag) ? "" : tag));
+  } while (sanitized !== previous);
+
+  return `<!doctype html><html><head>${STRICT_EMAIL_CSP_META}</head><body>${sanitized}</body></html>`;
+}
+
+/**
+ * Strict CSP sandboxed preview for rendered outbound messages.
+ * HTML bodies are ALWAYS rendered inside `<iframe sandbox="" referrerPolicy="no-referrer" />`
+ * (never `allow-scripts` or `allow-same-origin`), with an optional plain-text toggle.
+ */
+export function RenderedPreviewBody({
+  preview,
+}: {
+  preview: z.infer<typeof ApprovalRenderedPreview>;
+}) {
+  const [showPlainText, setShowPlainText] = useState(false);
+  const hasTextBody = Boolean(preview.textBody && preview.textBody.trim().length > 0);
+
+  useEffect(() => {
+    setShowPlainText(false);
+  }, [preview.body, preview.bodyFormat, preview.textBody]);
+
+  if (preview.bodyFormat === "html") {
+    return (
+      <>
+        <div className="approvals-preview-header">
+          <span className="record-caption">
+            {showPlainText ? "Plain-text fallback" : "Sandboxed HTML preview"}
+          </span>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => setShowPlainText((prev) => !prev)}
+          >
+            {showPlainText ? "Show rendered" : "View plain text"}
+          </button>
+        </div>
+        {showPlainText ? (
+          hasTextBody ? (
+            <pre tabIndex={0} className="approvals-excerpt">
+              {preview.textBody}
+            </pre>
+          ) : (
+            <p className="record-caption">
+              No plain-text fallback was provided for this HTML message.
+            </p>
+          )
+        ) : (
+          <iframe
+            className="approvals-html-preview"
+            sandbox=""
+            referrerPolicy="no-referrer"
+            srcDoc={buildSandboxedEmailSrcDoc(preview.body)}
+            title="Email HTML preview"
+          />
+        )}
+      </>
+    );
+  }
+
+  if (hasTextBody) {
+    return (
+      <>
+        <div className="approvals-preview-header">
+          <span className="record-caption">
+            {showPlainText ? "Plain-text alternative" : "Rendered preview"}
+          </span>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => setShowPlainText((prev) => !prev)}
+          >
+            {showPlainText ? "Show rendered" : "View plain text"}
+          </button>
+        </div>
+        <pre tabIndex={0} className="approvals-excerpt">
+          {showPlainText ? preview.textBody : preview.body}
+        </pre>
+      </>
+    );
+  }
+
+  return (
+    <pre tabIndex={0} className="approvals-excerpt">
+      {preview.body}
+    </pre>
+  );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function formatDiffValue(value: unknown): string {
+  if (value === undefined) return "(unset)";
+  if (typeof value === "string") return value;
+  return JSON.stringify(value, null, 2) ?? String(value);
+}
+
+export interface InputDiffEntry {
+  key: string;
+  beforeText: string;
+  afterText: string;
+  changed: boolean;
+}
+
+export function computeInputDiff(
+  before: unknown,
+  after: unknown,
+): InputDiffEntry[] {
+  if (isPlainRecord(before) && isPlainRecord(after)) {
+    const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])];
+    return keys
+      .map((key) => {
+        const beforeText = formatDiffValue(before[key]);
+        const afterText = formatDiffValue(after[key]);
+        return {
+          key,
+          beforeText,
+          afterText,
+          changed: beforeText !== afterText,
+        };
+      })
+      .filter((entry) => entry.changed);
+  }
+  const beforeText = formatDiffValue(before);
+  const afterText = formatDiffValue(after);
+  if (beforeText === afterText) return [];
+  return [{ key: "input", beforeText, afterText, changed: true }];
+}
+
+export function applyEditedApprovalFields(
+  baseInput: unknown,
+  fieldUpdates: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const base = isPlainRecord(baseInput) ? { ...baseInput } : {};
+  for (const [key, value] of Object.entries(fieldUpdates)) {
+    if (key === "expectedVersion") continue;
+    base[key] = value;
+  }
+  return base;
+}
+
+function InputDiffView({
+  title,
+  before,
+  after,
+}: {
+  title: string;
+  before: unknown;
+  after: unknown;
+}) {
+  const entries = computeInputDiff(before, after);
+  if (entries.length === 0) return null;
+  return (
+    <section className="approvals-payload" aria-label={title}>
+      <h3>{title}</h3>
+      <div className="approvals-diff-list">
+        {entries.map((entry) => (
+          <div key={entry.key} className="approvals-diff-item">
+            <header>
+              <code className="approvals-mono">{entry.key}</code>
+            </header>
+            <div className="approvals-diff-grid">
+              <div className="approvals-diff-pane approvals-diff-before">
+                <small>Before</small>
+                <pre tabIndex={0}>{entry.beforeText}</pre>
+              </div>
+              <div className="approvals-diff-pane approvals-diff-after">
+                <small>After</small>
+                <pre tabIndex={0}>{entry.afterText}</pre>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 /**
@@ -287,9 +811,6 @@ function ApprovalSummaryView({
   );
 }
 
-/** The settings view beside the request lists: linking Slack (ADR 0063). */
-const SLACK_VIEW = "slack";
-
 export function batchApprovalMissingRequiredPreview(
   items: readonly WorkspaceApproval[],
   failedIds: ReadonlySet<string> = new Set(),
@@ -308,12 +829,43 @@ function LiveApprovals({
   confirm,
   Dialog = "dialog",
 }: ModulePageProps & { actions: ActionClient }) {
+  const router = useRouter({ warn: false }) as AnyRouter | undefined;
   const canManage = actions.permissions.includes("approval:manage");
-  const [localView, setLocalView] = useState<unknown>("pending");
-  const requested = viewState ? viewState.value["view"] : localView;
+  const canWriteMemory = actions.permissions.includes("memory:write");
+
+  const routerSearch = (
+    router as
+      | { state?: { location?: { search?: Record<string, unknown> } } }
+      | undefined
+  )?.state?.location?.search;
+  const initialWindowSearch =
+    typeof window !== "undefined" ? window.location.search : "";
+  const [localView, setLocalView] = useState<ApprovalPanelView>(() =>
+    resolveRequestedApprovalView(
+      viewState?.value,
+      initialWindowSearch,
+      routerSearch,
+    ),
+  );
+
+  const liveSearch =
+    typeof window !== "undefined" ? window.location.search : "";
+  const requested = useMemo(
+    () =>
+      viewState
+        ? resolveRequestedApprovalView(
+            viewState.value,
+            liveSearch,
+            routerSearch,
+          )
+        : localView,
+    [viewState, liveSearch, routerSearch, localView],
+  );
+  const policyView = requested === POLICY_VIEW;
   const slackView = requested === SLACK_VIEW;
-  const [status, , title] =
-    VIEWS.find(([value]) => value === requested) ?? VIEWS[0];
+  const [activeTab, , title] =
+    VIEWS.find(([value]) => value === requested) ?? VIEWS[1];
+
   const [riskTier, setRiskTier] = useState<RiskFilter>("");
   const [requesterKindFilter, setRequesterKindFilter] =
     useState<RequesterKindFilter>("");
@@ -324,7 +876,6 @@ function LiveApprovals({
   >([]);
   const [agentFilter, setAgentFilter] = useState("");
   const agentId = agentFilter.trim();
-  // The list action matches one exact agent ID, so the field suggests the IDs seen so far.
   const [agents, setAgents] = useState<string[]>([]);
   const [rows, setRows] = useState<WorkspaceApproval[]>([]);
   const [nextAfter, setNextAfter] = useState<string | null>(null);
@@ -340,8 +891,7 @@ function LiveApprovals({
   const [batchNote, setBatchNote] = useState("");
   const [batchDialogError, setBatchDialogError] = useState<string | null>(null);
   const batchDialog = useRef<HTMLDialogElement>(null);
-  // Whether the opened request was read again, and whether the reviewer said
-  // they checked it another way when what it will do could not be shown.
+
   const [details, setDetails] = useState<"loading" | "loaded" | "failed">(
     "loading",
   );
@@ -355,44 +905,125 @@ function LiveApprovals({
     value: number;
     more: boolean;
   } | null>(null);
-  // A resolved request carries the resolver's ID only; this gives it a name.
+  const [needsMeCount, setNeedsMeCount] = useState<{
+    value: number;
+    more: boolean;
+  } | null>(null);
   const [memberNames, setMemberNames] = useState<Map<string, string>>(
     () => new Map(),
   );
+  const [editableFieldsByAction, setEditableFieldsByAction] = useState<
+    Map<string, readonly string[]>
+  >(() => new Map());
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
 
   const [inspecting, setInspecting] = useState<WorkspaceApproval | null>(null);
   const [mode, setMode] = useState<"review" | "edit" | "reject">("review");
-  // The form a cancel came back from, so focus returns to the button that opened it.
   const [cancelled, setCancelled] = useState<"edit" | "reject" | null>(null);
   const [editedInputJson, setEditedInputJson] = useState("");
+  const [editEditorMode, setEditEditorMode] = useState<"structured" | "json">(
+    "structured",
+  );
   const [note, setNote] = useState("");
   const [dialogError, setDialogError] = useState<string | null>(null);
+
+  // Explicit human-confirmed Business Memory capture
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryKind, setMemoryKind] = useState<MemoryEntryKind>("decision");
+  const [memoryScopeKind, setMemoryScopeKind] =
+    useState<MemoryScopeKind>("workspace");
+  const [memoryTitle, setMemoryTitle] = useState("");
+  const [memoryBody, setMemoryBody] = useState("");
+  const [memoryTagsText, setMemoryTagsText] = useState("approval-guidance");
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryError, setMemoryError] = useState("");
+  const [memorySuccess, setMemorySuccess] = useState("");
+  const [memoryPendingApproval, setMemoryPendingApproval] =
+    useState<PendingApprovalOutcomeDescriptor | null>(null);
+
   const detailDialog = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
 
-  const statusRef = useRef<StatusFilter>(status);
-  statusRef.current = status;
+  const activeTabRef = useRef<ApprovalViewTab>(activeTab);
+  activeTabRef.current = activeTab;
   const epoch = useRef(0);
   const inspectEpoch = useRef(0);
   const rowKeys = useRef(new Map<string, string>());
   const batchKey = useRef<BatchKeyState | null>(null);
+  const lastDeepLinkedId = useRef<string | null>(null);
+
+  function syncUrlAndViewState(
+    nextView: ApprovalPanelView,
+    inspectingId: string | null,
+  ) {
+    if (router) {
+      const current = router.state.location;
+      const nextSearch = buildApprovalNavigationSearch(
+        current.search,
+        nextView,
+        inspectingId,
+      );
+      const stringify =
+        router.options.stringifySearch ?? defaultStringifySearch;
+      void router.navigate({
+        href:
+          current.pathname +
+          stringify(nextSearch) +
+          (current.hash ? `#${current.hash.replace(/^#/, "")}` : ""),
+        replace: true,
+      });
+      return;
+    }
+
+    if (viewState) {
+      const nextState: Record<string, unknown> = {};
+      if (nextView !== "pending") nextState["view"] = nextView;
+      if (inspectingId) nextState["id"] = inspectingId;
+      viewState.replace(nextState);
+    }
+
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      if (nextView !== "pending") url.searchParams.set("view", nextView);
+      else url.searchParams.delete("view");
+      if (inspectingId) url.searchParams.set("id", inspectingId);
+      else url.searchParams.delete("id");
+      window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+    }
+  }
 
   useEffect(() => {
     batchKey.current = null;
   }, [selected]);
 
   useEffect(() => {
+    if (policyView || slackView) return;
     void load(undefined, false);
-  }, [status, riskTier, requesterKindFilter, batchIdFilter, agentId, refresh]);
+  }, [
+    activeTab,
+    policyView,
+    slackView,
+    riskTier,
+    requesterKindFilter,
+    batchIdFilter,
+    agentId,
+    refresh,
+  ]);
 
   useEffect(() => {
     let live = true;
-    const count = () =>
+    const count = () => {
       void countPending(actions)
         .then((value) => {
           if (live) setPendingCount(value);
         })
         .catch(() => undefined);
+      void countNeedsMe(actions)
+        .then((value) => {
+          if (live) setNeedsMeCount(value);
+        })
+        .catch(() => undefined);
+    };
     count();
     window.addEventListener(BADGE_REFRESH_EVENT, count);
     return () => {
@@ -400,6 +1031,27 @@ function LiveApprovals({
       window.removeEventListener(BADGE_REFRESH_EVENT, count);
     };
   }, [actions, refresh]);
+
+  useEffect(() => {
+    let live = true;
+    void actions
+      .execute("workspace.approval.policy.catalog", {})
+      .then((raw) => {
+        if (!live) return;
+        const parsed = ApprovalPolicyCatalogResult.safeParse(raw);
+        if (!parsed.success) return;
+        const map = new Map<string, readonly string[]>();
+        for (const action of parsed.data.actions) {
+          map.set(action.name, action.editableApprovalFields);
+        }
+        setEditableFieldsByAction(map);
+        setCatalogLoaded(true);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [actions]);
 
   useEffect(() => {
     if (!actions.permissions.includes("member:read")) return;
@@ -425,6 +1077,35 @@ function LiveApprovals({
     };
   }, [actions]);
 
+  // Sync top-level URL query params (?view=... & ?id=...) on mount and popstate.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleLocation = () => {
+      const params = new URLSearchParams(window.location.search);
+      const topView = params.get("view");
+      if (isValidApprovalPanelView(topView)) {
+        setLocalView(topView);
+        if (viewState && viewState.value["view"] !== topView) {
+          syncUrlAndViewState(
+            topView,
+            resolveDeepLinkedApprovalId(window.location.search, viewState.value),
+          );
+        }
+      }
+      const deepId = resolveDeepLinkedApprovalId(
+        window.location.search,
+        viewState?.value,
+      );
+      if (deepId && deepId !== lastDeepLinkedId.current) {
+        lastDeepLinkedId.current = deepId;
+        void openDetailsById(deepId);
+      }
+    };
+    handleLocation();
+    window.addEventListener("popstate", handleLocation);
+    return () => window.removeEventListener("popstate", handleLocation);
+  }, [actions]);
+
   useEffect(() => {
     const dialog = detailDialog.current;
     if (!dialog) return;
@@ -446,7 +1127,11 @@ function LiveApprovals({
     try {
       const page = WorkspaceApprovalPage.parse(
         await actions.execute("workspace.approval.list", {
-          ...(status !== "all" ? { status } : {}),
+          ...(activeTab === "needs_me"
+            ? { needsMe: true }
+            : activeTab !== "all"
+              ? { status: activeTab }
+              : {}),
           ...(riskTier ? { riskTier } : {}),
           ...(requesterKindFilter ? { requesterKind: requesterKindFilter } : {}),
           ...(batchIdFilter ? { batchId: batchIdFilter } : {}),
@@ -482,7 +1167,14 @@ function LiveApprovals({
     setSelected(
       (old) => new Set([...old].filter((id) => !byId.has(id))),
     );
-    setRows((old) => applyResolvedRows(old, updated, statusRef.current));
+    setRows((old) => applyResolvedRows(old, updated, activeTabRef.current));
+  }
+
+  function resetMemoryCapture() {
+    setMemoryOpen(false);
+    setMemoryError("");
+    setMemorySuccess("");
+    setMemoryPendingApproval(null);
   }
 
   /** Save pending draft edits without approving yet (re-fingerprints and bumps contentVersion). */
@@ -500,40 +1192,29 @@ function LiveApprovals({
     setPending(true);
     setError("");
     setNotice("");
-    const trimmed = note.trim();
+    const refreshToken = ++inspectEpoch.current;
     try {
-      const updated = WorkspaceApproval.parse(
-        await actions.execute(
-          "workspace.approval.edit",
-          {
-            id: target.id,
-            expectedVersion: target.version,
-            input: parsedInput,
-            ...(trimmed ? { note: trimmed } : {}),
-          },
-          crypto.randomUUID(),
-        ),
+      const { saved, refreshed } = await saveApprovalDraftEdit(
+        actions,
+        target,
+        parsedInput,
+        note,
       );
-      const nextRow: WorkspaceApproval = {
-        ...updated,
-        ...(updated.summary === undefined &&
-        updated.summaryUnavailable === undefined &&
-        target.summary !== undefined
-          ? { summary: target.summary }
-          : {}),
-        ...(updated.renderedPreview === undefined &&
-        target.renderedPreview !== undefined
-          ? { renderedPreview: target.renderedPreview }
-          : {}),
-      };
-      setRows((old) => old.map((r) => (r.id === nextRow.id ? nextRow : r)));
-      setInspecting(nextRow);
-      setEditedInputJson(JSON.stringify(nextRow.input, null, 2));
+      setRows((old) => old.map((r) => (r.id === saved.id ? saved : r)));
+      setInspecting(saved);
+      setEditedInputJson(JSON.stringify(saved.input, null, 2));
       setMode("review");
       setNote("");
       setNotice(
-        `Saved draft edit (v${nextRow.contentVersion ?? 1}) for ${approvalDisplayLabel(nextRow)}.`,
+        `Saved draft edit (v${saved.contentVersion ?? 1}) for ${approvalDisplayLabel(saved)}.`,
       );
+      if (refreshed && inspectEpoch.current === refreshToken) {
+        setRows((old) =>
+          old.map((r) => (r.id === refreshed.id ? refreshed : r)),
+        );
+        setInspecting(refreshed);
+        setEditedInputJson(JSON.stringify(refreshed.input, null, 2));
+      }
     } catch (cause) {
       setDialogError(errorText(cause));
     } finally {
@@ -780,17 +1461,46 @@ function LiveApprovals({
     }
   }
 
-  async function openDetails(row: WorkspaceApproval) {
-    if (loading || pending) return;
+  async function openDetailsById(id: string) {
     const token = ++inspectEpoch.current;
     setMode("review");
     setCancelled(null);
     setNote("");
     setDialogError(null);
+    resetMemoryCapture();
+    setDetails("loading");
+    setAcknowledged(false);
+    try {
+      const fresh = WorkspaceApproval.parse(
+        await actions.execute("workspace.approval.get", { id }),
+      );
+      if (inspectEpoch.current !== token) return;
+      lastDeepLinkedId.current = fresh.id;
+      setEditedInputJson(JSON.stringify(fresh.input, null, 2));
+      setEditEditorMode("structured");
+      setInspecting(fresh);
+      setDetails("loaded");
+    } catch (cause) {
+      if (inspectEpoch.current !== token) return;
+      setError(errorText(cause));
+    }
+  }
+
+  async function openDetails(row: WorkspaceApproval) {
+    if (loading || pending) return;
+    const token = ++inspectEpoch.current;
+    lastDeepLinkedId.current = row.id;
+    setMode("review");
+    setCancelled(null);
+    setNote("");
+    setDialogError(null);
+    resetMemoryCapture();
     setEditedInputJson(JSON.stringify(row.input, null, 2));
+    setEditEditorMode("structured");
     setInspecting(row);
     setDetails("loading");
     setAcknowledged(false);
+    syncUrlAndViewState(requested, row.id);
     try {
       const fresh = WorkspaceApproval.parse(
         await actions.execute("workspace.approval.get", { id: row.id }),
@@ -808,11 +1518,14 @@ function LiveApprovals({
 
   function closeDetails() {
     inspectEpoch.current += 1;
+    lastDeepLinkedId.current = null;
     setMode("review");
     setCancelled(null);
     setDialogError(null);
     setNote("");
+    resetMemoryCapture();
     setInspecting(null);
+    syncUrlAndViewState(requested, null);
   }
 
   function cancelForm() {
@@ -821,19 +1534,74 @@ function LiveApprovals({
     setDialogError(null);
   }
 
-  function show(view: StatusFilter | typeof SLACK_VIEW) {
+  function show(view: ApprovalPanelView) {
     setNotice("");
-    if (viewState) viewState.replace(view === "pending" ? {} : { view });
-    else setLocalView(view);
+    setLocalView(view);
+    syncUrlAndViewState(view, inspecting?.id ?? null);
     navigation?.close();
+  }
+
+  function openMemoryForm() {
+    if (!inspecting || !canWriteMemory) return;
+    // Prefill ONLY from the human's note/guidance — NEVER auto-save AI drafts!
+    const humanNote = note.trim() || inspecting.resolutionNote?.trim() || "";
+    setMemoryKind("decision");
+    setMemoryScopeKind("workspace");
+    setMemoryTitle(`Approval guidance: ${approvalDisplayLabel(inspecting)}`.slice(0, 200));
+    setMemoryBody(humanNote);
+    setMemoryTagsText("approval-guidance");
+    setMemoryError("");
+    setMemorySuccess("");
+    setMemoryPendingApproval(null);
+    setMemoryOpen(true);
+  }
+
+  async function submitMemoryEntry(event: FormEvent) {
+    event.preventDefault();
+    if (!inspecting || !canWriteMemory || memorySaving) return;
+    setMemoryError("");
+    setMemorySuccess("");
+    setMemoryPendingApproval(null);
+
+    const parsed = buildMemoryEntryFromApproval({
+      approvalId: inspecting.id,
+      kind: memoryKind,
+      title: memoryTitle,
+      humanGuidance: memoryBody,
+      scopeKind: memoryScopeKind,
+      tagsText: memoryTagsText,
+    });
+    if (!parsed.success) {
+      setMemoryError(
+        parsed.error.issues[0]?.message ??
+          "Title and guidance body are required.",
+      );
+      return;
+    }
+
+    setMemorySaving(true);
+    try {
+      const outcome = await saveApprovalMemoryEntry(actions, parsed.data);
+      if (outcome.kind === "pending_approval") {
+        setMemoryPendingApproval(outcome.pendingApproval);
+        setMemoryOpen(false);
+      } else {
+        setMemorySuccess("Saved guidance to Business Memory.");
+        setMemoryOpen(false);
+      }
+    } catch (cause) {
+      setMemoryError(errorText(cause));
+    } finally {
+      setMemorySaving(false);
+    }
   }
 
   const pendingRows = rows.filter((row) => row.status === "pending");
   const hasFilters = Boolean(
     riskTier || requesterKindFilter || batchIdFilter || agentId,
   );
-  // Every row of the Pending view is pending, so the column would only repeat itself.
-  const showStatus = status !== "pending";
+  // Needs-me and Pending views hold only pending rows, so the Status column would repeat itself.
+  const showStatus = activeTab !== "pending" && activeTab !== "needs_me";
   // A request whose action describes itself is read before it is approved,
   // so it is never part of a batch.
   const batchRows = pendingRows.filter((row) => !row.reviewIndividually);
@@ -858,32 +1626,76 @@ function LiveApprovals({
     ? memberNames.get(inspecting.resolvedBy)
     : undefined;
 
+  const editableFields = useMemo(() => {
+    if (!inspecting) return [];
+    const fields = editableFieldsByAction.get(inspecting.action) ?? [];
+    return fields.filter((field) => field !== "expectedVersion");
+  }, [inspecting, editableFieldsByAction]);
+
+  const parsedEditedInput = useMemo(() => {
+    try {
+      return { ok: true as const, value: JSON.parse(editedInputJson) as unknown };
+    } catch {
+      return { ok: false as const, value: null };
+    }
+  }, [editedInputJson]);
+
+  const canUseStructuredEditor = Boolean(
+    inspecting &&
+      editableFields.length > 0 &&
+      isPlainRecord(inspecting.input) &&
+      parsedEditedInput.ok &&
+      isPlainRecord(parsedEditedInput.value),
+  );
+
   const nav = (
     <nav aria-label="Approvals views">
       <div className="side-nav-group">
         <p className="side-nav-label">Requests</p>
-        {VIEWS.map(([value, label, , Icon]) => (
-          <button
-            key={value}
-            type="button"
-            className="side-nav-item"
-            aria-current={!slackView && status === value ? "page" : undefined}
-            disabled={pending}
-            onClick={() => show(value)}
-          >
-            <Icon size={16} aria-hidden />
-            <span>{label}</span>
-            {value === "pending" && pendingCount && pendingCount.value > 0 && (
-              <span className="side-nav-count">
-                {pendingCount.value}
-                {pendingCount.more ? "+" : ""}
-              </span>
-            )}
-          </button>
-        ))}
+        {VIEWS.map(([value, label, , Icon]) => {
+          const badge =
+            value === "needs_me"
+              ? needsMeCount
+              : value === "pending"
+                ? pendingCount
+                : null;
+          return (
+            <button
+              key={value}
+              type="button"
+              className="side-nav-item"
+              aria-current={
+                !policyView && !slackView && activeTab === value
+                  ? "page"
+                  : undefined
+              }
+              disabled={pending}
+              onClick={() => show(value)}
+            >
+              <Icon size={16} aria-hidden />
+              <span>{label}</span>
+              {badge && badge.value > 0 && (
+                <span className="side-nav-count">
+                  {badge.value}
+                  {badge.more ? "+" : ""}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
       <div className="side-nav-group">
         <p className="side-nav-label">Settings</p>
+        <button
+          type="button"
+          className="side-nav-item"
+          aria-current={policyView ? "page" : undefined}
+          disabled={pending}
+          onClick={() => show(POLICY_VIEW)}
+        >
+          <SlidersHorizontal size={16} aria-hidden />
+          <span>Policy</span>
+        </button>
         <button
           type="button"
           className="side-nav-item"
@@ -897,6 +1709,28 @@ function LiveApprovals({
       </div>
     </nav>
   );
+
+  if (policyView)
+    return (
+      <section className="module-page approvals-page" aria-label="Approvals">
+        {navigation?.render(nav)}
+        <header className="view-header">
+          <div className="view-header-title">
+            <h1 ref={heading} tabIndex={-1}>
+              Approval policy
+            </h1>
+          </div>
+        </header>
+        <div className="view-body reading">
+          <ApprovalPolicyPanel
+            actions={actions}
+            Dialog={Dialog}
+            {...(confirm ? { confirm } : {})}
+            onChanged={() => setRefresh((value) => value + 1)}
+          />
+        </div>
+      </section>
+    );
 
   if (slackView)
     return (
@@ -1148,6 +1982,7 @@ function LiveApprovals({
                           {row.batchLabel || `Batch ${short(row.batchId!)}`}
                         </span>
                       )}
+                      <ApprovalPolicyBadges approval={row} compact />
                     </td>
                     <td className="approvals-tier">
                       <span className={`badge${TIER_TONE[row.riskTier]}`}>
@@ -1212,7 +2047,16 @@ function LiveApprovals({
                   Clear filters
                 </button>
               </>
-            ) : status === "pending" ? (
+            ) : activeTab === "needs_me" ? (
+              <>
+                <UserCheck size={20} aria-hidden />
+                <h2>Nothing waiting on you</h2>
+                <p>
+                  Pending requests that match your role, four-eyes rules, and
+                  direct confirmation requirements appear here.
+                </p>
+              </>
+            ) : activeTab === "pending" ? (
               <>
                 <CheckCircle size={20} aria-hidden />
                 <h2>No pending approvals</h2>
@@ -1229,15 +2073,18 @@ function LiveApprovals({
               <>
                 <CheckCircle size={20} aria-hidden />
                 <h2>
-                  {status === "approved"
+                  {activeTab === "approved"
                     ? "Nothing approved yet"
-                    : status === "rejected"
+                    : activeTab === "rejected"
                       ? "Nothing rejected yet"
-                      : "No approval requests yet"}
+                      : activeTab === "expired"
+                        ? "Nothing expired yet"
+                        : "No approval requests yet"}
                 </h2>
                 <p>
-                  Requests appear here with who resolved them and the input
-                  that ran.
+                  {activeTab === "expired"
+                    ? "Pending requests whose approval window elapses appear here."
+                    : "Requests appear here with who resolved them and the input that ran."}
                 </p>
               </>
             )}
@@ -1289,6 +2136,7 @@ function LiveApprovals({
                 )}
               </p>
             </header>
+            <ApprovalPolicyBadges approval={inspecting} />
             <dl className="record-properties">
               <dt>{approvalRequesterLabel(inspecting)}</dt>
               <dd>
@@ -1307,6 +2155,25 @@ function LiveApprovals({
               <dd>
                 <code>v{inspecting.contentVersion ?? 1}</code>
               </dd>
+              {inspecting.policyDecision && (
+                <>
+                  <dt>Policy layer</dt>
+                  <dd>
+                    {DECIDING_LAYER_LABELS[inspecting.policyDecision.decidingLayer]}{" "}
+                    (<code>{inspecting.policyDecision.decidingLayer}</code>)
+                  </dd>
+                </>
+              )}
+              {inspecting.expiresAt && (
+                <>
+                  <dt>Expires</dt>
+                  <dd>
+                    <time dateTime={inspecting.expiresAt}>
+                      {formatDateTime(inspecting.expiresAt)}
+                    </time>
+                  </dd>
+                </>
+              )}
               {inspecting.runId && (
                 <>
                   <dt>Run</dt>
@@ -1409,9 +2276,7 @@ function LiveApprovals({
                   <dt>Subject</dt>
                   <dd>{inspecting.renderedPreview.subject}</dd>
                 </dl>
-                <pre tabIndex={0} className="approvals-excerpt">
-                  {inspecting.renderedPreview.body}
-                </pre>
+                <RenderedPreviewBody preview={inspecting.renderedPreview} />
               </section>
             )}
             <section className="approvals-payload">
@@ -1433,13 +2298,144 @@ function LiveApprovals({
               </pre>
             </section>
             {inspecting.originalInput != null && (
-              <section className="approvals-payload">
-                <h3>Original agent input</h3>
-                <pre tabIndex={0}>
-                  {JSON.stringify(inspecting.originalInput, null, 2)}
-                </pre>
-              </section>
+              <>
+                <InputDiffView
+                  title="Input changes"
+                  before={inspecting.originalInput}
+                  after={inspecting.input}
+                />
+                <section className="approvals-payload">
+                  <h3>Original agent input</h3>
+                  <pre tabIndex={0}>
+                    {JSON.stringify(inspecting.originalInput, null, 2)}
+                  </pre>
+                </section>
+              </>
             )}
+
+            <MemoryCaptureOutcomeNotice
+              successMessage={memorySuccess}
+              pendingApproval={memoryPendingApproval}
+            />
+
+            {canWriteMemory && (
+              <div className="approvals-memory-trigger">
+                {!memoryOpen ? (
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={pending || memorySaving}
+                    onClick={openMemoryForm}
+                  >
+                    Save to Business Memory
+                  </button>
+                ) : (
+                  <form
+                    className="approvals-memory-panel"
+                    onSubmit={(event) => void submitMemoryEntry(event)}
+                  >
+                    <h3>Save guidance to Business Memory</h3>
+                    <p className="record-caption">
+                      Only the human guidance you confirm below is saved—AI
+                      drafts are never saved automatically.
+                    </p>
+                    <fieldset className="record-fields" disabled={memorySaving}>
+                      <div className="record-field-pair">
+                        <label>
+                          Entry kind
+                          <select
+                            value={memoryKind}
+                            onChange={(event) =>
+                              setMemoryKind(
+                                event.target.value as MemoryEntryKind,
+                              )
+                            }
+                          >
+                            <option value="decision">Decision</option>
+                            <option value="fact">Fact</option>
+                            <option value="playbook">Playbook</option>
+                            <option value="learning">Learning</option>
+                          </select>
+                        </label>
+                        <label>
+                          Scope
+                          <select
+                            value={memoryScopeKind}
+                            onChange={(event) =>
+                              setMemoryScopeKind(
+                                event.target.value as MemoryScopeKind,
+                              )
+                            }
+                          >
+                            <option value="workspace">Workspace</option>
+                            <option value="customer">Customer</option>
+                            <option value="project">Project</option>
+                          </select>
+                        </label>
+                      </div>
+                      <label>
+                        Title
+                        <input
+                          type="text"
+                          required
+                          maxLength={200}
+                          value={memoryTitle}
+                          onChange={(event) =>
+                            setMemoryTitle(event.target.value)
+                          }
+                        />
+                      </label>
+                      <label>
+                        Human guidance
+                        <textarea
+                          required
+                          rows={3}
+                          maxLength={20000}
+                          placeholder="Write the rule, preference, or guidance you want agents to remember"
+                          value={memoryBody}
+                          onChange={(event) =>
+                            setMemoryBody(event.target.value)
+                          }
+                        />
+                      </label>
+                      <label>
+                        Tags (comma-separated)
+                        <input
+                          type="text"
+                          value={memoryTagsText}
+                          onChange={(event) =>
+                            setMemoryTagsText(event.target.value)
+                          }
+                        />
+                      </label>
+                    </fieldset>
+                    {memoryError && (
+                      <p role="alert" className="notice danger">
+                        {memoryError}
+                      </p>
+                    )}
+                    <div className="dialog-actions">
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={memorySaving}
+                        onClick={() => setMemoryOpen(false)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="primary"
+                        disabled={memorySaving}
+                      >
+                        {memorySaving ? "Saving…" : "Save memory entry"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+
             {dialogError && (
               <p role="alert" className="notice danger">
                 {dialogError}
@@ -1468,19 +2464,174 @@ function LiveApprovals({
               inspecting.status === "pending" &&
               (mode === "edit" ? (
                 <fieldset className="record-fields approvals-resolve">
-                  <label>
-                    Edited action input (JSON)
-                    <textarea
-                      className="approvals-json"
-                      autoFocus
-                      rows={8}
-                      value={editedInputJson}
-                      disabled={pending}
-                      onChange={(event) =>
-                        setEditedInputJson(event.target.value)
-                      }
+                  <div className="approvals-edit-header">
+                    <h3>Edit approval input</h3>
+                    {canUseStructuredEditor && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={pending}
+                        onClick={() =>
+                          setEditEditorMode((prev) =>
+                            prev === "structured" ? "json" : "structured",
+                          )
+                        }
+                      >
+                        {editEditorMode === "structured"
+                          ? "Raw JSON"
+                          : "Structured fields"}
+                      </button>
+                    )}
+                  </div>
+                  {catalogLoaded && editableFields.length === 0 && (
+                    <p className="record-caption">
+                      This action has no allowlisted editable fields declared in
+                      the catalog.
+                    </p>
+                  )}
+                  {canUseStructuredEditor &&
+                  editEditorMode === "structured" &&
+                  parsedEditedInput.ok &&
+                  isPlainRecord(parsedEditedInput.value) ? (
+                    <div className="record-fields">
+                      {editableFields.map((fieldKey) => {
+                        const draftRecord = parsedEditedInput.value as Record<
+                          string,
+                          unknown
+                        >;
+                        const fieldVal = draftRecord[fieldKey];
+                        const isLongText =
+                          fieldKey === "body" ||
+                          fieldKey === "bodyHtml" ||
+                          fieldKey === "text" ||
+                          fieldKey === "html" ||
+                          fieldKey === "description" ||
+                          fieldKey === "message" ||
+                          fieldKey === "notes" ||
+                          fieldKey === "reason";
+                        const updateField = (nextValue: unknown) => {
+                          const updatedObj = applyEditedApprovalFields(
+                            draftRecord,
+                            { [fieldKey]: nextValue },
+                          );
+                          setEditedInputJson(
+                            JSON.stringify(updatedObj, null, 2),
+                          );
+                        };
+                        if (typeof fieldVal === "boolean") {
+                          return (
+                            <label key={fieldKey} className="checkbox-label">
+                              <input
+                                type="checkbox"
+                                checked={fieldVal}
+                                disabled={pending}
+                                onChange={(event) =>
+                                  updateField(event.target.checked)
+                                }
+                              />
+                              <span>{fieldKey}</span>
+                            </label>
+                          );
+                        }
+                        if (typeof fieldVal === "number") {
+                          return (
+                            <label key={fieldKey}>
+                              {fieldKey}
+                              <input
+                                type="number"
+                                value={String(fieldVal)}
+                                disabled={pending}
+                                onChange={(event) => {
+                                  const num = Number(event.target.value);
+                                  updateField(
+                                    Number.isFinite(num)
+                                      ? num
+                                      : event.target.value,
+                                  );
+                                }}
+                              />
+                            </label>
+                          );
+                        }
+                        if (
+                          fieldVal !== null &&
+                          typeof fieldVal === "object"
+                        ) {
+                          return (
+                            <label key={fieldKey}>
+                              {fieldKey} (JSON)
+                              <textarea
+                                className="approvals-json"
+                                rows={4}
+                                value={JSON.stringify(fieldVal, null, 2)}
+                                disabled={pending}
+                                onChange={(event) => {
+                                  try {
+                                    updateField(JSON.parse(event.target.value));
+                                  } catch {
+                                    // Keep editing via raw JSON fallback if partially typed.
+                                  }
+                                }}
+                              />
+                            </label>
+                          );
+                        }
+                        if (isLongText) {
+                          return (
+                            <label key={fieldKey}>
+                              {fieldKey}
+                              <textarea
+                                rows={5}
+                                value={
+                                  typeof fieldVal === "string" ? fieldVal : ""
+                                }
+                                disabled={pending}
+                                onChange={(event) =>
+                                  updateField(event.target.value)
+                                }
+                              />
+                            </label>
+                          );
+                        }
+                        return (
+                          <label key={fieldKey}>
+                            {fieldKey}
+                            <input
+                              type="text"
+                              value={
+                                fieldVal == null ? "" : String(fieldVal)
+                              }
+                              disabled={pending}
+                              onChange={(event) =>
+                                updateField(event.target.value)
+                              }
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <label>
+                      Edited action input (JSON)
+                      <textarea
+                        className="approvals-json"
+                        autoFocus
+                        rows={8}
+                        value={editedInputJson}
+                        disabled={pending}
+                        onChange={(event) =>
+                          setEditedInputJson(event.target.value)
+                        }
+                      />
+                    </label>
+                  )}
+                  {parsedEditedInput.ok && (
+                    <InputDiffView
+                      title="Pending edit diff"
+                      before={inspecting.input}
+                      after={parsedEditedInput.value}
                     />
-                  </label>
+                  )}
                   <label>
                     Approval note
                     <textarea
@@ -1492,7 +2643,7 @@ function LiveApprovals({
                       onChange={(event) => setNote(event.target.value)}
                     />
                   </label>
-                  <div className="dialog-actions">
+                  <div className="dialog-actions approvals-detail-actions">
                     <button
                       type="button"
                       className="quiet"
@@ -1535,7 +2686,7 @@ function LiveApprovals({
                   <p className="record-caption">
                     Rejecting prevents the action from running.
                   </p>
-                  <div className="dialog-actions">
+                  <div className="dialog-actions approvals-detail-actions">
                     <button
                       type="button"
                       className="quiet"
@@ -1555,7 +2706,7 @@ function LiveApprovals({
                   </div>
                 </fieldset>
               ) : (
-                <div className="dialog-actions">
+                <div className="dialog-actions approvals-detail-actions">
                   <button
                     type="button"
                     className="danger"
@@ -1577,6 +2728,7 @@ function LiveApprovals({
                       setEditedInputJson(
                         JSON.stringify(inspecting.input, null, 2),
                       );
+                      setEditEditorMode("structured");
                       setNote("");
                       setDialogError(null);
                       setMode("edit");
@@ -1639,9 +2791,7 @@ function LiveApprovals({
                     <dt>Subject</dt>
                     <dd>{item.renderedPreview.subject}</dd>
                   </dl>
-                  <pre tabIndex={0} className="approvals-excerpt">
-                    {item.renderedPreview.body}
-                  </pre>
+                  <RenderedPreviewBody preview={item.renderedPreview} />
                 </div>
               ) : batchPreviewFailedIds.has(item.id) || item.externalSend ? (
                 <p role="alert" className="notice danger">

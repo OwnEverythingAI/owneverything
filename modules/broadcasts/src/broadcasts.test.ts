@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { z } from "zod";
 import {
   AutomationApprovalPort,
   BroadcastAudiencePreviewView,
   BroadcastCampaignPage,
   BroadcastCampaignView,
   BroadcastDeliveryPage,
+  BroadcastSenderView,
   BroadcastSuppressionPage,
   BroadcastSuppressionView,
+  ContactSearchPage,
   EmailBulkPort,
   PLUGIN_API_VERSION,
   PendingApprovalOutcome,
@@ -847,6 +850,7 @@ function createPlatform(
     emailPort?: EmailOutbound;
     publicUrl?: string | null;
     unsubscribeSecretEnv?: string;
+    withCrmSearch?: boolean;
     automationStanding?: {
       standing: (
         tx: unknown,
@@ -971,6 +975,58 @@ function createPlatform(
     ports,
     workers,
   });
+
+  if (options.withCrmSearch) {
+    plugins.register({
+      name: "crm",
+      version: "0.5.0",
+      apiVersion: `^${PLUGIN_API_VERSION}`,
+      permissions: ["customer:read", "person:read"],
+      actions: ["crm.contact.search"],
+    });
+    actions.register("crm", {
+      name: "crm.contact.search",
+      description: "Test CRM contact search",
+      permission: "person:read",
+      mutation: false,
+      input: z
+        .object({
+          query: z.string().optional(),
+          limit: z.number().int().positive().max(200).optional(),
+          after: z.string().optional(),
+        })
+        .passthrough(),
+      output: ContactSearchPage,
+      handler: async (_rawInput, ctx) => {
+        const rows = await ctx.tx
+          .select()
+          .from(contacts)
+          .where(eq(contacts.organizationId, ctx.organizationId))
+          .orderBy(asc(contacts.id));
+        return ContactSearchPage.parse({
+          rows: rows.map((r) => ({
+            id: r.id,
+            companyId: r.companyId,
+            displayName: r.displayName,
+            email: r.email,
+            companyName: null,
+            attributes: {},
+            customAttributes: Object.fromEntries(
+              Object.entries(r.attributes ?? {}).filter(([k]) =>
+                /^[a-z][a-z0-9_]*$/.test(k),
+              ),
+            ),
+            title: null,
+            additionalEmails: [],
+            phones: [],
+            mergedIntoId: null,
+            version: r.version,
+          })),
+          nextCursor: null,
+        });
+      },
+    });
+  }
 
   return { runtime, actions, workers, bus, ports };
 }
@@ -3198,6 +3254,7 @@ test(
       assert.equal(action?.alwaysRequireAgentApproval, true);
       assert.equal(typeof action?.bindApprovalInput, "function");
       assert.equal(typeof action?.approvalPreview, "function");
+      assert.equal(typeof action?.approvalPolicyFacts, "function");
     }
 
     const ownerP: Principal = {
@@ -3717,12 +3774,20 @@ test(
       "workspace.approval.get",
       { id: divPending.approvalId },
       ownerP,
-    )) as { renderedPreview: { body: string } | null };
-    const previewBody = divPreview.renderedPreview?.body ?? "";
-    assert.match(previewBody, /HTML \(rendered from Markdown\):/);
-    assert.ok(previewBody.includes(longMarkdown));
-    assert.match(previewBody, /Plain-text alternative:/);
-    assert.ok(previewBody.includes(longText));
+    )) as {
+      renderedPreview: {
+        body: string;
+        bodyFormat: string;
+        textBody?: string | null;
+      } | null;
+    };
+    assert.equal(divPreview.renderedPreview?.bodyFormat, "text");
+    assert.equal(divPreview.renderedPreview?.body, longMarkdown);
+    assert.equal(divPreview.renderedPreview?.textBody, longText);
+    assert.doesNotMatch(
+      divPreview.renderedPreview?.body ?? "",
+      /HTML \(rendered from Markdown\):/,
+    );
 
     // 6. Concurrent one-click unsubscribe during pre-Tx MX lookup is blocked by Tx 1 beforeClaimCheck
     const raceDomain = `race-${randomUUID().slice(0, 6)}.example.test`;
@@ -4414,5 +4479,900 @@ test(
       rlDeliv?.nextAttemptAt &&
         rlDeliv.nextAttemptAt.getTime() > Date.now() + 45_000,
     );
+  },
+);
+
+test(
+  "broadcasts approvalPolicyFacts (send & schedule) and clean HTML/text approvalPreview split",
+  { skip },
+  async () => {
+    const org = `bcast-facts-${randomUUID()}`;
+    const ownerId = `facts-owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+    await setWorkspaceAppEnabled(connection.db, org, "crm", true);
+
+    const compId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: compId,
+      name: "Facts Broadcast Co",
+    });
+    await connection.db.insert(contacts).values([
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "Facts Sub 1",
+        email: "facts1@launch.test",
+        companyId: compId,
+        attributes: { town: "Westport" },
+      },
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "Facts Sub 2",
+        email: "facts2@launch.test",
+        companyId: compId,
+        attributes: { town: "Westport" },
+      },
+    ]);
+
+    const emailPort: EmailOutbound = {
+      provider: "custom",
+      async send() {
+        return {
+          status: "sent",
+          providerMessageId: `<bcast-facts-${randomUUID()}@mock.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      publicUrl: "https://facts.example.test",
+      withCrmSearch: true,
+    });
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiTokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: personalAiTokenId,
+      userId: ownerId,
+      name: "Facts AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId: personalAiTokenId,
+          name: "Facts AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "news@mail.facts.test" },
+        secrets: {
+          emailApiKey: "mail-key-facts",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const sender = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-facts",
+          label: "Facts Sender",
+          providerKind: "resend",
+          fromAddress: "news@mail.facts.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_facts_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: sender.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    // 1. HTML campaign approvalPreview returns bodyFormat: "html" + clean textBody (never concatenated)
+    const htmlWithText = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Clean HTML Split",
+          subject: "Clean HTML",
+          bodyMarkdown: "Markdown fallback",
+          bodyText: "Clean plain text alt",
+          bodyHtml: "<h1>Hello</h1><p>World</p>",
+          broadcastSenderId: sender.id,
+          audienceFilter: { companyIds: [compId] },
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const pendingHtmlSend = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: htmlWithText.id },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    const htmlSendApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingHtmlSend.approvalId },
+      ownerP,
+    )) as {
+      renderedPreview: {
+        body: string;
+        bodyFormat: string;
+        textBody?: string | null;
+      } | null;
+      policyDecision?: { factsSnapshot?: Record<string, unknown> } | null;
+    };
+    assert.equal(htmlSendApproval.renderedPreview?.bodyFormat, "html");
+    assert.equal(
+      htmlSendApproval.renderedPreview?.body,
+      "<h1>Hello</h1><p>World</p>",
+    );
+    assert.equal(
+      htmlSendApproval.renderedPreview?.textBody,
+      "Clean plain text alt",
+    );
+    assert.doesNotMatch(
+      htmlSendApproval.renderedPreview?.body ?? "",
+      /HTML body:|Markdown body:/,
+    );
+    assert.deepEqual(htmlSendApproval.policyDecision?.factsSnapshot, {
+      recipientCount: 2,
+      audienceId: null,
+      senderId: sender.id,
+    });
+
+    // When bodyText is null and bodyHtml is set, textBody falls back to bodyMarkdown
+    const htmlWithMarkdownFallback = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "HTML Markdown Fallback",
+          subject: "HTML Fallback",
+          bodyMarkdown: "Markdown fallback text",
+          bodyHtml: "<p>HTML Only</p>",
+          broadcastSenderId: sender.id,
+          audienceFilter: { companyIds: [compId] },
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const pendingHtmlSched = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        {
+          id: htmlWithMarkdownFallback.id,
+          scheduledAt: new Date(Date.now() + 3600_000).toISOString(),
+        },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    const htmlSchedApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingHtmlSched.approvalId },
+      ownerP,
+    )) as {
+      renderedPreview: {
+        body: string;
+        bodyFormat: string;
+        textBody?: string | null;
+      } | null;
+      policyDecision?: { factsSnapshot?: Record<string, unknown> } | null;
+    };
+    assert.equal(htmlSchedApproval.renderedPreview?.bodyFormat, "html");
+    assert.equal(htmlSchedApproval.renderedPreview?.body, "<p>HTML Only</p>");
+    assert.equal(
+      htmlSchedApproval.renderedPreview?.textBody,
+      "Markdown fallback text",
+    );
+    assert.deepEqual(htmlSchedApproval.policyDecision?.factsSnapshot, {
+      recipientCount: 2,
+      audienceId: null,
+      senderId: sender.id,
+    });
+
+    // 2. Segmented audience uses ctx.prepared from prepareOutsideTx and gates via Extra Check minRecipients
+    await platform.runtime.execute(
+      "broadcasts.consent.record",
+      {
+        email: "facts1@launch.test",
+        topicKey: "town_news",
+        proofKind: "api_double_opt_in",
+        consentSource: "api:test",
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "broadcasts.consent.record",
+      {
+        email: "facts2@launch.test",
+        topicKey: "town_news",
+        proofKind: "api_double_opt_in",
+        consentSource: "api:test",
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const audience = (await platform.runtime.execute(
+      "broadcasts.audience.create",
+      {
+        name: "Westport Facts Audience",
+        slug: "westport-facts",
+        topicKey: "town_news",
+        geoFilter: { cities: ["Westport"] },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { id: string };
+    const segmentedCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Segmented Facts Camp",
+          subject: "Segmented Facts",
+          bodyMarkdown: "Segmented body",
+          audienceId: audience.id,
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    const policyState = (await platform.runtime.execute(
+      "workspace.approval.policy.get",
+      {},
+      ownerP,
+    )) as { revision: number };
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: policyState.revision,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [
+            {
+              id: "min-recipients-check",
+              name: "Require approval for >= 2 recipients",
+              enabled: true,
+              actions: [
+                "broadcasts.campaign.send",
+                "broadcasts.campaign.schedule",
+              ],
+              conditions: { minRecipients: 2 },
+              effect: "require_approval",
+            },
+          ],
+          trustGrants: [],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Human owner scheduling segmented campaign (prepared via prepareOutsideTx) gets intercepted by minRecipients: 2
+    const pendingSegSched = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        {
+          id: segmentedCamp.id,
+          scheduledAt: new Date(Date.now() + 7200_000).toISOString(),
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const segSchedApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingSegSched.approvalId },
+      ownerP,
+    )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+    assert.deepEqual(segSchedApproval.policyDecision?.factsSnapshot, {
+      recipientCount: 2,
+      audienceId: audience.id,
+      senderId: sender.id,
+    });
+
+    // And after prepareAudience stores audienceSnapshotJson, send falls back cleanly to audienceSnapshotJson
+    await platform.runtime.execute(
+      "broadcasts.campaign.prepareAudience",
+      { id: segmentedCamp.id },
+      ownerP,
+      randomUUID(),
+    );
+    const pendingSegSend = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: segmentedCamp.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const segSendApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingSegSend.approvalId },
+      ownerP,
+    )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+    assert.deepEqual(segSendApproval.policyDecision?.factsSnapshot, {
+      recipientCount: 2,
+      audienceId: audience.id,
+      senderId: sender.id,
+    });
+
+    // 3. senderId resolves identically to assertBroadcastSendPrerequisites when broadcastSenderId is null
+    const promoSender = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-promo-facts",
+          label: "Promo Facts Sender",
+          providerKind: "resend",
+          fromAddress: "promo@mail.facts.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_promo_facts_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: promoSender.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    // 3a. broadcastSenderId is null, resolved via campaign.fromEmail
+    const byFromEmailCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Fallback fromEmail Camp",
+          subject: "Fallback fromEmail",
+          bodyMarkdown: "Fallback body",
+          fromEmail: "promo@mail.facts.test",
+          audienceFilter: { companyIds: [compId] },
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(byFromEmailCamp.broadcastSenderId, null);
+    const pendingFromEmail = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: byFromEmailCamp.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const fromEmailApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingFromEmail.approvalId },
+      ownerP,
+    )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+    assert.deepEqual(fromEmailApproval.policyDecision?.factsSnapshot, {
+      recipientCount: 2,
+      audienceId: null,
+      senderId: promoSender.id,
+    });
+
+    // 3b. broadcastSenderId and fromEmail are both null, resolved via settings.defaultFromEmail
+    const byDefaultFromCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Fallback defaultFromEmail Camp",
+          subject: "Fallback defaultFromEmail",
+          bodyMarkdown: "Fallback default body",
+          audienceFilter: { companyIds: [compId] },
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(byDefaultFromCamp.broadcastSenderId, null);
+    assert.equal(byDefaultFromCamp.fromEmail, null);
+    const pendingDefaultFrom = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        {
+          id: byDefaultFromCamp.id,
+          scheduledAt: new Date(Date.now() + 10_800_000).toISOString(),
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const defaultFromApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingDefaultFrom.approvalId },
+      ownerP,
+    )) as { policyDecision?: { factsSnapshot?: Record<string, unknown> } | null };
+    assert.deepEqual(defaultFromApproval.policyDecision?.factsSnapshot, {
+      recipientCount: 2,
+      audienceId: null,
+      senderId: sender.id,
+    });
+  },
+);
+
+test(
+  "segmented audienceId campaign passes prepared cleanly without prematurely freezing draft and preserves pinned snapshot across approval",
+  { skip },
+  async () => {
+    const org = `bcast-seg-pin-${randomUUID()}`;
+    const ownerId = `seg-owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+    await setWorkspaceAppEnabled(connection.db, org, "crm", true);
+
+    const compId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: compId,
+      name: "Segmented Pin Co",
+    });
+    await connection.db.insert(contacts).values([
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "Pin Sub 1",
+        email: "pin1@launch.test",
+        companyId: compId,
+        attributes: { town: "Westport" },
+      },
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "Pin Sub 2",
+        email: "pin2@launch.test",
+        companyId: compId,
+        attributes: { town: "Westport" },
+      },
+    ]);
+
+    const emailPort: EmailOutbound = {
+      provider: "custom",
+      async send() {
+        return {
+          status: "sent",
+          providerMessageId: `<bcast-pin-${randomUUID()}@mock.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      publicUrl: "https://pin.example.test",
+      withCrmSearch: true,
+    });
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "news@mail.pin.test" },
+        secrets: {
+          emailApiKey: "mail-key-pin",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const sender = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-pin",
+          label: "Pin Sender",
+          providerKind: "resend",
+          fromAddress: "news@mail.pin.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_pin_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: sender.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    for (const email of ["pin1@launch.test", "pin2@launch.test", "pin3@launch.test"]) {
+      await platform.runtime.execute(
+        "broadcasts.consent.record",
+        {
+          email,
+          topicKey: "town_news",
+          proofKind: "api_double_opt_in",
+          consentSource: "api:test",
+        },
+        ownerP,
+        randomUUID(),
+      );
+    }
+
+    const audience = (await platform.runtime.execute(
+      "broadcasts.audience.create",
+      {
+        name: "Westport Pin Audience",
+        slug: "westport-pin",
+        topicKey: "town_news",
+        geoFilter: { cities: ["Westport"] },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { id: string };
+
+    const policyState = (await platform.runtime.execute(
+      "workspace.approval.policy.get",
+      {},
+      ownerP,
+    )) as { revision: number };
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: policyState.revision,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [
+            {
+              id: "seg-pin-check",
+              name: "Require approval for >= 2 recipients",
+              enabled: true,
+              actions: ["broadcasts.campaign.send"],
+              conditions: { minRecipients: 2 },
+              effect: "require_approval",
+            },
+          ],
+          trustGrants: [],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // 1. Intercepting send without prepareAudience passes prepared to policyFacts without writing audienceSnapshotJson to draft
+    const unpinnedCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Unpinned Draft Camp",
+          subject: "Unpinned",
+          bodyMarkdown: "Unpinned body",
+          audienceId: audience.id,
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const pendingUnpinned = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: unpinnedCamp.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const unpinnedApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingUnpinned.approvalId },
+      ownerP,
+    )) as {
+      input: { expectedVersion?: number };
+      policyDecision?: { factsSnapshot?: Record<string, unknown> } | null;
+    };
+    assert.equal(unpinnedApproval.input.expectedVersion, unpinnedCamp.version);
+    assert.equal(unpinnedApproval.policyDecision?.factsSnapshot?.recipientCount, 2);
+    const [unpinnedRow] = await connection.db
+      .select({ audienceSnapshotJson: broadcastCampaigns.audienceSnapshotJson })
+      .from(broadcastCampaigns)
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, unpinnedCamp.id),
+        ),
+      );
+    assert.equal(unpinnedRow?.audienceSnapshotJson, null);
+
+    // 2. Campaign prepared via prepareAudience at N=2 pins audienceSnapshotJson across approval even if a 3rd contact joins before approval
+    const pinnedCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Pinned Segmented Camp",
+          subject: "Pinned",
+          bodyMarkdown: "Pinned body",
+          audienceId: audience.id,
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.prepareAudience",
+      { id: pinnedCamp.id },
+      ownerP,
+      randomUUID(),
+    );
+    const pendingPinned = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: pinnedCamp.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    // A new 3rd contact joins the segment before approval
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "Pin Sub 3",
+      email: "pin3@launch.test",
+      companyId: compId,
+      attributes: { town: "Westport" },
+    });
+
+    await platform.runtime.execute(
+      "workspace.approval.approve",
+      { id: pendingPinned.approvalId },
+      ownerP,
+      randomUUID(),
+    );
+
+    const sentCampaign = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: pinnedCamp.id },
+        ownerP,
+      ),
+    );
+    assert.equal(sentCampaign.recipientCount, 2);
+  },
+);
+
+test(
+  "segmented broadcasts.campaign.send and schedule fail closed when segmentation preparation or audience resolution fails",
+  { skip },
+  async () => {
+    const org = `bcast-seg-failclosed-${randomUUID()}`;
+    const ownerId = `seg-fc-owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const emailPort: EmailOutbound = {
+      provider: "custom",
+      async send() {
+        return {
+          status: "sent",
+          providerMessageId: `<bcast-fc-${randomUUID()}@mock.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+    // Omit withCrmSearch so CRM segmentation preparation fails
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      publicUrl: "https://fc.example.test",
+      withCrmSearch: false,
+    });
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "news@mail.fc.test" },
+        secrets: {
+          emailApiKey: "mail-key-fc",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const sender = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-fc",
+          label: "FC Sender",
+          providerKind: "resend",
+          fromAddress: "news@mail.fc.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_fc_key",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(offlineBroadcastDns, () =>
+      platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: sender.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    const audience = (await platform.runtime.execute(
+      "broadcasts.audience.create",
+      {
+        name: "Unresolvable Audience",
+        slug: "unresolvable-audience",
+        topicKey: "town_news",
+        geoFilter: { cities: ["Westport"] },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { id: string };
+
+    const camp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Fail-Closed Segmented Camp",
+          subject: "Fail Closed",
+          bodyMarkdown: "Body",
+          audienceId: audience.id,
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    const policyState = (await platform.runtime.execute(
+      "workspace.approval.policy.get",
+      {},
+      ownerP,
+    )) as { revision: number };
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: policyState.revision,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [
+            {
+              id: "min-recipients-fc",
+              name: "Require approval for >= 2 recipients",
+              enabled: true,
+              actions: [
+                "broadcasts.campaign.send",
+                "broadcasts.campaign.schedule",
+              ],
+              conditions: { minRecipients: 2 },
+              effect: "require_approval",
+            },
+          ],
+          trustGrants: [],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Neither send nor schedule may fall back to recipientCount: 0 and bypass minRecipients
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "broadcasts.campaign.send",
+          { id: camp.id },
+          ownerP,
+          randomUUID(),
+        ),
+      /crm\.contact\.search/,
+    );
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "broadcasts.campaign.schedule",
+          {
+            id: camp.id,
+            scheduledAt: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+          ownerP,
+          randomUUID(),
+        ),
+      /crm\.contact\.search/,
+    );
+
+    // Direct approvalPolicyFacts without prepared/audienceSnapshotJson also fails closed with CONFLICT
+    for (const actionName of [
+      "broadcasts.campaign.send",
+      "broadcasts.campaign.schedule",
+    ] as const) {
+      const def = platform.actions.get(actionName);
+      assert.ok(def.approvalPolicyFacts);
+      const factsInput =
+        actionName === "broadcasts.campaign.schedule"
+          ? {
+              id: camp.id,
+              scheduledAt: new Date(Date.now() + 3_600_000).toISOString(),
+            }
+          : { id: camp.id };
+      await connection.db.transaction(async (tx) => {
+        await assert.rejects(
+          async () => def.approvalPolicyFacts!(factsInput, { ...ownerP, tx }),
+          (err: unknown) =>
+            err instanceof ActionError &&
+            err.code === "CONFLICT" &&
+            /Segmented audience snapshot could not be resolved/.test(
+              err.message,
+            ),
+        );
+      });
+    }
+
+    const updated = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: camp.id },
+        ownerP,
+      ),
+    );
+    assert.equal(updated.status, "draft");
   },
 );

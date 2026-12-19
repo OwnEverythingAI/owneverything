@@ -1107,6 +1107,7 @@ export function installScheduledJobActions(options: {
     permission: "configuration:publish",
     mutation: true,
     riskTier: "internal_write",
+    governanceCategories: ["destructive"],
     agentInvocable: false,
     personalAiCallable: true,
     input: DeleteScheduledJob,

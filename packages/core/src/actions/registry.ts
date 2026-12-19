@@ -550,6 +550,25 @@ export class ActionRegistry {
       override: this.#overrides.get(a.name)?.plugin ?? null,
     }));
   }
+  catalog() {
+    return [...this.#actions.values()].map((a) => ({
+      name: a.name,
+      plugin: a.plugin,
+      description: a.description,
+      permission: a.permission,
+      mutation: a.mutation,
+      riskTier: a.riskTier,
+      externalSend: a.externalSend,
+      alwaysRequireAgentApproval: a.alwaysRequireAgentApproval,
+      governanceCategories: [...a.governanceCategories],
+      allowPolicyGrant: a.allowPolicyGrant,
+      editableApprovalFields: [...a.editableApprovalFields],
+      governanceExcluded: a.governanceExcluded,
+      agentInvocable: a.agentInvocable,
+      personalAiCallable: a.personalAiCallable,
+      automationCallable: a.automationCallable,
+    }));
+  }
   async invoke(
     name: string,
     input: unknown,
@@ -593,11 +612,12 @@ export class ActionRegistry {
 }
 
 /**
- * Actions an agent may call over MCP (ADR 0039): every read action and every
- * mutation marked `agentInvocable`, in registration order.
+ * Actions an agent may call over MCP (ADR 0039): read actions (unless opted
+ * out via `agentInvocable: false`) and mutations marked `agentInvocable`, in
+ * registration order.
  */
 export function agentCallableActions(actions: ActionRegistry) {
-  return actions.describe().filter((a) => !a.mutation || a.agentInvocable);
+  return actions.describe().filter((a) => a.agentInvocable);
 }
 
 /** Permissions that guard at least one agent-callable action. */

@@ -1,17 +1,27 @@
 import type { ServerPlugin } from "@owneverything/core";
 import type { RolePermissions } from "@owneverything/core/auth";
 import { teamPlugin } from "@owneverything/core/auth/team";
-import { workspacePlugin } from "@owneverything/core/workspace";
+import { createWorkspacePlugin } from "@owneverything/core/workspace";
 
 /**
  * Core plugins every composition installs first, so modules can invoke
  * `team.*` and `workspace.*` (ADR 0014). Modules and customer plugins follow,
  * in the order the customer repository chooses.
  */
-export const corePlugins: readonly ServerPlugin[] = [
-  teamPlugin,
-  workspacePlugin,
-];
+export function createCorePlugins(options?: {
+  readonly rolePermissions?: RolePermissions;
+}): readonly ServerPlugin[] {
+  return [
+    teamPlugin,
+    createWorkspacePlugin(
+      options?.rolePermissions
+        ? { rolePermissions: options.rolePermissions }
+        : undefined,
+    ),
+  ];
+}
+
+export const corePlugins: readonly ServerPlugin[] = createCorePlugins();
 
 /** The server half of a customer composition root. Never import it from browser code. */
 export interface ServerHost {

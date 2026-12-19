@@ -304,6 +304,32 @@ function buildSendApprovalSummary(
   };
 }
 
+async function loadInvoicePolicyFacts(
+  ctx: ActionContext,
+  invoiceId: string,
+  overrideAmountMinor?: number,
+): Promise<Record<string, unknown>> {
+  const [invoice] = await ctx.tx
+    .select({
+      totalMinor: billingInvoices.totalMinor,
+      currency: billingInvoices.currency,
+    })
+    .from(billingInvoices)
+    .where(
+      and(
+        eq(billingInvoices.organizationId, ctx.organizationId),
+        eq(billingInvoices.id, invoiceId),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  if (!invoice) return {};
+  return {
+    amountMinor: overrideAmountMinor ?? invoice.totalMinor,
+    currency: invoice.currency,
+  };
+}
+
 export function createBillingServerPlugin(
   config: BillingServerPluginConfig = {},
 ): ServerPlugin {
@@ -756,6 +782,7 @@ export function createBillingServerPlugin(
         mutation: true,
         riskTier: "external_effect",
         externalSend: true,
+        governanceCategories: ["money_movement"],
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         editableApprovalFields: [
@@ -809,6 +836,8 @@ export function createBillingServerPlugin(
             );
           }
         },
+        approvalPolicyFacts: async (input, ctx) =>
+          loadInvoicePolicyFacts(ctx, input.id),
         approvalSummary: async (input, ctx) => {
           const invoice = await loadInvoice(ctx, input.id);
           const recipient = input.recipientEmail ?? invoice.recipientEmail;
@@ -1036,6 +1065,7 @@ export function createBillingServerPlugin(
         permission: "billing:send",
         mutation: true,
         riskTier: "external_effect",
+        governanceCategories: ["money_movement"],
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         input: CreateBillingPaymentLink,
@@ -1068,6 +1098,28 @@ export function createBillingServerPlugin(
               "Invoice has no remaining balance due",
             );
           }
+        },
+        approvalPolicyFacts: async (input, ctx) => {
+          const [invoice] = await ctx.tx
+            .select({
+              balanceDueMinor: billingInvoices.balanceDueMinor,
+              totalMinor: billingInvoices.totalMinor,
+              currency: billingInvoices.currency,
+            })
+            .from(billingInvoices)
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                eq(billingInvoices.id, input.id),
+              ),
+            )
+            .limit(1)
+            .for("update");
+          if (!invoice) return {};
+          return {
+            amountMinor: invoice.balanceDueMinor ?? invoice.totalMinor,
+            currency: invoice.currency,
+          };
         },
         approvalSummary: async (input, ctx) => {
           const invoice = await loadInvoice(ctx, input.id);
@@ -1190,6 +1242,7 @@ export function createBillingServerPlugin(
         permission: "billing:manage",
         mutation: true,
         riskTier: "external_effect",
+        governanceCategories: ["money_movement"],
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         input: RecordBillingPayment,
@@ -1198,7 +1251,7 @@ export function createBillingServerPlugin(
           { module: "billing", type: "invoice", id: out.invoice.id },
           { module: "crm", type: "company", id: out.invoice.companyId },
         ],
-        authorize: async (_, ctx) => {
+        authorize: async (input, ctx) => {
           if (ctx.actor.kind === "service") {
             if (ctx.actor.id !== BILLING_WEBHOOK_SERVICE) {
               throw new ActionError(
@@ -1206,10 +1259,13 @@ export function createBillingServerPlugin(
                 "Untrusted service actor for billing payment",
               );
             }
-            return;
+          } else {
+            await requireMemberWriter(ctx);
           }
-          await requireMemberWriter(ctx);
+          await loadInvoice(ctx, input.invoiceId);
         },
+        approvalPolicyFacts: async (input, ctx) =>
+          loadInvoicePolicyFacts(ctx, input.invoiceId, input.amountMinor),
         approvalSummary: async (input, ctx) => {
           const invoice = await loadInvoice(ctx, input.invoiceId);
           let warning: string | null = null;
@@ -1458,6 +1514,7 @@ export function createBillingServerPlugin(
         permission: "billing:manage",
         mutation: true,
         riskTier: "external_effect",
+        governanceCategories: ["money_movement"],
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         editableApprovalFields: ["reason"],
@@ -1465,6 +1522,13 @@ export function createBillingServerPlugin(
         output: BillingInvoiceView,
         touches: invoiceTouches,
         authorize: async (_, ctx) => requireMemberWriter(ctx),
+        approvalPolicyFacts: async (input, ctx) =>
+          loadInvoicePolicyFacts(ctx, input.id),
+        bindApprovalInput: async (input, ctx) => {
+          if (input.expectedVersion !== undefined) return input;
+          const invoice = await loadInvoice(ctx, input.id);
+          return { ...input, expectedVersion: invoice.version };
+        },
         approvalSummary: async (input, ctx) => {
           const invoice = await loadInvoice(ctx, input.id);
           let warning: string | null = null;

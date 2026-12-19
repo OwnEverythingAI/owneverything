@@ -1,7 +1,7 @@
 /*
  * Approvals. The frame, list table, badges, notices, forms and empty states
  * come from the host design system; this file adds only what is specific to
- * the request list and the review panel.
+ * the request list, review panel, policy settings, and mobile action bar.
  */
 
 /*
@@ -18,7 +18,8 @@ td.approvals-input {
   font-size: var(--text-sm);
 }
 .approvals-table td.approvals-action {
-  max-width: 260px;
+  max-width: 280px;
+  padding-block: 6px;
 }
 .approvals-table td.approvals-input {
   width: 100%;
@@ -31,6 +32,19 @@ td.approvals-input {
 .approvals-edited {
   margin-left: 4px;
 }
+.approvals-policy-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.approvals-policy-detail-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 12px;
+}
+
 /* Resolved views carry a status column, so they shed each column a step earlier. */
 @container approvals-list (max-width: 1010px) {
   .approvals-resolved .approvals-input {
@@ -82,6 +96,7 @@ td.approvals-input {
 .approvals-review-heading p {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   gap: 4px;
   margin-top: 2px;
 }
@@ -118,6 +133,27 @@ td.approvals-input {
 .approvals-payload + .notice {
   margin: 16px 0 0;
 }
+.approvals-preview-header,
+.approvals-edit-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.approvals-preview-header h3,
+.approvals-edit-header h3 {
+  margin: 0;
+}
+.approvals-html-preview {
+  display: block;
+  width: 100%;
+  min-height: 260px;
+  max-height: 420px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: #ffffff;
+}
 .approvals-resolve {
   margin-top: 20px;
 }
@@ -125,6 +161,70 @@ textarea.approvals-json {
   font-family: var(--font-mono);
   font-size: var(--text-sm);
 }
+
+/* Before / after input diff */
+.approvals-diff-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+.approvals-diff-item {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+}
+.approvals-diff-item header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.approvals-diff-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.approvals-diff-pane {
+  min-width: 0;
+}
+.approvals-diff-pane small {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.approvals-diff-pane pre {
+  max-height: 180px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.approvals-diff-before pre {
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+  background: var(--danger-soft);
+}
+.approvals-diff-after pre {
+  border-color: color-mix(in srgb, var(--success) 35%, var(--border));
+  background: var(--success-soft);
+}
+
+/* Business Memory capture card */
+.approvals-memory-panel {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+}
+.approvals-memory-panel h3 {
+  margin: 0 0 6px;
+}
+.approvals-memory-trigger {
+  margin-top: 12px;
+}
+
 /* Approve from Slack: a saved connection with its one action, and the note under a form. */
 .approvals-slack-row {
   display: flex;
@@ -169,4 +269,125 @@ textarea.approvals-json {
   border: 1px solid var(--border);
   border-radius: var(--r-md);
   background: var(--surface, inherit);
+}
+
+/* ───────────────────────── Policy View ───────────────────────── */
+
+.approvals-policy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.approvals-policy-emergency-banner,
+.approvals-policy-floor-banner {
+  align-items: center;
+}
+.approvals-policy-card {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+}
+.approvals-policy-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.approvals-policy-rule-card {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+}
+.approvals-policy-rule-card p {
+  margin: 6px 0 0;
+}
+.approvals-policy-rule-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.approvals-policy-dirty-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border));
+  border-radius: var(--r-md);
+  background: var(--warn-soft);
+  font-size: var(--text-sm);
+}
+.approvals-policy-explorer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.approvals-policy-explorer-controls .search {
+  flex: 1 1 240px;
+}
+.approvals-policy-explorer-table td {
+  height: auto;
+  padding-block: 8px;
+  white-space: normal;
+}
+.approvals-policy-sim-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+.approvals-policy-sim-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.approvals-policy-sim-result {
+  margin-top: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+}
+.approvals-policy-sim-result > p {
+  margin: 6px 0 12px;
+}
+.approvals-policy-checks {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 6px 12px;
+}
+.approvals-policy-inline-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.approvals-policy-inline-add input {
+  flex: 1;
+}
+
+/* ───────────────────────── Mobile Sticky Bar ───────────────────────── */
+
+@media (max-width: 760px) {
+  .approvals-diff-grid {
+    grid-template-columns: 1fr;
+  }
+  .approvals-detail-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 4;
+    justify-content: stretch;
+    margin: 16px calc(-1 * var(--gutter)) -24px;
+    padding: 12px var(--gutter) calc(12px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--border);
+    background: var(--bg);
+    box-shadow: 0 -4px 16px rgb(16 17 26 / 0.08);
+  }
+  .approvals-detail-actions > button {
+    flex: 1 1 auto;
+  }
 }

@@ -43,6 +43,7 @@ const WORKER_STEP_ACTIONS = new Set([
   "calendar.reminder.deliver",
   "support.sla.sweep",
   "workspace.audit.retention.apply",
+  "workspace.approval.expireSweep",
   "workspace.notificationDelivery.claim",
   "workspace.notificationDelivery.finish",
   "crm.enrichment.apply",
@@ -112,6 +113,15 @@ function collectWakeActionNames(event: CommittedMutationEvent): string[] {
       "string"
   ) {
     names.push("agents.run.trigger");
+  }
+  if (
+    event.pendingApprovalId ||
+    (event.result as { status?: unknown; pendingApprovalId?: unknown } | null)
+      ?.status === "pending_approval" ||
+    typeof (event.result as { pendingApprovalId?: unknown } | null)
+      ?.pendingApprovalId === "string"
+  ) {
+    names.push("workspace.approval.requested");
   }
   return [...new Set(names)];
 }

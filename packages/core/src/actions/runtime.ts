@@ -279,6 +279,21 @@ export class ActionRuntime {
         `Missing permission: ${action.permission}`,
       );
     if (
+      principal.actor.kind === "agent" &&
+      !action.agentInvocable &&
+      action.governanceExcluded &&
+      !(
+        Boolean(principal.actor.runId) &&
+        (name === "agents.run.complete" ||
+          name === "workspace.approval.claimResume")
+      )
+    ) {
+      throw new ActionError(
+        "FORBIDDEN",
+        `Action "${name}" cannot be invoked by an agent`,
+      );
+    }
+    if (
       principal.actor.kind === "user" &&
       principal.actor.personalAi &&
       !action.personalAiCallable
@@ -937,7 +952,11 @@ export class ActionRuntime {
                 ? `An automation requested always-approve tool ${canonicalExternalTool}`
                 : null);
           const approvalInput = action.bindApprovalInput
-            ? await action.bindApprovalInput(parsed, { ...principal, tx })
+            ? await action.bindApprovalInput(parsed, {
+                ...principal,
+                tx,
+                ...(prepared !== undefined ? { prepared } : {}),
+              })
             : parsed;
           const expiresAt = policyTrace?.expiresAfterHours
             ? new Date(

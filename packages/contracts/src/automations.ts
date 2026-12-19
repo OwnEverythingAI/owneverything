@@ -287,6 +287,7 @@ export interface AutomationApprovalRequest {
   readonly organizationId: string;
   readonly automationId: string;
   readonly retryKey: string | null;
+  readonly allowMissingRetryKey?: boolean;
 }
 /**
  * Whether the rule that asked may still act. `ok` carries the rule's

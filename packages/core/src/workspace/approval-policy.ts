@@ -188,9 +188,14 @@ function matchesExtraCheck(
       typeof facts["customModuleId"] === "string"
         ? facts["customModuleId"]
         : null;
+    const customModuleSlug =
+      typeof facts["customModuleSlug"] === "string"
+        ? facts["customModuleSlug"]
+        : null;
     const matchesModule =
       rule.modules.includes(input.action.plugin) ||
-      (customModuleId !== null && rule.modules.includes(customModuleId));
+      (customModuleId !== null && rule.modules.includes(customModuleId)) ||
+      (customModuleSlug !== null && rule.modules.includes(customModuleSlug));
     if (!matchesModule) return false;
   }
 

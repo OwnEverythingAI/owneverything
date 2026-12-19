@@ -991,6 +991,7 @@ export function installRunActions(
     permission: "agents:manage",
     mutation: true,
     riskTier: "external_effect",
+    governanceCategories: ["spend"],
     agentInvocable: false,
     input: TriggerAgentRun,
     output: AgentRun,

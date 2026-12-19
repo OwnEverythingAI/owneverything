@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
@@ -9,11 +16,13 @@ import {
   AgentProfile,
   BroadcastAudienceView,
   BroadcastSenderView,
+  EmailConnectionView,
   EmailSender,
   InboxResult,
   Invitation,
   OutboundMailboxView,
   PendingApprovalOutcome,
+  ProvisionEmailConnectionWebhookResult,
   WorkspaceAppView,
   WorkspaceApproval,
   WorkspaceApprovalPage,
@@ -43,7 +52,56 @@ const ENCRYPTION_ENV_KEYS = [
 ] as const;
 
 let savedEnv: Record<string, string | undefined> = {};
+let savedPublicUrl: string | undefined;
+let providerServer: Server | undefined;
 let t: TestPlatform;
+
+async function startEmailProviderStub(
+  provisionedWebhookSecret: string,
+): Promise<{ server: Server; baseUrl: string }> {
+  const webhooks: Record<string, unknown>[] = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      const path = (req.url ?? "").split("?")[0] ?? "";
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.method === "GET" && path === "/v0/inboxes") {
+        res.end(JSON.stringify({ count: 0, inboxes: [] }));
+        return;
+      }
+      if (req.method === "GET" && path === "/v0/domains") {
+        res.end(JSON.stringify({ count: 0, domains: [] }));
+        return;
+      }
+      if (req.method === "GET" && path === "/v0/webhooks") {
+        res.end(JSON.stringify({ count: webhooks.length, webhooks }));
+        return;
+      }
+      if (req.method === "POST" && path === "/v0/webhooks") {
+        const created = {
+          webhook_id: `wh_${webhooks.length + 1}`,
+          url: body["url"],
+          event_types: body["event_types"],
+          client_id: body["client_id"],
+          enabled: true,
+          secret: provisionedWebhookSecret,
+        };
+        webhooks.push(created);
+        res.end(JSON.stringify(created));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+}
+
+const PROVISIONED_WEBHOOK_SECRET = `whsec_${randomBytes(24).toString("base64")}`;
 
 before(async () => {
   if (skip) return;
@@ -52,16 +110,25 @@ before(async () => {
     savedEnv[key] = process.env[key];
     process.env[key] = randomBytes(32).toString("base64");
   }
+  savedPublicUrl = process.env["OWNEVERYTHING_PUBLIC_URL"];
+  process.env["OWNEVERYTHING_PUBLIC_URL"] = "https://app.example.test";
+  const provider = await startEmailProviderStub(PROVISIONED_WEBHOOK_SECRET);
+  providerServer = provider.server;
   t = await createTestPlatform({
     plugins: createDefaultPlugins({
       ...process.env,
       NODE_ENV: "test",
+      OWNEVERYTHING_PUBLIC_URL: "https://app.example.test",
+      OWNEVERYTHING_AGENTMAIL_API_URL: provider.baseUrl,
     }),
   });
 });
 
 after(async () => {
   await t?.close();
+  if (providerServer) {
+    await new Promise<void>((resolve) => providerServer!.close(() => resolve()));
+  }
   for (const key of ENCRYPTION_ENV_KEYS) {
     const prev = savedEnv[key];
     if (prev === undefined) {
@@ -69,6 +136,11 @@ after(async () => {
     } else {
       process.env[key] = prev;
     }
+  }
+  if (savedPublicUrl === undefined) {
+    delete process.env["OWNEVERYTHING_PUBLIC_URL"];
+  } else {
+    process.env["OWNEVERYTHING_PUBLIC_URL"] = savedPublicUrl;
   }
 });
 
@@ -84,6 +156,9 @@ test("secret-bearing module and workspace actions are marked governanceExcluded 
     "agents.template.instantiate",
     "workspace.app.configure",
     "workspace.connection.create",
+    "workspace.email.connection.connect",
+    "workspace.email.connection.provisionWebhook",
+    "workspace.email.connection.setWebhookSecret",
   ] as const;
 
   for (const name of expectedExcluded) {
@@ -166,6 +241,9 @@ test(
       supportEmailWebhookSecret: `whsec_support_${randomUUID()}`,
       slackBotToken: `xoxb-secret-${randomUUID()}`,
       invitationToken: randomBytes(32).toString("hex"),
+      emailConnectionApiKey: `am_conn_secret_${randomUUID()}`,
+      emailConnectionProvisionedWebhookSecret: PROVISIONED_WEBHOOK_SECRET,
+      emailConnectionWebhookSecret: `whsec_${randomBytes(24).toString("base64")}`,
     };
 
     // 1. broadcasts.sender.register + broadcasts.sender.update
@@ -308,6 +386,30 @@ test(
       }),
     );
     assert.ok(invitation.id);
+
+    // 10. workspace.email.connection.connect + provisionWebhook + setWebhookSecret
+    const connectedEmailProvider = EmailConnectionView.parse(
+      await asOwner("workspace.email.connection.connect", {
+        provider: "agentmail",
+        apiKey: secrets.emailConnectionApiKey,
+      }),
+    );
+    assert.equal(connectedEmailProvider.hasApiKey, true);
+    const provisionedEmailWebhook = ProvisionEmailConnectionWebhookResult.parse(
+      await asOwner("workspace.email.connection.provisionWebhook", {
+        id: connectedEmailProvider.id,
+        expectedVersion: connectedEmailProvider.version,
+      }),
+    );
+    assert.equal(provisionedEmailWebhook.connection.hasWebhookSecret, true);
+    const updatedEmailWebhookSecret = EmailConnectionView.parse(
+      await asOwner("workspace.email.connection.setWebhookSecret", {
+        id: provisionedEmailWebhook.connection.id,
+        expectedVersion: provisionedEmailWebhook.connection.version,
+        webhookSecret: secrets.emailConnectionWebhookSecret,
+      }),
+    );
+    assert.equal(updatedEmailWebhookSecret.hasWebhookSecret, true);
 
     // Verify ZERO workspace_approvals rows exist and ZERO secrets appear in approval APIs.
     const dbApprovalRows = await t.platform.db

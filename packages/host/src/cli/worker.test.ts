@@ -135,8 +135,8 @@ test(
       assert.ok(Array.isArray(parsedNoOrg.failures));
       assert.equal(parsedNoOrg.organizationId, null);
       assert.equal(parsedNoOrg.embeddedWorker, true);
-      // Core's suppression-mirror + delivery + email-reconcile loops plus the two test loops.
-      assert.equal(parsedNoOrg.workers.length, 5);
+      // Core's suppression-mirror + delivery + email-reconcile + approval-lifecycle loops plus the two test loops.
+      assert.equal(parsedNoOrg.workers.length, 6);
 
       const onceNoOrg = await captureLogs(() => runWorkerCli(host, ["once"]));
       const parsedOnceNoOrg = JSON.parse(onceNoOrg.join("\n"));
@@ -158,10 +158,11 @@ test(
           ready: w.ready,
         })),
         [
-          // Core is always enabled; suppression-mirror and delivery need adapters while email-reconcile is ready.
+          // Core is always enabled; suppression-mirror and delivery need adapters while email-reconcile and approval-lifecycle are ready.
           { plugin: "workspace", id: "suppression-mirror", enabled: true, ready: false },
           { plugin: "workspace", id: "notification-delivery", enabled: true, ready: false },
           { plugin: "workspace", id: "email-reconcile", enabled: true, ready: true },
+          { plugin: "workspace", id: "approval-lifecycle", enabled: true, ready: true },
           { plugin: "inbox", id: "mailbox-sync", enabled: false, ready: false },
           { plugin: "agents", id: "managed-agent", enabled: true, ready: false },
         ],
@@ -181,6 +182,7 @@ test(
           { plugin: "workspace", id: "suppression-mirror", status: "skipped_unconfigured" },
           { plugin: "workspace", id: "notification-delivery", status: "skipped_unconfigured" },
           { plugin: "workspace", id: "email-reconcile", status: "idle" },
+          { plugin: "workspace", id: "approval-lifecycle", status: "idle" },
           { plugin: "inbox", id: "mailbox-sync", status: "skipped_disabled" },
           { plugin: "agents", id: "managed-agent", status: "skipped_unconfigured" },
         ],

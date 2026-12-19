@@ -263,7 +263,10 @@ export function createAutomationsPlugin(
       // still published, enabled and unchanged since it asked, under a
       // responsible member who still has access, may.
       ports?.provide(manifest.name, AutomationApprovalPort, {
-        async standing(db, { organizationId, automationId, retryKey }) {
+        async standing(
+          db,
+          { organizationId, automationId, retryKey, allowMissingRetryKey },
+        ) {
           const tx = db as ActionContext["tx"];
           const refuse = (reason: string) =>
             ({ ok: false, reason: `${reason} Reject the request.` }) as const;
@@ -277,28 +280,30 @@ export function createAutomationsPlugin(
             return refuse("The automation that made this request was removed.");
           if (!rule.enabled)
             return refuse("The automation that made this request is disabled.");
-          const asked = retryKey ? parseAutomationRetryKey(retryKey) : null;
-          if (!asked || asked.automationId !== automationId)
-            return refuse(
-              "This request cannot be matched to the automation that made it.",
-            );
-          if (asked.revisionId !== current.id) {
-            const then = await configurationRevision(
-              tx,
-              organizationId,
-              key,
-              asked.revisionId,
-            ).catch(() => null);
-            const parsed = then
-              ? AutomationsConfiguration.safeParse(then.content)
-              : null;
-            const before = parsed?.success
-              ? parsed.data.automations.find((a) => a.id === automationId)
-              : undefined;
-            if (!before || ruleDefinition(before) !== ruleDefinition(rule))
+          if (allowMissingRetryKey !== true) {
+            const asked = retryKey ? parseAutomationRetryKey(retryKey) : null;
+            if (!asked || asked.automationId !== automationId)
               return refuse(
-                "The automation changed after it made this request; a later event asks again under the current rule.",
+                "This request cannot be matched to the automation that made it.",
               );
+            if (asked.revisionId !== current.id) {
+              const then = await configurationRevision(
+                tx,
+                organizationId,
+                key,
+                asked.revisionId,
+              ).catch(() => null);
+              const parsed = then
+                ? AutomationsConfiguration.safeParse(then.content)
+                : null;
+              const before = parsed?.success
+                ? parsed.data.automations.find((a) => a.id === automationId)
+                : undefined;
+              if (!before || ruleDefinition(before) !== ruleDefinition(rule))
+                return refuse(
+                  "The automation changed after it made this request; a later event asks again under the current rule.",
+                );
+            }
           }
           const role = await workspaceRole(
             tx,

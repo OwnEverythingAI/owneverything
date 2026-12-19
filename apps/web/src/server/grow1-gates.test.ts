@@ -697,6 +697,11 @@ test(
     assert.match(approvalsSource, /item\.renderedPreview\.sender/);
     assert.match(approvalsSource, /item\.renderedPreview\.recipient/);
     assert.match(approvalsSource, /item\.renderedPreview\.subject/);
-    assert.match(approvalsSource, /item\.renderedPreview\.body/);
+    assert.match(
+      approvalsSource,
+      /<RenderedPreviewBody preview=\{item\.renderedPreview\} \/>/,
+    );
+    assert.match(approvalsSource, /sandbox=""/);
+    assert.match(approvalsSource, /preview\.body/);
   },
 );
