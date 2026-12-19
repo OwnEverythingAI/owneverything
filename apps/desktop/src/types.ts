@@ -11,6 +11,7 @@ import type {
   EnvironmentKind,
   ExecutionPolicy,
   LocalApprovalMode,
+  ProviderModelDiscoveryEntry,
   ProviderUsageSnapshot,
   ThreadAttachment,
   ThreadSummary,
@@ -28,10 +29,13 @@ export {
   type ComposeDraftState,
   type CreateAndSendInput,
   type CreateAndSendResult,
+  type DriverAuthStatus,
   type DriverCapabilities,
+  type DriverDiscoveryStatus,
   type DriverErrorCode,
   type DriverHealth,
   type DriverModelOption,
+  type DriverReasoningEffortOption,
   type EnvironmentKind,
   type EnvironmentUpdatedEvent,
   type ExecutionPolicy,
@@ -46,6 +50,8 @@ export {
   type MessageContentBlock,
   type MessageRole,
   type PolicyDecision,
+  type ProbedProviderEntry,
+  type ProviderModelDiscoveryEntry,
   type ProviderSession,
   type ProviderSessionStatus,
   type ProviderUsageSnapshot,
@@ -337,15 +343,18 @@ export interface WorkspaceConnection {
   readonly status: "connected" | "offline" | "auth_required" | "revoked";
 }
 
-export interface ProbedProviderEntry {
-  readonly capabilities: DriverCapabilities;
-  readonly health: DriverHealth;
-}
-
 export interface ProviderProbeResult {
   readonly probes: Readonly<Record<string, DriverHealth>>;
-  readonly providers?: readonly ProbedProviderEntry[];
+  readonly providers?: readonly import("../shared/thread-contract.ts").ProbedProviderEntry[];
   readonly overrides?: ProviderOverridesMap;
+  readonly catalogs?: Readonly<Record<string, ProviderModelDiscoveryEntry>>;
+}
+
+export interface ThreadComposerSelection {
+  readonly providerId: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly dirty: boolean;
 }
 
 export interface DeviceExecutionGrant {

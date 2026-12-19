@@ -38,13 +38,17 @@ import {
 import type { SessionPool } from "./session-pool.ts";
 import type {
   CapabilityProfile,
+  DriverAuthStatus,
   DriverCapabilities,
   DriverErrorCode,
   DriverHealth,
   DriverInteractionResolution,
+  DriverModelOption,
+  DriverReasoningEffortOption,
   DriverSessionEvent,
   DriverTurnInput,
   LocalApprovalMode,
+  ProviderDiscoveryResult,
   ProviderDriver,
   ProviderSessionHandle,
   ProviderUsageSnapshot,
@@ -58,6 +62,7 @@ const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
 const DEFAULT_USAGE_TIMEOUT_MS = 10_000;
 const DEFAULT_INIT_TIMEOUT_MS = 15_000;
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 8_000;
 const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 45_000;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 120_000;
 const PROCESS_KILL_GRACE_MS = 1_500;
@@ -66,6 +71,232 @@ export const MIN_AGY_VERSION = "1.6.0";
 export const MIN_GEMINI_VERSION = "0.1.0";
 const MIN_AGY_SEMVER = parseSemver(MIN_AGY_VERSION)!;
 const MIN_GEMINI_SEMVER = parseSemver(MIN_GEMINI_VERSION)!;
+
+export const FALLBACK_AGY_MODELS: readonly DriverModelOption[] = [
+  {
+    id: "gemini-2.5-pro",
+    provider: "agy",
+    label: "Gemini 2.5 Pro",
+    ready: true,
+    description: "Flagship Gemini Pro model",
+    isDefault: true,
+    supportsEffort: false,
+    source: "fallback",
+  },
+  {
+    id: "gemini-2.5-flash",
+    provider: "agy",
+    label: "Gemini 2.5 Flash",
+    ready: true,
+    description: "Fast Gemini Flash model",
+    supportsEffort: false,
+    source: "fallback",
+  },
+];
+
+export const FALLBACK_GEMINI_MODELS: readonly DriverModelOption[] = [
+  {
+    id: "gemini-2.5-pro",
+    provider: "gemini",
+    label: "Gemini 2.5 Pro",
+    ready: true,
+    description: "Flagship Gemini Pro model",
+    isDefault: true,
+    supportsEffort: false,
+    source: "fallback",
+  },
+  {
+    id: "gemini-2.5-flash",
+    provider: "gemini",
+    label: "Gemini 2.5 Flash",
+    ready: true,
+    description: "Fast Gemini Flash model",
+    supportsEffort: false,
+    source: "fallback",
+  },
+];
+
+function fallbackModelsForAcpKind(
+  kind: GeminiAcpBackendKind,
+  ready = true,
+): readonly DriverModelOption[] {
+  const base = kind === "agy" ? FALLBACK_AGY_MODELS : FALLBACK_GEMINI_MODELS;
+  return base.map((m) => ({
+    ...m,
+    ready,
+    source: "fallback",
+  }));
+}
+
+interface AcpSelectOptionFlat {
+  readonly value: string;
+  readonly name: string;
+  readonly description: string | null;
+}
+
+interface AcpExtractedCatalog {
+  readonly modelConfigId: string | null;
+  readonly currentModel: string | null;
+  readonly availableModels: readonly AcpSelectOptionFlat[];
+  readonly effortConfigId: string | null;
+  readonly currentEffort: string | null;
+  readonly availableEfforts: readonly AcpSelectOptionFlat[];
+  readonly hasLegacyModels: boolean;
+  readonly hasExplicitModelList: boolean;
+  readonly models: readonly DriverModelOption[];
+  readonly reasoningLevels: readonly DriverReasoningEffortOption[];
+}
+
+function flattenAcpSelectOptions(rawOptions: unknown): AcpSelectOptionFlat[] {
+  if (!Array.isArray(rawOptions)) return [];
+  const out: AcpSelectOptionFlat[] = [];
+  for (const item of rawOptions) {
+    const rec = asRecord(item);
+    if (Array.isArray(rec["options"])) {
+      for (const nested of rec["options"]) {
+        const n = asRecord(nested);
+        if (typeof n["value"] === "string" && n["value"].trim()) {
+          out.push({
+            value: n["value"],
+            name:
+              typeof n["name"] === "string" && n["name"].trim()
+                ? n["name"]
+                : n["value"],
+            description:
+              typeof n["description"] === "string" ? n["description"] : null,
+          });
+        }
+      }
+    } else if (typeof rec["value"] === "string" && rec["value"].trim()) {
+      out.push({
+        value: rec["value"],
+        name:
+          typeof rec["name"] === "string" && rec["name"].trim()
+            ? rec["name"]
+            : rec["value"],
+        description:
+          typeof rec["description"] === "string" ? rec["description"] : null,
+      });
+    }
+  }
+  return out;
+}
+
+export function extractAcpSessionCatalog(
+  rawSessionResponse: unknown,
+  providerId: string,
+  ready = true,
+  source: "live" | "fallback" = "live",
+): AcpExtractedCatalog {
+  const resp = asRecord(rawSessionResponse);
+  let modelConfigId: string | null = null;
+  let currentModel: string | null = null;
+  let availableModels: AcpSelectOptionFlat[] = [];
+  let effortConfigId: string | null = null;
+  let currentEffort: string | null = null;
+  let availableEfforts: AcpSelectOptionFlat[] = [];
+
+  if (Array.isArray(resp["configOptions"])) {
+    for (const rawOpt of resp["configOptions"]) {
+      const opt = asRecord(rawOpt);
+      if (opt["type"] !== "select") continue;
+      const category = opt["category"];
+      const optId = typeof opt["id"] === "string" ? opt["id"] : null;
+      const currentValue =
+        typeof opt["currentValue"] === "string" && opt["currentValue"].trim()
+          ? opt["currentValue"]
+          : null;
+      const flattened = flattenAcpSelectOptions(opt["options"]);
+      if (category === "model" && optId) {
+        modelConfigId = optId;
+        currentModel = currentValue;
+        availableModels = flattened;
+      } else if (category === "thought_level" && optId) {
+        effortConfigId = optId;
+        currentEffort = currentValue;
+        availableEfforts = flattened;
+      }
+    }
+  }
+
+  let hasLegacyModels = false;
+  const legacy = asRecord(resp["models"]);
+  const legacyAvailable = Array.isArray(legacy["availableModels"])
+    ? legacy["availableModels"]
+    : [];
+  const legacyParsed: AcpSelectOptionFlat[] = [];
+  for (const item of legacyAvailable) {
+    const m = asRecord(item);
+    const id =
+      typeof m["modelId"] === "string"
+        ? m["modelId"]
+        : typeof m["id"] === "string"
+          ? m["id"]
+          : "";
+    if (!id.trim()) continue;
+    legacyParsed.push({
+      value: id,
+      name:
+        typeof m["name"] === "string" && m["name"].trim() ? m["name"] : id,
+      description:
+        typeof m["description"] === "string" ? m["description"] : null,
+    });
+  }
+  const legacyCurrent =
+    typeof legacy["currentModelId"] === "string" &&
+    legacy["currentModelId"].trim()
+      ? legacy["currentModelId"]
+      : null;
+
+  if (legacyParsed.length > 0 || legacyCurrent !== null) {
+    hasLegacyModels = true;
+    if (currentModel === null && legacyCurrent !== null) {
+      currentModel = legacyCurrent;
+    }
+    if (availableModels.length === 0 && legacyParsed.length > 0) {
+      availableModels = legacyParsed;
+    }
+  }
+
+  const reasoningLevels: DriverReasoningEffortOption[] = availableEfforts.map(
+    (e) => ({
+      value: e.value,
+      label: e.name,
+      ...(e.description !== null ? { description: e.description } : {}),
+      ...(currentEffort === e.value ? { isDefault: true } : {}),
+    }),
+  );
+
+  const models: DriverModelOption[] = availableModels.map((m) => ({
+    id: m.value,
+    provider: providerId,
+    label: m.name,
+    ready,
+    ...(m.description !== null ? { description: m.description } : {}),
+    ...(currentModel === m.value ? { isDefault: true } : {}),
+    supportsEffort: reasoningLevels.length > 0,
+    ...(reasoningLevels.length > 0
+      ? {
+          supportedReasoningEfforts: reasoningLevels,
+          defaultReasoningEffort: currentEffort,
+        }
+      : {}),
+    source,
+  }));
+
+  return {
+    modelConfigId,
+    currentModel,
+    availableModels,
+    effortConfigId,
+    currentEffort,
+    availableEfforts,
+    hasLegacyModels,
+    hasExplicitModelList: availableModels.length > 0,
+    models,
+    reasoningLevels,
+  };
+}
 
 const DISALLOWED_MCP_TOOL_KINDS = new Set([
   "read",
@@ -621,6 +852,12 @@ export class GeminiAcpDriver implements ProviderDriver {
       steerWhileRunning: false,
       compaction: false,
       supportsMcpHttp: true,
+      supportsEffort: false,
+      defaultModel: "gemini-2.5-pro",
+      defaultReasoningEffort: null,
+      supportedReasoningEfforts: [],
+      discoverySource: "fallback",
+      models: fallbackModelsForAcpKind(kind),
     };
     this.#processLedger = options.processLedger;
     this.#sessionPool = options.sessionPool;
@@ -648,10 +885,97 @@ export class GeminiAcpDriver implements ProviderDriver {
     return this.#latestUsageSnapshot;
   }
 
+  #inspectAuth(): {
+    readonly authenticated: boolean;
+    readonly authStatus: DriverAuthStatus;
+    readonly authMessage: string | null;
+  } {
+    const hasTokenFile = fs.existsSync(
+      path.join(this.#sourceAgyAppDataDir, "antigravity-oauth-token"),
+    );
+    const hasOauthCreds = fs.existsSync(
+      path.join(this.#sourceGeminiDir, "oauth_creds.json"),
+    );
+    const hasGoogleAccounts = fs.existsSync(
+      path.join(this.#sourceGeminiDir, "google_accounts.json"),
+    );
+    const hasApiKey = Boolean(
+      this.#byokGeminiApiKey || process.env["GEMINI_API_KEY"],
+    );
+    const hasAdc = Boolean(
+      this.#byokCredentialsPath ||
+        process.env["GOOGLE_APPLICATION_CREDENTIALS"],
+    );
+    const authenticated =
+      hasTokenFile || hasOauthCreds || hasGoogleAccounts || hasApiKey || hasAdc;
+    if (authenticated) {
+      return {
+        authenticated: true,
+        authStatus: "authenticated",
+        authMessage: null,
+      };
+    }
+    return {
+      authenticated: false,
+      authStatus: "unauthenticated",
+      authMessage:
+        this.#kind === "agy"
+          ? "Sign in to Antigravity (agy) or configure a Gemini API key."
+          : "Sign in to Gemini CLI or configure a Gemini API key.",
+    };
+  }
+
+  #copyAuthFilesToIsolated(
+    isolatedAgyAppDataDir: string,
+    isolatedGeminiDir: string,
+  ): void {
+    const authFiles: ReadonlyArray<{ src: string; dst: string }> = [
+      {
+        src: path.join(this.#sourceAgyAppDataDir, "antigravity-oauth-token"),
+        dst: path.join(isolatedAgyAppDataDir, "antigravity-oauth-token"),
+      },
+      {
+        src: path.join(this.#sourceGeminiDir, "oauth_creds.json"),
+        dst: path.join(isolatedGeminiDir, "oauth_creds.json"),
+      },
+      {
+        src: path.join(this.#sourceGeminiDir, "google_accounts.json"),
+        dst: path.join(isolatedGeminiDir, "google_accounts.json"),
+      },
+    ];
+    for (const { src, dst } of authFiles) {
+      if (fs.existsSync(src)) {
+        fs.copyFileSync(src, dst);
+        fs.chmodSync(dst, 0o600);
+      }
+    }
+  }
+
+  #buildAcpSpawnArgs(capabilityProfile: CapabilityProfile): string[] {
+    return this.#kind === "agy"
+      ? [
+          "acp",
+          "--stdio",
+          ...(capabilityProfile !== "code-execution" ? ["--sandbox"] : []),
+          "--include-default-customizations=false",
+          "--app-data-dir",
+          "antigravity-cli",
+          "--gemini-dir",
+          ".gemini",
+          "--process-per-session",
+          "--disable-telemetry",
+        ]
+      : [
+          "--acp",
+          ...(capabilityProfile !== "code-execution" ? ["--sandbox"] : []),
+        ];
+  }
+
   async probe(
     resolvedPath: string,
     overridePath?: string,
   ): Promise<DriverHealth> {
+    const auth = this.#inspectAuth();
     const resolved = resolveAcpBinary(this.#kind, resolvedPath, overridePath);
     if ("error" in resolved) {
       return {
@@ -660,6 +984,13 @@ export class GeminiAcpDriver implements ProviderDriver {
         binaryPath: overridePath ?? null,
         errorCode: "BINARY_MISSING",
         error: resolved.error,
+        installed: false,
+        protocolCompatible: false,
+        authenticated: auth.authenticated,
+        usable: false,
+        authStatus: auth.authStatus,
+        authMessage: auth.authMessage,
+        discoveryStatus: "unavailable",
       };
     }
 
@@ -688,6 +1019,13 @@ export class GeminiAcpDriver implements ProviderDriver {
           binaryPath: resolved.binaryPath,
           errorCode: "PROTOCOL_ERROR",
           error: `${this.#kind} CLI version '${versionLine ?? "unknown"}' does not meet minimum supported version >= ${minVersion}`,
+          installed: true,
+          protocolCompatible: false,
+          authenticated: auth.authenticated,
+          usable: false,
+          authStatus: auth.authStatus,
+          authMessage: auth.authMessage,
+          discoveryStatus: "unavailable",
         };
       }
 
@@ -697,6 +1035,12 @@ export class GeminiAcpDriver implements ProviderDriver {
         binaryPath: resolved.binaryPath,
         errorCode: null,
         error: null,
+        installed: true,
+        protocolCompatible: true,
+        authenticated: auth.authenticated,
+        usable: auth.authenticated,
+        authStatus: auth.authStatus,
+        authMessage: auth.authMessage,
       };
     } catch (err) {
       return {
@@ -705,7 +1049,284 @@ export class GeminiAcpDriver implements ProviderDriver {
         binaryPath: resolved.binaryPath,
         errorCode: "PROCESS_EXITED",
         error: err instanceof Error ? err.message : String(err),
+        installed: false,
+        protocolCompatible: false,
+        authenticated: auth.authenticated,
+        usable: false,
+        authStatus: auth.authStatus,
+        authMessage: auth.authMessage,
+        discoveryStatus: "unavailable",
       };
+    }
+  }
+
+  async discoverModels(
+    resolvedPath: string,
+    overridePath?: string,
+    options?: {
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<ProviderDiscoveryResult> {
+    const health = await this.probe(resolvedPath, overridePath);
+    if (
+      !health.installed ||
+      !health.protocolCompatible ||
+      !health.binaryPath ||
+      health.authenticated === false
+    ) {
+      return {
+        health: {
+          ...health,
+          discoveryStatus: "fallback",
+        },
+        models: fallbackModelsForAcpKind(this.#kind, false),
+        defaultModel: "gemini-2.5-pro",
+        reasoningLevels: [],
+        defaultReasoningEffort: null,
+        source: "fallback",
+        error: health.error ?? health.authMessage ?? null,
+      };
+    }
+
+    if (options?.signal?.aborted) {
+      return {
+        health: { ...health, discoveryStatus: "fallback" },
+        models: fallbackModelsForAcpKind(this.#kind, health.usable !== false),
+        defaultModel: "gemini-2.5-pro",
+        reasoningLevels: [],
+        defaultReasoningEffort: null,
+        source: "fallback",
+        error: `${this.#kind} model discovery cancelled`,
+      };
+    }
+
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
+    const tempBase = fs.mkdtempSync(
+      path.join(os.tmpdir(), `oe-${this.#kind}-discover-`),
+    );
+    const isolatedHome = path.join(tempBase, "home");
+    const isolatedGeminiDir = path.join(isolatedHome, ".gemini");
+    const isolatedAgyAppDataDir = path.join(
+      isolatedGeminiDir,
+      "antigravity-cli",
+    );
+    const tempScratchCwd = path.join(tempBase, "cwd");
+    let child: ChildProcessWithoutNullStreams | null = null;
+
+    const cleanupProbe = async (): Promise<void> => {
+      if (child && child.exitCode === null && !child.killed) {
+        await new Promise<void>((resolve) => {
+          const c = child!;
+          const onExit = () => {
+            clearTimeout(killTimer);
+            resolve();
+          };
+          c.once("exit", onExit);
+          signalProcessGroup(c, "SIGTERM");
+          const killTimer = setTimeout(() => {
+            if (c.exitCode === null) {
+              signalProcessGroup(c, "SIGKILL");
+            }
+            c.removeListener("exit", onExit);
+            resolve();
+          }, PROCESS_KILL_GRACE_MS);
+          killTimer.unref?.();
+        });
+      }
+      try {
+        fs.rmSync(tempBase, { recursive: true, force: true });
+      } catch {
+        // Ignore temp cleanup errors.
+      }
+    };
+
+    try {
+      fs.mkdirSync(isolatedAgyAppDataDir, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(tempScratchCwd, { recursive: true, mode: 0o700 });
+      fs.chmodSync(tempBase, 0o700);
+      fs.chmodSync(isolatedHome, 0o700);
+      fs.chmodSync(isolatedGeminiDir, 0o700);
+      fs.chmodSync(isolatedAgyAppDataDir, 0o700);
+      fs.chmodSync(tempScratchCwd, 0o700);
+
+      this.#copyAuthFilesToIsolated(isolatedAgyAppDataDir, isolatedGeminiDir);
+      const spawnArgs = this.#buildAcpSpawnArgs("folder-read");
+      const apiKey =
+        this.#byokGeminiApiKey ?? process.env["GEMINI_API_KEY"];
+      const adcPath =
+        this.#byokCredentialsPath ??
+        process.env["GOOGLE_APPLICATION_CREDENTIALS"];
+
+      const scrubbedEnv: NodeJS.ProcessEnv = {
+        HOME: isolatedHome,
+        PATH: resolvedPath || "/usr/local/bin:/usr/bin:/bin",
+        LANG: process.env["LANG"] ?? "en_US.UTF-8",
+        TERM: process.env["TERM"] ?? "xterm-256color",
+        ...(apiKey ? { GEMINI_API_KEY: apiKey } : {}),
+        ...(adcPath ? { GOOGLE_APPLICATION_CREDENTIALS: adcPath } : {}),
+      };
+
+      const spawnChild = spawn(health.binaryPath, spawnArgs, {
+        cwd: tempScratchCwd,
+        env: scrubbedEnv,
+        shell: false,
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      child = spawnChild;
+      spawnChild.stdin.on("error", () => {});
+
+      let failEarly: ((err: Error) => void) | null = null;
+      spawnChild.on("error", (err) => {
+        failEarly?.(err instanceof Error ? err : new Error(String(err)));
+      });
+      spawnChild.on("close", (code, sig) => {
+        failEarly?.(
+          new Error(
+            `${this.#kind} ACP discovery process exited (code=${code ?? "null"}, signal=${sig ?? "null"})`,
+          ),
+        );
+      });
+
+      const acpInput = Writable.toWeb(
+        spawnChild.stdin,
+      ) as unknown as WritableStream<Uint8Array>;
+      const acpOutput = Readable.toWeb(
+        spawnChild.stdout,
+      ) as unknown as ReadableStream<Uint8Array>;
+      const stream = ndJsonStream(acpInput, acpOutput);
+
+      const client: Client = {
+        requestPermission: async (req) => selectDenyOption(req),
+        sessionUpdate: async () => {},
+        readTextFile: async () => {
+          throw RequestError.methodNotFound("fs/read_text_file");
+        },
+        writeTextFile: async () => {
+          throw RequestError.methodNotFound("fs/write_text_file");
+        },
+        createTerminal: async () => {
+          throw RequestError.methodNotFound("terminal/create");
+        },
+      };
+      const connection = new ClientSideConnection(() => client, stream);
+
+      const sessionResp = await new Promise<unknown>((resolve, reject) => {
+        let settled = false;
+        const finishReject = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (onAbort) options?.signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        };
+        failEarly = finishReject;
+        const onAbort = () => {
+          finishReject(new Error(`${this.#kind} discovery cancelled`));
+        };
+        if (options?.signal) {
+          if (options.signal.aborted) {
+            onAbort();
+            return;
+          }
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
+        const timer = setTimeout(() => {
+          finishReject(
+            new Error(
+              `${this.#kind} ACP model discovery timed out after ${timeoutMs}ms`,
+            ),
+          );
+        }, timeoutMs);
+        timer.unref?.();
+
+        (async () => {
+          await connection.initialize({
+            protocolVersion: PROTOCOL_VERSION,
+            clientInfo: { name: "owneverything-desktop", version: "0.8.2" },
+            clientCapabilities: {
+              fs: { readTextFile: false, writeTextFile: false },
+              terminal: false,
+            },
+          });
+          const created = await connection.newSession({
+            cwd: tempScratchCwd,
+            mcpServers: [],
+          });
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            if (onAbort) {
+              options?.signal?.removeEventListener("abort", onAbort);
+            }
+            resolve(created);
+          }
+        })().catch((err) => {
+          finishReject(err instanceof Error ? err : new Error(String(err)));
+        });
+      });
+
+      const catalog = extractAcpSessionCatalog(
+        sessionResp,
+        this.#kind,
+        health.usable !== false,
+        "live",
+      );
+      if (catalog.models.length === 0) {
+        return {
+          health: { ...health, discoveryStatus: "fallback" },
+          models: fallbackModelsForAcpKind(this.#kind, health.usable !== false),
+          defaultModel: catalog.currentModel ?? "gemini-2.5-pro",
+          reasoningLevels: catalog.reasoningLevels,
+          defaultReasoningEffort: catalog.currentEffort,
+          source: "fallback",
+          error: `${this.#kind} ACP session returned no advertised models`,
+        };
+      }
+
+      return {
+        health: {
+          ...health,
+          discoveryStatus: "live",
+        },
+        models: catalog.models,
+        defaultModel: catalog.currentModel ?? catalog.models[0]!.id,
+        reasoningLevels: catalog.reasoningLevels,
+        defaultReasoningEffort: catalog.currentEffort,
+        source: "live",
+        error: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAuthErr = mapAcpErrorCode(err) === "UNAUTHENTICATED";
+      return {
+        health: {
+          ...health,
+          ...(isAuthErr
+            ? {
+                available: health.available,
+                authenticated: false,
+                usable: false,
+                authStatus: "unauthenticated" as const,
+                authMessage: msg,
+              }
+            : {}),
+          discoveryStatus: "fallback",
+          discoveryError: msg,
+        },
+        models: fallbackModelsForAcpKind(
+          this.#kind,
+          !isAuthErr && health.usable !== false,
+        ),
+        defaultModel: "gemini-2.5-pro",
+        reasoningLevels: [],
+        defaultReasoningEffort: null,
+        source: "fallback",
+        error: msg,
+      };
+    } finally {
+      await cleanupProbe();
     }
   }
 
@@ -806,49 +1427,9 @@ export class GeminiAcpDriver implements ProviderDriver {
 
     try {
       // Copy ONLY auth credential files; never copy global settings.json, MCPs, hooks, or plugins.
-      const authFiles: ReadonlyArray<{ src: string; dst: string }> = [
-        {
-          src: path.join(this.#sourceAgyAppDataDir, "antigravity-oauth-token"),
-          dst: path.join(isolatedAgyAppDataDir, "antigravity-oauth-token"),
-        },
-        {
-          src: path.join(this.#sourceGeminiDir, "oauth_creds.json"),
-          dst: path.join(isolatedGeminiDir, "oauth_creds.json"),
-        },
-        {
-          src: path.join(this.#sourceGeminiDir, "google_accounts.json"),
-          dst: path.join(isolatedGeminiDir, "google_accounts.json"),
-        },
-      ];
-      for (const { src, dst } of authFiles) {
-        if (fs.existsSync(src)) {
-          fs.copyFileSync(src, dst);
-          fs.chmodSync(dst, 0o600);
-        }
-      }
+      this.#copyAuthFilesToIsolated(isolatedAgyAppDataDir, isolatedGeminiDir);
 
-      const spawnArgs: string[] =
-        this.#kind === "agy"
-          ? [
-              "acp",
-              "--stdio",
-              ...(params.capabilityProfile !== "code-execution"
-                ? ["--sandbox"]
-                : []),
-              "--include-default-customizations=false",
-              "--app-data-dir",
-              "antigravity-cli",
-              "--gemini-dir",
-              ".gemini",
-              "--process-per-session",
-              "--disable-telemetry",
-            ]
-          : [
-              "--acp",
-              ...(params.capabilityProfile !== "code-execution"
-                ? ["--sandbox"]
-                : []),
-            ];
+      const spawnArgs = this.#buildAcpSpawnArgs(params.capabilityProfile);
 
       // Scrub ambient GEMINI_API_KEY / GOOGLE_APPLICATION_CREDENTIALS in business mode
       // unless explicitly configured via BYOK options.
@@ -1026,9 +1607,33 @@ export class GeminiAcpDriver implements ProviderDriver {
         }
       });
 
+      let acpCatalog: AcpExtractedCatalog = extractAcpSessionCatalog(
+        null,
+        this.#kind,
+      );
+      let appliedModel: string | null = null;
+      let appliedEffort: string | null = null;
+
       const handleSessionUpdate = (notification: SessionNotification): void => {
         const u = notification.update;
         const turn = activeTurn;
+
+        if (u.sessionUpdate === "config_option_update") {
+          const uRec = asRecord(u);
+          if (Array.isArray(uRec["configOptions"])) {
+            acpCatalog = extractAcpSessionCatalog(
+              { configOptions: uRec["configOptions"] },
+              this.#kind,
+            );
+            if (acpCatalog.currentModel !== null) {
+              appliedModel = acpCatalog.currentModel;
+            }
+            if (acpCatalog.currentEffort !== null) {
+              appliedEffort = acpCatalog.currentEffort;
+            }
+          }
+          return;
+        }
 
         if (u.sessionUpdate === "usage_update") {
           const meta = asRecord(u._meta);
@@ -1512,6 +2117,195 @@ export class GeminiAcpDriver implements ProviderDriver {
           : null;
       let pendingFallbackHistorySummary: string | null = fallbackSummary;
 
+      const applyModelAndEffort = async (
+        targetModel: string | null,
+        targetEffort: string | null,
+      ): Promise<void> => {
+        if (!remoteSessionId) return;
+
+        if (targetModel && targetModel !== appliedModel) {
+          if (
+            acpCatalog.hasExplicitModelList &&
+            !acpCatalog.availableModels.some((m) => m.value === targetModel)
+          ) {
+            throw makeDriverError(
+              "PROTOCOL_ERROR",
+              `${this.#kind} ACP does not advertise requested model '${targetModel}'`,
+            );
+          }
+          if (acpCatalog.modelConfigId) {
+            try {
+              const optRes = await connection.setSessionConfigOption({
+                sessionId: remoteSessionId,
+                configId: acpCatalog.modelConfigId,
+                value: targetModel,
+              });
+              const updatedRec = asRecord(optRes);
+              if (Array.isArray(updatedRec["configOptions"])) {
+                acpCatalog = extractAcpSessionCatalog(
+                  { configOptions: updatedRec["configOptions"] },
+                  this.#kind,
+                );
+                if (
+                  acpCatalog.currentModel !== null &&
+                  acpCatalog.currentModel !== targetModel
+                ) {
+                  throw makeDriverError(
+                    "PROTOCOL_ERROR",
+                    `${this.#kind} ACP rejected model selection '${targetModel}' (retained '${acpCatalog.currentModel}')`,
+                  );
+                }
+                appliedModel = acpCatalog.currentModel ?? targetModel;
+                appliedEffort = acpCatalog.currentEffort ?? null;
+              } else {
+                appliedModel = targetModel;
+                appliedEffort = null;
+              }
+            } catch (optErr) {
+              if (
+                optErr &&
+                typeof optErr === "object" &&
+                (optErr as { code?: unknown }).code === "PROTOCOL_ERROR"
+              ) {
+                throw optErr;
+              }
+              throw makeDriverError(
+                "PROTOCOL_ERROR",
+                `${this.#kind} ACP setSessionConfigOption failed for model '${targetModel}': ${
+                  optErr instanceof Error ? optErr.message : String(optErr)
+                }`,
+              );
+            }
+          } else {
+            try {
+              const setRes = await connection.request("session/set_model", {
+                sessionId: remoteSessionId,
+                modelId: targetModel,
+              });
+              const updatedRec = asRecord(setRes);
+              if (Array.isArray(updatedRec["configOptions"])) {
+                acpCatalog = extractAcpSessionCatalog(
+                  { configOptions: updatedRec["configOptions"] },
+                  this.#kind,
+                );
+                if (
+                  acpCatalog.currentModel !== null &&
+                  acpCatalog.currentModel !== targetModel
+                ) {
+                  throw makeDriverError(
+                    "PROTOCOL_ERROR",
+                    `${this.#kind} ACP rejected model selection '${targetModel}' (retained '${acpCatalog.currentModel}')`,
+                  );
+                }
+                appliedModel = acpCatalog.currentModel ?? targetModel;
+                appliedEffort = acpCatalog.currentEffort ?? null;
+              } else {
+                const modelsRec = asRecord(updatedRec["models"]);
+                const reportedModelId =
+                  typeof updatedRec["modelId"] === "string" &&
+                  updatedRec["modelId"].trim()
+                    ? updatedRec["modelId"]
+                    : typeof updatedRec["currentModelId"] === "string" &&
+                        updatedRec["currentModelId"].trim()
+                      ? updatedRec["currentModelId"]
+                      : typeof modelsRec["currentModelId"] === "string" &&
+                          modelsRec["currentModelId"].trim()
+                        ? modelsRec["currentModelId"]
+                        : null;
+                if (reportedModelId !== null && reportedModelId !== targetModel) {
+                  throw makeDriverError(
+                    "PROTOCOL_ERROR",
+                    `${this.#kind} ACP rejected model selection '${targetModel}' (retained '${reportedModelId}')`,
+                  );
+                }
+                appliedModel = targetModel;
+                appliedEffort = null;
+              }
+            } catch (setErr) {
+              if (
+                setErr &&
+                typeof setErr === "object" &&
+                (setErr as { code?: unknown }).code === "PROTOCOL_ERROR"
+              ) {
+                throw setErr;
+              }
+              throw makeDriverError(
+                "PROTOCOL_ERROR",
+                `${this.#kind} ACP session/set_model failed for model '${targetModel}': ${
+                  setErr instanceof Error ? setErr.message : String(setErr)
+                }`,
+              );
+            }
+          }
+        }
+
+        if (targetEffort) {
+          if (!acpCatalog.effortConfigId) {
+            throw makeDriverError(
+              "PROTOCOL_ERROR",
+              `${this.#kind} ACP does not support reasoning effort selection (requested '${targetEffort}')`,
+            );
+          }
+          const normalized = targetEffort.toLowerCase();
+          const matched = acpCatalog.availableEfforts.find(
+            (e) =>
+              e.value === targetEffort ||
+              e.value.toLowerCase() === normalized ||
+              e.name.toLowerCase() === normalized,
+          );
+          if (!matched) {
+            throw makeDriverError(
+              "PROTOCOL_ERROR",
+              `${this.#kind} ACP does not advertise requested reasoning effort '${targetEffort}'`,
+            );
+          }
+          if (matched.value !== appliedEffort) {
+            try {
+              const optRes = await connection.setSessionConfigOption({
+                sessionId: remoteSessionId,
+                configId: acpCatalog.effortConfigId,
+                value: matched.value,
+              });
+              const updatedRec = asRecord(optRes);
+              if (Array.isArray(updatedRec["configOptions"])) {
+                acpCatalog = extractAcpSessionCatalog(
+                  { configOptions: updatedRec["configOptions"] },
+                  this.#kind,
+                );
+                if (
+                  acpCatalog.currentEffort !== null &&
+                  acpCatalog.currentEffort !== matched.value &&
+                  acpCatalog.currentEffort.toLowerCase() !==
+                    matched.value.toLowerCase()
+                ) {
+                  throw makeDriverError(
+                    "PROTOCOL_ERROR",
+                    `${this.#kind} ACP did not apply requested reasoning effort '${matched.value}' (reported '${acpCatalog.currentEffort}')`,
+                  );
+                }
+                appliedEffort = acpCatalog.currentEffort ?? matched.value;
+              } else {
+                appliedEffort = matched.value;
+              }
+            } catch (optErr) {
+              if (
+                optErr &&
+                typeof optErr === "object" &&
+                (optErr as { code?: unknown }).code === "PROTOCOL_ERROR"
+              ) {
+                throw optErr;
+              }
+              throw makeDriverError(
+                "PROTOCOL_ERROR",
+                `${this.#kind} ACP setSessionConfigOption failed for effort '${targetEffort}': ${
+                  optErr instanceof Error ? optErr.message : String(optErr)
+                }`,
+              );
+            }
+          }
+        }
+      };
+
       try {
         const initRes = await withStartupDeadline(
           connection.initialize({
@@ -1554,10 +2348,11 @@ export class GeminiAcpDriver implements ProviderDriver {
               ]
             : [];
 
+        let initialSessionResp: unknown = null;
         if (params.remoteSessionId) {
           if (initRes.agentCapabilities?.loadSession) {
             try {
-              await withStartupDeadline(
+              initialSessionResp = await withStartupDeadline(
                 connection.loadSession({
                   sessionId: params.remoteSessionId,
                   cwd: params.cwd,
@@ -1585,6 +2380,7 @@ export class GeminiAcpDriver implements ProviderDriver {
                 }),
                 "newSession",
               );
+              initialSessionResp = created;
               remoteSessionId = created.sessionId;
             }
           } else if (!fallbackSummary) {
@@ -1600,6 +2396,7 @@ export class GeminiAcpDriver implements ProviderDriver {
               }),
               "newSession",
             );
+            initialSessionResp = created;
             remoteSessionId = created.sessionId;
           }
         } else {
@@ -1610,8 +2407,18 @@ export class GeminiAcpDriver implements ProviderDriver {
             }),
             "newSession",
           );
+          initialSessionResp = created;
           remoteSessionId = created.sessionId;
         }
+
+        acpCatalog = extractAcpSessionCatalog(initialSessionResp, this.#kind);
+        appliedModel = acpCatalog.currentModel;
+        appliedEffort = acpCatalog.currentEffort;
+
+        await withStartupDeadline(
+          applyModelAndEffort(params.model ?? null, params.effort ?? null),
+          "applyModelAndEffort",
+        );
 
         emit({
           type: "session_updated",
@@ -1652,6 +2459,12 @@ export class GeminiAcpDriver implements ProviderDriver {
               `${this.#kind} ACP session is closed or not initialized`,
             );
           }
+
+          const desiredModel =
+            input.model !== undefined ? input.model : appliedModel;
+          const desiredEffort =
+            input.effort !== undefined ? input.effort : appliedEffort;
+          await applyModelAndEffort(desiredModel, desiredEffort);
 
           const turnState = {
             localTurnId: input.turnId,
@@ -1840,6 +2653,23 @@ export class GeminiAcpDriver implements ProviderDriver {
           if (pendingInteractions.size === 0 && activeTurn && !activeTurn.terminated) {
             armTurnWatchdog(activeTurn);
           }
+        },
+
+        applySelection: async (selection: {
+          model: string | null;
+          effort: string | null;
+        }) => {
+          if (closed || childExited || !remoteSessionId) {
+            return false;
+          }
+          if (
+            (selection.model === null && appliedModel !== null) ||
+            (selection.effort === null && appliedEffort !== null)
+          ) {
+            return false;
+          }
+          await applyModelAndEffort(selection.model, selection.effort);
+          return true;
         },
 
         close: async () => {

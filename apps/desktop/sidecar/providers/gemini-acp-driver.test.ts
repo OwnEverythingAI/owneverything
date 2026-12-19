@@ -1908,4 +1908,792 @@ rl.on("line", (line) => {
       await handle.close();
     }
   });
+
+  it("applies ACP configOptions (grouped model + thought_level) and legacy session/set_model, fails closed on unknown model, and runs isolated discoverModels with bounded timeout & fallback", async () => {
+    const base = makeTempDir("oe-acp-stage3-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch");
+    const sourceHome = path.join(base, "real-home");
+    const sourceGeminiDir = path.join(sourceHome, ".gemini");
+    const sourceAgyDir = path.join(sourceGeminiDir, "antigravity-cli");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+    fs.mkdirSync(sourceAgyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sourceAgyDir, "antigravity-oauth-token"),
+      "oauth-tok\n",
+    );
+    // Ambient files outside auth that discovery MUST isolate against
+    fs.writeFileSync(
+      path.join(sourceGeminiDir, "settings.json"),
+      JSON.stringify({ ambientMcp: true }),
+    );
+
+    const logPath = path.join(base, "acp-calls.json");
+
+    writeMockAgyBinary(
+      binDir,
+      `
+const logPath = ${JSON.stringify(logPath)};
+const calls = [];
+function recordCall(entry) {
+  calls.push(entry);
+  fs.writeFileSync(logPath, JSON.stringify(calls, null, 2));
+}
+recordCall({
+  type: "spawn",
+  argv: process.argv.slice(2),
+  home: process.env.HOME,
+  ambientSettingsLeaked: fs.existsSync(path.join(process.env.HOME || "", ".gemini", "settings.json")),
+  copiedOauth: fs.existsSync(path.join(process.env.HOME || "", ".gemini", "antigravity-cli", "antigravity-oauth-token")),
+});
+
+if (process.env.ACP_DISCOVER_HANG === "1") {
+  setInterval(() => {}, 1000);
+}
+
+const configOptions = [
+  {
+    id: "opt-model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "gemini-2.5-pro",
+    options: [
+      {
+        group: "Pro",
+        name: "Pro",
+        options: [
+          { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro", description: "Best quality" }
+        ]
+      },
+      {
+        group: "Fast",
+        name: "Fast",
+        options: [
+          { value: "gemini-2.5-flash", name: "Gemini 2.5 Flash", description: "Fast responses" }
+        ]
+      }
+    ]
+  },
+  {
+    id: "opt-effort",
+    name: "Thinking",
+    category: "thought_level",
+    type: "select",
+    currentValue: "medium",
+    options: [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" }
+    ]
+  }
+];
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "agy", version: "1.6.0" },
+        agentCapabilities: { loadSession: true }
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "acp-s3-1",
+        configOptions
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    recordCall({ type: "set_config_option", params: msg.params });
+    const opt = configOptions.find((o) => o.id === msg.params.configId);
+    if (opt) opt.currentValue = msg.params.value;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    recordCall({ type: "prompt", params: msg.params });
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp-s3-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "ok" }
+        }
+      }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn" }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const driver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceHome,
+      sourceAgyAppDataDir: sourceAgyDir,
+      sourceGeminiDir,
+    });
+
+    // 1. Live discoverModels isolates HOME/settings, uses exact agy flags, and returns models + efforts
+    const disc = await driver.discoverModels(binDir);
+    assert.equal(disc.source, "live");
+    assert.equal(disc.health.authenticated, true);
+    assert.equal(disc.health.usable, true);
+    assert.equal(disc.models.length, 2);
+    assert.equal(disc.models[0]!.id, "gemini-2.5-pro");
+    assert.equal(disc.models[1]!.id, "gemini-2.5-flash");
+    assert.deepEqual(
+      disc.reasoningLevels.map((r) => r.value),
+      ["low", "medium", "high"],
+    );
+    const spawnLog = (
+      JSON.parse(fs.readFileSync(logPath, "utf8")) as Array<{
+        type: string;
+        argv?: string[];
+        ambientSettingsLeaked?: boolean;
+        copiedOauth?: boolean;
+      }>
+    ).find((c) => c.type === "spawn")!;
+    assert.ok(spawnLog.argv!.includes("--sandbox"));
+    assert.ok(spawnLog.argv!.includes("--include-default-customizations=false"));
+    assert.equal(spawnLog.ambientSettingsLeaked, false);
+    assert.equal(spawnLog.copiedOauth, true);
+
+    // 2. Startup applies initial model & effort via setSessionConfigOption and sendTurn/applySelection updates mid-session
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-acp-1",
+        threadId: "th-s3-1",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: binDir,
+        model: "gemini-2.5-flash",
+        effort: "high",
+      },
+      (e) => events.push(e),
+    );
+    try {
+      await handle.sendTurn({
+        turnId: "t-1",
+        prompt: "hi",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-1"),
+      );
+
+      // In-place switch works
+      const switched = await handle.applySelection!({
+        model: "gemini-2.5-pro",
+        effort: "low",
+      });
+      assert.equal(switched, true);
+
+      // Resetting back to null forces clean session restart
+      const resetNeedsRestart = await handle.applySelection!({
+        model: null,
+        effort: null,
+      });
+      assert.equal(resetNeedsRestart, false);
+
+      const calls = JSON.parse(fs.readFileSync(logPath, "utf8")) as Array<{
+        type: string;
+        params?: { configId?: string; value?: string };
+      }>;
+      const setOpts = calls.filter((c) => c.type === "set_config_option");
+      assert.deepEqual(
+        setOpts.map((c) => `${c.params?.configId}=${c.params?.value}`),
+        [
+          "opt-model=gemini-2.5-flash",
+          "opt-effort=high",
+          "opt-model=gemini-2.5-pro",
+          "opt-effort=low",
+        ],
+      );
+
+      // Requesting unadvertised model fails explicitly with PROTOCOL_ERROR
+      await assert.rejects(
+        () =>
+          driver.startOrResumeSession(
+            {
+              sessionId: "s3-acp-bad-model",
+              threadId: "th-s3-1",
+              capabilityProfile: "business",
+              environmentKind: "workspace-only",
+              cwd: scratchCwd,
+              resolvedPath: binDir,
+              model: "nonexistent-model",
+            },
+            () => {},
+          ),
+        (err: Error & { code?: string }) => err.code === "PROTOCOL_ERROR",
+      );
+    } finally {
+      await handle.close();
+    }
+
+    // 3. Unauthenticated & bounded discovery timeout fall back cleanly
+    const unauthDriver = new GeminiAcpDriver({
+      kind: "gemini",
+      sourceHome: path.join(base, "no-home"),
+      sourceAgyAppDataDir: path.join(base, "no-agy"),
+      sourceGeminiDir: path.join(base, "no-gem"),
+    });
+    const unauthDisc = await unauthDriver.discoverModels(binDir);
+    assert.equal(unauthDisc.source, "fallback");
+    assert.equal(unauthDisc.health.authenticated, false);
+    assert.equal(unauthDisc.health.usable, false);
+
+    const hangBinDir = path.join(base, "hang-bin");
+    fs.mkdirSync(hangBinDir, { recursive: true });
+    writeMockAgyBinary(hangBinDir, "setInterval(() => {}, 1000);");
+    const timedOut = await driver.discoverModels(hangBinDir, undefined, {
+      timeoutMs: 120,
+    });
+    assert.equal(timedOut.source, "fallback");
+    assert.ok(timedOut.error?.includes("timed out"));
+
+    // 4. Legacy ACP session/set_model path when configOptions is absent
+    const legacyBinDir = path.join(base, "legacy-bin");
+    fs.mkdirSync(legacyBinDir, { recursive: true });
+    const legacyLogPath = path.join(base, "legacy-calls.json");
+    writeMockAgyBinary(
+      legacyBinDir,
+      `
+const legacyLogPath = ${JSON.stringify(legacyLogPath)};
+const calls = [];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.6.0" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "acp-leg-1",
+        models: {
+          currentModelId: "gemini-2.5-pro",
+          availableModels: [
+            { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+            { modelId: "gemini-2.5-flash", name: "Gemini 2.5 Flash" }
+          ]
+        }
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_model") {
+    calls.push(msg.params);
+    fs.writeFileSync(legacyLogPath, JSON.stringify(calls));
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {}
+    }) + "\\n");
+  }
+});
+`,
+    );
+    const legacyHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-leg-1",
+        threadId: "th-s3-leg",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: legacyBinDir,
+        model: "gemini-2.5-flash",
+      },
+      () => {},
+    );
+    await legacyHandle.close();
+    const legCalls = JSON.parse(fs.readFileSync(legacyLogPath, "utf8")) as Array<{
+      sessionId: string;
+      modelId: string;
+    }>;
+    assert.deepEqual(legCalls, [
+      { sessionId: "acp-leg-1", modelId: "gemini-2.5-flash" },
+    ]);
+
+    // 5. Missing effortConfigId rejects explicit non-null effort with PROTOCOL_ERROR (no silent ignore)
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "s3-leg-effort-fail",
+            threadId: "th-s3-leg",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: legacyBinDir,
+            model: "gemini-2.5-flash",
+            effort: "high",
+          },
+          () => {},
+        ),
+      (err: Error & { code?: string }) => err.code === "PROTOCOL_ERROR",
+    );
+
+    const legacyNoEffortHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-leg-effort-mid",
+        threadId: "th-s3-leg",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: legacyBinDir,
+        model: "gemini-2.5-pro",
+      },
+      () => {},
+    );
+    try {
+      await assert.rejects(
+        () =>
+          legacyNoEffortHandle.applySelection!({
+            model: "gemini-2.5-flash",
+            effort: "medium",
+          }),
+        (err: Error & { code?: string }) => err.code === "PROTOCOL_ERROR",
+      );
+    } finally {
+      await legacyNoEffortHandle.close();
+    }
+
+    // 6. Model change returning updated configOptions with reset effort reconciles appliedEffort and reapplies requested effort;
+    //    and rejects with PROTOCOL_ERROR if remote reports a different currentValue after setSessionConfigOption
+    const resetBinDir = path.join(base, "reset-bin");
+    fs.mkdirSync(resetBinDir, { recursive: true });
+    const resetLogPath = path.join(base, "reset-calls.json");
+    writeMockAgyBinary(
+      resetBinDir,
+      `
+const resetLogPath = ${JSON.stringify(resetLogPath)};
+const calls = [];
+let rejectEffortValue = process.env.ACP_IGNORE_EFFORT === "1";
+const configOptions = [
+  {
+    id: "opt-model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "gemini-2.5-pro",
+    options: [
+      { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+      { value: "gemini-2.5-flash", name: "Gemini 2.5 Flash" }
+    ]
+  },
+  {
+    id: "opt-effort",
+    name: "Thought Level",
+    category: "thought_level",
+    type: "select",
+    currentValue: "medium",
+    options: [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" }
+    ]
+  }
+];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.6.0" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "acp-reset-1", configOptions }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    calls.push(msg.params);
+    fs.writeFileSync(resetLogPath, JSON.stringify(calls));
+    const opt = configOptions.find((o) => o.id === msg.params.configId);
+    if (msg.params.configId === "opt-model") {
+      if (opt) opt.currentValue = msg.params.value;
+      // Switching model resets thought_level back to "medium"
+      const effortOpt = configOptions.find((o) => o.id === "opt-effort");
+      if (effortOpt) effortOpt.currentValue = "medium";
+    } else if (msg.params.configId === "opt-effort") {
+      if (opt && !rejectEffortValue) {
+        opt.currentValue = msg.params.value;
+      }
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions }
+    }) + "\\n");
+    return;
+  }
+});
+`,
+    );
+
+    const resetHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-reset-1",
+        threadId: "th-s3-reset",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: resetBinDir,
+        model: "gemini-2.5-pro",
+        effort: "high",
+      },
+      () => {},
+    );
+    try {
+      // Switch model while keeping effort: "high" -> server resets effort to "medium" on model switch,
+      // driver reconciles appliedEffort and MUST re-apply "high"!
+      const switched = await resetHandle.applySelection!({
+        model: "gemini-2.5-flash",
+        effort: "high",
+      });
+      assert.equal(switched, true);
+      const resetCalls = JSON.parse(fs.readFileSync(resetLogPath, "utf8")) as Array<{
+        configId: string;
+        value: string;
+      }>;
+      assert.deepEqual(
+        resetCalls.map((c) => `${c.configId}=${c.value}`),
+        ["opt-effort=high", "opt-model=gemini-2.5-flash", "opt-effort=high"],
+      );
+    } finally {
+      await resetHandle.close();
+    }
+
+    // If remote ignores setSessionConfigOption for effort (keeps currentValue: "medium"), fail loudly with PROTOCOL_ERROR
+    const prevIgnore = process.env["ACP_IGNORE_EFFORT"];
+    process.env["ACP_IGNORE_EFFORT"] = "1";
+    // Note: GeminiAcpDriver scrubs env during spawn, so write a binary that ignores effort unconditionally
+    const ignoreBinDir = path.join(base, "ignore-effort-bin");
+    fs.mkdirSync(ignoreBinDir, { recursive: true });
+    writeMockAgyBinary(
+      ignoreBinDir,
+      `
+const configOptions = [
+  {
+    id: "opt-model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "gemini-2.5-pro",
+    options: [{ value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }]
+  },
+  {
+    id: "opt-effort",
+    name: "Thought Level",
+    category: "thought_level",
+    type: "select",
+    currentValue: "medium",
+    options: [
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" }
+    ]
+  }
+];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.6.0" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "acp-ign-1", configOptions }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    // Deliberately ignore the effort change and keep currentValue: "medium"
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions }
+    }) + "\\n");
+  }
+});
+`,
+    );
+    if (prevIgnore === undefined) {
+      delete process.env["ACP_IGNORE_EFFORT"];
+    } else {
+      process.env["ACP_IGNORE_EFFORT"] = prevIgnore;
+    }
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "s3-ign-1",
+            threadId: "th-s3-ign",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: ignoreBinDir,
+            model: "gemini-2.5-pro",
+            effort: "high",
+          },
+          () => {},
+        ),
+      (err: Error & { code?: string }) => err.code === "PROTOCOL_ERROR",
+    );
+
+    // 7. Remote acknowledging setSessionConfigOption or session/set_model while retaining previous model rejects with PROTOCOL_ERROR
+    const rejectModelConfigBinDir = path.join(base, "reject-model-config-bin");
+    fs.mkdirSync(rejectModelConfigBinDir, { recursive: true });
+    writeMockAgyBinary(
+      rejectModelConfigBinDir,
+      `
+const configOptions = [
+  {
+    id: "opt-model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "gemini-2.5-pro",
+    options: [
+      { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+      { value: "gemini-2.5-flash", name: "Gemini 2.5 Flash" }
+    ]
+  }
+];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.6.0" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "acp-rej-cfg-1", configOptions }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    // Acknowledge RPC but retain currentValue: "gemini-2.5-pro"
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "s3-rej-cfg-start",
+            threadId: "th-s3-rej-cfg",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: rejectModelConfigBinDir,
+            model: "gemini-2.5-flash",
+          },
+          () => {},
+        ),
+      (err: Error & { code?: string }) =>
+        err.code === "PROTOCOL_ERROR" &&
+        err.message.includes("rejected model selection"),
+    );
+
+    const rejCfgHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-rej-cfg-mid",
+        threadId: "th-s3-rej-cfg",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: rejectModelConfigBinDir,
+        model: "gemini-2.5-pro",
+      },
+      () => {},
+    );
+    try {
+      await assert.rejects(
+        () =>
+          rejCfgHandle.applySelection!({
+            model: "gemini-2.5-flash",
+            effort: null,
+          }),
+        (err: Error & { code?: string }) =>
+          err.code === "PROTOCOL_ERROR" &&
+          err.message.includes("rejected model selection"),
+      );
+    } finally {
+      await rejCfgHandle.close();
+    }
+
+    const rejectLegacyModelBinDir = path.join(base, "reject-legacy-model-bin");
+    fs.mkdirSync(rejectLegacyModelBinDir, { recursive: true });
+    writeMockAgyBinary(
+      rejectLegacyModelBinDir,
+      `
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.6.0" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "acp-rej-leg-1",
+        models: {
+          currentModelId: "gemini-2.5-pro",
+          availableModels: [
+            { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+            { modelId: "gemini-2.5-flash", name: "Gemini 2.5 Flash" }
+          ]
+        }
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_model") {
+    // Acknowledge RPC but retain currentModelId: "gemini-2.5-pro"
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { modelId: "gemini-2.5-pro" }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "s3-rej-leg-start",
+            threadId: "th-s3-rej-leg",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: rejectLegacyModelBinDir,
+            model: "gemini-2.5-flash",
+          },
+          () => {},
+        ),
+      (err: Error & { code?: string }) =>
+        err.code === "PROTOCOL_ERROR" &&
+        err.message.includes("rejected model selection"),
+    );
+
+    const rejLegHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "s3-rej-leg-mid",
+        threadId: "th-s3-rej-leg",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: rejectLegacyModelBinDir,
+        model: "gemini-2.5-pro",
+      },
+      () => {},
+    );
+    try {
+      await assert.rejects(
+        () =>
+          rejLegHandle.applySelection!({
+            model: "gemini-2.5-flash",
+            effort: null,
+          }),
+        (err: Error & { code?: string }) =>
+          err.code === "PROTOCOL_ERROR" &&
+          err.message.includes("rejected model selection"),
+      );
+    } finally {
+      await rejLegHandle.close();
+    }
+  });
 });

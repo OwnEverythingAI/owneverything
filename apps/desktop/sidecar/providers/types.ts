@@ -1,13 +1,17 @@
 import type {
   ByokProviderId,
   CapabilityProfile,
+  DriverAuthStatus,
   DriverCapabilities,
+  DriverDiscoveryStatus,
   DriverErrorCode,
   DriverHealth,
   DriverModelOption,
+  DriverReasoningEffortOption,
   EnvironmentKind,
   ExecutionPolicy,
   LocalApprovalMode,
+  ProviderModelDiscoveryEntry,
   ProviderUsageSnapshot,
   ProviderUsageWindow,
   RiskTier,
@@ -19,13 +23,17 @@ import type {
 export type {
   ByokProviderId,
   CapabilityProfile,
+  DriverAuthStatus,
   DriverCapabilities,
+  DriverDiscoveryStatus,
   DriverErrorCode,
   DriverHealth,
   DriverModelOption,
+  DriverReasoningEffortOption,
   EnvironmentKind,
   ExecutionPolicy,
   LocalApprovalMode,
+  ProviderModelDiscoveryEntry,
   ProviderUsageSnapshot,
   ProviderUsageWindow,
   RiskTier,
@@ -141,6 +149,16 @@ export type DriverSessionEvent =
       readonly signal: string | null;
     };
 
+export interface ProviderDiscoveryResult {
+  readonly health: DriverHealth;
+  readonly models: readonly DriverModelOption[];
+  readonly defaultModel: string | null;
+  readonly reasoningLevels: readonly DriverReasoningEffortOption[];
+  readonly defaultReasoningEffort: string | null;
+  readonly source: "live" | "cached" | "fallback" | "static";
+  readonly error?: string | null;
+}
+
 export interface ProviderSessionHandle {
   readonly sessionId: string;
   readonly remoteSessionId: string | null;
@@ -151,6 +169,10 @@ export interface ProviderSessionHandle {
     interactionId: string,
     resolution: DriverInteractionResolution,
   ): Promise<void>;
+  applySelection?(selection: {
+    model: string | null;
+    effort: string | null;
+  }): Promise<boolean>;
   setExternalInteractionWaiting?(turnId: string, waiting: boolean): void;
   close(): Promise<void>;
 }
@@ -158,6 +180,14 @@ export interface ProviderSessionHandle {
 export interface ProviderDriver {
   readonly capabilities: DriverCapabilities;
   probe(resolvedPath: string, overridePath?: string): Promise<DriverHealth>;
+  discoverModels?(
+    resolvedPath: string,
+    overridePath?: string,
+    options?: {
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<ProviderDiscoveryResult>;
   getUsageSnapshot?(): ProviderUsageSnapshot | null;
   startOrResumeSession(
     params: StartDriverSessionParams,

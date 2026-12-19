@@ -15,7 +15,9 @@ import type {
   CreateAndSendInput,
   CreateAndSendResult,
   DesktopPrefsResponse,
+  DriverCapabilities,
   EnvironmentKind,
+  ExecutionPolicy,
   GitDiffResult,
   GitRepoInspection,
   GitStatusResult,
@@ -31,11 +33,13 @@ import type {
   OAuthPairingStateEvent,
   PairWorkspaceInput,
   PairedRunSummary,
+  ProviderModelDiscoveryEntry,
   ProviderOverridesMap,
   ProviderUsageResult,
   RememberedComposerDefaults,
   RunUpdateEvent,
   ScheduledJobWithWorkspace,
+  SendTurnResult,
   SetInlineWorkspaceViewInput,
   SidecarStatusEvent,
   StartOAuthPairingInput,
@@ -522,6 +526,89 @@ export const desktopIpc = {
       "thread.createAndSend",
       params as unknown as Record<string, unknown>,
     );
+  },
+
+  sendTurn(params: {
+    readonly threadId: string;
+    readonly text: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId?: string;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly localApprovalMode?: LocalApprovalMode;
+    readonly executionPolicy?: ExecutionPolicy;
+    readonly clientRequestId?: string;
+  }): Promise<SendTurnResult> {
+    return desktopThreadRpc<SendTurnResult>("thread.sendTurn", {
+      threadId: params.threadId,
+      text: params.text,
+      ...(params.attachments !== undefined
+        ? { attachments: params.attachments }
+        : {}),
+      ...(params.providerId !== undefined
+        ? { providerId: params.providerId }
+        : {}),
+      ...(params.model !== undefined ? { model: params.model } : {}),
+      ...(params.effort !== undefined ? { effort: params.effort } : {}),
+      ...(params.localApprovalMode !== undefined
+        ? { localApprovalMode: params.localApprovalMode }
+        : {}),
+      ...(params.executionPolicy !== undefined
+        ? { executionPolicy: params.executionPolicy }
+        : {}),
+      ...(params.clientRequestId !== undefined
+        ? { clientRequestId: params.clientRequestId }
+        : {}),
+    });
+  },
+
+  enqueueFollowUp(params: {
+    readonly threadId: string;
+    readonly text: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly providerId?: string;
+    readonly modelOverride?: string | null;
+    readonly effort?: string | null;
+    readonly localApprovalMode?: LocalApprovalMode;
+    readonly executionPolicy?: ExecutionPolicy;
+    readonly clientRequestId?: string;
+  }): Promise<SendTurnResult> {
+    return desktopThreadRpc<SendTurnResult>("thread.enqueueFollowUp", {
+      threadId: params.threadId,
+      text: params.text,
+      ...(params.attachments !== undefined
+        ? { attachments: params.attachments }
+        : {}),
+      ...(params.providerId !== undefined
+        ? { providerId: params.providerId }
+        : {}),
+      ...(params.modelOverride !== undefined
+        ? { modelOverride: params.modelOverride }
+        : {}),
+      ...(params.effort !== undefined ? { effort: params.effort } : {}),
+      ...(params.localApprovalMode !== undefined
+        ? { localApprovalMode: params.localApprovalMode }
+        : {}),
+      ...(params.executionPolicy !== undefined
+        ? { executionPolicy: params.executionPolicy }
+        : {}),
+      ...(params.clientRequestId !== undefined
+        ? { clientRequestId: params.clientRequestId }
+        : {}),
+    });
+  },
+
+  listProviderModels(params?: {
+    readonly providerId?: string;
+    readonly forceRefresh?: boolean;
+  }): Promise<{
+    readonly catalogs: Readonly<Record<string, ProviderModelDiscoveryEntry>>;
+    readonly providers: readonly DriverCapabilities[];
+  }> {
+    return desktopThreadRpc<{
+      readonly catalogs: Readonly<Record<string, ProviderModelDiscoveryEntry>>;
+      readonly providers: readonly DriverCapabilities[];
+    }>("provider.listModels", params ?? {});
   },
 
   getDraft(

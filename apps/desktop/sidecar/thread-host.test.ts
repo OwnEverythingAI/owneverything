@@ -5,6 +5,7 @@ import http, { type Server } from "node:http";
 import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import {
@@ -4606,6 +4607,734 @@ rl.on("line", async (line) => {
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
       await store.close();
+    }
+  });
+
+  it("Stage 3: enforces session (providerId, model, effort) parity, applySelection vs clean restart without resumeRemoteSessionId, provider-switch clearing, queued follow-up isolation, and live/replay/snapshot turn equivalence", async () => {
+    const dir = makeTempDir("oe-host-stage3-");
+    const dbPath = path.join(dir, "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+    const events: ThreadEvent[] = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: [{ id: "mem-s3", name: "Alice", role: "owner" }],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const connRegistry = new WorkspaceConnectionRegistry({ store });
+    await connRegistry.connectPaired({
+      id: "ws-s3",
+      name: "Stage 3 WS",
+      baseUrl,
+      token: "tok",
+      installationId: "inst-s3",
+      memberId: "mem-s3",
+    });
+
+    const startCalls: Array<{
+      providerId: string;
+      sessionId: string;
+      remoteSessionId: string | null | undefined;
+      fallbackHistorySummary: string | null | undefined;
+      model: string | null | undefined;
+      effort: string | null | undefined;
+    }> = [];
+    const sendCalls: Array<{
+      providerId: string;
+      turnId: string;
+      model: string | null | undefined;
+      effort: string | null | undefined;
+    }> = [];
+    const applySelectionCalls: Array<{
+      providerId: string;
+      model: string | null;
+      effort: string | null;
+      applied: boolean;
+    }> = [];
+
+    const makeTestProvider = (
+      id: string,
+      opts?: { readonly resetRequiresRestart?: boolean },
+    ): ProviderDriver => {
+      const inner = new FakeDriver({
+        id,
+        chunkDelayMs: 5,
+      });
+      return {
+        capabilities: inner.capabilities,
+        probe: (rp, op) => inner.probe(rp, op),
+        startOrResumeSession: async (params, emit) => {
+          startCalls.push({
+            providerId: id,
+            sessionId: params.sessionId,
+            remoteSessionId: params.remoteSessionId,
+            fallbackHistorySummary: params.fallbackHistorySummary,
+            model: params.model,
+            effort: params.effort,
+          });
+          const handle = await inner.startOrResumeSession(params, emit);
+          return {
+            get sessionId() {
+              return handle.sessionId;
+            },
+            get remoteSessionId() {
+              return handle.remoteSessionId;
+            },
+            get providerVersion() {
+              return handle.providerVersion;
+            },
+            sendTurn: async (input) => {
+              sendCalls.push({
+                providerId: id,
+                turnId: input.turnId,
+                model: input.model,
+                effort: input.effort,
+              });
+              return handle.sendTurn(input);
+            },
+            interrupt: () => handle.interrupt(),
+            resolveInteraction: (iid, res) =>
+              handle.resolveInteraction(iid, res),
+            applySelection: async (sel) => {
+              const applied =
+                opts?.resetRequiresRestart && sel.model === null
+                  ? false
+                  : true;
+              applySelectionCalls.push({
+                providerId: id,
+                model: sel.model,
+                effort: sel.effort,
+                applied,
+              });
+              return applied;
+            },
+            close: () => handle.close(),
+          };
+        },
+      };
+    };
+
+    const host = new ThreadHost({
+      store,
+      appDataDir: dir,
+      resolvedPath: process.env["PATH"] ?? "",
+      drivers: [
+        makeTestProvider("codex", { resetRequiresRestart: true }),
+        makeTestProvider("claude"),
+      ],
+      defaultProviderId: "codex",
+      connectionRegistry: connRegistry,
+      hooks: {
+        onThreadEvent: (ev) => events.push(ev),
+      },
+    });
+
+    try {
+      // 1. Create thread & send Turn 1 with explicit codex model/effort
+      const created = await host.createAndSend({
+        clientRequestId: "cr-s3-1",
+        workspaceConnectionId: "ws-s3",
+        text: "[delay:5]Turn 1 codex",
+        providerId: "codex",
+        model: "gpt-5.4",
+        effort: "medium",
+      });
+      const tid = created.thread.id;
+      assert.equal(created.snapshot.turns[0]!.providerId, "codex");
+      assert.equal(created.snapshot.turns[0]!.model, "gpt-5.4");
+      assert.equal(created.snapshot.turns[0]!.effort, "medium");
+
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.threadId === tid &&
+            e.turnId === created.sendResult.turnId &&
+            e.kind === "turn_completed",
+        ),
+      );
+      assert.equal(startCalls.length, 1);
+
+      // 2. Turn 2 with identical selection reuses warm session (no applySelection call)
+      const t2 = await host.sendTurn({
+        threadId: tid,
+        text: "[delay:5]Turn 2 reuse",
+        providerId: "codex",
+        model: "gpt-5.4",
+        effort: "medium",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.threadId === tid &&
+            e.turnId === t2.turnId &&
+            e.kind === "turn_completed",
+        ),
+      );
+      assert.equal(startCalls.length, 1);
+      assert.equal(applySelectionCalls.length, 0);
+
+      // 3. Turn 3 changes model & effort on same provider -> applySelection returns true, reuses session & updates SQLite
+      const t3 = await host.sendTurn({
+        threadId: tid,
+        text: "[delay:5]Turn 3 in-place selection",
+        providerId: "codex",
+        model: "gpt-5.3-codex",
+        effort: "high",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.threadId === tid &&
+            e.turnId === t3.turnId &&
+            e.kind === "turn_completed",
+        ),
+      );
+      assert.equal(startCalls.length, 1);
+      assert.equal(applySelectionCalls.length, 1);
+      assert.deepEqual(applySelectionCalls[0], {
+        providerId: "codex",
+        model: "gpt-5.3-codex",
+        effort: "high",
+        applied: true,
+      });
+      const sessionsAfterInPlace = await store.listProviderSessions(tid);
+      assert.equal(sessionsAfterInPlace[0]!.model, "gpt-5.3-codex");
+      assert.equal(sessionsAfterInPlace[0]!.effort, "high");
+
+      // 4. Turn 4 resets model back to null (default) -> applySelection returns false,
+      // forcing clean restart WITHOUT resumeRemoteSessionId + with fallbackHistorySummary
+      const t4 = await host.sendTurn({
+        threadId: tid,
+        text: "[delay:5]Turn 4 reset to default",
+        providerId: "codex",
+        model: null,
+        effort: null,
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.threadId === tid &&
+            e.turnId === t4.turnId &&
+            e.kind === "turn_completed",
+        ),
+      );
+      assert.equal(startCalls.length, 2);
+      assert.equal(startCalls[1]!.providerId, "codex");
+      assert.equal(startCalls[1]!.remoteSessionId, null);
+      assert.ok(startCalls[1]!.fallbackHistorySummary);
+      assert.equal(startCalls[1]!.model, null);
+      assert.equal(startCalls[1]!.effort, null);
+
+      // 5. Turn 5 sets explicit model & effort on codex again, then Turn 6 switches to claude
+      // with model: undefined, effort: undefined -> stale codex model/effort MUST clear to null
+      const t5 = await host.sendTurn({
+        threadId: tid,
+        text: "[delay:5]Turn 5 explicit gpt-5.4",
+        providerId: "codex",
+        model: "gpt-5.4",
+        effort: "high",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.threadId === tid &&
+            e.turnId === t5.turnId &&
+            e.kind === "turn_completed",
+        ),
+      );
+
+      const t6 = await host.sendTurn({
+        threadId: tid,
+        text: "[delay:40]Turn 6 switch to claude",
+        providerId: "claude",
+      });
+      const summaryAfterSwitch = await store.getThread(tid);
+      assert.equal(summaryAfterSwitch?.providerId, "claude");
+      assert.equal(summaryAfterSwitch?.model, null);
+      assert.equal(summaryAfterSwitch?.effort, null);
+
+      // 6. While Turn 6 (claude) is running, enqueue follow-up targeting codex + gpt-5.3-codex + low.
+      // Verify active thread summary stays on claude/null/null until Turn 6 completes and follow-up drains.
+      const q7 = await host.enqueueFollowUp({
+        threadId: tid,
+        text: "[delay:5]Turn 7 queued codex follow-up",
+        providerId: "codex",
+        modelOverride: "gpt-5.3-codex",
+        effort: "low",
+      });
+      assert.equal(q7.queued, true);
+      const summaryWhileQueued = await store.getThread(tid);
+      assert.equal(summaryWhileQueued?.providerId, "claude");
+      assert.equal(summaryWhileQueued?.model, null);
+      assert.equal(summaryWhileQueued?.effort, null);
+
+      await waitUntil(() => {
+        const accepted = events.filter(
+          (e) => e.threadId === tid && e.kind === "turn_accepted",
+        );
+        return (
+          accepted.length >= 7 &&
+          events.filter(
+            (e) => e.threadId === tid && e.kind === "turn_completed",
+          ).length >= 7
+        );
+      });
+
+      const claudeStart = startCalls.find((s) => s.providerId === "claude")!;
+      assert.equal(claudeStart.remoteSessionId, null);
+      assert.equal(claudeStart.model, null);
+      assert.equal(claudeStart.effort, null);
+
+      const send6 = sendCalls.find((s) => s.turnId === t6.turnId)!;
+      assert.equal(send6.providerId, "claude");
+      assert.equal(send6.model, null);
+      assert.equal(send6.effort, null);
+
+      const finalSnapshot = await store.getThreadSnapshot(tid);
+      assert.ok(finalSnapshot);
+      const replayPage = await store.listThreadEventsAfter(tid, 0, 200);
+      const liveAcceptedTurns = events
+        .filter((e) => e.threadId === tid && e.kind === "turn_accepted")
+        .map((e) => (e.payload as { turn: { id: string; providerId?: string | null; model?: string | null; effort?: string | null; triggerKind: string } }).turn);
+      const replayAcceptedTurns = replayPage.events
+        .filter((e) => e.kind === "turn_accepted")
+        .map((e) => (e.payload as { turn: { id: string; providerId?: string | null; model?: string | null; effort?: string | null; triggerKind: string } }).turn);
+
+      assert.deepEqual(
+        liveAcceptedTurns.map((t) => ({
+          id: t.id,
+          providerId: t.providerId,
+          model: t.model,
+          effort: t.effort,
+          triggerKind: t.triggerKind,
+        })),
+        replayAcceptedTurns.map((t) => ({
+          id: t.id,
+          providerId: t.providerId,
+          model: t.model,
+          effort: t.effort,
+          triggerKind: t.triggerKind,
+        })),
+      );
+      assert.deepEqual(
+        finalSnapshot.turns.map((t) => ({
+          id: t.id,
+          providerId: t.providerId,
+          model: t.model,
+          effort: t.effort,
+          triggerKind: t.triggerKind,
+        })),
+        liveAcceptedTurns.map((t) => ({
+          id: t.id,
+          providerId: t.providerId,
+          model: t.model,
+          effort: t.effort,
+          triggerKind: t.triggerKind,
+        })),
+      );
+
+      const queuedDrainedTurn = finalSnapshot.turns[6]!;
+      assert.equal(queuedDrainedTurn.providerId, "codex");
+      assert.equal(queuedDrainedTurn.model, "gpt-5.3-codex");
+      assert.equal(queuedDrainedTurn.effort, "low");
+      assert.equal(queuedDrainedTurn.triggerKind, "queued_follow_up");
+
+      // 7. updateEnvironment preserves effort alongside providerId & model
+      const grantedDir = path.join(dir, "granted-s3");
+      fs.mkdirSync(grantedDir, { recursive: true });
+      host.setGrantedFolders([grantedDir]);
+      const envUpdated = await host.updateEnvironment({
+        threadId: tid,
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: grantedDir },
+        confirmEscalation: true,
+      });
+      assert.equal(envUpdated.thread.providerId, "codex");
+      assert.equal(envUpdated.thread.model, "gpt-5.3-codex");
+      assert.equal(envUpdated.thread.effort, "low");
+
+      // 8. Same-provider queued follow-up resetting modelOverride=null and effort=null clears prior selection
+      const t8 = await host.sendTurn({
+        threadId: tid,
+        text: "[delay:40]Active explicit turn",
+        providerId: "codex",
+        model: "gpt-5.4",
+        effort: "high",
+      });
+      assert.equal(t8.queued, false);
+      const q9 = await host.enqueueFollowUp({
+        threadId: tid,
+        text: "[delay:5]Same-provider queued reset to Default",
+        providerId: "codex",
+        modelOverride: null,
+        effort: null,
+      });
+      assert.equal(q9.queued, true);
+      await waitUntil(
+        () =>
+          events.filter(
+            (e) => e.threadId === tid && e.kind === "turn_completed",
+          ).length >= 9,
+      );
+      const afterResetSnap = await store.getThreadSnapshot(tid);
+      const drainedResetTurn = afterResetSnap.turns[8]!;
+      assert.equal(drainedResetTurn.triggerKind, "queued_follow_up");
+      assert.equal(drainedResetTurn.providerId, "codex");
+      assert.equal(drainedResetTurn.model, null);
+      assert.equal(drainedResetTurn.effort, null);
+    } finally {
+      await host.close();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
+
+  it("Stage 3 PR#53: queued follow-ups distinguish omitted selections from explicit resets, preserve partial overrides, support migrated v9/v10 rows, and tag thread_updated with triggerKind", async () => {
+    const dir = makeTempDir("oe-host-qpres-");
+    const dbPath = path.join(dir, "threads.db");
+    const events: ThreadEvent[] = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: [{ id: "mem-qp", name: "Alice", role: "owner" }],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const sendRecordings: Array<{
+      providerId: string;
+      turnId: string;
+      model: string | null | undefined;
+      effort: string | null | undefined;
+    }> = [];
+
+    const makeProvider = (id: string): ProviderDriver => {
+      const inner = new FakeDriver({ id, chunkDelayMs: 10 });
+      return {
+        capabilities: inner.capabilities,
+        probe: (rp, op) => inner.probe(rp, op),
+        startOrResumeSession: async (params, emit) => {
+          const handle = await inner.startOrResumeSession(params, emit);
+          return {
+            get sessionId() {
+              return handle.sessionId;
+            },
+            get remoteSessionId() {
+              return handle.remoteSessionId;
+            },
+            get providerVersion() {
+              return handle.providerVersion;
+            },
+            sendTurn: async (input) => {
+              sendRecordings.push({
+                providerId: id,
+                turnId: input.turnId,
+                model: input.model,
+                effort: input.effort,
+              });
+              return handle.sendTurn(input);
+            },
+            interrupt: () => handle.interrupt(),
+            resolveInteraction: (iid, res) =>
+              handle.resolveInteraction(iid, res),
+            applySelection: (sel) => handle.applySelection!(sel),
+            close: () => handle.close(),
+          };
+        },
+      };
+    };
+
+    const store1 = await ThreadStore.open({ dbPath });
+    const connRegistry1 = new WorkspaceConnectionRegistry({ store: store1 });
+    await connRegistry1.connectPaired({
+      id: "ws-qp",
+      name: "Stage 3 QP",
+      baseUrl,
+      token: "tok",
+      installationId: "inst-qp",
+      memberId: "mem-qp",
+    });
+
+    const host1 = new ThreadHost({
+      store: store1,
+      appDataDir: dir,
+      resolvedPath: process.env["PATH"] ?? "",
+      drivers: [makeProvider("codex"), makeProvider("claude")],
+      defaultProviderId: "codex",
+      connectionRegistry: connRegistry1,
+      hooks: { onThreadEvent: (ev) => events.push(ev) },
+    });
+
+    let legacyThreadId = "";
+    try {
+      // 1. Omitted { threadId, text } preserves (codex, gpt-5.4, high)
+      const created = await host1.createAndSend({
+        clientRequestId: "cr-qp-1",
+        workspaceConnectionId: "ws-qp",
+        text: "[delay:45]Turn 1 non-default codex gpt-5.4 high",
+        providerId: "codex",
+        model: "gpt-5.4",
+        effort: "high",
+      });
+      const tid = created.thread.id;
+
+      const qOmitted = await host1.sendTurn({
+        threadId: tid,
+        text: "[delay:10]Turn 2 omitted selections",
+      });
+      assert.equal(qOmitted.queued, true);
+
+      // 2. Explicit modelOverride: null with omitted effort & providerId resets model only, preserves effort
+      const qResetModelOnly = await host1.enqueueFollowUp({
+        threadId: tid,
+        text: "[delay:10]Turn 3 explicit model=null, omitted effort",
+        modelOverride: null,
+      });
+      assert.equal(qResetModelOnly.queued, true);
+
+      // 3a. Partial override: { effort: "low" } with omitted model & providerId preserves model=null, sets effort="low"
+      const qPartialEffort = await host1.enqueueFollowUp({
+        threadId: tid,
+        text: "[delay:10]Turn 4 partial effort=low",
+        effort: "low",
+      });
+      assert.equal(qPartialEffort.queued, true);
+
+      // 3b. Partial override: { providerId: "claude" } with omitted model/effort clears stale codex effort="low"
+      const qPartialProvider = await host1.enqueueFollowUp({
+        threadId: tid,
+        text: "[delay:10]Turn 5 partial provider=claude",
+        providerId: "claude",
+      });
+      assert.equal(qPartialProvider.queued, true);
+
+      await waitUntil(
+        () =>
+          events.filter(
+            (e) => e.threadId === tid && e.kind === "turn_completed",
+          ).length >= 5,
+        8_000,
+      );
+
+      const snap = await store1.getThreadSnapshot(tid);
+      assert.equal(snap.turns.length, 5);
+
+      const t2 = snap.turns[1]!;
+      assert.equal(t2.triggerKind, "queued_follow_up");
+      assert.equal(t2.providerId, "codex");
+      assert.equal(t2.model, "gpt-5.4");
+      assert.equal(t2.effort, "high");
+
+      const t3 = snap.turns[2]!;
+      assert.equal(t3.triggerKind, "queued_follow_up");
+      assert.equal(t3.providerId, "codex");
+      assert.equal(t3.model, null);
+      assert.equal(t3.effort, "high");
+
+      const t4 = snap.turns[3]!;
+      assert.equal(t4.triggerKind, "queued_follow_up");
+      assert.equal(t4.providerId, "codex");
+      assert.equal(t4.model, null);
+      assert.equal(t4.effort, "low");
+
+      const t5 = snap.turns[4]!;
+      assert.equal(t5.triggerKind, "queued_follow_up");
+      assert.equal(t5.providerId, "claude");
+      assert.equal(t5.model, null);
+      assert.equal(t5.effort, null);
+
+      const send2 = sendRecordings.find((s) => s.turnId === t2.id)!;
+      assert.equal(send2.providerId, "codex");
+      assert.equal(send2.model, "gpt-5.4");
+      assert.equal(send2.effort, "high");
+
+      const send3 = sendRecordings.find((s) => s.turnId === t3.id)!;
+      assert.equal(send3.providerId, "codex");
+      assert.equal(send3.model, null);
+      assert.equal(send3.effort, "high");
+
+      // Verify thread_updated emitted by queued follow-up metadata changes carries triggerKind: "queued_follow_up"
+      const queuedThreadUpdated = events.filter(
+        (e): e is Extract<ThreadEvent, { kind: "thread_updated" }> =>
+          e.threadId === tid &&
+          e.kind === "thread_updated" &&
+          e.payload.triggerKind === "queued_follow_up",
+      );
+      assert.ok(
+        queuedThreadUpdated.length >= 3,
+        "Expected thread_updated events for queued follow-up metadata updates to carry triggerKind='queued_follow_up'",
+      );
+
+      // Prepare thread for pre-v11 migrated queued_inputs drain test (codex, o3, high)
+      const createdLegacy = await host1.createAndSend({
+        clientRequestId: "cr-qp-legacy",
+        workspaceConnectionId: "ws-qp",
+        text: "[delay:10]Legacy base turn",
+        providerId: "codex",
+        model: "o3",
+        effort: "high",
+      });
+      legacyThreadId = createdLegacy.thread.id;
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.threadId === legacyThreadId && e.kind === "turn_completed",
+        ),
+      );
+    } finally {
+      await host1.close();
+      await store1.close();
+    }
+
+    // 4. Simulate pre-v11 DB with queued_inputs rows before v11 migration & drain after reopen
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("ALTER TABLE queued_inputs DROP COLUMN provider_specified;");
+    raw.exec("ALTER TABLE queued_inputs DROP COLUMN model_specified;");
+    raw.exec("ALTER TABLE queued_inputs DROP COLUMN effort_specified;");
+    raw.exec("DELETE FROM schema_migrations WHERE version = 11;");
+    const now = new Date().toISOString();
+    // Row 1: pre-v11 same provider ('codex') with NULL model_override/effort -> inherits ('o3', 'high')
+    raw
+      .prepare(
+        `INSERT INTO queued_inputs
+         (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '[]', NULL, 'codex', NULL, NULL, 'queued', ?, ?)`,
+      )
+      .run(
+        "qi-v10-same-provider",
+        legacyThreadId,
+        1,
+        "[delay:10]Drained v10 same provider omitted model/effort",
+        now,
+        now,
+      );
+    // Row 2: pre-v11 non-null model_override -> preserves override while inheriting effort
+    raw
+      .prepare(
+        `INSERT INTO queued_inputs
+         (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '[]', 'gpt-5.3-codex', 'codex', NULL, NULL, 'queued', ?, ?)`,
+      )
+      .run(
+        "qi-v10-model",
+        legacyThreadId,
+        2,
+        "[delay:10]Drained v10 model override",
+        now,
+        now,
+      );
+    // Row 3: pre-v11 different provider ('claude') with NULL model_override/effort -> switches to claude driver
+    raw
+      .prepare(
+        `INSERT INTO queued_inputs
+         (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, execution_policy_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '[]', NULL, 'claude', NULL, NULL, 'queued', ?, ?)`,
+      )
+      .run(
+        "qi-v10-switch-claude",
+        legacyThreadId,
+        3,
+        "[delay:10]Drained v10 switch to claude",
+        now,
+        now,
+      );
+    raw.close();
+
+    const store2 = await ThreadStore.open({ dbPath });
+    const connRegistry2 = new WorkspaceConnectionRegistry({ store: store2 });
+    await connRegistry2.connectPaired({
+      id: "ws-qp",
+      name: "Stage 3 QP",
+      baseUrl,
+      token: "tok",
+      installationId: "inst-qp",
+      memberId: "mem-qp",
+    });
+    const events2: ThreadEvent[] = [];
+    const host2 = new ThreadHost({
+      store: store2,
+      appDataDir: dir,
+      resolvedPath: process.env["PATH"] ?? "",
+      drivers: [makeProvider("codex"), makeProvider("claude")],
+      defaultProviderId: "codex",
+      connectionRegistry: connRegistry2,
+      hooks: { onThreadEvent: (ev) => events2.push(ev) },
+    });
+
+    try {
+      const triggerTurn = await host2.sendTurn({
+        threadId: legacyThreadId,
+        text: "[delay:15]Trigger drain after v11 migration",
+      });
+      assert.equal(triggerTurn.queued, false);
+
+      await waitUntil(
+        () =>
+          events2.filter(
+            (e) =>
+              e.threadId === legacyThreadId && e.kind === "turn_completed",
+          ).length >= 4,
+        8_000,
+      );
+
+      const legacySnap = await store2.getThreadSnapshot(legacyThreadId);
+      assert.equal(legacySnap.turns.length, 5);
+      // Turn 2 (index 2): qi-v10-same-provider -> inherits (codex, o3, high) instead of resetting
+      assert.equal(legacySnap.turns[2]!.triggerKind, "queued_follow_up");
+      assert.equal(legacySnap.turns[2]!.providerId, "codex");
+      assert.equal(legacySnap.turns[2]!.model, "o3");
+      assert.equal(legacySnap.turns[2]!.effort, "high");
+      // Turn 3 (index 3): qi-v10-model -> preserves gpt-5.3-codex while inheriting effort="high"
+      assert.equal(legacySnap.turns[3]!.triggerKind, "queued_follow_up");
+      assert.equal(legacySnap.turns[3]!.providerId, "codex");
+      assert.equal(legacySnap.turns[3]!.model, "gpt-5.3-codex");
+      assert.equal(legacySnap.turns[3]!.effort, "high");
+      // Turn 4 (index 4): qi-v10-switch-claude -> switches to actual claude driver and clears model/effort
+      assert.equal(legacySnap.turns[4]!.triggerKind, "queued_follow_up");
+      assert.equal(legacySnap.turns[4]!.providerId, "claude");
+      assert.equal(legacySnap.turns[4]!.model, null);
+      assert.equal(legacySnap.turns[4]!.effort, null);
+
+      const sendSameProvider = sendRecordings.find(
+        (s) => s.turnId === legacySnap.turns[2]!.id,
+      )!;
+      assert.equal(sendSameProvider.providerId, "codex");
+      assert.equal(sendSameProvider.model, "o3");
+      assert.equal(sendSameProvider.effort, "high");
+
+      const sendSwitchedClaude = sendRecordings.find(
+        (s) => s.turnId === legacySnap.turns[4]!.id,
+      )!;
+      assert.equal(sendSwitchedClaude.providerId, "claude");
+      assert.equal(sendSwitchedClaude.model, null);
+      assert.equal(sendSwitchedClaude.effort, null);
+    } finally {
+      await host2.close();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store2.close();
     }
   });
 });

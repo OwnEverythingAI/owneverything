@@ -663,4 +663,71 @@ describe("Cockpit IPC isolation boundary", () => {
       globalObj.window = prevWindow;
     }
   });
+
+  it("routes Stage 3 provider.listModels, sendTurn, and enqueueFollowUp while preserving explicit null resets", async () => {
+    const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd, args) => {
+          recorded.push({ cmd, ...(args !== undefined ? { args } : {}) });
+          return {};
+        },
+      },
+    };
+
+    try {
+      await desktopIpc.listProviderModels({
+        providerId: "claude",
+        forceRefresh: true,
+      });
+      await desktopIpc.sendTurn({
+        threadId: "th_1",
+        text: "Reset model and effort",
+        providerId: "codex",
+        model: null,
+        effort: null,
+      });
+      await desktopIpc.enqueueFollowUp({
+        threadId: "th_1",
+        text: "Queued with effort",
+        providerId: "claude",
+        modelOverride: null,
+        effort: "high",
+        localApprovalMode: "accept-edits",
+      });
+
+      assert.equal(
+        recorded.every((r) => r.cmd === "desktop_thread_rpc"),
+        true,
+      );
+      assert.deepEqual(
+        recorded.map((r) => r.args?.["method"]),
+        ["provider.listModels", "thread.sendTurn", "thread.enqueueFollowUp"],
+      );
+      const sendParams = recorded[1]?.args?.["params"] as Record<string, unknown>;
+      assert.equal(sendParams["model"], null);
+      assert.equal(sendParams["effort"], null);
+      assert.equal(Object.hasOwn(sendParams, "model"), true);
+      assert.equal(Object.hasOwn(sendParams, "effort"), true);
+
+      const queueParams = recorded[2]?.args?.["params"] as Record<string, unknown>;
+      assert.equal(queueParams["providerId"], "claude");
+      assert.equal(queueParams["modelOverride"], null);
+      assert.equal(queueParams["effort"], "high");
+      assert.equal(queueParams["localApprovalMode"], "accept-edits");
+      assert.equal(Object.hasOwn(queueParams, "modelOverride"), true);
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
 });

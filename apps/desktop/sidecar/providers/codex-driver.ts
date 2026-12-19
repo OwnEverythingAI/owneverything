@@ -17,14 +17,18 @@ import {
 import type { SessionPool } from "./session-pool.ts";
 import type {
   CapabilityProfile,
+  DriverAuthStatus,
   DriverCapabilities,
   DriverErrorCode,
   DriverHealth,
   DriverInteractionResolution,
+  DriverModelOption,
+  DriverReasoningEffortOption,
   DriverSessionEvent,
   DriverTurnInput,
   EnvironmentKind,
   LocalApprovalMode,
+  ProviderDiscoveryResult,
   ProviderDriver,
   ProviderSessionHandle,
   ProviderUsageSnapshot,
@@ -36,11 +40,141 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 8_000;
 const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 45_000;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 120_000;
 const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
 const PROCESS_KILL_GRACE_MS = 1_500;
+
+const CODEX_EFFORT_LABELS: Readonly<Record<string, string>> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+};
+
+function makeCodexEffortOptions(
+  values: readonly string[],
+  defaultValue: string | null = "medium",
+): readonly DriverReasoningEffortOption[] {
+  return values.map((value) => ({
+    value,
+    label: CODEX_EFFORT_LABELS[value] ?? value,
+    ...(defaultValue === value ? { isDefault: true } : {}),
+  }));
+}
+
+export const CODEX_DEFAULT_REASONING_EFFORTS: readonly DriverReasoningEffortOption[] =
+  makeCodexEffortOptions(["low", "medium", "high", "xhigh"], "medium");
+
+export const FALLBACK_CODEX_MODELS: readonly DriverModelOption[] = [
+  {
+    id: "gpt-5.4",
+    provider: "codex",
+    label: "GPT-5.4",
+    ready: true,
+    description: "Flagship Codex frontier coding and reasoning model",
+    isDefault: true,
+    supportsEffort: true,
+    supportedReasoningEfforts: makeCodexEffortOptions(
+      ["low", "medium", "high", "xhigh"],
+      "medium",
+    ),
+    defaultReasoningEffort: "medium",
+    source: "fallback",
+  },
+  {
+    id: "gpt-5.3-codex",
+    provider: "codex",
+    label: "GPT-5.3 Codex",
+    ready: true,
+    description: "Dedicated agentic coding model",
+    supportsEffort: true,
+    supportedReasoningEfforts: makeCodexEffortOptions(
+      ["low", "medium", "high", "xhigh"],
+      "medium",
+    ),
+    defaultReasoningEffort: "medium",
+    source: "fallback",
+  },
+  {
+    id: "gpt-5.4-mini",
+    provider: "codex",
+    label: "GPT-5.4 Mini",
+    ready: true,
+    description: "Fast lightweight Codex model",
+    supportsEffort: true,
+    supportedReasoningEfforts: makeCodexEffortOptions(
+      ["low", "medium", "high"],
+      "medium",
+    ),
+    defaultReasoningEffort: "medium",
+    source: "fallback",
+  },
+];
+
+export function inspectCodexAuthJson(authJsonPath: string): {
+  readonly authenticated: boolean;
+  readonly authStatus: DriverAuthStatus;
+  readonly authMessage: string | null;
+} {
+  try {
+    if (!fs.existsSync(authJsonPath)) {
+      return {
+        authenticated: false,
+        authStatus: "unauthenticated",
+        authMessage:
+          "Sign in to Codex (`codex login`) or configure ~/.codex/auth.json.",
+      };
+    }
+    const raw = fs.readFileSync(authJsonPath, "utf8");
+    const parsedRaw: unknown = JSON.parse(raw);
+    if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+      return {
+        authenticated: false,
+        authStatus: "unauthenticated",
+        authMessage:
+          "Sign in to Codex (`codex login`) or fix ~/.codex/auth.json.",
+      };
+    }
+    const parsed = parsedRaw as Record<string, unknown>;
+    const apiKey = parsed["OPENAI_API_KEY"];
+    const tokens =
+      parsed["tokens"] &&
+      typeof parsed["tokens"] === "object" &&
+      !Array.isArray(parsed["tokens"])
+        ? (parsed["tokens"] as Record<string, unknown>)
+        : null;
+    const hasToken =
+      (typeof apiKey === "string" && apiKey.trim().length > 0) ||
+      (tokens !== null &&
+        ((typeof tokens["access_token"] === "string" &&
+          tokens["access_token"].trim().length > 0) ||
+          (typeof tokens["refresh_token"] === "string" &&
+            tokens["refresh_token"].trim().length > 0)));
+    if (hasToken) {
+      return {
+        authenticated: true,
+        authStatus: "authenticated",
+        authMessage: null,
+      };
+    }
+    return {
+      authenticated: false,
+      authStatus: "unauthenticated",
+      authMessage:
+        "Sign in to Codex (`codex login`) or add credentials to ~/.codex/auth.json.",
+    };
+  } catch {
+    return {
+      authenticated: false,
+      authStatus: "unauthenticated",
+      authMessage:
+        "Sign in to Codex (`codex login`) or fix ~/.codex/auth.json.",
+    };
+  }
+}
 
 export const MIN_CODEX_VERSION = "0.177.0";
 export const MAX_CODEX_VERSION_EXCLUSIVE = "0.178.0";
@@ -1139,6 +1273,12 @@ export class CodexDriver implements ProviderDriver {
       steerWhileRunning: true,
       compaction: true,
       supportsMcpHttp: true,
+      supportsEffort: true,
+      defaultModel: "gpt-5.4",
+      defaultReasoningEffort: "medium",
+      supportedReasoningEfforts: CODEX_DEFAULT_REASONING_EFFORTS,
+      discoverySource: "fallback",
+      models: FALLBACK_CODEX_MODELS,
     };
     this.#processLedger = options.processLedger;
     this.#sessionPool = options.sessionPool;
@@ -1167,6 +1307,9 @@ export class CodexDriver implements ProviderDriver {
     resolvedPath: string,
     overridePath?: string,
   ): Promise<DriverHealth> {
+    const auth = inspectCodexAuthJson(
+      path.join(this.#sourceCodexHome, "auth.json"),
+    );
     const resolved = resolveCodexBinary(resolvedPath, overridePath);
     if ("error" in resolved) {
       return {
@@ -1175,6 +1318,13 @@ export class CodexDriver implements ProviderDriver {
         binaryPath: overridePath ?? null,
         errorCode: "BINARY_MISSING",
         error: resolved.error,
+        installed: false,
+        protocolCompatible: false,
+        authenticated: auth.authenticated,
+        usable: false,
+        authStatus: auth.authStatus,
+        authMessage: auth.authMessage,
+        discoveryStatus: "unavailable",
       };
     }
 
@@ -1200,6 +1350,13 @@ export class CodexDriver implements ProviderDriver {
           binaryPath: resolved.binaryPath,
           errorCode: "PROTOCOL_ERROR",
           error: `Codex CLI version '${versionLine ?? "unknown"}' is below minimum supported version (>= ${MIN_CODEX_VERSION})`,
+          installed: true,
+          protocolCompatible: false,
+          authenticated: auth.authenticated,
+          usable: false,
+          authStatus: auth.authStatus,
+          authMessage: auth.authMessage,
+          discoveryStatus: "unavailable",
         };
       }
       const warning =
@@ -1214,6 +1371,12 @@ export class CodexDriver implements ProviderDriver {
         errorCode: null,
         error: null,
         warning,
+        installed: true,
+        protocolCompatible: true,
+        authenticated: auth.authenticated,
+        usable: auth.authenticated,
+        authStatus: auth.authStatus,
+        authMessage: auth.authMessage,
       };
     } catch (err) {
       return {
@@ -1222,7 +1385,475 @@ export class CodexDriver implements ProviderDriver {
         binaryPath: resolved.binaryPath,
         errorCode: "PROCESS_EXITED",
         error: err instanceof Error ? err.message : String(err),
+        installed: false,
+        protocolCompatible: false,
+        authenticated: auth.authenticated,
+        usable: false,
+        authStatus: auth.authStatus,
+        authMessage: auth.authMessage,
+        discoveryStatus: "unavailable",
       };
+    }
+  }
+
+  async discoverModels(
+    resolvedPath: string,
+    overridePath?: string,
+    options?: {
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<ProviderDiscoveryResult> {
+    const health = await this.probe(resolvedPath, overridePath);
+    const makeFallback = (
+      error: string | null,
+      overrideHealth?: Partial<DriverHealth>,
+    ): ProviderDiscoveryResult => {
+      const mergedHealth: DriverHealth = {
+        ...health,
+        ...overrideHealth,
+        discoveryStatus: "fallback",
+        ...(error ? { discoveryError: error } : {}),
+      };
+      const ready = mergedHealth.usable === true;
+      return {
+        health: mergedHealth,
+        models: FALLBACK_CODEX_MODELS.map((m) => ({
+          ...m,
+          ready,
+          source: "fallback",
+        })),
+        defaultModel: "gpt-5.4",
+        reasoningLevels: CODEX_DEFAULT_REASONING_EFFORTS,
+        defaultReasoningEffort: "medium",
+        source: "fallback",
+        error,
+      };
+    };
+
+    if (
+      !health.installed ||
+      !health.protocolCompatible ||
+      !health.binaryPath ||
+      health.authenticated === false
+    ) {
+      return makeFallback(health.error ?? health.authMessage ?? null);
+    }
+
+    if (options?.signal?.aborted) {
+      return makeFallback("Codex model discovery cancelled");
+    }
+
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
+    const tempBase = fs.mkdtempSync(
+      path.join(os.tmpdir(), "oe-codex-discover-"),
+    );
+    const codexHome = path.join(tempBase, "codex-home");
+    const scratchCwd = path.join(tempBase, "cwd");
+    let child: ChildProcessWithoutNullStreams | null = null;
+    let rl: readline.Interface | null = null;
+
+    const cleanupProbe = async (): Promise<void> => {
+      rl?.close();
+      if (child && child.exitCode === null && !child.killed) {
+        await new Promise<void>((resolve) => {
+          const c = child!;
+          const onExit = () => {
+            clearTimeout(killTimer);
+            resolve();
+          };
+          c.once("exit", onExit);
+          signalProcessGroup(c, "SIGTERM");
+          const killTimer = setTimeout(() => {
+            if (c.exitCode === null) {
+              signalProcessGroup(c, "SIGKILL");
+            }
+            c.removeListener("exit", onExit);
+            resolve();
+          }, PROCESS_KILL_GRACE_MS);
+          killTimer.unref?.();
+        });
+      }
+      try {
+        fs.rmSync(tempBase, { recursive: true, force: true });
+      } catch {
+        // Ignore temp cleanup failures.
+      }
+    };
+
+    try {
+      fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(scratchCwd, { recursive: true, mode: 0o700 });
+      fs.chmodSync(tempBase, 0o700);
+      fs.chmodSync(codexHome, 0o700);
+      fs.chmodSync(scratchCwd, 0o700);
+
+      const sourceAuth = path.join(this.#sourceCodexHome, "auth.json");
+      if (fs.existsSync(sourceAuth)) {
+        const targetAuth = path.join(codexHome, "auth.json");
+        fs.copyFileSync(sourceAuth, targetAuth);
+        fs.chmodSync(targetAuth, 0o600);
+      }
+      const configPath = path.join(codexHome, "config.toml");
+      fs.writeFileSync(
+        configPath,
+        buildIsolatedCodexConfigToml({
+          capabilityProfile: "folder-read",
+          gatewayUrl: null,
+          hasGatewayToken: false,
+        }),
+        { mode: 0o600 },
+      );
+      fs.chmodSync(configPath, 0o600);
+
+      const scrubbedEnv: NodeJS.ProcessEnv = {
+        CODEX_HOME: codexHome,
+        HOME: codexHome,
+        PATH: resolvedPath || "/usr/local/bin:/usr/bin:/bin",
+        LANG: process.env["LANG"] ?? "en_US.UTF-8",
+        TERM: process.env["TERM"] ?? "xterm-256color",
+      };
+
+      const spawnChild = spawn(
+        health.binaryPath,
+        ["app-server", "--listen", "stdio://"],
+        {
+          cwd: scratchCwd,
+          env: scrubbedEnv,
+          shell: false,
+          detached: process.platform !== "win32",
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      );
+      child = spawnChild;
+      spawnChild.stdin.on("error", () => {});
+
+      const pendingRpc = new Map<
+        number,
+        { resolve: (v: unknown) => void; reject: (e: Error) => void }
+      >();
+      let nextId = 1;
+      let processEnded = false;
+
+      const failAllRpc = (err: Error) => {
+        if (processEnded) return;
+        processEnded = true;
+        for (const [id, p] of pendingRpc.entries()) {
+          pendingRpc.delete(id);
+          p.reject(err);
+        }
+      };
+
+      spawnChild.on("error", (err) => {
+        failAllRpc(err instanceof Error ? err : new Error(String(err)));
+      });
+      spawnChild.on("close", (code, sig) => {
+        failAllRpc(
+          new Error(
+            `Codex discovery exited (code=${code ?? "null"}, signal=${sig ?? "null"})`,
+          ),
+        );
+      });
+
+      rl = readline.createInterface({ input: spawnChild.stdout });
+      rl.on("line", (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          return;
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return;
+        }
+        const msg = parsed as Record<string, unknown>;
+        if (typeof msg["id"] === "number" && !msg["method"]) {
+          const pending = pendingRpc.get(msg["id"]);
+          if (!pending) return;
+          pendingRpc.delete(msg["id"]);
+          if (msg["error"]) {
+            const e = asRecord(msg["error"]);
+            pending.reject(
+              new Error(
+                typeof e["message"] === "string"
+                  ? e["message"]
+                  : "Codex app-server RPC error",
+              ),
+            );
+          } else {
+            pending.resolve(msg["result"]);
+          }
+        }
+      });
+
+      const sendDiscoveryRpc = <T = unknown>(
+        method: string,
+        rpcParams?: Record<string, unknown>,
+      ): Promise<T> => {
+        if (processEnded) {
+          return Promise.reject(new Error("Codex discovery process exited"));
+        }
+        const id = nextId++;
+        return new Promise<T>((resolve, reject) => {
+          pendingRpc.set(id, {
+            resolve: (v) => resolve(v as T),
+            reject,
+          });
+          const payload =
+            rpcParams !== undefined
+              ? { jsonrpc: "2.0", id, method, params: rpcParams }
+              : { jsonrpc: "2.0", id, method };
+          spawnChild.stdin.write(`${JSON.stringify(payload)}\n`);
+        });
+      };
+
+      const runDiscovery = async (): Promise<ProviderDiscoveryResult> => {
+        await sendDiscoveryRpc("initialize", {
+          clientInfo: {
+            name: "owneverything-desktop",
+            title: "OwnEverything Desktop",
+            version: "0.8.2",
+          },
+          capabilities: { experimentalApi: true },
+        });
+        spawnChild.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", method: "initialized" })}\n`,
+        );
+
+        const rawModels: Array<Record<string, unknown>> = [];
+        let cursor: string | null = null;
+        for (let page = 0; page < 5; page++) {
+          const resp: Record<string, unknown> =
+            await sendDiscoveryRpc<Record<string, unknown>>(
+              "model/list",
+              cursor ? { cursor } : {},
+            );
+          const list = Array.isArray(resp?.["data"])
+            ? resp["data"]
+            : Array.isArray(resp?.["models"])
+              ? resp["models"]
+              : [];
+          for (const item of list) {
+            if (item && typeof item === "object" && !Array.isArray(item)) {
+              rawModels.push(item as Record<string, unknown>);
+            }
+          }
+          const nextCursor: string | null =
+            typeof resp?.["nextCursor"] === "string" && resp["nextCursor"].trim()
+              ? resp["nextCursor"]
+              : null;
+          if (!nextCursor) break;
+          cursor = nextCursor;
+        }
+
+        let configDefaultModel: string | null = null;
+        let configDefaultEffort: string | null = null;
+        try {
+          const cfgResp = await sendDiscoveryRpc<Record<string, unknown>>(
+            "config/read",
+            { includeLayers: false },
+          );
+          const cfg = asRecord(cfgResp?.["config"]);
+          if (typeof cfg["model"] === "string" && cfg["model"].trim()) {
+            configDefaultModel = cfg["model"];
+          }
+          if (
+            typeof cfg["model_reasoning_effort"] === "string" &&
+            cfg["model_reasoning_effort"].trim()
+          ) {
+            configDefaultEffort = cfg["model_reasoning_effort"];
+          } else if (
+            typeof cfg["reasoningEffort"] === "string" &&
+            cfg["reasoningEffort"].trim()
+          ) {
+            configDefaultEffort = cfg["reasoningEffort"];
+          }
+        } catch {
+          // config/read is best-effort only.
+        }
+
+        if (rawModels.length === 0) {
+          return makeFallback("Codex model/list returned no models");
+        }
+
+        const unionEffortValues = new Set<string>();
+        const hasAnyExplicitDefault = rawModels.some(
+          (m) => m["isDefault"] === true || m["is_default"] === true,
+        );
+        const mappedModels: DriverModelOption[] = [];
+        for (let idx = 0; idx < rawModels.length; idx++) {
+          const m = rawModels[idx]!;
+          const idRaw = m["id"] ?? m["model"];
+          if (typeof idRaw !== "string" || !idRaw.trim()) continue;
+          const id = idRaw.trim();
+          const label =
+            typeof m["displayName"] === "string" && m["displayName"].trim()
+              ? m["displayName"]
+              : id;
+          const description =
+            typeof m["description"] === "string" ? m["description"] : null;
+          const rawEfforts = Array.isArray(m["supportedReasoningEfforts"])
+            ? m["supportedReasoningEfforts"]
+            : [];
+          const effortOptions: DriverReasoningEffortOption[] = [];
+          const defEffort =
+            typeof m["defaultReasoningEffort"] === "string"
+              ? m["defaultReasoningEffort"]
+              : configDefaultEffort;
+          for (const eItem of rawEfforts) {
+            if (typeof eItem === "string" && eItem.trim()) {
+              unionEffortValues.add(eItem);
+              effortOptions.push({
+                value: eItem,
+                label: CODEX_EFFORT_LABELS[eItem] ?? eItem,
+                ...(defEffort === eItem ? { isDefault: true } : {}),
+              });
+            } else if (eItem && typeof eItem === "object") {
+              const er = eItem as Record<string, unknown>;
+              const val = er["reasoningEffort"] ?? er["effort"] ?? er["value"];
+              if (typeof val === "string" && val.trim()) {
+                unionEffortValues.add(val);
+                effortOptions.push({
+                  value: val,
+                  label:
+                    typeof er["label"] === "string" && er["label"].trim()
+                      ? er["label"]
+                      : CODEX_EFFORT_LABELS[val] ?? val,
+                  ...(typeof er["description"] === "string"
+                    ? { description: er["description"] }
+                    : {}),
+                  ...(defEffort === val ? { isDefault: true } : {}),
+                });
+              }
+            }
+          }
+          const isDefault =
+            m["isDefault"] === true ||
+            m["is_default"] === true ||
+            (!hasAnyExplicitDefault &&
+              (configDefaultModel
+                ? id === configDefaultModel
+                : idx === 0));
+          mappedModels.push({
+            id,
+            provider: "codex",
+            label,
+            ready: health.usable !== false,
+            ...(description !== null ? { description } : {}),
+            ...(isDefault ? { isDefault: true } : {}),
+            supportsEffort: effortOptions.length > 0,
+            ...(effortOptions.length > 0
+              ? {
+                  supportedReasoningEfforts: effortOptions,
+                  defaultReasoningEffort: defEffort,
+                }
+              : {}),
+            source: "live",
+          });
+        }
+
+        if (mappedModels.length === 0) {
+          return makeFallback("Codex model/list contained no valid model ids");
+        }
+
+        const reasoningLevels: readonly DriverReasoningEffortOption[] =
+          unionEffortValues.size > 0
+            ? makeCodexEffortOptions(
+                Array.from(unionEffortValues),
+                configDefaultEffort ?? "medium",
+              )
+            : CODEX_DEFAULT_REASONING_EFFORTS;
+        const defaultModel =
+          mappedModels.find((m) => m.isDefault)?.id ??
+          configDefaultModel ??
+          mappedModels[0]!.id;
+        const defaultReasoningEffort =
+          configDefaultEffort ??
+          mappedModels.find((m) => m.id === defaultModel)
+            ?.defaultReasoningEffort ??
+          reasoningLevels.find((e) => e.isDefault)?.value ??
+          null;
+
+        return {
+          health: {
+            ...health,
+            discoveryStatus: "live",
+          },
+          models: mappedModels,
+          defaultModel,
+          reasoningLevels,
+          defaultReasoningEffort,
+          source: "live",
+          error: null,
+        };
+      };
+
+      const discoveryPromise = runDiscovery();
+      const guarded = await new Promise<ProviderDiscoveryResult>(
+        (resolve, reject) => {
+          let settled = false;
+          const finishReject = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (onAbort) {
+              options?.signal?.removeEventListener("abort", onAbort);
+            }
+            reject(err);
+          };
+          const onAbort = () => {
+            finishReject(new Error("Codex model discovery cancelled"));
+          };
+          if (options?.signal) {
+            if (options.signal.aborted) {
+              onAbort();
+              return;
+            }
+            options.signal.addEventListener("abort", onAbort, { once: true });
+          }
+          const timer = setTimeout(() => {
+            finishReject(
+              new Error(`Codex model discovery timed out after ${timeoutMs}ms`),
+            );
+          }, timeoutMs);
+          timer.unref?.();
+
+          discoveryPromise.then(
+            (res) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (onAbort) {
+                options?.signal?.removeEventListener("abort", onAbort);
+              }
+              resolve(res);
+            },
+            (err) => {
+              finishReject(err instanceof Error ? err : new Error(String(err)));
+            },
+          );
+        },
+      );
+
+      return guarded;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAuthErr = mapCodexErrorCode(undefined, msg) === "UNAUTHENTICATED";
+      return makeFallback(
+        msg,
+        isAuthErr
+          ? {
+              authenticated: false,
+              usable: false,
+              authStatus: "unauthenticated",
+              authMessage: msg,
+            }
+          : undefined,
+      );
+    } finally {
+      await cleanupProbe();
     }
   }
 
@@ -1334,6 +1965,8 @@ export class CodexDriver implements ProviderDriver {
       let childExited = false;
       let remoteThreadId: string | null = params.remoteSessionId ?? null;
       let providerVersion: string | null = health.version;
+      let currentModel: string | null = params.model ?? null;
+      let currentEffort: string | null = params.effort ?? null;
       let activeTurn: {
         localTurnId: string;
         remoteTurnId: string | null;
@@ -2330,12 +2963,16 @@ export class CodexDriver implements ProviderDriver {
       rl.on("line", (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
-        let msg: Record<string, unknown>;
+        let parsed: unknown;
         try {
-          msg = JSON.parse(trimmed) as Record<string, unknown>;
+          parsed = JSON.parse(trimmed);
         } catch {
           return;
         }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return;
+        }
+        const msg = parsed as Record<string, unknown>;
 
         const hasId = msg["id"] !== undefined && msg["id"] !== null;
         const hasMethod = typeof msg["method"] === "string";
@@ -2653,6 +3290,13 @@ export class CodexDriver implements ProviderDriver {
             }
           }
 
+          const effectiveModel =
+            input.model !== undefined ? input.model : currentModel;
+          const effectiveEffort =
+            input.effort !== undefined ? input.effort : currentEffort;
+          currentModel = effectiveModel ?? null;
+          currentEffort = effectiveEffort ?? null;
+
           let resp: { turn: { id: string } };
           try {
             resp = await sendRequest<{ turn: { id: string } }>("turn/start", {
@@ -2660,8 +3304,12 @@ export class CodexDriver implements ProviderDriver {
               cwd: params.cwd,
               approvalPolicy: profileSettings.approvalPolicy,
               sandboxPolicy: profileSettings.cwdForPolicy(params.cwd),
-              ...(input.model !== undefined ? { model: input.model } : {}),
-              ...(input.effort !== undefined ? { effort: input.effort } : {}),
+              ...(input.model !== undefined || currentModel !== null
+                ? { model: effectiveModel }
+                : {}),
+              ...(input.effort !== undefined || currentEffort !== null
+                ? { effort: effectiveEffort }
+                : {}),
               input: turnInputItems,
             });
             pendingFallbackHistorySummary = null;
@@ -2764,6 +3412,21 @@ export class CodexDriver implements ProviderDriver {
           if (pendingInteractions.size === 0 && activeTurn && !activeTurn.terminated) {
             armTurnWatchdog(activeTurn);
           }
+        },
+
+        applySelection: async (selection: {
+          model: string | null;
+          effort: string | null;
+        }) => {
+          if (closed || childExited || !remoteThreadId) {
+            return false;
+          }
+          if (currentModel !== null && selection.model === null) {
+            return false;
+          }
+          currentModel = selection.model ?? null;
+          currentEffort = selection.effort ?? null;
+          return true;
         },
 
         close: async () => {

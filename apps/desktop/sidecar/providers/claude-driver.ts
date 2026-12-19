@@ -39,13 +39,17 @@ import {
 import type { SessionPool } from "./session-pool.ts";
 import type {
   CapabilityProfile,
+  DriverAuthStatus,
   DriverCapabilities,
   DriverErrorCode,
   DriverHealth,
   DriverInteractionResolution,
+  DriverModelOption,
+  DriverReasoningEffortOption,
   DriverSessionEvent,
   DriverTurnInput,
   LocalApprovalMode,
+  ProviderDiscoveryResult,
   ProviderDriver,
   ProviderSessionHandle,
   ProviderUsageSnapshot,
@@ -57,9 +61,99 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 8_000;
 const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 45_000;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 120_000;
 const PROCESS_KILL_GRACE_MS = 1_500;
+
+export type ClaudeEffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+type ClaudeFlagSettingsEffortArg = Parameters<Query["applyFlagSettings"]>[0];
+
+export function normalizeClaudeEffort(
+  raw: string | null | undefined,
+): ClaudeEffortLevel | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (
+    trimmed === "low" ||
+    trimmed === "medium" ||
+    trimmed === "high" ||
+    trimmed === "xhigh" ||
+    trimmed === "max"
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
+const EFFORT_LABELS: Readonly<Record<string, string>> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+};
+
+function mapClaudeEffortOptions(
+  levels: readonly string[],
+  defaultEffort: string | null = null,
+): readonly DriverReasoningEffortOption[] {
+  return levels.map((v) => ({
+    value: v,
+    label: EFFORT_LABELS[v] ?? v,
+    ...(defaultEffort === v ? { isDefault: true } : {}),
+  }));
+}
+
+export const CLAUDE_DEFAULT_REASONING_EFFORTS: readonly DriverReasoningEffortOption[] =
+  [
+    { value: "low", label: "Low" },
+    { value: "medium", label: "Medium", isDefault: true },
+    { value: "high", label: "High" },
+    { value: "xhigh", label: "Extra High" },
+    { value: "max", label: "Max" },
+  ];
+
+export const FALLBACK_CLAUDE_MODELS: readonly DriverModelOption[] = [
+  {
+    id: "claude-sonnet-4-6",
+    provider: "claude",
+    label: "Claude Sonnet 4.6",
+    ready: true,
+    description: "Balanced Claude model for daily coding and reasoning",
+    isDefault: true,
+    supportsEffort: true,
+    supportedReasoningEfforts: mapClaudeEffortOptions(
+      ["low", "medium", "high"],
+      "medium",
+    ),
+    defaultReasoningEffort: "medium",
+    source: "fallback",
+  },
+  {
+    id: "claude-opus-4-6",
+    provider: "claude",
+    label: "Claude Opus 4.6",
+    ready: true,
+    description: "Highest-capability Claude model for complex engineering tasks",
+    supportsEffort: true,
+    supportedReasoningEfforts: mapClaudeEffortOptions(
+      ["low", "medium", "high", "max"],
+      "high",
+    ),
+    defaultReasoningEffort: "high",
+    source: "fallback",
+  },
+  {
+    id: "claude-haiku-4-5",
+    provider: "claude",
+    label: "Claude Haiku 4.5",
+    ready: true,
+    description: "Fast lightweight Claude model",
+    supportsEffort: false,
+    source: "fallback",
+  },
+];
 
 export const MIN_CLAUDE_VERSION = "2.1.326";
 export const MAX_CLAUDE_VERSION_EXCLUSIVE = "3.0.0";
@@ -299,6 +393,99 @@ export function scrubClaudeSpawnEnv(
   }
 
   return scrubbed;
+}
+
+const CLAUDE_DISCOVERY_ENV_EXACT = new Set([
+  "LANG",
+  "TERM",
+  "TZ",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "COLORTERM",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+]);
+
+export function buildClaudeDiscoveryEnv(
+  rawEnv: Readonly<Record<string, string | undefined>>,
+  options: {
+    readonly resolvedPath: string;
+    readonly ledgerMarker: string;
+    readonly isolatedTempHome: string;
+    readonly isolatedClaudeDir?: string;
+  },
+): NodeJS.ProcessEnv {
+  const isolatedTempHome = options.isolatedTempHome;
+  const isolatedClaudeDir =
+    options.isolatedClaudeDir ?? path.join(isolatedTempHome, ".claude");
+  const env: NodeJS.ProcessEnv = {
+    PATH: options.resolvedPath || rawEnv["PATH"] || "/usr/local/bin:/usr/bin:/bin",
+    HOME: isolatedTempHome,
+    LANG: rawEnv["LANG"] ?? "en_US.UTF-8",
+    TERM: rawEnv["TERM"] ?? "xterm-256color",
+    XDG_CONFIG_HOME: path.join(isolatedTempHome, ".config"),
+    XDG_DATA_HOME: path.join(isolatedTempHome, ".local", "share"),
+    XDG_STATE_HOME: path.join(isolatedTempHome, ".local", "state"),
+    XDG_CACHE_HOME: path.join(isolatedTempHome, ".cache"),
+    CLAUDE_CONFIG_DIR: isolatedClaudeDir,
+    [OE_LEDGER_MARKER]: options.ledgerMarker,
+  };
+
+  for (const [key, val] of Object.entries(rawEnv)) {
+    if (val === undefined) continue;
+    if (key === OE_LEDGER_MARKER) continue;
+    if (
+      key === "PATH" ||
+      key === "HOME" ||
+      key === "CLAUDE_CONFIG_DIR" ||
+      key.startsWith("XDG_")
+    ) {
+      continue;
+    }
+    if (key.startsWith("LC_") || CLAUDE_DISCOVERY_ENV_EXACT.has(key)) {
+      env[key] = val;
+    }
+  }
+
+  return env;
+}
+
+const CLAUDE_DISCOVERY_SAFE_CONFIG_KEYS = [
+  "oauthAccount",
+  "userID",
+  "hasCompletedOnboarding",
+  "lastOnboardingVersion",
+] as const;
+
+export function sanitizeClaudeDiscoveryConfig(
+  rawJson: string,
+): Record<string, unknown> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const src = parsed as Record<string, unknown>;
+  const sanitized: Record<string, unknown> = {};
+  for (const key of CLAUDE_DISCOVERY_SAFE_CONFIG_KEYS) {
+    if (
+      Object.prototype.hasOwnProperty.call(src, key) &&
+      src[key] !== undefined
+    ) {
+      sanitized[key] = src[key];
+    }
+  }
+  return sanitized;
 }
 
 export function buildClaudeProfileSdkOptions(
@@ -834,6 +1021,12 @@ export class ClaudeCodeDriver implements ProviderDriver {
       steerWhileRunning: false,
       compaction: false,
       supportsMcpHttp: true,
+      supportsEffort: true,
+      defaultModel: "claude-sonnet-4-6",
+      defaultReasoningEffort: "medium",
+      supportedReasoningEfforts: CLAUDE_DEFAULT_REASONING_EFFORTS,
+      discoverySource: "fallback",
+      models: FALLBACK_CLAUDE_MODELS,
     };
     this.#processLedger = options.processLedger;
     this.#sessionPool = options.sessionPool;
@@ -854,10 +1047,41 @@ export class ClaudeCodeDriver implements ProviderDriver {
     return this.#latestUsageSnapshot;
   }
 
+  #inspectLocalAuthHints(): {
+    readonly hasApiKey: boolean;
+    readonly hasCredentialsFile: boolean;
+    readonly hasConfigJson: boolean;
+    readonly authenticated: boolean;
+    readonly authStatus: DriverAuthStatus;
+    readonly authMessage: string | null;
+  } {
+    const home = this.#sourceHome ?? os.homedir();
+    const hasApiKey = Boolean(
+      process.env["ANTHROPIC_API_KEY"] &&
+        process.env["ANTHROPIC_API_KEY"].trim(),
+    );
+    const hasCredentialsFile = fs.existsSync(
+      path.join(home, ".claude", ".credentials.json"),
+    );
+    const hasConfigJson = fs.existsSync(path.join(home, ".claude.json"));
+    const authenticated = hasApiKey || hasCredentialsFile || hasConfigJson;
+    return {
+      hasApiKey,
+      hasCredentialsFile,
+      hasConfigJson,
+      authenticated,
+      authStatus: authenticated ? "authenticated" : "unknown",
+      authMessage: authenticated
+        ? null
+        : "Sign in with Claude Code (`claude auth login`) or set ANTHROPIC_API_KEY.",
+    };
+  }
+
   async probe(
     resolvedPath: string,
     overridePath?: string,
   ): Promise<DriverHealth> {
+    const localAuth = this.#inspectLocalAuthHints();
     const resolved = resolveClaudeBinary(resolvedPath, overridePath);
     if ("error" in resolved) {
       return {
@@ -866,6 +1090,13 @@ export class ClaudeCodeDriver implements ProviderDriver {
         binaryPath: overridePath ?? null,
         errorCode: "BINARY_MISSING",
         error: resolved.error,
+        installed: false,
+        protocolCompatible: false,
+        authenticated: localAuth.authenticated,
+        usable: false,
+        authStatus: localAuth.authenticated ? "unknown" : "unauthenticated",
+        authMessage: localAuth.authMessage,
+        discoveryStatus: "unavailable",
       };
     }
 
@@ -892,6 +1123,13 @@ export class ClaudeCodeDriver implements ProviderDriver {
           binaryPath: resolved.binaryPath,
           errorCode: "PROTOCOL_ERROR",
           error: `Claude Code version '${versionLine ?? "unknown"}' is outside supported range (>= ${MIN_CLAUDE_VERSION}, < ${MAX_CLAUDE_VERSION_EXCLUSIVE})`,
+          installed: true,
+          protocolCompatible: false,
+          authenticated: localAuth.authenticated,
+          usable: false,
+          authStatus: localAuth.authStatus,
+          authMessage: localAuth.authMessage,
+          discoveryStatus: "unavailable",
         };
       }
 
@@ -901,6 +1139,12 @@ export class ClaudeCodeDriver implements ProviderDriver {
         binaryPath: resolved.binaryPath,
         errorCode: null,
         error: null,
+        installed: true,
+        protocolCompatible: true,
+        authenticated: localAuth.authenticated,
+        usable: localAuth.authenticated,
+        authStatus: localAuth.authStatus,
+        authMessage: localAuth.authMessage,
       };
     } catch (err) {
       return {
@@ -909,7 +1153,400 @@ export class ClaudeCodeDriver implements ProviderDriver {
         binaryPath: resolved.binaryPath,
         errorCode: "PROCESS_EXITED",
         error: err instanceof Error ? err.message : String(err),
+        installed: false,
+        protocolCompatible: false,
+        authenticated: localAuth.authenticated,
+        usable: false,
+        authStatus: localAuth.authStatus,
+        authMessage: localAuth.authMessage,
+        discoveryStatus: "unavailable",
       };
+    }
+  }
+
+  async discoverModels(
+    resolvedPath: string,
+    overridePath?: string,
+    options?: {
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<ProviderDiscoveryResult> {
+    const health = await this.probe(resolvedPath, overridePath);
+    const localAuth = this.#inspectLocalAuthHints();
+    if (!health.installed || !health.protocolCompatible || !health.binaryPath) {
+      return {
+        health: {
+          ...health,
+          discoveryStatus: "fallback",
+        },
+        models: FALLBACK_CLAUDE_MODELS.map((m) => ({
+          ...m,
+          ready: false,
+          source: "fallback",
+        })),
+        defaultModel: "claude-sonnet-4-6",
+        reasoningLevels: CLAUDE_DEFAULT_REASONING_EFFORTS,
+        defaultReasoningEffort: "medium",
+        source: "fallback",
+        error: health.error ?? null,
+      };
+    }
+
+    if (options?.signal?.aborted) {
+      return {
+        health: { ...health, discoveryStatus: "fallback" },
+        models: FALLBACK_CLAUDE_MODELS,
+        defaultModel: "claude-sonnet-4-6",
+        reasoningLevels: CLAUDE_DEFAULT_REASONING_EFFORTS,
+        defaultReasoningEffort: "medium",
+        source: "fallback",
+        error: "Claude Code model discovery cancelled",
+      };
+    }
+
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
+    const tempBase = fs.mkdtempSync(
+      path.join(os.tmpdir(), "oe-claude-discover-"),
+    );
+    const isolatedTempHome = path.join(tempBase, "home");
+    const tempEmptyCwd = path.join(tempBase, "cwd");
+    const spawnedChildren = new Set<ChildProcessWithoutNullStreams>();
+    const queue = new AsyncUserMessageQueue();
+    const abortController = new AbortController();
+    let probeQuery: Query | null = null;
+
+    const cleanupProbe = async (): Promise<void> => {
+      queue.end();
+      abortController.abort();
+      try {
+        probeQuery?.close();
+      } catch {
+        // Ignore close errors.
+      }
+      for (const child of Array.from(spawnedChildren)) {
+        if (child.exitCode === null && !child.killed) {
+          await new Promise<void>((resolve) => {
+            const onExit = () => {
+              clearTimeout(killTimer);
+              resolve();
+            };
+            child.once("exit", onExit);
+            signalProcessGroup(child, "SIGTERM");
+            const killTimer = setTimeout(() => {
+              if (child.exitCode === null) {
+                signalProcessGroup(child, "SIGKILL");
+              }
+              child.removeListener("exit", onExit);
+              resolve();
+            }, PROCESS_KILL_GRACE_MS);
+            killTimer.unref?.();
+          });
+        }
+      }
+      spawnedChildren.clear();
+      try {
+        fs.rmSync(tempBase, { recursive: true, force: true });
+      } catch {
+        // Ignore temp cleanup errors.
+      }
+    };
+
+    try {
+      const isolatedClaudeDir = path.join(isolatedTempHome, ".claude");
+      fs.mkdirSync(isolatedClaudeDir, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(tempEmptyCwd, { recursive: true, mode: 0o700 });
+      fs.chmodSync(tempBase, 0o700);
+      fs.chmodSync(isolatedTempHome, 0o700);
+      fs.chmodSync(isolatedClaudeDir, 0o700);
+      fs.chmodSync(tempEmptyCwd, 0o700);
+
+      // Copy ONLY auth credential files per ADR 0092; exclude hooks, MCPs, plugins, settings.
+      const sourceHome = this.#sourceHome ?? os.homedir();
+      const credsSrc = path.join(sourceHome, ".claude", ".credentials.json");
+      if (fs.existsSync(credsSrc)) {
+        const credsDst = path.join(isolatedClaudeDir, ".credentials.json");
+        fs.copyFileSync(credsSrc, credsDst);
+        fs.chmodSync(credsDst, 0o600);
+      }
+      const configSrc = path.join(sourceHome, ".claude.json");
+      if (fs.existsSync(configSrc)) {
+        try {
+          const rawConfig = fs.readFileSync(configSrc, "utf8");
+          const sanitizedConfig = sanitizeClaudeDiscoveryConfig(rawConfig);
+          if (sanitizedConfig !== null) {
+            const configDst = path.join(isolatedTempHome, ".claude.json");
+            fs.writeFileSync(configDst, JSON.stringify(sanitizedConfig), {
+              encoding: "utf8",
+              mode: 0o600,
+            });
+            fs.chmodSync(configDst, 0o600);
+          }
+        } catch {
+          // Ignore unreadable .claude.json during isolated discovery.
+        }
+      }
+
+      const spawnClaudeCodeProcess = (
+        spawnOpts: SpawnOptions,
+      ): SpawnedProcess => {
+        const ledgerMarker = generateChildLedgerMarker();
+        const env = buildClaudeDiscoveryEnv(spawnOpts.env, {
+          resolvedPath,
+          ledgerMarker,
+          isolatedTempHome,
+          isolatedClaudeDir,
+        });
+        const child = spawn(spawnOpts.command, spawnOpts.args, {
+          cwd: tempEmptyCwd,
+          env,
+          shell: false,
+          detached: process.platform !== "win32",
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        spawnedChildren.add(child);
+        child.stdin.on("error", () => {});
+        const onAbort = () => {
+          signalProcessGroup(child, "SIGTERM");
+        };
+        spawnOpts.signal.addEventListener("abort", onAbort, { once: true });
+        child.once("exit", () => {
+          spawnOpts.signal.removeEventListener("abort", onAbort);
+        });
+        return child as unknown as SpawnedProcess;
+      };
+
+      const q = this.#queryFn({
+        prompt: queue,
+        options: {
+          cwd: tempEmptyCwd,
+          pathToClaudeCodeExecutable: health.binaryPath,
+          tools: [],
+          permissionMode: "plan",
+          settingSources: [],
+          persistSession: false,
+          strictMcpConfig: true,
+          abortController,
+          canUseTool: async () => ({
+            behavior: "deny",
+            message: "Claude discovery probe is read-only",
+          }),
+          spawnClaudeCodeProcess,
+        },
+      });
+      probeQuery = q;
+
+      const [initResult, supportedModels] = await new Promise<
+        Awaited<
+          ReturnType<
+            typeof Promise.all<[ReturnType<Query["initializationResult"]>, ReturnType<Query["supportedModels"]>]>
+          >
+        >
+      >((resolve, reject) => {
+        let settled = false;
+        const finishReject = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (onAbort) options?.signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        };
+        const onAbort = () => {
+          finishReject(new Error("Claude Code model discovery cancelled"));
+        };
+        if (options?.signal) {
+          if (options.signal.aborted) {
+            onAbort();
+            return;
+          }
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
+        const timer = setTimeout(() => {
+          finishReject(
+            new Error(
+              `Claude Code model discovery timed out after ${timeoutMs}ms`,
+            ),
+          );
+        }, timeoutMs);
+        timer.unref?.();
+
+        Promise.all([q.initializationResult(), q.supportedModels()]).then(
+          (res) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (onAbort) {
+              options?.signal?.removeEventListener("abort", onAbort);
+            }
+            resolve(res);
+          },
+          (err) => {
+            finishReject(err instanceof Error ? err : new Error(String(err)));
+          },
+        );
+      });
+
+      const account = initResult?.account;
+      const hasAccountAuth = Boolean(
+        account &&
+          (account.email ||
+            account.organization ||
+            account.subscriptionType ||
+            account.tokenSource ||
+            account.apiKeySource ||
+            account.apiProvider),
+      );
+      const authenticated =
+        hasAccountAuth ||
+        localAuth.hasApiKey ||
+        localAuth.hasCredentialsFile;
+      const authStatus: DriverAuthStatus = authenticated
+        ? "authenticated"
+        : "unauthenticated";
+      const authMessage = authenticated
+        ? null
+        : "Sign in with Claude Code (`claude auth login`) or set ANTHROPIC_API_KEY.";
+
+      if (!authenticated && (!supportedModels || supportedModels.length === 0)) {
+        return {
+          health: {
+            ...health,
+            available: true,
+            authenticated: false,
+            usable: false,
+            authStatus: "unauthenticated",
+            authMessage,
+            discoveryStatus: "fallback",
+          },
+          models: FALLBACK_CLAUDE_MODELS.map((m) => ({
+            ...m,
+            ready: false,
+            source: "fallback",
+          })),
+          defaultModel: "claude-sonnet-4-6",
+          reasoningLevels: CLAUDE_DEFAULT_REASONING_EFFORTS,
+          defaultReasoningEffort: "medium",
+          source: "fallback",
+          error: authMessage,
+        };
+      }
+
+      const effortValuesSet = new Set<string>();
+      const mappedModels: DriverModelOption[] = (supportedModels ?? []).map(
+        (m, idx) => {
+          const levels = Array.isArray(m.supportedEffortLevels)
+            ? m.supportedEffortLevels
+            : [];
+          for (const lv of levels) {
+            effortValuesSet.add(lv);
+          }
+          const supportsEffort = Boolean(m.supportsEffort || levels.length > 0);
+          return {
+            id: m.value,
+            provider: "claude",
+            label: m.displayName || m.value,
+            ready: authenticated,
+            ...(m.description ? { description: m.description } : {}),
+            ...(idx === 0 ? { isDefault: true } : {}),
+            supportsEffort,
+            ...(levels.length > 0
+              ? {
+                  supportedReasoningEfforts: mapClaudeEffortOptions(levels),
+                  defaultReasoningEffort: levels.includes("medium")
+                    ? "medium"
+                    : levels[0] ?? null,
+                }
+              : {}),
+            source: "live",
+          };
+        },
+      );
+
+      if (mappedModels.length === 0) {
+        return {
+          health: {
+            ...health,
+            authenticated,
+            usable: authenticated,
+            authStatus,
+            authMessage,
+            discoveryStatus: "fallback",
+          },
+          models: FALLBACK_CLAUDE_MODELS.map((m) => ({
+            ...m,
+            ready: authenticated,
+            source: "fallback",
+          })),
+          defaultModel: "claude-sonnet-4-6",
+          reasoningLevels: CLAUDE_DEFAULT_REASONING_EFFORTS,
+          defaultReasoningEffort: "medium",
+          source: "fallback",
+          error: "Claude Code returned an empty model catalog",
+        };
+      }
+
+      const reasoningLevels =
+        effortValuesSet.size > 0
+          ? mapClaudeEffortOptions(
+              ["low", "medium", "high", "xhigh", "max"].filter((v) =>
+                effortValuesSet.has(v),
+              ),
+              effortValuesSet.has("medium") ? "medium" : null,
+            )
+          : mappedModels.some((m) => m.supportsEffort)
+            ? CLAUDE_DEFAULT_REASONING_EFFORTS
+            : [];
+
+      return {
+        health: {
+          ...health,
+          authenticated,
+          usable: authenticated,
+          authStatus,
+          authMessage,
+          discoveryStatus: "live",
+        },
+        models: mappedModels,
+        defaultModel: mappedModels[0]?.id ?? "claude-sonnet-4-6",
+        reasoningLevels,
+        defaultReasoningEffort:
+          reasoningLevels.find((r) => r.isDefault)?.value ?? null,
+        source: "live",
+        error: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const lower = msg.toLowerCase();
+      const isAuthErr =
+        lower.includes("unauthenticated") ||
+        lower.includes("login") ||
+        lower.includes("auth");
+      const authenticated = isAuthErr ? false : localAuth.authenticated;
+      return {
+        health: {
+          ...health,
+          authenticated,
+          usable: authenticated,
+          authStatus: isAuthErr
+            ? "unauthenticated"
+            : localAuth.authStatus,
+          authMessage: isAuthErr ? msg : localAuth.authMessage,
+          discoveryStatus: "fallback",
+          discoveryError: msg,
+        },
+        models: FALLBACK_CLAUDE_MODELS.map((m) => ({
+          ...m,
+          ready: authenticated,
+          source: "fallback",
+        })),
+        defaultModel: "claude-sonnet-4-6",
+        reasoningLevels: CLAUDE_DEFAULT_REASONING_EFFORTS,
+        defaultReasoningEffort: "medium",
+        source: "fallback",
+        error: msg,
+      };
+    } finally {
+      await cleanupProbe();
     }
   }
 
@@ -948,6 +1585,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
       params.workspaceConnectionId?.trim() || this.#workspaceConnectionId;
     let closed = false;
     let closingIntentionally = false;
+    let recreatingQuery = false;
     let unexpectedExitInfo: {
       readonly code: number | null;
       readonly signal: string | null;
@@ -955,6 +1593,10 @@ export class ClaudeCodeDriver implements ProviderDriver {
     let processExitedEmitted = false;
     let remoteSessionId: string | null = params.remoteSessionId ?? null;
     let providerVersion: string | null = health.version;
+    let activeModel: string | null = params.model ?? null;
+    let activeEffort: ClaudeEffortLevel | null = normalizeClaudeEffort(
+      params.effort,
+    );
     let pendingFallbackHistorySummary: string | null =
       typeof params.fallbackHistorySummary === "string" &&
       params.fallbackHistorySummary.trim().length > 0
@@ -1130,7 +1772,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
             }
           });
         }
-        if (!closingIntentionally && !closed) {
+        if (!closingIntentionally && !recreatingQuery && !closed) {
           unexpectedExitInfo = { code, signal };
           if (spawnErr) {
             if (activeTurn && !activeTurn.terminated) {
@@ -1557,10 +2199,80 @@ export class ClaudeCodeDriver implements ProviderDriver {
       }
     };
 
+    const teardownActiveQueryForRecreate = async (): Promise<void> => {
+      recreatingQuery = true;
+      try {
+        activeMessageQueue?.end();
+        activeAbortController?.abort();
+        activeQuery?.close();
+        await terminateActiveChild();
+        await queryLoopPromise?.catch(() => {});
+      } finally {
+        activeQuery = null;
+        activeMessageQueue = null;
+        activeAbortController = null;
+        queryLoopPromise = null;
+        unexpectedExitInfo = null;
+        processExitedEmitted = false;
+        recreatingQuery = false;
+      }
+    };
+
+    const tryLiveApplySelection = async (
+      desiredModel: string | null,
+      desiredEffort: ClaudeEffortLevel | null,
+    ): Promise<boolean> => {
+      if (!activeQuery || !activeMessageQueue) {
+        activeModel = desiredModel;
+        activeEffort = desiredEffort;
+        return true;
+      }
+
+      if (desiredModel !== activeModel) {
+        if (typeof activeQuery.setModel !== "function") {
+          return false;
+        }
+        try {
+          await activeQuery.setModel(desiredModel ?? undefined);
+          activeModel = desiredModel;
+        } catch {
+          return false;
+        }
+      }
+
+      if (desiredEffort !== activeEffort) {
+        if (typeof activeQuery.applyFlagSettings !== "function") {
+          return false;
+        }
+        try {
+          const settingsOverlay: ClaudeFlagSettingsEffortArg = {
+            effortLevel: (desiredEffort ?? null) as NonNullable<
+              ClaudeFlagSettingsEffortArg["effortLevel"]
+            > | null,
+          };
+          await activeQuery.applyFlagSettings(settingsOverlay);
+          activeEffort = desiredEffort;
+        } catch {
+          return false;
+        }
+      }
+
+      return true;
+    };
+
     const ensureActiveQueryLoop = (input: DriverTurnInput): void => {
       if (activeQuery && activeMessageQueue) {
         return;
       }
+
+      const desiredModel =
+        input.model !== undefined ? input.model : activeModel;
+      const desiredEffort =
+        input.effort !== undefined
+          ? normalizeClaudeEffort(input.effort)
+          : activeEffort;
+      activeModel = desiredModel ?? null;
+      activeEffort = desiredEffort ?? null;
 
       const queue = new AsyncUserMessageQueue();
       const abortController = new AbortController();
@@ -1590,9 +2302,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
         pathToClaudeCodeExecutable: binaryPath,
         ...profileOpts,
         ...(remoteSessionId ? { resume: remoteSessionId } : {}),
-        ...(input.model ?? params.model
-          ? { model: (input.model ?? params.model)! }
-          : {}),
+        ...(activeModel ? { model: activeModel } : {}),
+        ...(activeEffort ? { effort: activeEffort } : {}),
         ...(mcpServers
           ? { mcpServers, mcpServersDelivery: "initialize" as const }
           : {}),
@@ -1623,14 +2334,18 @@ export class ClaudeCodeDriver implements ProviderDriver {
             current.resolveWaiter?.();
             activeTurn = null;
             if (
-              (closingIntentionally || abortController.signal.aborted) &&
+              (closingIntentionally ||
+                recreatingQuery ||
+                abortController.signal.aborted) &&
               !unexpectedExitInfo
             ) {
-              emit({
-                type: "turn_interrupted",
-                turnId: current.turnId,
-                reason: "interrupted",
-              });
+              if (!recreatingQuery) {
+                emit({
+                  type: "turn_interrupted",
+                  turnId: current.turnId,
+                  reason: "interrupted",
+                });
+              }
             } else {
               const errMsg = err instanceof Error ? err.message : String(err);
               const classified = classifyClaudeError({
@@ -1666,14 +2381,18 @@ export class ClaudeCodeDriver implements ProviderDriver {
             leftover.resolveWaiter?.();
             activeTurn = null;
             if (
-              (closingIntentionally || abortController.signal.aborted) &&
+              (closingIntentionally ||
+                recreatingQuery ||
+                abortController.signal.aborted) &&
               !unexpectedExitInfo
             ) {
-              emit({
-                type: "turn_interrupted",
-                turnId: leftover.turnId,
-                reason: "interrupted",
-              });
+              if (!recreatingQuery) {
+                emit({
+                  type: "turn_interrupted",
+                  turnId: leftover.turnId,
+                  reason: "interrupted",
+                });
+              }
             } else {
               const classified = classifyClaudeError({
                 messages: [
@@ -1694,7 +2413,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
               });
             }
           }
-          if (unexpectedExitInfo && !processExitedEmitted) {
+          if (unexpectedExitInfo && !processExitedEmitted && !recreatingQuery) {
             processExitedEmitted = true;
             emit({
               type: "process_exited",
@@ -1786,6 +2505,28 @@ export class ClaudeCodeDriver implements ProviderDriver {
         );
         authError = null;
         lastRateLimitStatus = null;
+
+        const desiredModel =
+          input.model !== undefined ? input.model : activeModel;
+        const desiredEffort =
+          input.effort !== undefined
+            ? normalizeClaudeEffort(input.effort)
+            : activeEffort;
+
+        if (activeQuery && activeMessageQueue) {
+          const appliedLive = await tryLiveApplySelection(
+            desiredModel ?? null,
+            desiredEffort ?? null,
+          );
+          if (!appliedLive) {
+            await teardownActiveQueryForRecreate();
+            activeModel = desiredModel ?? null;
+            activeEffort = desiredEffort ?? null;
+          }
+        } else {
+          activeModel = desiredModel ?? null;
+          activeEffort = desiredEffort ?? null;
+        }
 
         activeTurn = {
           turnId: input.turnId,
@@ -1907,6 +2648,21 @@ export class ClaudeCodeDriver implements ProviderDriver {
         if (pendingInteractions.size === 0 && activeTurn && !activeTurn.terminated) {
           armTurnWatchdog(activeTurn);
         }
+      },
+
+      applySelection: async (selection: {
+        model: string | null;
+        effort: string | null;
+      }) => {
+        if (closed) return false;
+        const desiredModel = selection.model ?? null;
+        const desiredEffort = normalizeClaudeEffort(selection.effort);
+        if (!activeQuery || !activeMessageQueue) {
+          activeModel = desiredModel;
+          activeEffort = desiredEffort;
+          return true;
+        }
+        return tryLiveApplySelection(desiredModel, desiredEffort);
       },
 
       close: async () => {

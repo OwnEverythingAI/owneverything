@@ -26,6 +26,7 @@ import {
   isHiddenLegacyEmptyThread,
   type SidebarWorkspaceOption,
 } from "./Sidebar.tsx";
+import { SettingsView } from "./SettingsView.tsx";
 import { ThreadCanvas, type ThreadCanvasProps } from "./ThreadCanvas.tsx";
 
 const SAMPLE_WORKSPACES: readonly SidebarWorkspaceOption[] = [
@@ -1516,5 +1517,346 @@ describe("True Single-Rail Desktop Shell", () => {
     assert.match(canvasSource, /Confirm Full access/);
     assert.match(canvasSource, /Confirm local folder access/);
     assert.match(canvasSource, /Confirm &amp; send|Confirm & send/);
+  });
+
+  it("renders dynamic providerCatalogs model/effort pills, readiness badges, and SettingsView discovery status", () => {
+    const baseThread: ThreadSummary = {
+      id: "th_stage3",
+      title: "Model & effort thread",
+      workspaceConnectionId: "ws_north",
+      archivedAt: null,
+      pinned: false,
+      section: "today",
+      executionPolicy: {
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "deny",
+        },
+        capabilityProfile: "business",
+      },
+      environmentKind: "workspace-only",
+      environmentConfig: {},
+      originKind: "user",
+      originRef: null,
+      scheduleId: null,
+      scheduleRunId: null,
+      agentRunId: null,
+      threadKey: null,
+      createdAt: "2026-12-19T00:00:00.000Z",
+      updatedAt: "2026-12-19T00:00:00.000Z",
+      status: "idle",
+      activeTurnId: null,
+      providerId: "codex",
+      model: null,
+      effort: null,
+      lastSeq: 1,
+      lastReadSeq: 1,
+      unreadCount: 0,
+      pendingInteractionCount: 0,
+      queuedInputCount: 0,
+    };
+
+    const makeStage3Props = (
+      overrides: Partial<ThreadCanvasProps> = {},
+    ): ThreadCanvasProps => ({
+      workspaceName: "Northstar Studio",
+      workspaceId: "ws_north",
+      thread: baseThread,
+      messages: [],
+      turns: [],
+      streamingDelta: null,
+      interactions: [],
+      queuedInputs: [],
+      records: [],
+      toolExecutions: [],
+      rateLimitState: null,
+      principalMismatchError: null,
+      draftText: "",
+      scrollOffset: 0,
+      snapshotLoaded: true,
+      unreadCutoffSeq: null,
+      stagedAttachments: [],
+      contextRailOpen: false,
+      providers: [],
+      providerHealthById: {},
+      grantedFolders: [],
+      operationsByKey: {},
+      onToggleContextRail: () => {},
+      onCreateThread: async () => {},
+      onSendTurn: async () => {},
+      onEnqueueFollowUp: async () => {},
+      onAddGrantedFolder: async () => null,
+      onInspectGitRepo: async () => ({
+        isGitRepo: false,
+        repoRoot: null,
+        currentBranch: null,
+        headSha: null,
+        isDetached: false,
+        dirtyFileCount: 0,
+        branches: [],
+      }),
+      onUpdateThreadEnvironment: async () => {},
+      onEditQueuedInput: async () => {},
+      onReorderQueuedInput: async () => {},
+      onCancelQueuedInput: async () => {},
+      onInterruptTurn: async () => {},
+      onResolveInteraction: async () => {},
+      onDraftChange: () => {},
+      onScrollOffsetChange: () => {},
+      onStageAttachment: async () => ({ threadId: "th_stage3" }),
+      onRemoveStagedAttachment: async () => {},
+      onOpenExternalUrl: () => {},
+      onOpenRecord: () => {},
+      ...overrides,
+    });
+
+    const codexCatalog = {
+      providerId: "codex",
+      models: [
+        {
+          id: "gpt-5.4",
+          provider: "codex",
+          label: "GPT-5.4",
+          ready: true,
+          isDefault: true,
+          supportsEffort: true,
+          supportedReasoningEfforts: [
+            { value: "low", label: "Low" },
+            { value: "high", label: "High" },
+          ],
+          source: "live" as const,
+        },
+      ],
+      defaultModel: "gpt-5.4",
+      reasoningLevels: [
+        { value: "low", label: "Low" },
+        { value: "high", label: "High" },
+      ],
+      defaultReasoningEffort: "medium",
+      source: "live" as const,
+      discoveredAt: "2026-12-19T00:00:00.000Z",
+      stale: false,
+      error: null,
+      health: {
+        available: true,
+        installed: true,
+        protocolCompatible: true,
+        authenticated: true,
+        usable: true,
+        authStatus: "authenticated" as const,
+        discoveryStatus: "live" as const,
+        version: "0.99.0",
+        binaryPath: "/usr/local/bin/codex",
+      },
+    };
+
+    const claudeFallbackCatalog = {
+      providerId: "claude",
+      models: [
+        {
+          id: "claude-sonnet-4-6",
+          provider: "claude",
+          label: "Claude Sonnet 4.6",
+          ready: true,
+          source: "fallback" as const,
+        },
+      ],
+      defaultModel: "claude-sonnet-4-6",
+      reasoningLevels: [
+        { value: "medium", label: "Medium" },
+        { value: "high", label: "High" },
+      ],
+      defaultReasoningEffort: "medium",
+      source: "fallback" as const,
+      discoveredAt: "2026-12-19T00:00:00.000Z",
+      stale: true,
+      error: "Offline",
+      health: {
+        available: true,
+        installed: true,
+        protocolCompatible: true,
+        authenticated: false,
+        usable: false,
+        authStatus: "unauthenticated" as const,
+        discoveryStatus: "fallback" as const,
+        version: "2.1.0",
+        binaryPath: "/usr/local/bin/claude",
+      },
+    };
+
+    const canvasHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        makeStage3Props({
+          providers: [
+            {
+              id: "codex",
+              displayName: "Codex",
+              supportedProfiles: ["business", "code-execution"],
+              supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+              streaming: true,
+              durableResume: true,
+              cooperativeInterrupt: true,
+              steerWhileRunning: true,
+              compaction: false,
+              supportsMcpHttp: true,
+            },
+            {
+              id: "claude",
+              displayName: "Claude Code",
+              supportedProfiles: ["business", "code-execution"],
+              supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+              streaming: true,
+              durableResume: true,
+              cooperativeInterrupt: true,
+              steerWhileRunning: false,
+              compaction: false,
+              supportsMcpHttp: true,
+            },
+          ],
+          providerCatalogs: {
+            codex: codexCatalog,
+            claude: claudeFallbackCatalog,
+          },
+          composerSelection: {
+            providerId: "codex",
+            model: "gpt-5.4",
+            effort: "high",
+            dirty: true,
+          },
+        }),
+      ),
+    );
+    assert.match(canvasHtml, /Codex · GPT-5\.4/);
+    assert.match(canvasHtml, /Effort · High/);
+
+    // Readiness pill warning when active provider requires sign in
+    const unauthCanvasHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        makeStage3Props({
+          providers: [
+            {
+              id: "claude",
+              displayName: "Claude Code",
+              supportedProfiles: ["business", "code-execution"],
+              streaming: true,
+              durableResume: true,
+              cooperativeInterrupt: true,
+              steerWhileRunning: false,
+              compaction: false,
+              supportsMcpHttp: true,
+            },
+          ],
+          providerCatalogs: {
+            claude: claudeFallbackCatalog,
+          },
+          composerSelection: {
+            providerId: "claude",
+            model: null,
+            effort: null,
+            dirty: false,
+          },
+        }),
+      ),
+    );
+    assert.match(unauthCanvasHtml, /sign in required/);
+    assert.match(unauthCanvasHtml, /Effort · Default/);
+
+    const settingsHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        localStatus: null,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        workspaces: [],
+        connections: [],
+        providers: [
+          {
+            id: "codex",
+            displayName: "Codex",
+            supportedProfiles: ["business", "code-execution"],
+            streaming: true,
+            durableResume: true,
+            cooperativeInterrupt: true,
+            steerWhileRunning: true,
+            compaction: false,
+            supportsMcpHttp: true,
+          },
+          {
+            id: "claude",
+            displayName: "Claude Code",
+            supportedProfiles: ["business", "code-execution"],
+            streaming: true,
+            durableResume: true,
+            cooperativeInterrupt: true,
+            steerWhileRunning: false,
+            compaction: false,
+            supportsMcpHttp: true,
+          },
+        ],
+        providerHealthById: {
+          codex: codexCatalog.health,
+          claude: claudeFallbackCatalog.health,
+          agy: {
+            available: false,
+            installed: false,
+            protocolCompatible: false,
+            usable: false,
+            discoveryStatus: "unavailable",
+            version: null,
+            binaryPath: null,
+            errorCode: "BINARY_MISSING",
+          },
+        },
+        providerCatalogs: {
+          codex: codexCatalog,
+          claude: claudeFallbackCatalog,
+        },
+        providerUsageById: {},
+        grantedFolders: [],
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshProviderModels: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+
+    assert.match(settingsHtml, />Refresh Models<\/button>/);
+    assert.match(settingsHtml, /installed/);
+    assert.match(settingsHtml, /protocolCompatible/);
+    assert.match(settingsHtml, /authenticated/);
+    assert.match(settingsHtml, /usable/);
+    assert.match(settingsHtml, /discovery: live/);
+    assert.match(settingsHtml, /discovery: fallback/);
+    assert.match(settingsHtml, /not installed/);
+    assert.match(settingsHtml, /sign in required/);
   });
 });

@@ -8,6 +8,8 @@ import { ThreadStore } from "../store/thread-store.ts";
 import {
   assertSafeCodexThreadResponse,
   CodexDriver,
+  FALLBACK_CODEX_MODELS,
+  inspectCodexAuthJson,
   isCodexVersionSupported,
   isPathContainedWithin,
   isPathInsideDotGit,
@@ -1923,6 +1925,386 @@ rl.on("line", (line) => {
       assert.equal(calls.find((c) => c.id === 501)?.result?.["decision"], "acceptForSession");
       assert.equal(calls.find((c) => c.id === 502)?.result?.["decision"], "decline");
       assert.equal(calls.find((c) => c.id === 503)?.result?.["decision"], "accept");
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("inspects auth.json, discovers paginated model/list + config/read in isolated CODEX_HOME with timeout fallback, and implements applySelection restart-on-reset", async () => {
+    const base = makeTempDir("oe-codex-s3-");
+    const binDir = path.join(base, "bin");
+    const sourceCodexHome = path.join(base, "src-codex");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(sourceCodexHome, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    // auth.json inspection variants
+    const missingAuth = inspectCodexAuthJson(path.join(base, "none.json"));
+    assert.equal(missingAuth.authenticated, false);
+    assert.equal(missingAuth.authStatus, "unauthenticated");
+
+    const tokensAuthPath = path.join(base, "tokens-auth.json");
+    fs.writeFileSync(
+      tokensAuthPath,
+      JSON.stringify({ tokens: { access_token: "tok-123" } }),
+    );
+    assert.equal(inspectCodexAuthJson(tokensAuthPath).authenticated, true);
+
+    fs.writeFileSync(
+      path.join(sourceCodexHome, "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: "sk-test-codex" }),
+    );
+    // Custom config.toml in sourceCodexHome MUST NOT leak into discovery CODEX_HOME
+    fs.writeFileSync(
+      path.join(sourceCodexHome, "hooks.json"),
+      '{"leaked":true}',
+    );
+
+    const logPath = path.join(base, "codex-s3-log.json");
+    writeMockCodexBinary(
+      binDir,
+      `
+const logPath = ${JSON.stringify(logPath)};
+const calls = [];
+function log(entry) {
+  calls.push(entry);
+  fs.writeFileSync(logPath, JSON.stringify(calls));
+}
+log({
+  type: "env",
+  hasHooksLeak: fs.existsSync(path.join(process.env.CODEX_HOME || "", "hooks.json")),
+  hasAuth: fs.existsSync(path.join(process.env.CODEX_HOME || "", "auth.json")),
+});
+
+if (process.env.CODEX_DISCOVER_HANG === "1") {
+  setInterval(() => {}, 1000);
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { userAgent: "codex-cli 0.177.3-mock" }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "model/list") {
+    if (!msg.params?.cursor) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          data: [
+            {
+              id: "gpt-5.4",
+              displayName: "GPT-5.4",
+              description: "Frontier",
+              supportedReasoningEfforts: [
+                { reasoningEffort: "low" },
+                { reasoningEffort: "medium" },
+                { reasoningEffort: "high" }
+              ],
+              defaultReasoningEffort: "medium"
+            }
+          ],
+          nextCursor: "page-2"
+        }
+      }) + "\\n");
+    } else {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          data: [
+            {
+              id: "gpt-5.4-mini",
+              displayName: "GPT-5.4 Mini",
+              description: "Fast",
+              supportedReasoningEfforts: ["low", "high"],
+              defaultReasoningEffort: "low"
+            }
+          ],
+          nextCursor: null
+        }
+      }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "config/read") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { config: { model: "gpt-5.4-mini", model_reasoning_effort: "high" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "thread/start") {
+    log({ type: "thread/start", params: msg.params });
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        thread: { id: "thr-s3-1" },
+        approvalPolicy: msg.params.approvalPolicy,
+        sandbox: { type: "readOnly" },
+        cwd: msg.params.cwd
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "turn/start") {
+    log({ type: "turn/start", params: msg.params });
+    const turnId = "rt-" + calls.length;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { turn: { id: turnId } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "turn/completed",
+      params: { turn: { id: turnId, status: "completed" } }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const driver = new CodexDriver({ sourceCodexHome });
+    const disc = await driver.discoverModels(binDir);
+    assert.equal(disc.source, "live");
+    assert.equal(disc.health.authenticated, true);
+    assert.equal(disc.health.usable, true);
+    assert.equal(disc.models.length, 2);
+    assert.equal(disc.models[1]!.id, "gpt-5.4-mini");
+    assert.equal(disc.defaultModel, "gpt-5.4-mini");
+    assert.equal(disc.defaultReasoningEffort, "high");
+
+    const envEntry = (
+      JSON.parse(fs.readFileSync(logPath, "utf8")) as Array<{
+        type: string;
+        hasHooksLeak?: boolean;
+        hasAuth?: boolean;
+      }>
+    ).find((e) => e.type === "env")!;
+    assert.equal(envEntry.hasHooksLeak, false);
+    assert.equal(envEntry.hasAuth, true);
+
+    // Timeout falls back cleanly to FALLBACK_CODEX_MODELS
+    const hangBinDir = path.join(base, "hang-bin");
+    fs.mkdirSync(hangBinDir, { recursive: true });
+    writeMockCodexBinary(hangBinDir, "setInterval(() => {}, 1000);");
+    const timedOut = await driver.discoverModels(hangBinDir, undefined, {
+      timeoutMs: 100,
+    });
+    assert.equal(timedOut.source, "fallback");
+    assert.equal(timedOut.models.length, FALLBACK_CODEX_MODELS.length);
+    assert.ok(timedOut.error?.includes("timed out"));
+
+    // applySelection updates explicit model/effort in-place and returns false on reset to null
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "codex-s3-1",
+        threadId: "th-codex-s3",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: binDir,
+        model: "gpt-5.4",
+        effort: "medium",
+      },
+      (e) => events.push(e),
+    );
+    try {
+      const okSwitch = await handle.applySelection!({
+        model: "gpt-5.3-codex",
+        effort: "xhigh",
+      });
+      assert.equal(okSwitch, true);
+      await handle.sendTurn({
+        turnId: "t-codex-1",
+        prompt: "run",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-codex-1"),
+      );
+      const resetNeedsRestart = await handle.applySelection!({
+        model: null,
+        effort: null,
+      });
+      assert.equal(resetNeedsRestart, false);
+
+      const calls = JSON.parse(fs.readFileSync(logPath, "utf8")) as Array<{
+        type: string;
+        params?: Record<string, unknown>;
+      }>;
+      const turnStart = calls.find((c) => c.type === "turn/start")!;
+      assert.equal(turnStart.params?.["model"], "gpt-5.3-codex");
+      assert.equal(turnStart.params?.["effort"], "xhigh");
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("ignores malformed JSON, null, primitives, and arrays in Codex discovery and session stdout streams without crashing", async () => {
+    const base = makeTempDir("oe-codex-malformed-");
+    const binDir = path.join(base, "bin");
+    const sourceCodexHome = path.join(base, "src-codex");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(sourceCodexHome, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    // Non-object auth.json does not crash inspectCodexAuthJson
+    const nullAuthPath = path.join(base, "null-auth.json");
+    fs.writeFileSync(nullAuthPath, "null");
+    assert.equal(inspectCodexAuthJson(nullAuthPath).authenticated, false);
+    const arrAuthPath = path.join(base, "arr-auth.json");
+    fs.writeFileSync(arrAuthPath, "[]");
+    assert.equal(inspectCodexAuthJson(arrAuthPath).authenticated, false);
+
+    fs.writeFileSync(
+      path.join(sourceCodexHome, "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: "sk-test-codex-malformed" }),
+    );
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function emitNoise() {
+  process.stdout.write("{not valid json\\n");
+  process.stdout.write("null\\n");
+  process.stdout.write("42\\n");
+  process.stdout.write('"ok"\\n');
+  process.stdout.write("true\\n");
+  process.stdout.write("[]\\n");
+}
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  emitNoise();
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { userAgent: "codex-cli 0.177.3-mock" }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "model/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        data: [
+          {
+            id: "gpt-5.4",
+            displayName: "GPT-5.4",
+            description: "Frontier",
+            supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
+            defaultReasoningEffort: "medium"
+          }
+        ],
+        nextCursor: null
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "config/read") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { config: { model: "gpt-5.4", model_reasoning_effort: "medium" } }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        thread: { id: "thr-malformed-1" },
+        approvalPolicy: msg.params.approvalPolicy,
+        sandbox: { type: "readOnly" },
+        cwd: msg.params.cwd
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { turn: { id: "rt-mal-1" } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "turn/completed",
+      params: { turn: { id: "rt-mal-1", status: "completed" } }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const driver = new CodexDriver({ sourceCodexHome });
+    const disc = await driver.discoverModels(binDir);
+    assert.equal(disc.source, "live");
+    assert.equal(disc.health.authenticated, true);
+    assert.equal(disc.models.length, 1);
+    assert.equal(disc.models[0]!.id, "gpt-5.4");
+    assert.equal(disc.defaultModel, "gpt-5.4");
+    assert.equal(disc.defaultReasoningEffort, "medium");
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "codex-mal-1",
+        threadId: "th-codex-mal",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+    try {
+      await handle.sendTurn({
+        turnId: "t-mal-1",
+        prompt: "hi",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-mal-1"),
+      );
     } finally {
       await handle.close();
     }
