@@ -978,6 +978,7 @@ p:last-child {
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   border: 1px solid var(--border-strong);
   background: var(--card);
 }
@@ -993,6 +994,8 @@ p:last-child {
 }
 
 .btn.p:hover:not(:disabled) {
+  background: var(--text);
+  color: var(--bg);
   opacity: 0.86;
 }
 
@@ -1215,6 +1218,9 @@ p:last-child {
 }
 
 .page h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   font-weight: 500;
   color: var(--faint);
@@ -1529,7 +1535,7 @@ input[type="password"] {
   color: var(--bg);
 }
 
-.card button.small {
+.card button.small:not(.p):not(.primary) {
   height: 24px;
   padding: 0 9px;
   border-radius: 6px;

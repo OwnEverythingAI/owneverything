@@ -71,6 +71,7 @@ export interface ThreadCanvasProps {
   readonly panelHasChanges?: boolean;
   readonly panelRepoCount?: number;
   readonly requestEditEnvironmentNonce?: number;
+  readonly focusComposerNonce?: number;
   readonly onSelectThread?: (threadId: string) => void;
   readonly onOpenPanelTab?: (tab: "subs" | "changes" | "context") => void;
   readonly onOpenChildPeek?: (childThreadId: string) => void;
@@ -2031,6 +2032,7 @@ export function ThreadCanvas({
   panelHasChanges = false,
   panelRepoCount = 0,
   requestEditEnvironmentNonce = 0,
+  focusComposerNonce = 0,
   onSelectThread,
   onOpenPanelTab,
   onOpenChildPeek,
@@ -2133,6 +2135,8 @@ export function ThreadCanvas({
       : (draftComposer?.effort ?? rememberedDefaults?.effort ?? null),
   );
   const [loadingBlobId, setLoadingBlobId] = useState<string | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const prevFocusComposerNonceRef = useRef(focusComposerNonce);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [popMenu, setPopMenu] = useState<
@@ -3576,6 +3580,18 @@ export function ThreadCanvas({
     activeWorkspaceRepos.length > 0 &&
     !envPrimaryRepoId;
 
+  useEffect(() => {
+    const nonceChanged =
+      focusComposerNonce !== prevFocusComposerNonceRef.current;
+    prevFocusComposerNonceRef.current = focusComposerNonce;
+    if ((!nonceChanged && thread) || isRevoked || envModalOpen) return;
+    if (typeof window === "undefined") return;
+    const rafId = window.requestAnimationFrame(() => {
+      composerTextareaRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [focusComposerNonce, thread?.id, isRevoked, envModalOpen]);
+
   return (
     <section className="main" aria-label="Conversation">
       <header className="topbar">
@@ -4670,6 +4686,7 @@ export function ThreadCanvas({
           )}
 
           <textarea
+            ref={composerTextareaRef}
             placeholder={
               isRevoked
                 ? "Workspace credential changed — messaging disabled"

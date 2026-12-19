@@ -171,6 +171,7 @@ export function App() {
   const [peekThreadId, setPeekThreadId] = useState<string | null>(null);
   const [editEnvNonce, setEditEnvNonce] = useState(0);
   const [newSubthreadNonce, setNewSubthreadNonce] = useState(0);
+  const [focusComposerNonce, setFocusComposerNonce] = useState(0);
   const [legacyGlobalFolders, setLegacyGlobalFolders] = useState<string[]>([]);
   const [legacyDismissedByWs, setLegacyDismissedByWs] = useState<
     Record<string, boolean>
@@ -849,6 +850,7 @@ export function App() {
               keepAwakeActive={state.keepAwakeActive}
               onOpenSearch={() => setShowSearch(true)}
               onCreateThread={() => {
+                setFocusComposerNonce((n) => n + 1);
                 void cockpitStore.startNewThreadDraft(activeWorkspaceId);
               }}
               onSelectThread={(threadId) => {
@@ -882,6 +884,7 @@ export function App() {
             panelHasChanges={panelHasChanges}
             panelRepoCount={panelRepoCount}
             requestEditEnvironmentNonce={editEnvNonce}
+            focusComposerNonce={focusComposerNonce}
             onSelectThread={(threadId) => {
               setPeekThreadId(null);
               void cockpitStore.selectThread(threadId);
