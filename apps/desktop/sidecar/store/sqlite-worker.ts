@@ -51,6 +51,7 @@ export const MAX_MESSAGE_PAGE_LIMIT = 500;
 export const MAX_SNAPSHOT_MESSAGES_BYTES = 3 * 1024 * 1024;
 export const MAX_SNAPSHOT_SERIALIZED_BYTES = 4 * 1024 * 1024;
 export const MAX_EVENTS_PAGE_BYTES = Math.floor(3.5 * 1024 * 1024);
+export const MAX_MESSAGES_PAGE_BYTES = Math.floor(3.5 * 1024 * 1024);
 
 const ATTENTION_EVENT_SQL_LIST = ATTENTION_EVENT_KINDS.map((k) => `'${k}'`).join(",");
 
@@ -1615,6 +1616,155 @@ class SqliteWorkerEngine {
         return row ? this.#buildThreadSummary(row) : null;
       }
 
+      case "get_turn_lifecycle_state": {
+        const threadId = String(params["threadId"]);
+        const turnId =
+          typeof params["turnId"] === "string" && params["turnId"].trim()
+            ? params["turnId"].trim()
+            : null;
+        const interactionId =
+          typeof params["interactionId"] === "string" &&
+          params["interactionId"].trim()
+            ? params["interactionId"].trim()
+            : null;
+        const includeQueued = params["includeQueued"] !== false;
+        const includeSessions = params["includeSessions"] === true;
+        const includeResumeMessages = params["includeResumeMessages"] === true;
+        const includeActiveAttachments =
+          params["includeActiveAttachments"] === true;
+
+        const threadRow = this.#db
+          .prepare("SELECT * FROM threads WHERE id = ?")
+          .get(threadId) as Record<string, unknown> | undefined;
+        if (!threadRow) {
+          throw new Error(`Thread not found: ${threadId}`);
+        }
+        const thread = this.#buildThreadSummary(threadRow);
+        const turnRows = this.#db
+          .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY turn_seq ASC")
+          .all(threadId) as Array<Record<string, unknown>>;
+        const turns = turnRows.map(mapTurn);
+        const turn = turnId ? (turns.find((t) => t.id === turnId) ?? null) : null;
+
+        const interactionRows = (
+          turnId && interactionId
+            ? this.#db
+                .prepare(
+                  "SELECT * FROM interactions WHERE thread_id = ? AND (turn_id = ? OR id = ? OR status = 'pending') ORDER BY created_at ASC",
+                )
+                .all(threadId, turnId, interactionId)
+            : turnId
+              ? this.#db
+                  .prepare(
+                    "SELECT * FROM interactions WHERE thread_id = ? AND (turn_id = ? OR status = 'pending') ORDER BY created_at ASC",
+                  )
+                  .all(threadId, turnId)
+              : interactionId
+                ? this.#db
+                    .prepare(
+                      "SELECT * FROM interactions WHERE thread_id = ? AND (id = ? OR status = 'pending') ORDER BY created_at ASC",
+                    )
+                    .all(threadId, interactionId)
+                : this.#db
+                    .prepare(
+                      "SELECT * FROM interactions WHERE thread_id = ? ORDER BY created_at ASC",
+                    )
+                    .all(threadId)
+        ) as Array<Record<string, unknown>>;
+
+        const toolExecRows = (
+          turnId
+            ? this.#db
+                .prepare(
+                  "SELECT * FROM tool_executions WHERE thread_id = ? AND turn_id = ? ORDER BY created_at ASC",
+                )
+                .all(threadId, turnId)
+            : this.#db
+                .prepare(
+                  "SELECT * FROM tool_executions WHERE thread_id = ? ORDER BY created_at ASC",
+                )
+                .all(threadId)
+        ) as Array<Record<string, unknown>>;
+
+        const queuedInputs = includeQueued
+          ? (
+              this.#db
+                .prepare(
+                  "SELECT * FROM queued_inputs WHERE thread_id = ? AND status = 'queued' ORDER BY position ASC, created_at ASC",
+                )
+                .all(threadId) as Array<Record<string, unknown>>
+            ).map(mapQueuedInput)
+          : [];
+
+        const providerSessions = includeSessions
+          ? (
+              this.#db
+                .prepare(
+                  "SELECT * FROM provider_sessions WHERE thread_id = ? ORDER BY created_at ASC",
+                )
+                .all(threadId) as Array<Record<string, unknown>>
+            ).map(mapProviderSession)
+          : [];
+
+        let assistantMessageForTurn: ThreadMessage | null = null;
+        if (turnId) {
+          const msgRow = this.#db
+            .prepare(
+              "SELECT * FROM messages WHERE thread_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY seq DESC, created_at DESC LIMIT 1",
+            )
+            .get(threadId, turnId) as Record<string, unknown> | undefined;
+          if (msgRow) {
+            assistantMessageForTurn = mapMessage(msgRow);
+          }
+        }
+
+        const resumeMessages = includeResumeMessages
+          ? (
+              this.#db
+                .prepare(
+                  `SELECT * FROM messages
+                   WHERE thread_id = ? AND finalized = 1 AND role IN ('user', 'assistant')
+                   ORDER BY seq DESC, created_at DESC
+                   LIMIT 8`,
+                )
+                .all(threadId) as Array<Record<string, unknown>>
+            )
+              .reverse()
+              .map(mapMessage)
+          : [];
+
+        let activeTurnAttachments: ThreadAttachment[] = [];
+        if (includeActiveAttachments) {
+          const attRows = this.#db
+            .prepare(
+              `SELECT m.attachments_json FROM messages m
+               INNER JOIN turns t ON t.id = m.turn_id
+               WHERE m.thread_id = ? AND t.status IN ('accepted', 'running', 'waiting_interaction')`,
+            )
+            .all(threadId) as Array<{ attachments_json: string }>;
+          for (const r of attRows) {
+            const parsed = safeJsonParse<ThreadAttachment[]>(
+              String(r.attachments_json),
+              [],
+            );
+            activeTurnAttachments = activeTurnAttachments.concat(parsed);
+          }
+        }
+
+        return {
+          thread,
+          turns,
+          turn,
+          interactions: interactionRows.map(mapInteraction),
+          toolExecutions: toolExecRows.map(mapToolExecution),
+          queuedInputs,
+          providerSessions,
+          assistantMessageForTurn,
+          resumeMessages,
+          activeTurnAttachments,
+        };
+      }
+
       case "get_thread_snapshot": {
         const threadId = String(params["threadId"]);
         const rawMsgLimit = Number(
@@ -1904,43 +2054,74 @@ class SqliteWorkerEngine {
         const hasMoreByLimit = descRows.length > limit;
         const candidateRows = hasMoreByLimit ? descRows.slice(0, limit) : descRows;
 
+        const candidateTurnIds = new Set<string>();
+        for (const r of candidateRows) {
+          if (r["turn_id"] != null) {
+            candidateTurnIds.add(String(r["turn_id"]));
+          }
+        }
+        const allReducedToolCalls =
+          candidateTurnIds.size > 0
+            ? reduceToolCallEvents(
+                (
+                  this.#db
+                    .prepare(
+                      "SELECT * FROM thread_events WHERE thread_id = ? AND kind = 'tool_call' ORDER BY seq ASC",
+                    )
+                    .all(threadId) as Array<Record<string, unknown>>
+                ).filter(
+                  (r) =>
+                    r["turn_id"] != null &&
+                    candidateTurnIds.has(String(r["turn_id"])),
+                ),
+              )
+            : [];
+
         const keptDesc: ThreadMessage[] = [];
-        let totalBytes = 0;
+        let keptToolCalls: ThreadToolCallRecord[] = [];
         let droppedByBudget = false;
+
         for (let i = 0; i < candidateRows.length; i++) {
           const mapped = mapMessage(candidateRows[i]!);
-          const msgBytes = Buffer.byteLength(JSON.stringify(mapped), "utf8");
-          if (i > 0 && totalBytes + msgBytes > MAX_SNAPSHOT_MESSAGES_BYTES) {
+          const nextDesc = [...keptDesc, mapped];
+          const nextMessages = [...nextDesc].reverse();
+          const nextTurnIds = new Set<string>();
+          for (const m of nextMessages) {
+            if (m.turnId) nextTurnIds.add(m.turnId);
+          }
+          const nextToolCalls = allReducedToolCalls.filter(
+            (tc) => tc.turnId !== null && nextTurnIds.has(tc.turnId),
+          );
+          const candidateResponse = {
+            messages: nextMessages,
+            toolCalls: nextToolCalls,
+            hasMore: false,
+            oldestSeq: nextMessages[0]!.seq,
+          };
+          const serializedBytes = Buffer.byteLength(
+            JSON.stringify(candidateResponse),
+            "utf8",
+          );
+          if (serializedBytes > MAX_MESSAGES_PAGE_BYTES) {
+            if (i === 0) {
+              throw new Error(
+                `PAYLOAD_TOO_LARGE: Message seq ${mapped.seq} and its tool calls (${serializedBytes} bytes) exceed ${MAX_MESSAGES_PAGE_BYTES} byte NDJSON cap`,
+              );
+            }
             droppedByBudget = true;
             break;
           }
-          totalBytes += msgBytes;
           keptDesc.push(mapped);
+          keptToolCalls = nextToolCalls;
         }
+
         const messages = keptDesc.reverse();
         const hasMore = hasMoreByLimit || droppedByBudget;
         const oldestSeq = messages.length > 0 ? messages[0]!.seq : null;
 
-        const turnIds = new Set<string>();
-        for (const m of messages) {
-          if (m.turnId) turnIds.add(m.turnId);
-        }
-        const toolCallRows =
-          turnIds.size > 0
-            ? (
-                this.#db
-                  .prepare(
-                    "SELECT * FROM thread_events WHERE thread_id = ? AND kind = 'tool_call' ORDER BY seq ASC",
-                  )
-                  .all(threadId) as Array<Record<string, unknown>>
-              ).filter(
-                (r) => r["turn_id"] != null && turnIds.has(String(r["turn_id"])),
-              )
-            : [];
-
         return {
           messages,
-          toolCalls: reduceToolCallEvents(toolCallRows),
+          toolCalls: keptToolCalls,
           hasMore,
           oldestSeq,
         };
@@ -2938,44 +3119,36 @@ class SqliteWorkerEngine {
           .all(threadId, afterSeq, limit + 1) as Array<Record<string, unknown>>;
         const hasMoreByLimit = rows.length > limit;
         const candidateRows = hasMoreByLimit ? rows.slice(0, limit) : rows;
-        const truncateOversizedStrings = (val: unknown, depth = 0): unknown => {
-          if (depth > 5) return val;
-          if (typeof val === "string") {
-            if (Buffer.byteLength(val, "utf8") > 16 * 1024) {
-              return `${truncateUtf8(val, 4 * 1024)}…[truncated]`;
-            }
-            return val;
-          }
-          if (Array.isArray(val)) {
-            return val.slice(0, 50).map((v) => truncateOversizedStrings(v, depth + 1));
-          }
-          if (val && typeof val === "object") {
-            const out: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-              out[k] = truncateOversizedStrings(v, depth + 1);
-            }
-            return out;
-          }
-          return val;
-        };
-
         const events: ThreadEvent[] = [];
         let totalBytes = 0;
         let hitByteCap = false;
         for (let i = 0; i < candidateRows.length; i++) {
           let ev = mapThreadEvent(candidateRows[i]!);
           let evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
-          if (i === 0 && evBytes > MAX_EVENTS_PAGE_BYTES) {
-            const cappedPayload = {
-              ...(truncateOversizedStrings(ev.payload) as Record<string, unknown>),
-              payloadTruncated: true,
-            };
-            ev = { ...ev, payload: cappedPayload } as unknown as ThreadEvent;
-            evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+          if (evBytes > MAX_EVENTS_PAGE_BYTES) {
+            if (
+              ev.kind === "tool_call" &&
+              typeof ev.payload.output === "string"
+            ) {
+              const spill = spillTextToBlob(this.#blobsDir, ev.payload.output);
+              const cappedPayload = {
+                ...ev.payload,
+                output: spill.preview,
+                outputBlobPath: spill.blobPath,
+                outputByteLen: spill.byteLen,
+                outputTruncated: true,
+              };
+              ev = { ...ev, payload: cappedPayload } as unknown as ThreadEvent;
+              evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+            }
             if (evBytes > MAX_EVENTS_PAGE_BYTES) {
-              throw new Error(
-                `PAYLOAD_TOO_LARGE: Thread event seq ${ev.seq} (${evBytes} bytes) exceeds ${MAX_EVENTS_PAGE_BYTES} byte NDJSON cap`,
-              );
+              if (i === 0) {
+                throw new Error(
+                  `PAYLOAD_TOO_LARGE: Thread event seq ${ev.seq} (${evBytes} bytes) exceeds ${MAX_EVENTS_PAGE_BYTES} byte NDJSON cap`,
+                );
+              }
+              hitByteCap = true;
+              break;
             }
           }
           if (i > 0 && totalBytes + evBytes > MAX_EVENTS_PAGE_BYTES) {

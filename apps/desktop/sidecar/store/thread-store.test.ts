@@ -1279,7 +1279,8 @@ describe("ThreadStore + SQLite worker", () => {
       }
       assert.equal(reasonParts.join(""), longReasoning);
 
-      // Single event > 3.5 MiB is safely truncated with payloadTruncated instead of overflowing IPC
+      // P2 #1: Oversized non-tool_call event > 3.5 MiB throws PAYLOAD_TOO_LARGE (never lossy payloadTruncated);
+      // oversized tool_call output spills ONLY output cleanly.
       const giantEv = await store.appendThreadEvent({
         threadId: "th-m1",
         turnId: "turn-m1-2",
@@ -1290,19 +1291,123 @@ describe("ThreadStore + SQLite worker", () => {
           text: "G".repeat(3.8 * 1024 * 1024),
         },
       });
-      const giantPage = await store.listThreadEventsAfter(
+      await assert.rejects(
+        () => store.listThreadEventsAfter("th-m1", giantEv.seq - 1, 10),
+        (err: unknown) =>
+          err instanceof Error && err.message.includes("PAYLOAD_TOO_LARGE"),
+      );
+
+      const giantToolEv = await store.appendThreadEvent({
+        threadId: "th-m1",
+        turnId: "turn-m1-2",
+        kind: "tool_call",
+        payload: {
+          toolCallId: "tc-giant-raw",
+          toolName: "read_huge",
+          canonicalAction: null,
+          riskTier: null,
+          inputSummary: {},
+          status: "succeeded",
+          output: "H".repeat(3.8 * 1024 * 1024),
+        },
+      });
+      const giantToolPage = await store.listThreadEventsAfter(
         "th-m1",
-        giantEv.seq - 1,
+        giantToolEv.seq - 1,
         10,
       );
-      assert.equal(giantPage.events.length, 1);
+      assert.equal(giantToolPage.events.length, 1);
       assert.ok(
-        Buffer.byteLength(JSON.stringify(giantPage), "utf8") <=
+        Buffer.byteLength(JSON.stringify(giantToolPage), "utf8") <=
           3.5 * 1024 * 1024,
       );
       assert.equal(
-        (giantPage.events[0]!.payload as Record<string, unknown>)["payloadTruncated"],
+        (giantToolPage.events[0]!.payload as Record<string, unknown>)["outputTruncated"],
         true,
+      );
+      assert.equal(
+        (giantToolPage.events[0]!.payload as Record<string, unknown>)["payloadTruncated"],
+        undefined,
+      );
+
+      // P2 #2: getMessages enforces 3.5 MiB serialized budget INCLUDING toolCalls
+      await store.createThread({
+        id: "th-msg-cap",
+        title: "Msg Cap",
+        workspaceConnectionId: "local",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+      });
+      // Turn 1 has 2.2 MiB of toolCalls; Turn 2 has 2.0 MiB of toolCalls -> together > 3.5 MiB
+      await store.acceptTurn({
+        threadId: "th-msg-cap",
+        turnId: "t-mc-1",
+        userMessageId: "m-mc-1",
+        text: "Turn 1",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.appendThreadEvent({
+        threadId: "th-msg-cap",
+        turnId: "t-mc-1",
+        kind: "tool_call",
+        payload: {
+          toolCallId: "tc-mc-1",
+          toolName: "t1",
+          canonicalAction: null,
+          riskTier: null,
+          inputSummary: { big: "A".repeat(2_200_000) },
+          status: "succeeded",
+        },
+      });
+      await store.acceptTurn({
+        threadId: "th-msg-cap",
+        turnId: "t-mc-2",
+        userMessageId: "m-mc-2",
+        text: "Turn 2",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.appendThreadEvent({
+        threadId: "th-msg-cap",
+        turnId: "t-mc-2",
+        kind: "tool_call",
+        payload: {
+          toolCallId: "tc-mc-2",
+          toolName: "t2",
+          canonicalAction: null,
+          riskTier: null,
+          inputSummary: { big: "B".repeat(2_000_000) },
+          status: "succeeded",
+        },
+      });
+      const mcPage = await store.getMessages({
+        threadId: "th-msg-cap",
+        beforeSeq: 9999,
+        limit: 10,
+      });
+      assert.equal(mcPage.messages.length, 1);
+      assert.equal(mcPage.messages[0]!.id, "m-mc-2");
+      assert.equal(mcPage.hasMore, true);
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(mcPage), "utf8") <=
+          Math.floor(3.5 * 1024 * 1024),
       );
 
       // P1 #2: listUnreconciledToolExecutions includes unknown_outcome on non-unknown terminal parent turns

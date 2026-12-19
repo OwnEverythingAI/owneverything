@@ -1029,32 +1029,21 @@ export class ThreadHost {
   async #collectProtectedAttachmentPaths(
     threadId: string,
   ): Promise<{ readonly archived: boolean; readonly paths: Set<string> }> {
-    const snap = await this.#store.getThreadSnapshot(threadId);
-    const activeTurnIds = new Set(
-      snap.turns
-        .filter(
-          (t) =>
-            t.status === "accepted" ||
-            t.status === "running" ||
-            t.status === "waiting_interaction",
-        )
-        .map((t) => t.id),
-    );
+    const lifecycle = await this.#store.getTurnLifecycleState(threadId, {
+      includeQueued: true,
+      includeActiveAttachments: true,
+    });
     const protectedPaths = new Set<string>();
-    for (const msg of snap.messages) {
-      if (msg.turnId && activeTurnIds.has(msg.turnId)) {
-        for (const att of msg.attachments) {
-          if (att.path) {
-            try {
-              protectedPaths.add(fs.realpathSync(att.path));
-            } catch {
-              protectedPaths.add(path.resolve(att.path));
-            }
-          }
+    for (const att of lifecycle.activeTurnAttachments) {
+      if (att.path) {
+        try {
+          protectedPaths.add(fs.realpathSync(att.path));
+        } catch {
+          protectedPaths.add(path.resolve(att.path));
         }
       }
     }
-    for (const q of snap.queuedInputs) {
+    for (const q of lifecycle.queuedInputs) {
       if (q.status === "queued") {
         for (const att of q.attachments) {
           if (att.path) {
@@ -1068,7 +1057,7 @@ export class ThreadHost {
       }
     }
     return {
-      archived: snap.thread.archivedAt !== null,
+      archived: lifecycle.thread.archivedAt !== null,
       paths: protectedPaths,
     };
   }
@@ -1718,7 +1707,14 @@ export class ThreadHost {
         params.threadId,
         thread.workspaceConnectionId,
       );
-      return this.#store.getMessages(params);
+      try {
+        return await this.#store.getMessages(params);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("PAYLOAD_TOO_LARGE:")) {
+          throw new SidecarRpcError("PAYLOAD_TOO_LARGE", err.message);
+        }
+        throw err;
+      }
     });
   }
 
@@ -2091,7 +2087,9 @@ export class ThreadHost {
       let worktreeInspection: WorktreeInspection | undefined;
 
       if (archived && options?.removeWorktree === true) {
-        const snap = await this.#store.getThreadSnapshot(threadId);
+        const snap = await this.#store.getTurnLifecycleState(threadId, {
+          includeQueued: true,
+        });
         const hasActiveOrQueued =
           snap.turns.some(
             (t) =>
@@ -2190,7 +2188,10 @@ export class ThreadHost {
       );
     }
     return this.#enqueueThread(params.threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+      const snapshot = await this.#store.getTurnLifecycleState(
+        params.threadId,
+        { includeQueued: false, includeSessions: true },
+      );
       const thread = snapshot.thread;
       await this.#assertThreadPrincipalAccess(
         params.threadId,
@@ -2579,7 +2580,9 @@ export class ThreadHost {
     readonly cwd: string;
     readonly allowedRoots: readonly string[];
   }> {
-    const snapshot = await this.#store.getThreadSnapshot(threadId);
+    const snapshot = await this.#store.getTurnLifecycleState(threadId, {
+      includeQueued: false,
+    });
     const thread = snapshot.thread;
     await this.#assertThreadPrincipalAccess(
       threadId,
@@ -2684,7 +2687,9 @@ export class ThreadHost {
   async inspectWorktree(params: {
     readonly threadId: string;
   }): Promise<WorktreeInspection> {
-    const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+    const snapshot = await this.#store.getTurnLifecycleState(params.threadId, {
+      includeQueued: false,
+    });
     const thread = snapshot.thread;
     await this.#assertThreadPrincipalAccess(
       params.threadId,
@@ -2725,7 +2730,9 @@ export class ThreadHost {
     readonly force?: boolean;
   }): Promise<{ readonly inspection: WorktreeInspection; readonly thread: ThreadSummary }> {
     return this.#enqueueThread(params.threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+      const snapshot = await this.#store.getTurnLifecycleState(params.threadId, {
+        includeQueued: false,
+      });
       const thread = snapshot.thread;
       await this.#assertThreadPrincipalAccess(
         params.threadId,
@@ -3089,7 +3096,9 @@ export class ThreadHost {
     readonly expectedVersion?: number | undefined;
   }): Promise<{ readonly interaction: ThreadInteraction }> {
     return this.#enqueueThread(params.threadId, async () => {
-      const snap = await this.#store.getThreadSnapshot(params.threadId);
+      const snap = await this.#store.getTurnLifecycleState(params.threadId, {
+        includeQueued: false,
+      });
       const existing = snap.interactions.find(
         (i) =>
           i.kind === "workspace_approval_link" &&
@@ -3441,8 +3450,11 @@ export class ThreadHost {
     const threadId = assertSafeThreadId(params.threadId);
     return this.#enqueueThread(threadId, async () => {
       await this.#assertThreadPrincipalAccess(threadId);
-      const snapshot = await this.#store.getThreadSnapshot(threadId);
-      const turn = snapshot.turns.find((t) => t.id === params.turnId);
+      const snapshot = await this.#store.getTurnLifecycleState(threadId, {
+        turnId: params.turnId,
+        includeQueued: false,
+      });
+      const turn = snapshot.turn;
       if (
         !turn ||
         (turn.status !== "waiting_interaction" &&
@@ -3489,8 +3501,11 @@ export class ThreadHost {
   }): Promise<void> {
     const threadId = assertSafeThreadId(params.threadId);
     return this.#enqueueThread(threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(threadId);
-      const turn = snapshot.turns.find((t) => t.id === params.turnId);
+      const snapshot = await this.#store.getTurnLifecycleState(threadId, {
+        turnId: params.turnId,
+        includeQueued: false,
+      });
+      const turn = snapshot.turn;
       if (!turn || turn.status === "interrupted") {
         return;
       }
@@ -3549,8 +3564,11 @@ export class ThreadHost {
   }): Promise<void> {
     const threadId = assertSafeThreadId(params.threadId);
     return this.#enqueueThread(threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(threadId);
-      const turn = snapshot.turns.find((t) => t.id === params.turnId);
+      const snapshot = await this.#store.getTurnLifecycleState(threadId, {
+        turnId: params.turnId,
+        includeQueued: false,
+      });
+      const turn = snapshot.turn;
       if (
         !turn ||
         turn.status === "interrupted" ||
@@ -3599,7 +3617,10 @@ export class ThreadHost {
         await this.#gateway.cancelPendingForTurnAndAwait(params.turnId);
       }
 
-      const latestSnapshot = await this.#store.getThreadSnapshot(threadId);
+      const latestSnapshot = await this.#store.getTurnLifecycleState(threadId, {
+        turnId: params.turnId,
+        includeQueued: false,
+      });
 
       let assistantMessageId: string | null = null;
       const existingBuf = this.#streamBuffers.get(params.turnId);
@@ -3758,11 +3779,19 @@ export class ThreadHost {
     readonly messageLimit?: number;
   }): Promise<ThreadSubscribeResult> {
     return this.#enqueueThread(params.threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(params.threadId, {
-        ...(params.messageLimit !== undefined
-          ? { messageLimit: params.messageLimit }
-          : {}),
-      });
+      let snapshot: ThreadSnapshot;
+      try {
+        snapshot = await this.#store.getThreadSnapshot(params.threadId, {
+          ...(params.messageLimit !== undefined
+            ? { messageLimit: params.messageLimit }
+            : {}),
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("PAYLOAD_TOO_LARGE:")) {
+          throw new SidecarRpcError("PAYLOAD_TOO_LARGE", err.message);
+        }
+        throw err;
+      }
       await this.#assertThreadPrincipalAccess(
         params.threadId,
         snapshot.thread.workspaceConnectionId,
@@ -3779,11 +3808,21 @@ export class ThreadHost {
       this.#threadEpochs.set(params.threadId, epoch);
 
       if (params.afterSeq === undefined) {
-        const tailRes = await this.#store.listThreadEventsAfter(
-          params.threadId,
-          snapshot.lastSeq,
-          params.eventLimit,
-        );
+        let tailRes: ThreadGetEventsResult;
+        try {
+          tailRes = await this.#store.listThreadEventsAfter(
+            params.threadId,
+            snapshot.lastSeq,
+            params.eventLimit,
+          );
+        } catch (err) {
+          subs.delete(subscriptionId);
+          if (subs.size === 0) this.#subscriptions.delete(params.threadId);
+          if (err instanceof Error && err.message.startsWith("PAYLOAD_TOO_LARGE:")) {
+            throw new SidecarRpcError("PAYLOAD_TOO_LARGE", err.message);
+          }
+          throw err;
+        }
         try {
           await this.#assertThreadPrincipalAccess(
             params.threadId,
@@ -3815,11 +3854,21 @@ export class ThreadHost {
       }
 
       const afterSeq = params.afterSeq;
-      const res = await this.#store.listThreadEventsAfter(
-        params.threadId,
-        afterSeq,
-        params.eventLimit,
-      );
+      let res: ThreadGetEventsResult;
+      try {
+        res = await this.#store.listThreadEventsAfter(
+          params.threadId,
+          afterSeq,
+          params.eventLimit,
+        );
+      } catch (err) {
+        subs.delete(subscriptionId);
+        if (subs.size === 0) this.#subscriptions.delete(params.threadId);
+        if (err instanceof Error && err.message.startsWith("PAYLOAD_TOO_LARGE:")) {
+          throw new SidecarRpcError("PAYLOAD_TOO_LARGE", err.message);
+        }
+        throw err;
+      }
       try {
         await this.#assertThreadPrincipalAccess(
           params.threadId,
@@ -3910,8 +3959,12 @@ export class ThreadHost {
     readonly clientRequestId?: string;
     readonly mode?: "normal" | "drain_queued";
   }): Promise<SendTurnResult> {
-    const snapshot = await this.#store.getThreadSnapshot(params.threadId);
-    const thread = snapshot.thread;
+    const lifecycle = await this.#store.getTurnLifecycleState(params.threadId, {
+      includeQueued: false,
+      includeSessions: true,
+      includeResumeMessages: true,
+    });
+    const thread = lifecycle.thread;
     await this.#assertThreadPrincipalAccess(
       thread.id,
       thread.workspaceConnectionId,
@@ -4114,7 +4167,8 @@ export class ThreadHost {
         effectiveModel !== undefined ? effectiveModel : acceptedOrQueued.thread.model;
       void this.#launchTurnAsync({
         thread: acceptedOrQueued.thread,
-        snapshot,
+        providerSessions: lifecycle.providerSessions,
+        resumeMessages: lifecycle.resumeMessages,
         driver,
         providerId,
         model: resolvedModel,
@@ -4145,7 +4199,8 @@ export class ThreadHost {
 
   async #launchTurnAsync(params: {
     readonly thread: ThreadSummary;
-    readonly snapshot: ThreadSnapshot;
+    readonly providerSessions: readonly ProviderSession[];
+    readonly resumeMessages: readonly ThreadMessage[];
     readonly driver: ProviderDriver;
     readonly providerId: string;
     readonly model: string | null;
@@ -4210,7 +4265,8 @@ export class ThreadHost {
 
       const activeSession = await this.#ensureDriverSessionOutsideQueue({
         thread,
-        snapshot: params.snapshot,
+        providerSessions: params.providerSessions,
+        resumeMessages: params.resumeMessages,
         driver: params.driver,
         providerId: params.providerId,
         model: params.model,
@@ -4274,7 +4330,7 @@ export class ThreadHost {
         try {
           if (abortController.signal.aborted || this.#closed) return;
           const freshSummary = buildConversationResumeSummary(
-            params.snapshot.messages,
+            params.resumeMessages,
           );
           const deadRemoteId =
             latestDeadSession.remoteSessionId ??
@@ -4326,7 +4382,8 @@ export class ThreadHost {
 
           const freshSession = await this.#ensureDriverSessionOutsideQueue({
             thread,
-            snapshot: params.snapshot,
+            providerSessions: params.providerSessions,
+            resumeMessages: params.resumeMessages,
             driver: params.driver,
             providerId: params.providerId,
             model: params.model,
@@ -4450,7 +4507,8 @@ export class ThreadHost {
 
   async #ensureDriverSessionOutsideQueue(params: {
     readonly thread: ThreadSummary;
-    readonly snapshot: ThreadSnapshot;
+    readonly providerSessions: readonly ProviderSession[];
+    readonly resumeMessages: readonly ThreadMessage[];
     readonly driver: ProviderDriver;
     readonly providerId: string;
     readonly model: string | null;
@@ -4550,7 +4608,7 @@ export class ThreadHost {
         this.#sessionsByThread.delete(params.thread.id);
         await this.#closeActiveSession(existing, "manual");
       } else if (!forceFresh && params.driver.capabilities.durableResume) {
-        const prior = [...params.snapshot.providerSessions]
+        const prior = [...params.providerSessions]
           .reverse()
           .find(
             (ps) =>
@@ -4706,10 +4764,10 @@ export class ThreadHost {
     if (
       fallbackHistorySummary === null &&
       !resumeRemoteSessionId &&
-      params.snapshot.messages.length > 0 &&
-      params.snapshot.providerSessions.length > 0
+      params.resumeMessages.length > 0 &&
+      params.providerSessions.length > 0
     ) {
-      const built = buildConversationResumeSummary(params.snapshot.messages);
+      const built = buildConversationResumeSummary(params.resumeMessages);
       if (built) {
         fallbackHistorySummary = built;
       }
@@ -4740,7 +4798,7 @@ export class ThreadHost {
           })
           .catch(() => {});
       }
-      for (const ps of params.snapshot.providerSessions) {
+      for (const ps of params.providerSessions) {
         if (
           ps.id !== failedPriorSession?.id &&
           ps.remoteSessionId === resumeRemoteSessionId
@@ -4759,7 +4817,7 @@ export class ThreadHost {
         `Durable resume failed for thread ${params.thread.id} (${resumeRemoteSessionId}), falling back to fresh session: ${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)}`,
       );
       fallbackHistorySummary = buildConversationResumeSummary(
-        params.snapshot.messages,
+        params.resumeMessages,
       );
       started = await startNewSession(null, fallbackHistorySummary);
     }
@@ -4774,8 +4832,11 @@ export class ThreadHost {
 
       if (!abortedOrClosed) {
         try {
-          const latestSnap = await this.#store.getThreadSnapshot(params.thread.id);
-          const latestTurn = latestSnap.turns.find((t) => t.id === params.turnId);
+          const latestSnap = await this.#store.getTurnLifecycleState(
+            params.thread.id,
+            { turnId: params.turnId, includeQueued: false },
+          );
+          const latestTurn = latestSnap.turn;
           if (
             !latestTurn ||
             (latestTurn.status !== "accepted" && latestTurn.status !== "running")
@@ -5050,10 +5111,11 @@ export class ThreadHost {
     readonly finalText?: string | undefined;
     readonly dispatchNextQueued?: boolean;
   }): Promise<boolean> {
-    const initialSnapshot = await this.#store.getThreadSnapshot(params.threadId);
-    const initialTurn = initialSnapshot.turns.find(
-      (t) => t.id === params.turnId,
+    const initialState = await this.#store.getTurnLifecycleState(
+      params.threadId,
+      { turnId: params.turnId, includeQueued: false },
     );
+    const initialTurn = initialState.turn;
     if (
       !initialTurn ||
       initialTurn.status === "completed" ||
@@ -5084,8 +5146,11 @@ export class ThreadHost {
       await this.#gateway.cancelPendingForTurnAndAwait(params.turnId);
     }
 
-    // Re-read snapshot AFTER gateway fencing so settled dispatches / denied confirmations are observed.
-    const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+    // Re-read lifecycle state AFTER gateway fencing so settled dispatches / denied confirmations are observed.
+    const snapshot = await this.#store.getTurnLifecycleState(params.threadId, {
+      turnId: params.turnId,
+      includeQueued: false,
+    });
 
     if (params.status === "completed" && params.finalText) {
       const existingBuf = this.#streamBuffers.get(params.turnId);
@@ -5105,10 +5170,7 @@ export class ThreadHost {
 
     const flushedMsg = await this.#flushStreamBuffer(params.turnId, true);
     const existingAssistantMsg =
-      flushedMsg ??
-      [...snapshot.messages]
-        .reverse()
-        .find((m) => m.turnId === params.turnId && m.role === "assistant");
+      flushedMsg ?? snapshot.assistantMessageForTurn ?? undefined;
 
     let effectiveStatus: TurnStatus = params.status;
     let effectiveErrorMessage = params.errorMessage ?? null;
@@ -5291,8 +5353,11 @@ export class ThreadHost {
         if (!activeEntry) {
           return;
         }
-        const snapshot = await this.#store.getThreadSnapshot(threadId);
-        const turn = snapshot.turns.find((t) => t.id === event.turnId);
+        const snapshot = await this.#store.getTurnLifecycleState(threadId, {
+          turnId: event.turnId,
+          includeQueued: false,
+        });
+        const turn = snapshot.turn;
         if (!turn || turn.status !== "accepted") return;
         const res = await this.#store.updateTurnStatus({
           turnId: event.turnId,
@@ -5609,7 +5674,9 @@ export class ThreadHost {
       }
     }
     return this.#enqueueThread(threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(threadId);
+      const snapshot = await this.#store.getTurnLifecycleState(threadId, {
+        includeQueued: false,
+      });
       await this.#assertThreadPrincipalAccess(
         threadId,
         snapshot.thread.workspaceConnectionId,
@@ -5766,7 +5833,10 @@ export class ThreadHost {
     readonly note?: string;
   }): Promise<{ readonly interaction: ThreadInteraction }> {
     return this.#enqueueThread(params.threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+      const snapshot = await this.#store.getTurnLifecycleState(
+        params.threadId,
+        { interactionId: params.interactionId, includeQueued: false },
+      );
       await this.#assertThreadPrincipalAccess(
         params.threadId,
         snapshot.thread.workspaceConnectionId,
@@ -5819,7 +5889,10 @@ export class ThreadHost {
               : {}),
           });
           await this.#hooks.onResolveDesktopConfirmation?.(params);
-          const refreshed = await this.#store.getThreadSnapshot(params.threadId);
+          const refreshed = await this.#store.getTurnLifecycleState(
+            params.threadId,
+            { interactionId: params.interactionId, includeQueued: false },
+          );
           const updated = refreshed.interactions.find(
             (i) => i.id === params.interactionId,
           );

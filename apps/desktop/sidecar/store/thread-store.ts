@@ -46,6 +46,19 @@ export interface StrandedTurnRecord {
   readonly toolExecutions: readonly ToolExecution[];
 }
 
+export interface TurnLifecycleState {
+  readonly thread: ThreadSummary;
+  readonly turns: readonly ThreadTurn[];
+  readonly turn: ThreadTurn | null;
+  readonly interactions: readonly ThreadInteraction[];
+  readonly toolExecutions: readonly ToolExecution[];
+  readonly queuedInputs: readonly QueuedInput[];
+  readonly providerSessions: readonly ProviderSession[];
+  readonly assistantMessageForTurn: ThreadMessage | null;
+  readonly resumeMessages: readonly ThreadMessage[];
+  readonly activeTurnAttachments: readonly ThreadAttachment[];
+}
+
 interface WorkerResponse {
   readonly id: string;
   readonly ok: boolean;
@@ -253,6 +266,38 @@ export class ThreadStore {
 
   getThread(threadId: string): Promise<ThreadSummary | null> {
     return this.#call("get_thread", { threadId });
+  }
+
+  getTurnLifecycleState(
+    threadId: string,
+    options?: {
+      readonly turnId?: string;
+      readonly interactionId?: string;
+      readonly includeQueued?: boolean;
+      readonly includeSessions?: boolean;
+      readonly includeResumeMessages?: boolean;
+      readonly includeActiveAttachments?: boolean;
+    },
+  ): Promise<TurnLifecycleState> {
+    return this.#call("get_turn_lifecycle_state", {
+      threadId,
+      ...(options?.turnId !== undefined ? { turnId: options.turnId } : {}),
+      ...(options?.interactionId !== undefined
+        ? { interactionId: options.interactionId }
+        : {}),
+      ...(options?.includeQueued !== undefined
+        ? { includeQueued: options.includeQueued }
+        : {}),
+      ...(options?.includeSessions !== undefined
+        ? { includeSessions: options.includeSessions }
+        : {}),
+      ...(options?.includeResumeMessages !== undefined
+        ? { includeResumeMessages: options.includeResumeMessages }
+        : {}),
+      ...(options?.includeActiveAttachments !== undefined
+        ? { includeActiveAttachments: options.includeActiveAttachments }
+        : {}),
+    });
   }
 
   getThreadSnapshot(

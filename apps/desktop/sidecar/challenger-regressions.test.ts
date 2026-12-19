@@ -1942,7 +1942,7 @@ rl.on("line", async (line) => {
     }
   });
 
-  it("Re-review P2 #4: escape-heavy getMessageBlob honors maxBytes JSON size, oversized single event is truncated cleanly in getEvents, and oversized protected snapshot rejects with PAYLOAD_TOO_LARGE", async () => {
+  it("Re-review P2 #4: escape-heavy getMessageBlob honors maxBytes, oversized authoritative event throws PAYLOAD_TOO_LARGE while tool_call spills only output, getMessages enforces 3.5 MiB cap with toolCalls, and oversized protected snapshot throws PAYLOAD_TOO_LARGE", async () => {
     const appDataDir = makeTempDir("oe-astra-rr-p2-4-");
     const store = await ThreadStore.open({
       dbPath: path.join(appDataDir, "threads.db"),
@@ -2001,30 +2001,119 @@ rl.on("line", async (line) => {
       assert.ok(chunkCount >= 8, `Expected >= 8 escape-bounded chunks, got ${chunkCount}`);
       assert.equal(assembled, escapeHeavy);
 
-      // (b) Single oversized >3.5 MiB event gets bounded/truncated cleanly in getEvents
+      // (b) Oversized >3.5 MiB authoritative non-tool_call event rejects with PAYLOAD_TOO_LARGE (no lossy payloadTruncated),
+      // while oversized tool_call event spills only `output` (`outputTruncated: true`)
       const giantStr = "G".repeat(3_900_000);
-      const giantEv = await store.appendThreadEvent({
+      const giantDiagEv = await store.appendThreadEvent({
         threadId: thread.id,
         kind: "diagnostic",
         payload: { oversizedDetail: giantStr },
       });
-      const evPage = await host.getEvents({
-        threadId: thread.id,
-        afterSeq: giantEv.seq - 1,
-        limit: 10,
-      });
-      const evPageBytes = Buffer.byteLength(JSON.stringify(evPage), "utf8");
-      assert.ok(
-        evPageBytes <= Math.floor(3.5 * 1024 * 1024),
-        `getEvents page (${evPageBytes}) must stay <= 3.5 MiB`,
-      );
-      assert.equal(evPage.events.length, 1);
-      assert.equal(
-        (evPage.events[0]!.payload as Record<string, unknown>)["payloadTruncated"],
-        true,
+      await assert.rejects(
+        () =>
+          host.getEvents({
+            threadId: thread.id,
+            afterSeq: giantDiagEv.seq - 1,
+            limit: 1,
+          }),
+        (err: unknown) =>
+          err instanceof Error &&
+          ((err as { code?: string }).code === "PAYLOAD_TOO_LARGE" ||
+            err.message.includes("PAYLOAD_TOO_LARGE")),
       );
 
-      // (c) Oversized protected snapshot (pending interactions cannot be trimmed) throws PAYLOAD_TOO_LARGE
+      const giantToolEv = await store.appendThreadEvent({
+        threadId: thread.id,
+        kind: "tool_call",
+        payload: {
+          toolCallId: "tc-giant-output",
+          toolName: "bulk_export",
+          canonicalAction: "bulk.export",
+          riskTier: "read",
+          inputSummary: { query: "all" },
+          status: "succeeded",
+          output: giantStr,
+        },
+      });
+      const toolEvPage = await host.getEvents({
+        threadId: thread.id,
+        afterSeq: giantToolEv.seq - 1,
+        limit: 10,
+      });
+      const toolEvBytes = Buffer.byteLength(JSON.stringify(toolEvPage), "utf8");
+      assert.ok(
+        toolEvBytes <= Math.floor(3.5 * 1024 * 1024),
+        `tool_call getEvents page (${toolEvBytes}) must stay <= 3.5 MiB`,
+      );
+      assert.equal(toolEvPage.events.length, 1);
+      const toolPayload = toolEvPage.events[0]!.payload as Record<string, unknown>;
+      assert.equal(toolPayload["outputTruncated"], true);
+      assert.equal(toolPayload["payloadTruncated"], undefined);
+      assert.equal(toolPayload["toolCallId"], "tc-giant-output");
+
+      // (c) getMessages enforces 3.5 MiB serialized byte budget including associated toolCalls
+      const msgThread = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "fake",
+        capabilityProfile: "business",
+        title: "getMessages 3.5 MiB Budget",
+      });
+      const toolOut28Kb = "M".repeat(28_000);
+      for (let t = 0; t < 6; t++) {
+        const turnId = `turn-msg-cap-${t}`;
+        await store.acceptTurn({
+          threadId: msgThread.thread.id,
+          turnId,
+          userMessageId: `msg-u-cap-${t}`,
+          text: `Turn ${t}`,
+          attachments: [],
+          providerSessionId: null,
+          principalKind: "owner",
+          triggerKind: "user",
+        });
+        for (let k = 0; k < 28; k++) {
+          await store.appendThreadEvent({
+            threadId: msgThread.thread.id,
+            turnId,
+            kind: "tool_call",
+            payload: {
+              toolCallId: `tc-cap-${t}-${k}`,
+              toolName: "read_item",
+              canonicalAction: "item.read",
+              riskTier: "read",
+              inputSummary: { t, k },
+              status: "succeeded",
+              output: toolOut28Kb,
+            },
+          });
+        }
+        await store.updateTurnStatus({
+          turnId,
+          threadId: msgThread.thread.id,
+          status: "completed",
+          finishedAt: new Date().toISOString(),
+          eventKind: "turn_completed",
+          eventPayload: { turnId },
+        });
+      }
+
+      const maxMessagesBytes = Math.floor(3.5 * 1024 * 1024);
+      const page1 = await host.getMessages({
+        threadId: msgThread.thread.id,
+        beforeSeq: 9999,
+        limit: 100,
+      });
+      const page1Bytes = Buffer.byteLength(JSON.stringify(page1), "utf8");
+      assert.ok(
+        page1Bytes <= maxMessagesBytes,
+        `getMessages page (${page1Bytes} bytes) exceeded 3.5 MiB cap (${maxMessagesBytes})`,
+      );
+      assert.equal(page1.hasMore, true);
+      assert.ok(page1.messages.length > 0 && page1.messages.length < 6);
+      assert.ok(page1.toolCalls.length > 0);
+      assert.ok(page1.oldestSeq !== null);
+
+      // (d) Oversized protected snapshot (pending interactions cannot be trimmed) throws PAYLOAD_TOO_LARGE
       const chunk25Kb = "P".repeat(25_000);
       for (let i = 0; i < 180; i++) {
         await store.createInteraction({
@@ -2046,6 +2135,205 @@ rl.on("line", async (line) => {
       );
     } finally {
       await host.close();
+      await store.close();
+    }
+  });
+
+  it("Astra P1 lifecycle decoupling: >4 MiB protected snapshot (PAYLOAD_TOO_LARGE) does not block turn completion or interrupt(), terminalizing turns and releasing SessionPool slot", async () => {
+    const appDataDir = makeTempDir("oe-astra-p1-lifecycle-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const pool = new SessionPool({ maxConcurrentTurns: 1, maxWarmProcesses: 2 });
+
+    let completeTurn1Now: (() => void) | null = null;
+    let turn2Aborted = false;
+
+    const lifecycleDriver: ProviderDriver = {
+      capabilities: {
+        id: "fake",
+        displayName: "Fake Lifecycle",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: false,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      async probe() {
+        return {
+          providerId: "fake",
+          available: true,
+          version: "1.0.0",
+          binaryPath: "fake",
+          installed: true,
+          authenticated: true,
+          checkedAt: new Date().toISOString(),
+        };
+      },
+      async startOrResumeSession(params, emit) {
+        let abortCurrent: (() => void) | null = null;
+        return {
+          sessionId: params.sessionId,
+          remoteSessionId: null,
+          providerVersion: "1.0.0",
+          async sendTurn(input) {
+            emit({ type: "turn_started", turnId: input.turnId });
+            if (input.prompt.trimEnd().endsWith("HOLD_FOR_COMPLETE")) {
+              void new Promise<void>((resolve) => {
+                completeTurn1Now = resolve;
+              }).then(() => {
+                emit({
+                  type: "assistant_delta",
+                  turnId: input.turnId,
+                  delta: "Completed cleanly despite 4MiB snapshot",
+                });
+                emit({
+                  type: "turn_completed",
+                  turnId: input.turnId,
+                  finalText: "Completed cleanly despite 4MiB snapshot",
+                });
+              });
+              return { accepted: true as const };
+            }
+            if (input.prompt.trimEnd().endsWith("HOLD_FOR_INTERRUPT")) {
+              void new Promise<void>((resolve) => {
+                abortCurrent = resolve;
+              }).then(() => {
+                turn2Aborted = true;
+                emit({
+                  type: "turn_interrupted",
+                  turnId: input.turnId,
+                  reason: "user_interrupt",
+                });
+              });
+              return { accepted: true as const };
+            }
+            emit({ type: "assistant_delta", turnId: input.turnId, delta: "Slot free" });
+            emit({ type: "turn_completed", turnId: input.turnId, finalText: "Slot free" });
+            return { accepted: true as const };
+          },
+          async interrupt() {
+            abortCurrent?.();
+          },
+          async resolveInteraction() {},
+          async close() {},
+        };
+      },
+    };
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [lifecycleDriver],
+      defaultProviderId: "fake",
+      sessionPool: pool,
+    });
+
+    const chunk25Kb = "Q".repeat(25_000);
+    const seedOversizedProtectedSnapshot = async (tid: string, prefix: string) => {
+      for (let i = 0; i < 180; i++) {
+        await store.createInteraction({
+          id: `${prefix}-${i}`,
+          threadId: tid,
+          turnId: null,
+          kind: "desktop_confirmation",
+          title: `Oversized Protected Pending ${i}`,
+          payload: { details: chunk25Kb, index: i },
+        });
+      }
+      await assert.rejects(
+        () => host.getThreadSnapshot(tid),
+        (err: unknown) =>
+          err instanceof Error &&
+          ((err as { code?: string }).code === "PAYLOAD_TOO_LARGE" ||
+            err.message.includes("PAYLOAD_TOO_LARGE")),
+      );
+    };
+
+    const listAllEvents = async (tid: string) => {
+      const collected: import("./types.ts").ThreadEvent[] = [];
+      let afterSeq = 0;
+      while (true) {
+        const page = await host.getEvents({ threadId: tid, afterSeq, limit: 500 });
+        collected.push(...page.events);
+        if (!page.hasMore) break;
+        afterSeq = page.nextAfterSeq;
+      }
+      return collected;
+    };
+
+    try {
+      // Case 1: Turn completion succeeds while getThreadSnapshot rejects PAYLOAD_TOO_LARGE
+      const t1 = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "fake",
+        capabilityProfile: "business",
+        title: "Complete Under PAYLOAD_TOO_LARGE",
+      });
+      const sent1 = await host.sendTurn({
+        threadId: t1.thread.id,
+        text: "HOLD_FOR_COMPLETE",
+      });
+      await waitUntilAstra(() => completeTurn1Now !== null);
+
+      await seedOversizedProtectedSnapshot(t1.thread.id, "ix-comp");
+      completeTurn1Now!();
+
+      await waitUntilAstra(async () => {
+        const events = await listAllEvents(t1.thread.id);
+        return events.some(
+          (e) => e.kind === "turn_completed" && e.turnId === sent1.turnId,
+        );
+      });
+      assert.equal(host.activeTurnsCount, 0);
+      assert.equal(pool.getStats().activeTurns, 0);
+
+      // Case 2: interrupt() succeeds while getThreadSnapshot rejects PAYLOAD_TOO_LARGE
+      const t2 = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "fake",
+        capabilityProfile: "business",
+        title: "Interrupt Under PAYLOAD_TOO_LARGE",
+      });
+      const sent2 = await host.sendTurn({
+        threadId: t2.thread.id,
+        text: "HOLD_FOR_INTERRUPT",
+      });
+      await waitUntilAstra(() => pool.getStats().activeTurns === 1);
+
+      await seedOversizedProtectedSnapshot(t2.thread.id, "ix-int");
+      await host.interrupt(t2.thread.id);
+
+      await waitUntilAstra(async () => {
+        const events = await listAllEvents(t2.thread.id);
+        return (
+          turn2Aborted &&
+          events.some(
+            (e) => e.kind === "turn_interrupted" && e.turnId === sent2.turnId,
+          )
+        );
+      });
+      assert.equal(host.activeTurnsCount, 0);
+      assert.equal(pool.getStats().activeTurns, 0);
+
+      // Verify SessionPool slot (maxConcurrentTurns: 1) was cleanly released for a fresh thread
+      const t3 = await host.createThread({
+        workspaceConnectionId: "local",
+        providerId: "fake",
+        capabilityProfile: "business",
+        title: "Post-Release Turn",
+      });
+      await host.sendTurn({ threadId: t3.thread.id, text: "RUN_NORMALLY" });
+      await waitUntilAstra(async () => {
+        const snap3 = await host.getThreadSnapshot(t3.thread.id);
+        return snap3.turns.length === 1 && snap3.turns[0]!.status === "completed";
+      });
+    } finally {
+      await host.close();
+      await pool.close();
       await store.close();
     }
   });

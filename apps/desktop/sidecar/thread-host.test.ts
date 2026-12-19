@@ -4556,6 +4556,38 @@ rl.on("line", async (line) => {
       const rejSnap = await host.getThreadSnapshot(permRejThread.id);
       assert.equal(rejSnap.queuedInputs.length, 0);
       assert.equal(rejSnap.turns[0]!.id, turnPermBase.turnId);
+
+      // --- P1 Lifecycle Decoupling: sendTurn / interrupt / resolveInteraction succeed even when getThreadSnapshot throws PAYLOAD_TOO_LARGE ---
+      const { thread: bigThread } = await host.createThread({
+        workspaceConnectionId: "ws-astra",
+        providerId: "fake",
+      });
+      const bigPayload = "X".repeat(25_000);
+      for (let i = 0; i < 180; i++) {
+        await store.createInteraction({
+          id: `ix-big-life-${i}`,
+          threadId: bigThread.id,
+          turnId: null,
+          kind: "desktop_confirmation",
+          title: `Big pending ${i}`,
+          payload: { bigPayload, idx: i },
+        });
+      }
+      await assert.rejects(
+        () => host.getThreadSnapshot(bigThread.id),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "PAYLOAD_TOO_LARGE",
+      );
+      // Lifecycle calls MUST still succeed cleanly!
+      const lifeTurn = await host.sendTurn({
+        threadId: bigThread.id,
+        text: "[delay:40]Run on oversized-snapshot thread",
+      });
+      assert.equal(lifeTurn.queued, false);
+      const intrBig = await host.interrupt(bigThread.id);
+      assert.equal(intrBig.interrupted, true);
+      assert.equal(host.activeTurnsCount, 0);
     } finally {
       await host.close();
       await gateway.close();
