@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, gt, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   EmailDispatchCheckInput,
@@ -22,6 +22,7 @@ import { memberships, user } from "../auth/schema.ts";
 import type { ServerPlugin } from "../plugins/server.ts";
 import type { RolePermissions } from "../auth/index.ts";
 import { workspaceManifest } from "./manifest.ts";
+import { loadApprovalPolicyStrict } from "./approval-policy.ts";
 import { requireWorkspaceMember } from "./members.ts";
 import { registerAgentCredentialActions } from "./credentials.ts";
 import { registerPersonalTokenActions } from "./personal-tokens.ts";
@@ -58,7 +59,11 @@ import {
 } from "./apps.ts";
 import { workspaceApps } from "./app-schema.ts";
 import { registerCustomModuleActions } from "./custom-modules.ts";
-import { workspaceApprovals } from "./approval-schema.ts";
+import {
+  workspaceApprovals,
+  workspaceGrantState,
+} from "./approval-schema.ts";
+import { ONGOING_DORMANCY_MS } from "./approval-policy.ts";
 import { APPROVAL_MANAGE, registerApprovalActions } from "./approvals.ts";
 import { registerConnectionActions } from "./connections.ts";
 import { registerEmailConnectionActions } from "../email/connections.ts";
@@ -831,13 +836,52 @@ export function createWorkspacePlugin(options?: {
               isNotNull(workspaceApprovals.vetoExpiresAt),
             ),
           );
-        const candidates = [earliestPending?.nextAt, earliestVeto?.nextAt]
-          .map((value) => {
-            if (!value) return null;
-            const date = value instanceof Date ? value : new Date(value);
-            return Number.isNaN(date.getTime()) ? null : date.getTime() + 5;
+        const [earliestCheckIn] = await db
+          .select({
+            nextAt: sql<Date | string | null>`min(${workspaceGrantState.nextCheckInDueAt})`,
           })
-          .filter((ms): ms is number => ms !== null);
+          .from(workspaceGrantState)
+          .where(
+            and(
+              eq(workspaceGrantState.organizationId, organizationId),
+              isNotNull(workspaceGrantState.nextCheckInDueAt),
+              isNull(workspaceGrantState.pausedAt),
+              isNull(workspaceGrantState.degradedToVetoAt),
+            ),
+          );
+        const [earliestDormancyAnchor] = await db
+          .select({
+            anchorAt: sql<Date | string | null>`min(coalesce(greatest(${workspaceGrantState.lastExecutedAt}, ${workspaceGrantState.lastCheckedInAt}), ${workspaceGrantState.lastExecutedAt}, ${workspaceGrantState.lastCheckedInAt}))`,
+          })
+          .from(workspaceGrantState)
+          .where(
+            and(
+              eq(workspaceGrantState.organizationId, organizationId),
+              isNotNull(workspaceGrantState.nextCheckInDueAt),
+              isNull(workspaceGrantState.pausedAt),
+              isNull(workspaceGrantState.dormantExpiredAt),
+            ),
+          );
+        const dormancyDueMs = earliestDormancyAnchor?.anchorAt
+          ? (() => {
+              const d =
+                earliestDormancyAnchor.anchorAt instanceof Date
+                  ? earliestDormancyAnchor.anchorAt
+                  : new Date(earliestDormancyAnchor.anchorAt);
+              return Number.isNaN(d.getTime())
+                ? null
+                : d.getTime() + ONGOING_DORMANCY_MS + 5;
+            })()
+          : null;
+        const candidates = [
+          ...[earliestPending?.nextAt, earliestVeto?.nextAt, earliestCheckIn?.nextAt]
+            .map((value) => {
+              if (!value) return null;
+              const date = value instanceof Date ? value : new Date(value);
+              return Number.isNaN(date.getTime()) ? null : date.getTime() + 5;
+            }),
+          dormancyDueMs,
+        ].filter((ms): ms is number => ms !== null);
         if (candidates.length === 0) return null;
         return new Date(Math.min(...candidates));
       },
@@ -863,7 +907,74 @@ export function createWorkspacePlugin(options?: {
             ),
           )
           .limit(1);
-        if (!due) return false;
+        const [dueGrant] = due
+          ? [undefined]
+          : await db
+              .select({ grantId: workspaceGrantState.grantId })
+              .from(workspaceGrantState)
+              .where(
+                and(
+                  eq(workspaceGrantState.organizationId, organizationId),
+                  isNull(workspaceGrantState.pausedAt),
+                  isNotNull(workspaceGrantState.nextCheckInDueAt),
+                  or(
+                    and(
+                      isNull(workspaceGrantState.degradedToVetoAt),
+                      sql`${workspaceGrantState.nextCheckInDueAt} <= clock_timestamp()`,
+                    ),
+                    and(
+                      isNull(workspaceGrantState.dormantExpiredAt),
+                      sql`coalesce(greatest(${workspaceGrantState.lastExecutedAt}, ${workspaceGrantState.lastCheckedInAt}), ${workspaceGrantState.lastExecutedAt}, ${workspaceGrantState.lastCheckedInAt}) <= clock_timestamp() - interval '30 days'`,
+                    ),
+                  ),
+                ),
+              )
+              .limit(1);
+        let dueStandingSuspension = false;
+        if (!due && !dueGrant) {
+          const { content: livePolicy } = await loadApprovalPolicyStrict(
+            db,
+            organizationId,
+          );
+          const enabledGrantCreators = [
+            ...new Set(
+              livePolicy.trustGrants
+                .filter((g) => g.enabled && g.createdByUserId)
+                .map((g) => g.createdByUserId),
+            ),
+          ];
+          if (enabledGrantCreators.length > 0) {
+            const [ownerRows, stateRows] = await Promise.all([
+              db
+                .select({ userId: memberships.userId, role: memberships.role })
+                .from(memberships)
+                .where(
+                  and(
+                    eq(memberships.organizationId, organizationId),
+                    inArray(memberships.userId, enabledGrantCreators),
+                  ),
+                ),
+              db
+                .select({
+                  grantId: workspaceGrantState.grantId,
+                  pausedAt: workspaceGrantState.pausedAt,
+                })
+                .from(workspaceGrantState)
+                .where(eq(workspaceGrantState.organizationId, organizationId)),
+            ]);
+            const roleByUser = new Map(ownerRows.map((m) => [m.userId, m.role]));
+            const stateByGrant = new Map(
+              stateRows.map((s) => [s.grantId, s.pausedAt]),
+            );
+            dueStandingSuspension = livePolicy.trustGrants.some(
+              (g) =>
+                g.enabled &&
+                roleByUser.get(g.createdByUserId) !== "owner" &&
+                (stateByGrant.get(g.id) ?? null) === null,
+            );
+          }
+        }
+        if (!due && !dueGrant && !dueStandingSuspension) return false;
         const result = (await runtime.execute(
           "workspace.approval.expireSweep",
           { limit: 100 },
@@ -877,11 +988,13 @@ export function createWorkspacePlugin(options?: {
           expiredCount: number;
           vetoExecutedCount?: number;
           vetoEscalatedCount?: number;
+          grantLifecycleUpdatedCount?: number;
         };
         return (
           result.expiredCount +
             (result.vetoExecutedCount ?? 0) +
-            (result.vetoEscalatedCount ?? 0) >
+            (result.vetoEscalatedCount ?? 0) +
+            (result.grantLifecycleUpdatedCount ?? 0) >
           0
         );
       },

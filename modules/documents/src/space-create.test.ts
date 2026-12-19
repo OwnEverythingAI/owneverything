@@ -78,4 +78,11 @@ test("documents.space.create is exposed for Personal AI Connections and blocked 
       (a) => a.name === "documents.space.create",
     ),
   );
+  assert.deepEqual(actions.get("documents.space.share").governanceCategories, [
+    "compliance",
+  ]);
+  assert.deepEqual(
+    actions.get("documents.revision.restore").governanceCategories,
+    ["destructive"],
+  );
 });

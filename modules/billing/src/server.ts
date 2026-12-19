@@ -15,6 +15,7 @@ import {
   BillingUnappliedPaymentView,
   CreateBillingInvoice,
   CreateBillingPaymentLink,
+  ExecutionAuthorizationPort,
   GetBillingInvoice,
   ListBillingInvoices,
   ListBillingUnappliedPayments,
@@ -180,7 +181,10 @@ async function requireMemberWriter(ctx: ActionContext) {
 async function resolveSendActor(
   ctx: ActionContext,
   rolePermissions?: BillingServerPluginConfig["rolePermissions"],
-  options?: { allowUnapprovedAutomation?: boolean },
+  options?: {
+    allowUnapprovedAutomation?: boolean;
+    ports?: Parameters<ServerPlugin["install"]>[0]["ports"];
+  },
 ): Promise<{ kind: string; id: string }> {
   if (ctx.approvedBy) {
     const approverRole = await workspaceRole(
@@ -206,10 +210,51 @@ async function resolveSendActor(
       throw new ActionError("FORBIDDEN", "An owner or editor is required");
     }
     if (ctx.actor.automation && !options?.allowUnapprovedAutomation) {
-      throw new ActionError(
-        "FORBIDDEN",
-        "Automation invoice sends require human confirmation",
+      if (!ctx.executionAuthorizationId || !options?.ports) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Automation invoice sends require human confirmation",
+        );
+      }
+      const authPort = options.ports.get(ExecutionAuthorizationPort);
+      if (!authPort) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Automation invoice sends require human confirmation",
+        );
+      }
+      const authRes = await authPort.verifyInTx(ctx.tx, {
+        organizationId: ctx.organizationId,
+        executionAuthorizationId: ctx.executionAuthorizationId,
+        action: "billing.invoice.send",
+        expectedResponsibleMemberId: ctx.actor.id,
+        requireUnpausedGrant: true,
+      });
+      if (
+        !authRes.ok ||
+        (authRes.basis !== "policy_grant" && authRes.basis !== "veto_elapsed")
+      ) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Automation invoice sends require human confirmation",
+        );
+      }
+      const grantRole = await workspaceRole(
+        ctx.tx,
+        ctx.organizationId,
+        authRes.responsibleMemberId,
       );
+      if (grantRole !== "owner" && grantRole !== "editor") {
+        throw new ActionError("FORBIDDEN", "An owner or editor is required");
+      }
+      if (
+        rolePermissions &&
+        (!rolePermissions[grantRole].includes("billing:send") ||
+          !rolePermissions[grantRole].includes("billing:read"))
+      ) {
+        throw new ActionError("FORBIDDEN", "Actor lacks billing send permission");
+      }
+      return { kind: "user", id: authRes.responsibleMemberId };
     }
     return { kind: "user", id: ctx.actor.id };
   }
@@ -782,6 +827,7 @@ export function createBillingServerPlugin(
         mutation: true,
         riskTier: "external_effect",
         externalSend: true,
+        allowPolicyGrant: true,
         governanceCategories: ["money_movement"],
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
@@ -836,8 +882,45 @@ export function createBillingServerPlugin(
             );
           }
         },
-        approvalPolicyFacts: async (input, ctx) =>
-          loadInvoicePolicyFacts(ctx, input.id),
+        approvalPolicyFacts: async (input, ctx) => {
+          const [invoice] = await ctx.tx
+            .select({
+              id: billingInvoices.id,
+              totalMinor: billingInvoices.totalMinor,
+              currency: billingInvoices.currency,
+              recipientEmail: billingInvoices.recipientEmail,
+            })
+            .from(billingInvoices)
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                eq(billingInvoices.id, input.id),
+              ),
+            )
+            .limit(1)
+            .for("update");
+          if (!invoice) return {};
+          const settings = await billingConfiguration(
+            ctx.tx,
+            ctx.organizationId,
+          );
+          const recipient = input.recipientEmail ?? invoice.recipientEmail ?? null;
+          return {
+            amountMinor: invoice.totalMinor,
+            currency: invoice.currency,
+            externalSend: true,
+            recipientCount: 1,
+            recipientEmail: recipient ? recipient.trim().toLowerCase() : null,
+            ...(settings.emailFromAddress
+              ? { senderId: settings.emailFromAddress }
+              : {}),
+            targetRecordRef: {
+              module: "billing",
+              type: "invoice",
+              id: invoice.id,
+            },
+          };
+        },
         approvalSummary: async (input, ctx) => {
           const invoice = await loadInvoice(ctx, input.id);
           const recipient = input.recipientEmail ?? invoice.recipientEmail;
@@ -910,7 +993,9 @@ export function createBillingServerPlugin(
           };
         },
         handler: async (input, ctx) => {
-          const actor = await resolveSendActor(ctx, config.rolePermissions);
+          const actor = await resolveSendActor(ctx, config.rolePermissions, {
+            ports: context.ports,
+          });
           const current = await loadInvoice(ctx, input.id, true);
           if (
             input.expectedVersion !== undefined &&
@@ -956,6 +1041,75 @@ export function createBillingServerPlugin(
             ctx.tx,
             ctx.organizationId,
           );
+          if (ctx.executionAuthorizationId) {
+            const authPort = context.ports.get(ExecutionAuthorizationPort);
+            if (!authPort) {
+              throw new ActionError(
+                "CONFLICT",
+                "Execution authorization service unavailable",
+              );
+            }
+            const authRes = await authPort.verifyInTx(ctx.tx, {
+              organizationId: ctx.organizationId,
+              executionAuthorizationId: ctx.executionAuthorizationId,
+              action: "billing.invoice.send",
+              expectedTargetRecordRef: {
+                module: "billing",
+                type: "invoice",
+                id: current.id,
+              },
+              ...(actor.kind === "user" && !ctx.approvedBy
+                ? { expectedResponsibleMemberId: actor.id }
+                : {}),
+              requireUnpausedGrant: true,
+            });
+            if (!authRes.ok) {
+              throw new ActionError("CONFLICT", authRes.reason);
+            }
+            if (authRes.factsJson != null) {
+              const authAmount = authRes.factsJson["amountMinor"];
+              if (
+                authAmount !== undefined &&
+                Number(authAmount) !== current.totalMinor
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Invoice amount changed after authorization",
+                );
+              }
+              const authCurrency = authRes.factsJson["currency"];
+              if (
+                authCurrency !== undefined &&
+                String(authCurrency) !== current.currency
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Invoice currency changed after authorization",
+                );
+              }
+              const authRecipient = authRes.factsJson["recipientEmail"];
+              if (
+                authRecipient != null &&
+                recipientEmail.trim().toLowerCase() !==
+                  String(authRecipient).trim().toLowerCase()
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Invoice recipient changed after authorization",
+                );
+              }
+              const authSender = authRes.factsJson["senderId"];
+              if (
+                authSender != null &&
+                (settings.emailFromAddress ?? null) !== String(authSender)
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Billing sender changed after authorization",
+                );
+              }
+            }
+          }
           const paymentProviderConfigured =
             Boolean(context.ports.get(PaymentsProviderPort)) ||
             settings.hasProviderApiKey;
@@ -998,6 +1152,7 @@ export function createBillingServerPlugin(
               emailLeaseToken: null,
               emailLeaseExpiresAt: null,
               emailErrorCode: null,
+              executionAuthorizationId: ctx.executionAuthorizationId ?? null,
               ...(queuePaymentLink
                 ? {
                     paymentLinkStatus: "queued" as const,
@@ -1008,6 +1163,8 @@ export function createBillingServerPlugin(
                     paymentLinkLeaseToken: null,
                     paymentLinkLeaseExpiresAt: null,
                     paymentLinkErrorCode: null,
+                    paymentLinkExecutionAuthorizationId:
+                      ctx.executionAuthorizationId ?? null,
                   }
                 : !shouldCreateLink && current.paymentLinkStatus !== "created"
                   ? {
@@ -1102,6 +1259,7 @@ export function createBillingServerPlugin(
         approvalPolicyFacts: async (input, ctx) => {
           const [invoice] = await ctx.tx
             .select({
+              id: billingInvoices.id,
               balanceDueMinor: billingInvoices.balanceDueMinor,
               totalMinor: billingInvoices.totalMinor,
               currency: billingInvoices.currency,
@@ -1119,6 +1277,11 @@ export function createBillingServerPlugin(
           return {
             amountMinor: invoice.balanceDueMinor ?? invoice.totalMinor,
             currency: invoice.currency,
+            targetRecordRef: {
+              module: "billing",
+              type: "invoice",
+              id: invoice.id,
+            },
           };
         },
         approvalSummary: async (input, ctx) => {
@@ -1189,6 +1352,55 @@ export function createBillingServerPlugin(
             return presentInvoice(current);
           }
 
+          if (ctx.executionAuthorizationId) {
+            const authPort = context.ports.get(ExecutionAuthorizationPort);
+            if (!authPort) {
+              throw new ActionError(
+                "CONFLICT",
+                "Execution authorization service unavailable",
+              );
+            }
+            const authRes = await authPort.verifyInTx(ctx.tx, {
+              organizationId: ctx.organizationId,
+              executionAuthorizationId: ctx.executionAuthorizationId,
+              action: "billing.invoice.createPaymentLink",
+              expectedTargetRecordRef: {
+                module: "billing",
+                type: "invoice",
+                id: current.id,
+              },
+              ...(actor.kind === "user" && !ctx.approvedBy
+                ? { expectedResponsibleMemberId: actor.id }
+                : {}),
+              requireUnpausedGrant: true,
+            });
+            if (!authRes.ok) {
+              throw new ActionError("CONFLICT", authRes.reason);
+            }
+            if (authRes.factsJson != null) {
+              const authAmount = authRes.factsJson["amountMinor"];
+              if (
+                authAmount !== undefined &&
+                Number(authAmount) !== current.balanceDueMinor
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Invoice balance due changed after authorization",
+                );
+              }
+              const authCurrency = authRes.factsJson["currency"];
+              if (
+                authCurrency !== undefined &&
+                String(authCurrency) !== current.currency
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Invoice currency changed after authorization",
+                );
+              }
+            }
+          }
+
           const now = nowIso();
           const nextLinkGeneration =
             current.paymentLinkStatus === "failed" &&
@@ -1213,6 +1425,8 @@ export function createBillingServerPlugin(
               paymentLinkLeaseToken: null,
               paymentLinkLeaseExpiresAt: null,
               paymentLinkErrorCode: null,
+              paymentLinkExecutionAuthorizationId:
+                ctx.executionAuthorizationId ?? null,
               version: current.version + 1,
               updatedAt: now,
             })

@@ -38,6 +38,7 @@ import {
   resolveAppEncryptionKey,
   sealAppSecrets,
   setWorkspaceAppEnabled,
+  withDnsResolver,
   type Db,
   type Principal,
 } from "@owneverything/core";
@@ -52,7 +53,12 @@ import {
 } from "./index.ts";
 import { migrateBilling } from "./migrate.ts";
 import { billingInvoices, billingPayments } from "./schema.ts";
-import { createBillingServerPlugin, invoicesForAgents } from "./server.ts";
+import {
+  createBillingServerPlugin,
+  invoicesForAgents,
+  runBillingEmailOnce,
+  runBillingPaymentLinkOnce,
+} from "./server.ts";
 import { computeLineItems } from "./store.ts";
 import {
   currencyFractionDigits,
@@ -711,7 +717,12 @@ function createPlatform(
       standing: (
         tx: unknown,
         input: { organizationId: string; automationId: string; retryKey: string },
-      ) => Promise<{ ok: true; responsibleMemberId: string; permissions: readonly string[] }>;
+      ) => Promise<{
+        ok: true;
+        responsibleMemberId: string;
+        permissions: readonly string[];
+        definitionHash?: string;
+      }>;
     };
   } = {},
 ) {
@@ -3623,6 +3634,15 @@ test(
     assert.deepEqual(sendApproval.policyDecision?.factsSnapshot, {
       amountMinor: 15000,
       currency: "USD",
+      externalSend: true,
+      recipientCount: 1,
+      recipientEmail: "large@example.test",
+      senderId: "billing@example.test",
+      targetRecordRef: {
+        module: "billing",
+        type: "invoice",
+        id: largeInv.id,
+      },
     });
 
     // createPaymentLink uses balanceDueMinor & currency against ExtraCheck minAmountMinor/currency:
@@ -3643,6 +3663,11 @@ test(
     assert.deepEqual(createLinkApproval.policyDecision?.factsSnapshot, {
       amountMinor: 20000,
       currency: "USD",
+      targetRecordRef: {
+        module: "billing",
+        type: "invoice",
+        id: paymentInv.id,
+      },
     });
 
     // smallInv ($40 < $100) creates payment link immediately without approval
@@ -3902,5 +3927,1228 @@ test(
     assert.equal(afterAttempt.status, "draft");
     assert.equal(afterAttempt.totalMinor, 99900);
     assert.equal(afterAttempt.version, 2);
+  },
+);
+
+test(
+  "billing.invoice.send Trust Grant opt-in populates executionAuthorizationId and both paymentLink and email workers verify it cleanly",
+  { skip },
+  async () => {
+    const org = `billing-tg-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const companyId = randomUUID();
+    await connection.db
+      .insert(companies)
+      .values({ organizationId: org, id: companyId, name: "Grant Billing Co" });
+
+    const tokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: tokenId,
+      userId: ownerId,
+      name: "Billing Grant AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+
+    const createdLinks: string[] = [];
+    const sentEmails: string[] = [];
+    const platform = createPlatform(connection.db, {
+      emailPort: {
+        provider: "custom",
+        async send({ message }) {
+          sentEmails.push(message.to);
+          return {
+            status: "sent",
+            providerMessageId: `b_msg_${randomUUID()}`,
+            internetMessageId: null,
+            providerThreadId: null,
+          };
+        },
+      },
+      paymentsPort: {
+        async getCustomer() {
+          return null;
+        },
+        async listInvoices() {
+          return [];
+        },
+        async createPaymentLink({ metadata }) {
+          createdLinks.push(metadata?.["invoiceId"] ?? "");
+          return {
+            id: `plink_${randomUUID()}`,
+            url: `https://pay.example.test/${randomUUID()}`,
+          };
+        },
+      },
+    });
+
+    assert.equal(platform.actions.get("billing.invoice.send").allowPolicyGrant, true);
+    assert.equal(platform.actions.get("billing.invoice.send").hasCircuitBreaker, false);
+    assert.equal(platform.actions.get("billing.invoice.void").allowPolicyGrant, false);
+    assert.equal(platform.actions.get("billing.invoice.recordPayment").allowPolicyGrant, false);
+
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId,
+          name: "Billing Grant AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "billing",
+        config: { emailFromAddress: "billing@example.test" },
+        secrets: { emailApiKey: "mail_key_tg" },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "workspace.email.sender.register",
+      {
+        senderKey: "billing:default",
+        module: "billing",
+        fromAddress: "billing@example.test",
+        mailLane: "transactional",
+        providerKind: "custom",
+        transport: "email.outbound",
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const expiresAt = new Date(Date.now() + 29 * 86_400_000).toISOString();
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: null,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: "tg-billing-send",
+              name: "Auto Invoice Send Grant",
+              enabled: true,
+              actor: { kind: "personal_ai", tokenId },
+              action: "billing.invoice.send",
+              mode: "auto",
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 10,
+                windowHours: 24,
+                maxRecipientsPerExecution: 1,
+                maxAmountMinorPerWindow: 50000,
+                currency: "USD",
+              },
+              pinnedScope: {
+                senderIds: ["billing@example.test"],
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // 1. Happy path: grant authorizes send -> both paymentLink & email workers succeed.
+    const inv1 = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "ap1@example.test",
+          lineItems: [{ description: "Retainer", quantity: 1, unitAmountMinor: 12000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const sent1 = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: inv1.id, createPaymentLink: true },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(sent1.status, "sent");
+    const [row1] = await connection.db
+      .select()
+      .from(billingInvoices)
+      .where(and(eq(billingInvoices.organizationId, org), eq(billingInvoices.id, inv1.id)))
+      .limit(1);
+    assert.ok(row1?.executionAuthorizationId);
+
+    const workerPlatform = { ...platform, db: connection.db };
+    const dns = {
+      resolveTxt: async () => [] as string[][],
+      resolveMx: async () => [{ exchange: "mx.example.test", priority: 10 }],
+    };
+    assert.equal(await runBillingPaymentLinkOnce(workerPlatform, org), true);
+    assert.equal(
+      await withDnsResolver(dns, () => runBillingEmailOnce(workerPlatform, org)),
+      true,
+    );
+    assert.deepEqual(createdLinks, [inv1.id]);
+    assert.deepEqual(sentEmails, ["ap1@example.test"]);
+
+    // 2. Amount tampering after authorization blocks BOTH paymentLink & email workers.
+    const inv2 = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "ap2@example.test",
+          lineItems: [{ description: "Retainer 2", quantity: 1, unitAmountMinor: 10000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: inv2.id, createPaymentLink: true },
+      personalAiP,
+      randomUUID(),
+    );
+    await connection.db
+      .update(billingInvoices)
+      .set({ totalMinor: 25000, subtotalMinor: 25000, balanceDueMinor: 25000 })
+      .where(and(eq(billingInvoices.organizationId, org), eq(billingInvoices.id, inv2.id)));
+    assert.equal(await runBillingPaymentLinkOnce(workerPlatform, org), true);
+    assert.equal(await runBillingEmailOnce(workerPlatform, org), false);
+    const afterTamper = BillingInvoiceDetailView.parse(
+      await platform.runtime.execute("billing.invoice.get", { id: inv2.id }, ownerP),
+    );
+    assert.equal(afterTamper.paymentLinkStatus, "failed");
+    assert.equal(afterTamper.emailStatus, "blocked");
+    assert.deepEqual(createdLinks, [inv1.id]);
+    assert.deepEqual(sentEmails, ["ap1@example.test"]);
+
+    // 3. Emergency Pause blocks both paymentLink & email workers cleanly without dispatching.
+    const inv3 = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "ap3@example.test",
+          lineItems: [{ description: "Retainer 3", quantity: 1, unitAmountMinor: 8000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: inv3.id, createPaymentLink: true },
+      personalAiP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "workspace.approval.emergencyPause.set",
+      { paused: true },
+      ownerP,
+      randomUUID(),
+    );
+    assert.equal(await runBillingPaymentLinkOnce(workerPlatform, org), true);
+    assert.equal(await runBillingEmailOnce(workerPlatform, org), false);
+    const afterPause = BillingInvoiceDetailView.parse(
+      await platform.runtime.execute("billing.invoice.get", { id: inv3.id }, ownerP),
+    );
+    assert.equal(afterPause.paymentLinkStatus, "failed");
+    assert.equal(afterPause.emailStatus, "blocked");
+    assert.deepEqual(createdLinks, [inv1.id]);
+    assert.deepEqual(sentEmails, ["ap1@example.test"]);
+  },
+);
+
+test(
+  "human billing.invoice.createPaymentLink clears/replaces expired send grant auth and still blocks post-approval tampering",
+  { skip },
+  async () => {
+    const org = `billing-pl-follow-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const companyId = randomUUID();
+    await connection.db
+      .insert(companies)
+      .values({ organizationId: org, id: companyId, name: "PL Follow Co" });
+
+    const tokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: tokenId,
+      userId: ownerId,
+      name: "Billing PL AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+    const createdLinks: string[] = [];
+    const sentEmails: string[] = [];
+    const platform = createPlatform(connection.db, {
+      emailPort: {
+        provider: "custom",
+        async send({ message }) {
+          sentEmails.push(message.to);
+          return {
+            status: "sent",
+            providerMessageId: `b_msg_${randomUUID()}`,
+            internetMessageId: null,
+            providerThreadId: null,
+          };
+        },
+      },
+      paymentsPort: {
+        async getCustomer() {
+          return null;
+        },
+        async listInvoices() {
+          return [];
+        },
+        async createPaymentLink({ metadata }) {
+          createdLinks.push(metadata?.["invoiceId"] ?? "");
+          return {
+            id: `plink_${randomUUID()}`,
+            url: `https://pay.example.test/${randomUUID()}`,
+          };
+        },
+      },
+    });
+
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId,
+          name: "Billing Grant AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "billing",
+        config: { emailFromAddress: "billing@example.test" },
+        secrets: { emailApiKey: "mail_key_pl_follow" },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "workspace.email.sender.register",
+      {
+        senderKey: "billing:default",
+        module: "billing",
+        fromAddress: "billing@example.test",
+        mailLane: "transactional",
+        providerKind: "custom",
+        transport: "email.outbound",
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const expiresAt = new Date(Date.now() + 29 * 86_400_000).toISOString();
+    const policyRes = (await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: null,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: "tg-billing-send-only",
+              name: "Auto Invoice Send Grant",
+              enabled: true,
+              actor: { kind: "personal_ai", tokenId },
+              action: "billing.invoice.send",
+              mode: "auto",
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 10,
+                windowHours: 24,
+                maxRecipientsPerExecution: 1,
+                maxAmountMinorPerWindow: 50000,
+                currency: "USD",
+              },
+              pinnedScope: {
+                senderIds: ["billing@example.test"],
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    )) as { revision: number };
+
+    const inv = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "pl-followup@example.test",
+          lineItems: [{ description: "Setup", quantity: 1, unitAmountMinor: 12000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: inv.id, createPaymentLink: false },
+      personalAiP,
+      randomUUID(),
+    );
+    const [rowBeforeLink] = await connection.db
+      .select({
+        executionAuthorizationId: billingInvoices.executionAuthorizationId,
+        paymentLinkExecutionAuthorizationId:
+          billingInvoices.paymentLinkExecutionAuthorizationId,
+      })
+      .from(billingInvoices)
+      .where(
+        and(
+          eq(billingInvoices.organizationId, org),
+          eq(billingInvoices.id, inv.id),
+        ),
+      );
+    assert.ok(rowBeforeLink?.executionAuthorizationId);
+    assert.equal(rowBeforeLink?.paymentLinkExecutionAuthorizationId, null);
+
+    // Pause the send Trust Grant so the old policy_grant executionAuthorizationId is revoked.
+    await platform.runtime.execute(
+      "workspace.approval.emergencyPause.set",
+      { paused: true },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Later human createPaymentLink sets ONLY paymentLinkExecutionAuthorizationId and succeeds cleanly,
+    // while leaving the queued email's executionAuthorizationId untouched so email STILL fails closed.
+    const queuedLink = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.createPaymentLink",
+        { id: inv.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(queuedLink.paymentLinkStatus, "queued");
+    const [rowAfterLink] = await connection.db
+      .select({
+        executionAuthorizationId: billingInvoices.executionAuthorizationId,
+        paymentLinkExecutionAuthorizationId:
+          billingInvoices.paymentLinkExecutionAuthorizationId,
+      })
+      .from(billingInvoices)
+      .where(
+        and(
+          eq(billingInvoices.organizationId, org),
+          eq(billingInvoices.id, inv.id),
+        ),
+      );
+    assert.equal(
+      rowAfterLink?.executionAuthorizationId,
+      rowBeforeLink?.executionAuthorizationId,
+    );
+
+    const workerPlatform = {
+      runtime: platform.runtime,
+      db: connection.db,
+      ports: platform.ports,
+    };
+    assert.equal(await runBillingPaymentLinkOnce(workerPlatform, org), true);
+    assert.deepEqual(createdLinks, [inv.id]);
+    const dns = {
+      resolveTxt: async () => [] as string[][],
+      resolveMx: async () => [{ exchange: "mx.example.test", priority: 10 }],
+    };
+    await withDnsResolver(dns, () => runBillingEmailOnce(workerPlatform, org));
+    assert.deepEqual(sentEmails, []);
+    const afterCreated = BillingInvoiceDetailView.parse(
+      await platform.runtime.execute("billing.invoice.get", { id: inv.id }, ownerP),
+    );
+    assert.equal(afterCreated.paymentLinkStatus, "created");
+    assert.equal(afterCreated.emailStatus, "blocked");
+
+    // Post-approval tampering on createPaymentLink fails closed in worker.
+    await platform.runtime.execute(
+      "workspace.approval.emergencyPause.set",
+      { paused: false },
+      ownerP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: policyRes.revision,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [
+            {
+              id: "ec-link-100",
+              name: "Link over 100",
+              enabled: true,
+              actions: ["billing.invoice.createPaymentLink"],
+              conditions: { minAmountMinor: 10000, currency: "USD" },
+              effect: "require_approval",
+            },
+          ],
+          trustGrants: [],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const inv2 = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "pl-tamper@example.test",
+          lineItems: [{ description: "Big Setup", quantity: 1, unitAmountMinor: 15000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: inv2.id, createPaymentLink: false },
+      ownerP,
+      randomUUID(),
+    );
+    const pendingLink = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.createPaymentLink",
+        { id: inv2.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "workspace.approval.approve",
+      { id: pendingLink.approvalId },
+      ownerP,
+      randomUUID(),
+    );
+    await connection.db
+      .update(billingInvoices)
+      .set({ balanceDueMinor: 99900, totalMinor: 99900, subtotalMinor: 99900 })
+      .where(and(eq(billingInvoices.organizationId, org), eq(billingInvoices.id, inv2.id)));
+    assert.equal(await runBillingPaymentLinkOnce(workerPlatform, org), true);
+    const afterTamper = BillingInvoiceDetailView.parse(
+      await platform.runtime.execute("billing.invoice.get", { id: inv2.id }, ownerP),
+    );
+    assert.equal(afterTamper.paymentLinkStatus, "failed");
+    assert.deepEqual(createdLinks, [inv.id]);
+  },
+);
+
+test(
+  "billing.invoice.send allows automation_rule Trust Grant via delegated executionAuthorizationId while still rejecting unapproved automation calls",
+  { skip },
+  async () => {
+    const org = `billing-auto-tg-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const companyId = randomUUID();
+    await connection.db
+      .insert(companies)
+      .values({ organizationId: org, id: companyId, name: "Automation Billing Co" });
+
+    const ruleId = randomUUID();
+    const definitionHash = `hash-billing-auto-${randomUUID()}`;
+    const sentEmails: string[] = [];
+    const createdLinks: string[] = [];
+    const platform = createPlatform(connection.db, {
+      emailPort: {
+        provider: "custom",
+        async send({ message }) {
+          sentEmails.push(message.to);
+          return {
+            status: "sent",
+            providerMessageId: `b_auto_${randomUUID()}`,
+            internetMessageId: null,
+            providerThreadId: null,
+          };
+        },
+      },
+      paymentsPort: {
+        async getCustomer() {
+          return null;
+        },
+        async listInvoices() {
+          return [];
+        },
+        async createPaymentLink({ metadata }) {
+          createdLinks.push(metadata?.["invoiceId"] ?? "");
+          return {
+            id: `plink_${randomUUID()}`,
+            url: `https://pay.example.test/${randomUUID()}`,
+          };
+        },
+      },
+      automationStanding: {
+        async standing() {
+          return {
+            ok: true,
+            responsibleMemberId: ownerId,
+            permissions: [...rolePermissions.owner],
+            definitionHash,
+          };
+        },
+      },
+    });
+
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const automationP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        automation: { id: ruleId, revisionId: randomUUID() },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "billing",
+        config: { emailFromAddress: "billing@example.test" },
+        secrets: { emailApiKey: "mail_key_auto_tg" },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "workspace.email.sender.register",
+      {
+        senderKey: "billing:default",
+        module: "billing",
+        fromAddress: "billing@example.test",
+        mailLane: "transactional",
+        providerKind: "custom",
+        transport: "email.outbound",
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const invUnapproved = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "auto-unapproved@example.test",
+          lineItems: [{ description: "Monthly", quantity: 1, unitAmountMinor: 5000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    // Without a matching automation_rule Trust Grant, automation send is intercepted for human confirmation.
+    const unapprovedOutcome = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invUnapproved.id, createPaymentLink: true },
+        automationP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(unapprovedOutcome.status, "pending_approval");
+
+    // Verify direct unapproved automation handler invocation without authorization is rejected by resolveSendActor.
+    const sendDef = platform.actions.get("billing.invoice.send");
+    await assert.rejects(
+      () =>
+        connection.db.transaction((tx) =>
+          sendDef.handler(
+            { id: invUnapproved.id, createPaymentLink: false },
+            {
+              ...automationP,
+              tx,
+              onAbort: () => {},
+              onCommit: () => {},
+            },
+          ),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "FORBIDDEN" &&
+        /Automation invoice sends require human confirmation/.test(err.message),
+    );
+
+    // Publish automation_rule Trust Grant -> automation send executes cleanly via delegated authorization.
+    const expiresAt = new Date(Date.now() + 29 * 86_400_000).toISOString();
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: null,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: "tg-billing-auto-rule",
+              name: "Automation Rule Invoice Send Grant",
+              enabled: true,
+              actor: { kind: "automation_rule", ruleId, definitionHash },
+              action: "billing.invoice.send",
+              mode: "auto",
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 10,
+                windowHours: 24,
+                maxRecipientsPerExecution: 1,
+                maxAmountMinorPerWindow: 50000,
+                currency: "USD",
+              },
+              pinnedScope: {
+                senderIds: ["billing@example.test"],
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const invAuto = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "auto-granted@example.test",
+          lineItems: [{ description: "Auto Monthly", quantity: 1, unitAmountMinor: 7500 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const sentAuto = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invAuto.id, createPaymentLink: true },
+        automationP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(sentAuto.status, "sent");
+    assert.equal(sentAuto.emailStatus, "queued");
+    assert.equal(sentAuto.paymentLinkStatus, "queued");
+
+    const workerPlatform = {
+      runtime: platform.runtime,
+      db: connection.db,
+      ports: platform.ports,
+    };
+    assert.equal(await runBillingPaymentLinkOnce(workerPlatform, org), true);
+    const dns = {
+      resolveTxt: async () => [] as string[][],
+      resolveMx: async () => [{ exchange: "mx.example.test", priority: 10 }],
+    };
+    assert.equal(
+      await withDnsResolver(dns, () => runBillingEmailOnce(workerPlatform, org)),
+      true,
+    );
+    assert.deepEqual(createdLinks, [invAuto.id]);
+    assert.deepEqual(sentEmails, ["auto-granted@example.test"]);
+  },
+);
+
+test(
+  "runBillingPaymentLinkOnce aborts before provider call when partial payment reduces balanceDueMinor after authorize (human null auth & Trust Grant auth)",
+  { skip },
+  async () => {
+    const org = `billing-pl-stale-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const companyId = randomUUID();
+    await connection.db
+      .insert(companies)
+      .values({ organizationId: org, id: companyId, name: "Stale PL Co" });
+
+    const tokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: tokenId,
+      userId: ownerId,
+      name: "Stale PL AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+
+    const providerRequests: Array<{ invoiceId: string; amountMinor: number }> = [];
+    const platform = createPlatform(connection.db, {
+      emailPort: {
+        provider: "custom",
+        async send() {
+          return {
+            status: "sent",
+            providerMessageId: `b_stale_${randomUUID()}`,
+            internetMessageId: null,
+            providerThreadId: null,
+          };
+        },
+      },
+      paymentsPort: {
+        async getCustomer() {
+          return null;
+        },
+        async listInvoices() {
+          return [];
+        },
+        async createPaymentLink({ amountMinor, metadata }) {
+          providerRequests.push({
+            invoiceId: metadata?.["invoiceId"] ?? "",
+            amountMinor,
+          });
+          return {
+            id: `plink_${randomUUID()}`,
+            url: `https://pay.example.test/${randomUUID()}`,
+          };
+        },
+      },
+    });
+
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId,
+          name: "Stale PL AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "billing",
+        config: { emailFromAddress: "billing@example.test" },
+        secrets: { emailApiKey: "mail_key_stale_pl" },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "workspace.email.sender.register",
+      {
+        senderKey: "billing:default",
+        module: "billing",
+        fromAddress: "billing@example.test",
+        mailLane: "transactional",
+        providerKind: "custom",
+        transport: "email.outbound",
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const expiresAt = new Date(Date.now() + 29 * 86_400_000).toISOString();
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        expectedRevision: null,
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [
+            {
+              id: "tg-billing-stale-pl",
+              name: "Auto Invoice Send Grant",
+              enabled: true,
+              actor: { kind: "personal_ai", tokenId },
+              action: "billing.invoice.send",
+              mode: "auto",
+              duration: "30d",
+              expiresAt,
+              budget: {
+                maxExecutionsPerWindow: 10,
+                windowHours: 24,
+                maxRecipientsPerExecution: 1,
+                maxAmountMinorPerWindow: 50000,
+                currency: "USD",
+              },
+              pinnedScope: {
+                senderIds: ["billing@example.test"],
+              },
+              createdByUserId: ownerId,
+            },
+          ],
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // 1. Human-sent invoice (with paymentLinkExecutionAuthorizationId === null)
+    const invHuman = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "human-stale@example.test",
+          lineItems: [{ description: "Setup", quantity: 1, unitAmountMinor: 10000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: invHuman.id, createPaymentLink: true },
+      ownerP,
+      randomUUID(),
+    );
+    await connection.db
+      .update(billingInvoices)
+      .set({ paymentLinkExecutionAuthorizationId: null })
+      .where(
+        and(
+          eq(billingInvoices.organizationId, org),
+          eq(billingInvoices.id, invHuman.id),
+        ),
+      );
+
+    let raceTargetId = invHuman.id;
+    let raceInjected = false;
+    const racingRuntime: Pick<ActionRuntime, "execute"> = {
+      async execute(name, input, principal, idempotencyKey) {
+        const res = await platform.runtime.execute(
+          name,
+          input,
+          principal,
+          idempotencyKey,
+        );
+        if (name === "billing.paymentLink.authorize" && !raceInjected) {
+          raceInjected = true;
+          await platform.runtime.execute(
+            "billing.invoice.recordPayment",
+            {
+              invoiceId: raceTargetId,
+              amountMinor: 6000,
+              currency: "USD",
+              method: "manual",
+              externalRef: `stale_pl_${raceTargetId}`,
+            },
+            ownerP,
+            randomUUID(),
+          );
+        }
+        return res;
+      },
+    };
+
+    assert.equal(
+      await runBillingPaymentLinkOnce(
+        { runtime: racingRuntime, db: connection.db, ports: platform.ports },
+        org,
+      ),
+      true,
+    );
+    assert.deepEqual(providerRequests, []);
+    const afterHuman = BillingInvoiceDetailView.parse(
+      await platform.runtime.execute("billing.invoice.get", { id: invHuman.id }, ownerP),
+    );
+    assert.equal(afterHuman.status, "partially_paid");
+    assert.equal(afterHuman.balanceDueMinor, 4000);
+    assert.equal(afterHuman.paymentLinkStatus, "none");
+
+    // 2. Grant-sent invoice (with non-null paymentLinkExecutionAuthorizationId)
+    const invGrant = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "grant-stale@example.test",
+          lineItems: [{ description: "Grant Setup", quantity: 1, unitAmountMinor: 10000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: invGrant.id, createPaymentLink: true },
+      personalAiP,
+      randomUUID(),
+    );
+
+    raceTargetId = invGrant.id;
+    raceInjected = false;
+    assert.equal(
+      await runBillingPaymentLinkOnce(
+        { runtime: racingRuntime, db: connection.db, ports: platform.ports },
+        org,
+      ),
+      true,
+    );
+    assert.deepEqual(providerRequests, []);
+    const afterGrant = BillingInvoiceDetailView.parse(
+      await platform.runtime.execute("billing.invoice.get", { id: invGrant.id }, ownerP),
+    );
+    assert.equal(afterGrant.status, "partially_paid");
+    assert.equal(afterGrant.balanceDueMinor, 4000);
+    assert.equal(afterGrant.paymentLinkStatus, "none");
+  },
+);
+
+test(
+  "runBillingPaymentLinkOnce never invokes provider adapter when signal aborts before or during liveCheck, and blocks expired lease via clock_timestamp",
+  { skip },
+  async () => {
+    const org = `billing-pl-abort-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const companyId = randomUUID();
+    await connection.db
+      .insert(companies)
+      .values({ organizationId: org, id: companyId, name: "Abort PL Co" });
+
+    let providerCalls = 0;
+    const platform = createPlatform(connection.db, {
+      emailPort: {
+        provider: "custom",
+        async send() {
+          return {
+            status: "sent",
+            providerMessageId: `b_abort_${randomUUID()}`,
+            internetMessageId: null,
+            providerThreadId: null,
+          };
+        },
+      },
+      paymentsPort: {
+        async getCustomer() {
+          return null;
+        },
+        async listInvoices() {
+          return [];
+        },
+        async createPaymentLink() {
+          providerCalls += 1;
+          return {
+            id: `plink_${randomUUID()}`,
+            url: `https://pay.example.test/${randomUUID()}`,
+          };
+        },
+      },
+    });
+
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "billing",
+        config: { emailFromAddress: "billing@example.test" },
+        secrets: { emailApiKey: "mail_key_abort_pl" },
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "workspace.email.sender.register",
+      {
+        senderKey: "billing:default",
+        module: "billing",
+        fromAddress: "billing@example.test",
+        mailLane: "transactional",
+        providerKind: "custom",
+        transport: "email.outbound",
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // 1. Signal aborts right after authorize (simulating cancellation during liveCheck)
+    const invAbort = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "abort-pl@example.test",
+          lineItems: [{ description: "Setup", quantity: 1, unitAmountMinor: 8000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: invAbort.id, createPaymentLink: true },
+      ownerP,
+      randomUUID(),
+    );
+
+    const abortController = new AbortController();
+    const abortingRuntime: Pick<ActionRuntime, "execute"> = {
+      async execute(name, input, principal, idempotencyKey) {
+        const res = await platform.runtime.execute(
+          name,
+          input,
+          principal,
+          idempotencyKey,
+        );
+        if (name === "billing.paymentLink.authorize") {
+          abortController.abort(new Error("worker cancelled during liveCheck"));
+        }
+        return res;
+      },
+    };
+
+    assert.equal(
+      await runBillingPaymentLinkOnce(
+        { runtime: abortingRuntime, db: connection.db, ports: platform.ports },
+        org,
+        { signal: abortController.signal },
+      ),
+      true,
+    );
+    assert.equal(providerCalls, 0);
+    const afterAbort = BillingInvoiceDetailView.parse(
+      await platform.runtime.execute("billing.invoice.get", { id: invAbort.id }, ownerP),
+    );
+    assert.equal(afterAbort.paymentLinkStatus, "failed");
+
+    // 2. Lease expires before liveCheck runs -> clock_timestamp() blocks dispatch cleanly
+    const invExpired = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "expired-pl@example.test",
+          lineItems: [{ description: "Expired Lease", quantity: 1, unitAmountMinor: 8000 }],
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: invExpired.id, createPaymentLink: true },
+      ownerP,
+      randomUUID(),
+    );
+
+    const expiringRuntime: Pick<ActionRuntime, "execute"> = {
+      async execute(name, input, principal, idempotencyKey) {
+        const res = await platform.runtime.execute(
+          name,
+          input,
+          principal,
+          idempotencyKey,
+        );
+        if (name === "billing.paymentLink.authorize") {
+          await connection.db
+            .update(billingInvoices)
+            .set({
+              paymentLinkLeaseExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+            })
+            .where(
+              and(
+                eq(billingInvoices.organizationId, org),
+                eq(billingInvoices.id, invExpired.id),
+              ),
+            );
+        }
+        return res;
+      },
+    };
+
+    assert.equal(
+      await runBillingPaymentLinkOnce(
+        { runtime: expiringRuntime, db: connection.db, ports: platform.ports },
+        org,
+      ),
+      true,
+    );
+    assert.equal(providerCalls, 0);
+    const afterExpired = BillingInvoiceDetailView.parse(
+      await platform.runtime.execute("billing.invoice.get", { id: invExpired.id }, ownerP),
+    );
+    assert.equal(afterExpired.paymentLinkStatus, "failed");
   },
 );

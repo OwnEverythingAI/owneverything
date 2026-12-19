@@ -1,0 +1,1 @@
+ALTER TABLE "outbound_deliveries" ADD COLUMN "execution_authorization_id" uuid;

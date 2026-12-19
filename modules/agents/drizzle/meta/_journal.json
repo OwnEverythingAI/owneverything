@@ -57,6 +57,13 @@
       "when": 1797645893908,
       "tag": "0007_shiny_satana",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797660354583,
+      "tag": "0008_orange_tana_nile",
+      "breakpoints": true
     }
   ]
 }

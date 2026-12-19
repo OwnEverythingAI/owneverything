@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import {
+  ExecutionAuthorizationPort,
   InboxProviderPort,
   InboxSyncPage,
   MailAddress,
@@ -144,6 +145,17 @@ export async function runInboxOnce(
           sourceRecordId: r.id,
           senderKey: `inbox:${m.id}`,
           approvedBy: r.approvedBy,
+          ...(r.executionAuthorizationId
+            ? {
+                executionAuthorizationId: r.executionAuthorizationId,
+                expectedAction: "inbox.reply.approve",
+                expectedTargetRecordRef: {
+                  module: "inbox",
+                  type: "reply",
+                  id: r.id,
+                },
+              }
+            : {}),
           transport: "inbox.mail",
           provider: "gmail",
           fromAddress: m.email,
@@ -153,7 +165,12 @@ export async function runInboxOnce(
           idempotencyKey: `reply:${r.id}:v${r.version}`,
           beforeClaimCheck: async (tx) => {
             const [currentReply] = await tx
-              .select({ status: replies.status })
+              .select({
+                status: replies.status,
+                to: replies.to,
+                mailboxId: replies.mailboxId,
+                executionAuthorizationId: replies.executionAuthorizationId,
+              })
               .from(replies)
               .where(
                 and(
@@ -161,9 +178,58 @@ export async function runInboxOnce(
                   eq(replies.id, r.id),
                 ),
               )
-              .limit(1);
+              .limit(1)
+              .for("share");
             if (!currentReply || currentReply.status !== "sending") {
               return { ok: false, reason: "reply_not_sending" };
+            }
+            if (
+              (currentReply.executionAuthorizationId ?? null) !==
+              (r.executionAuthorizationId ?? null)
+            ) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+            if (currentReply.executionAuthorizationId) {
+              const authPort = platform.ports.get(ExecutionAuthorizationPort);
+              if (!authPort) {
+                return { ok: false, reason: "authorization_port_unavailable" };
+              }
+              const authRes = await authPort.verifyInTx(tx, {
+                organizationId,
+                executionAuthorizationId: currentReply.executionAuthorizationId,
+                action: "inbox.reply.approve",
+                expectedTargetRecordRef: {
+                  module: "inbox",
+                  type: "reply",
+                  id: r.id,
+                },
+                requireUnpausedGrant: true,
+              });
+              if (!authRes.ok) {
+                return {
+                  ok: false,
+                  reason: authRes.policyRevoked
+                    ? "policy_revoked"
+                    : "authorization_revoked",
+                };
+              }
+              if (authRes.factsJson != null) {
+                const authRecipient = authRes.factsJson["recipientEmail"];
+                if (
+                  authRecipient != null &&
+                  currentReply.to.trim().toLowerCase() !==
+                    String(authRecipient).trim().toLowerCase()
+                ) {
+                  return { ok: false, reason: "authorization_mismatch" };
+                }
+                const authSender = authRes.factsJson["senderId"];
+                if (
+                  authSender != null &&
+                  currentReply.mailboxId !== String(authSender)
+                ) {
+                  return { ok: false, reason: "authorization_mismatch" };
+                }
+              }
             }
             return { ok: true };
           },
@@ -345,10 +411,88 @@ export async function runInboxOnce(
               ))
             )
               return { ok: false, reason: "credential_unavailable" };
+            const [currentReply] = await tx
+              .select({
+                status: replies.status,
+                to: replies.to,
+                mailboxId: replies.mailboxId,
+                executionAuthorizationId: replies.executionAuthorizationId,
+              })
+              .from(replies)
+              .where(
+                and(
+                  eq(replies.organizationId, organizationId),
+                  eq(replies.id, r.id),
+                ),
+              )
+              .limit(1)
+              .for("share");
+            if (!currentReply || currentReply.status !== "sending") {
+              return { ok: false, reason: "reply_not_sending" };
+            }
+            if (
+              (currentReply.executionAuthorizationId ?? null) !==
+              (r.executionAuthorizationId ?? null)
+            ) {
+              return { ok: false, reason: "authorization_mismatch" };
+            }
+            if (currentReply.executionAuthorizationId) {
+              const authPort = platform.ports.get(ExecutionAuthorizationPort);
+              if (!authPort) {
+                return { ok: false, reason: "authorization_port_unavailable" };
+              }
+              const authRes = await authPort.verifyInTx(tx, {
+                organizationId,
+                executionAuthorizationId: currentReply.executionAuthorizationId,
+                action: "inbox.reply.approve",
+                expectedTargetRecordRef: {
+                  module: "inbox",
+                  type: "reply",
+                  id: r.id,
+                },
+                requireUnpausedGrant: true,
+              });
+              if (!authRes.ok) {
+                return {
+                  ok: false,
+                  reason: authRes.policyRevoked
+                    ? "policy_revoked"
+                    : "authorization_revoked",
+                };
+              }
+              if (authRes.factsJson != null) {
+                const authRecipient = authRes.factsJson["recipientEmail"];
+                if (
+                  authRecipient != null &&
+                  currentReply.to.trim().toLowerCase() !==
+                    String(authRecipient).trim().toLowerCase()
+                ) {
+                  return { ok: false, reason: "authorization_mismatch" };
+                }
+                const authSender = authRes.factsJson["senderId"];
+                if (
+                  authSender != null &&
+                  currentReply.mailboxId !== String(authSender)
+                ) {
+                  return { ok: false, reason: "authorization_mismatch" };
+                }
+              }
+            }
             return { ok: true };
           },
           senderKey: `inbox:${m.id}`,
           approvedBy: r.approvedBy,
+          ...(r.executionAuthorizationId
+            ? {
+                executionAuthorizationId: r.executionAuthorizationId,
+                expectedAction: "inbox.reply.approve",
+                expectedTargetRecordRef: {
+                  module: "inbox",
+                  type: "reply",
+                  id: r.id,
+                },
+              }
+            : {}),
           credentials: { apiKey },
           message: outboundMessage,
           ...(isAgentMail

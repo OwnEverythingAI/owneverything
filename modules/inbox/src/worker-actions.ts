@@ -10,6 +10,7 @@ import {
   type ServerPlugin,
 } from "@owneverything/core";
 import {
+  ExecutionAuthorizationPort,
   InboxMessageReceivedPayload,
   InboxSyncPage,
   MailAddress,
@@ -177,7 +178,7 @@ const finishInput = Claim.extend({
   error: z.string().max(500).optional(),
 });
 export function installWorkerActions(
-  { actions, bus }: Parameters<ServerPlugin["install"]>[0],
+  { actions, bus, ports }: Parameters<ServerPlugin["install"]>[0],
   rolePermissions: InboxRolePermissions,
   scheduleConfig: GmailSyncScheduleConfig = {},
 ) {
@@ -200,7 +201,38 @@ export function installWorkerActions(
     m: typeof mailboxes.$inferSelect,
     r: typeof replies.$inferSelect,
     c: ActionContext,
+    options?: { readOnly?: boolean },
   ) {
+    if (r.executionAuthorizationId && !options?.readOnly) {
+      const authPort = ports.get(ExecutionAuthorizationPort);
+      if (!authPort) return false;
+      const authRes = await authPort.verifyInTx(c.tx, {
+        organizationId: c.organizationId,
+        executionAuthorizationId: r.executionAuthorizationId,
+        action: "inbox.reply.approve",
+        expectedTargetRecordRef: {
+          module: "inbox",
+          type: "reply",
+          id: r.id,
+        },
+        requireUnpausedGrant: true,
+      });
+      if (!authRes.ok) return false;
+      if (authRes.factsJson != null) {
+        const authRecipient = authRes.factsJson["recipientEmail"];
+        if (
+          authRecipient != null &&
+          r.to.trim().toLowerCase() !==
+            String(authRecipient).trim().toLowerCase()
+        ) {
+          return false;
+        }
+        const authSender = authRes.factsJson["senderId"];
+        if (authSender != null && m.id !== String(authSender)) {
+          return false;
+        }
+      }
+    }
     const role = r.approvedBy
       ? await workspaceRole(c.tx, c.organizationId, r.approvedBy)
       : null;
@@ -482,7 +514,7 @@ export function installWorkerActions(
             eq(replies.mailboxId, m.id),
           ),
         );
-      return !!r && r.status === "sending" && (await canSend(m, r, c));
+      return !!r && r.status === "sending" && (await canSend(m, r, c, { readOnly: true }));
     },
   });
   actions.register("inbox", {

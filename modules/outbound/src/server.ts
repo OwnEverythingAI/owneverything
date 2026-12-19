@@ -24,6 +24,7 @@ import {
   EnrollContactsResult,
   EnrollFromCrmListInput,
   EnrollmentActionInput,
+  ExecutionAuthorizationPort,
   GetOutboundEnrollment,
   GetOutboundMailbox,
   GetOutboundSequence,
@@ -3129,6 +3130,7 @@ export function createOutboundServerPlugin(
                   approvalContentVersion: null,
                   approvalFingerprint: null,
                   approvedBy: null,
+                  executionAuthorizationId: null,
                   dispatchId: null,
                   blockReason: null,
                   errorCode: null,
@@ -3267,6 +3269,8 @@ export function createOutboundServerPlugin(
         mutation: true,
         riskTier: "external_effect",
         externalSend: true,
+        allowPolicyGrant: true,
+        hasCircuitBreaker: true,
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         editableApprovalFields: ["subject", "body", "fromAddress"],
@@ -3330,6 +3334,37 @@ export function createOutboundServerPlugin(
             return input;
           }
           return { ...input, expectedVersion: delivery.version };
+        },
+        approvalPolicyFacts: async (input, ctx) => {
+          const [delivery] = await ctx.tx
+            .select({
+              id: outboundDeliveries.id,
+              sequenceId: outboundDeliveries.sequenceId,
+              mailboxId: outboundDeliveries.mailboxId,
+              recipientNormalized: outboundDeliveries.recipientNormalized,
+            })
+            .from(outboundDeliveries)
+            .where(
+              and(
+                eq(outboundDeliveries.organizationId, ctx.organizationId),
+                eq(outboundDeliveries.id, input.deliveryId),
+              ),
+            )
+            .limit(1)
+            .for("update");
+          if (!delivery) return {};
+          return {
+            externalSend: true,
+            recipientCount: 1,
+            recipientEmail: delivery.recipientNormalized,
+            senderId: delivery.mailboxId,
+            sequenceId: delivery.sequenceId,
+            targetRecordRef: {
+              module: "outbound",
+              type: "delivery",
+              id: delivery.id,
+            },
+          };
         },
         approvalPreview: async (input, ctx) => {
           const [delivery] = await ctx.tx
@@ -3450,7 +3485,7 @@ export function createOutboundServerPlugin(
           };
         },
         handler: async (input, ctx) => {
-          if (!ctx.approvedBy) {
+          if (!ctx.approvedBy && !ctx.executionAuthorizationId) {
             throw new ActionError(
               "FORBIDDEN",
               "Outbound step sends require human approval",
@@ -3537,10 +3572,78 @@ export function createOutboundServerPlugin(
             }
           }
 
+          if (ctx.executionAuthorizationId) {
+            const authPort = context.ports.get(ExecutionAuthorizationPort);
+            if (!authPort) {
+              throw new ActionError(
+                "CONFLICT",
+                "Execution authorization service unavailable",
+              );
+            }
+            const authRes = await authPort.verifyInTx(ctx.tx, {
+              organizationId: ctx.organizationId,
+              executionAuthorizationId: ctx.executionAuthorizationId,
+              action: "outbound.step.send",
+              expectedTargetRecordRef: {
+                module: "outbound",
+                type: "delivery",
+                id: delivery.id,
+              },
+              ...(ctx.actor.kind === "user" && !ctx.approvedBy
+                ? { expectedResponsibleMemberId: ctx.actor.id }
+                : {}),
+              requireUnpausedGrant: true,
+            });
+            if (!authRes.ok) {
+              throw new ActionError("CONFLICT", authRes.reason);
+            }
+            if (!ctx.approvedBy && authRes.basis === "direct_human") {
+              throw new ActionError(
+                "FORBIDDEN",
+                "Outbound step sends require human approval",
+              );
+            }
+            if (authRes.factsJson != null) {
+              const authRecipient = authRes.factsJson["recipientEmail"];
+              if (
+                authRecipient != null &&
+                delivery.recipientNormalized.trim().toLowerCase() !==
+                  String(authRecipient).trim().toLowerCase()
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Outbound delivery recipient changed after authorization",
+                );
+              }
+              const authSender = authRes.factsJson["senderId"];
+              if (
+                authSender != null &&
+                delivery.mailboxId !== String(authSender)
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Outbound delivery mailbox changed after authorization",
+                );
+              }
+              const authSequence = authRes.factsJson["sequenceId"];
+              if (
+                authSequence != null &&
+                delivery.sequenceId !== String(authSequence)
+              ) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "Outbound delivery sequence changed after authorization",
+                );
+              }
+            }
+          }
+
           const now = nowFn();
           const nextDeliveryVersion = delivery.version + 1;
           const nextIdempotencyKey = `outbound:${enrollment.id}:step:${delivery.stepOrder}:v${nextDeliveryVersion}`;
-          const approvalId = ctx.approvalContext?.approvalId ?? delivery.approvalId;
+          const approvalId =
+            ctx.approvalContext?.approvalId ??
+            (ctx.approvedBy ? delivery.approvalId : null);
 
           await ctx.tx
             .update(outboundDeliveries)
@@ -3550,7 +3653,8 @@ export function createOutboundServerPlugin(
               renderedBody: input.body,
               fromAddress: nextFrom,
               idempotencyKey: nextIdempotencyKey,
-              approvedBy: ctx.approvedBy,
+              approvedBy: ctx.approvedBy ?? null,
+              executionAuthorizationId: ctx.executionAuthorizationId ?? null,
               approvalId,
               approvalContentVersion: ctx.approvalContext?.contentVersion ?? 1,
               approvalFingerprint: ctx.approvalContext?.fingerprint ?? null,
@@ -4261,6 +4365,15 @@ export function createOutboundServerPlugin(
 
         // Pause active sequences whose entire mailbox pool is now paused/unavailable.
         if (circuitBreakerTripped) {
+          if (delivery.executionAuthorizationId) {
+            await context.ports
+              .get(ExecutionAuthorizationPort)
+              ?.autoPauseGrantByBreakerInTx(ctx.tx, {
+                organizationId: ctx.organizationId,
+                executionAuthorizationId: delivery.executionAuthorizationId,
+                reason: `outbound_${input.kind}_circuit_breaker`,
+              });
+          }
           const activeSequences = await ctx.tx
             .select()
             .from(outboundSequences)

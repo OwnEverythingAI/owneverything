@@ -215,6 +215,8 @@ export const runs = pgTable(
       ],
     }).notNull(),
     attempt: integer("attempt").notNull().default(1),
+    redraftAttempt: integer("redraft_attempt").notNull().default(0),
+    redraftedFromApprovalId: uuid("redrafted_from_approval_id"),
     promptContext: text("prompt_context").notNull().default(""),
     summary: text("summary"),
     errorMessage: text("error_message"),
@@ -258,6 +260,9 @@ export const runs = pgTable(
     uniqueIndex("agents_runs_trigger_event_idx")
       .on(t.organizationId, t.agentId, t.triggerEventId)
       .where(sql`${t.triggerEventId} is not null`),
+    uniqueIndex("agents_runs_redraft_approval_idx")
+      .on(t.organizationId, t.redraftedFromApprovalId)
+      .where(sql`${t.redraftedFromApprovalId} is not null`),
   ],
 );
 

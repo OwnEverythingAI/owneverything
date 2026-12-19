@@ -600,6 +600,7 @@ export const serverPlugin: ServerPlugin = {
       permission: "documents:write",
       mutation: true,
       riskTier: "admin",
+      governanceCategories: ["compliance"],
       input: DocumentId.extend({
         userId: z.string(),
         role: z.enum(["viewer", "editor"]).nullable(),
@@ -1151,6 +1152,7 @@ export const serverPlugin: ServerPlugin = {
       permission: "documents:write",
       mutation: true,
       riskTier: "internal_write",
+      governanceCategories: ["destructive"],
       input: RevisionId.extend({
         expectedVersion: z.number().int().positive(),
       }),

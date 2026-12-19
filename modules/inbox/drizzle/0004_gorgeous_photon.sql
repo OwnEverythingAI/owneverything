@@ -1,0 +1,1 @@
+ALTER TABLE "inbox_replies" ADD COLUMN "execution_authorization_id" uuid;

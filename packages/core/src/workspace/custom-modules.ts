@@ -279,9 +279,9 @@ async function findModuleBySlug(
   return row;
 }
 
-async function customModuleApprovalPolicyFacts(
-  input: { moduleSlug: string },
+async function resolveCustomModuleFactsBySlug(
   ctx: ActionContext,
+  slug: string,
 ): Promise<Record<string, unknown>> {
   const [mod] = await ctx.tx
     .select({
@@ -292,11 +292,25 @@ async function customModuleApprovalPolicyFacts(
     .where(
       and(
         eq(workspaceCustomModules.organizationId, ctx.organizationId),
-        eq(workspaceCustomModules.slug, input.moduleSlug),
+        eq(workspaceCustomModules.slug, slug),
       ),
     )
     .limit(1);
   return mod ? { customModuleId: mod.id, customModuleSlug: mod.slug } : {};
+}
+
+async function customModuleApprovalPolicyFacts(
+  input: { moduleSlug: string },
+  ctx: ActionContext,
+): Promise<Record<string, unknown>> {
+  return resolveCustomModuleFactsBySlug(ctx, input.moduleSlug);
+}
+
+async function customModuleBySlugPolicyFacts(
+  input: { slug: string },
+  ctx: ActionContext,
+): Promise<Record<string, unknown>> {
+  return resolveCustomModuleFactsBySlug(ctx, input.slug);
 }
 
 function isCustomFieldEmpty(value: unknown): boolean {
@@ -575,6 +589,7 @@ export function registerCustomModuleActions(
     agentInvocable: true,
     managedAgentCallable: false,
     riskTier: "internal_write",
+    approvalPolicyFacts: customModuleBySlugPolicyFacts,
     input: UpdateCustomModuleInput,
     output: CustomModuleView,
     authorize: liveOwner,
@@ -716,6 +731,7 @@ export function registerCustomModuleActions(
     agentInvocable: true,
     managedAgentCallable: false,
     riskTier: "internal_write",
+    approvalPolicyFacts: customModuleBySlugPolicyFacts,
     input: SetCustomModuleEnabledInput,
     output: CustomModuleView,
     authorize: liveOwner,
@@ -812,6 +828,7 @@ export function registerCustomModuleActions(
     governanceCategories: ["destructive"],
     agentInvocable: false,
     personalAiCallable: false,
+    approvalPolicyFacts: customModuleBySlugPolicyFacts,
     input: DeleteCustomModuleInput,
     output: z.object({ id: z.string(), slug: z.string(), deleted: z.boolean() }),
     authorize: liveOwner,

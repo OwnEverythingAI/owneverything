@@ -21,6 +21,7 @@ import {
   PendingApprovalOutcome,
   PrepareSequenceBatchResult,
   RecordDeliveryFeedbackResult,
+  StepSendApprovalResult,
   WorkspaceApproval,
   type EmailOutbound,
   type EmailTransportKind,
@@ -32,6 +33,8 @@ import {
   coreSchema,
   emailDispatches,
   findActiveSuppression,
+  personalMcpTokens,
+  personalTokenHash,
   resetSendBarrierCacheForTests,
   runWorkerLoopsOnce,
   workspaceApprovals,
@@ -3253,5 +3256,356 @@ test(
       assert.equal(updated?.status, "blocked");
       assert.equal(updated?.blockReason, "approval_rejected");
     }
+  },
+);
+
+test(
+  "outbound.step.send Trust Grant opt-in pins executionAuthorizationId through worker beforeClaimCheck, chokepoint, and circuit-breaker auto-pause",
+  { skip },
+  async () => {
+    const platform = testPlatform!.platform;
+    sentEmails.length = 0;
+    mxLookupDomains.length = 0;
+    blockedMxDomains.clear();
+    nextOutboundOutcome = { kind: "sent" };
+    clearRecipientMxCache();
+    resetSendBarrierCacheForTests();
+    sharedNow = new Date("2026-12-10T10:00:00.000Z");
+
+    const org = `outbound-tg-${randomUUID()}`;
+    await platform.db
+      .insert(coreSchema.workspaceApps)
+      .values([
+        {
+          organizationId: org,
+          appId: "crm",
+          enabled: true,
+          configJson: {},
+          secretKeys: [],
+          version: 1,
+        },
+        {
+          organizationId: org,
+          appId: "outbound",
+          enabled: true,
+          configJson: {},
+          secretKeys: [],
+          version: 1,
+        },
+      ])
+      .onConflictDoNothing();
+
+    assert.equal(platform.actions.get("outbound.step.send").allowPolicyGrant, true);
+    assert.equal(platform.actions.get("outbound.step.send").hasCircuitBreaker, true);
+
+    const owner = (await createMember(platform, org, "owner")).principal;
+    const ownerCall = call(platform, owner);
+
+    const tokenId = randomUUID();
+    await platform.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: tokenId,
+      userId: owner.actor.id,
+      name: "Outbound Grant AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: owner.actor.id,
+        personalAi: {
+          tokenId,
+          name: "Outbound Grant AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...owner.permissions],
+    };
+    const personalAiCall = call(platform, personalAiP);
+
+    const { mailbox } = await setupVerifiedSenderAndMailbox(platform, owner, {
+      senderKey: "tg-out-box",
+      fromAddress: "rep@out-tg.acme.test",
+      label: "TG Box",
+      minSpacingSeconds: 10,
+    });
+
+    const expiresAt = new Date(Date.now() + 29 * 86_400_000).toISOString();
+    await ownerCall("workspace.approval.policy.publish", {
+      expectedRevision: null,
+      content: {
+        schemaVersion: 2,
+        humanConfirmationForAiSends: true,
+        fourEyesApproval: false,
+        extraChecks: [],
+        trustGrants: [
+          {
+            id: "tg-outbound-send",
+            name: "Auto Outbound Step Send",
+            enabled: true,
+            actor: { kind: "personal_ai", tokenId },
+            action: "outbound.step.send",
+            mode: "auto",
+            duration: "30d",
+            expiresAt,
+            budget: {
+              maxExecutionsPerWindow: 20,
+              windowHours: 24,
+              maxRecipientsPerExecution: 1,
+            },
+            pinnedScope: {
+              senderIds: [mailbox.id],
+            },
+            createdByUserId: owner.actor.id,
+          },
+        ],
+      },
+    });
+
+    const seq = OutboundSequence.parse(
+      await ownerCall("outbound.sequence.create", {
+        name: "TG Seq",
+        senderMailboxIds: [mailbox.id],
+        approvalMode: "full_batch",
+        minJitterSeconds: 0,
+        maxJitterSeconds: 0,
+        sendWindowStartHour: 0,
+        sendWindowEndHour: 24,
+        sendWindowTz: "UTC",
+      }),
+    );
+    await ownerCall("outbound.sequence.step.upsert", {
+      sequenceId: seq.id,
+      stepOrder: 1,
+      subjectTemplate: "Hi {{firstName}}",
+      bodyTemplate: "Plain copy for {{firstName}}.",
+    });
+    const seqLoaded = OutboundSequence.parse(
+      await ownerCall("outbound.sequence.get", { id: seq.id }),
+    );
+    await ownerCall("outbound.sequence.setStatus", {
+      id: seq.id,
+      expectedVersion: seqLoaded.version,
+      status: "active",
+    });
+
+    const c1 = seedCrmContact({
+      displayName: "TG One",
+      email: "tg1@out-target.test",
+    });
+    const c2 = seedCrmContact({
+      displayName: "TG Two",
+      email: "tg2@out-target.test",
+    });
+    await ownerCall("outbound.sequence.enrollContacts", {
+      sequenceId: seq.id,
+      contactIds: [c1.id, c2.id],
+    });
+    const prep = PrepareSequenceBatchResult.parse(
+      await ownerCall("outbound.sequence.prepareBatch", { sequenceId: seq.id }),
+    );
+    assert.equal(prep.preparedCount, 2);
+    await drainEvents(platform);
+
+    const deliveries = z
+      .array(OutboundDelivery)
+      .parse(await ownerCall("outbound.delivery.list", { ids: prep.deliveryIds }));
+    const d1 = deliveries.find((d) => d.recipientNormalized === "tg1@out-target.test")!;
+    const d2 = deliveries.find((d) => d.recipientNormalized === "tg2@out-target.test")!;
+
+    if (d1.approvalId) {
+      await ownerCall("workspace.approval.reject", { id: d1.approvalId });
+    }
+    if (d2.approvalId) {
+      await ownerCall("workspace.approval.reject", { id: d2.approvalId });
+    }
+    await drainEvents(platform);
+    await platform.db
+      .update(outboundDeliveries)
+      .set({ status: "pending_approval", blockReason: null })
+      .where(eq(outboundDeliveries.organizationId, org));
+    await platform.db
+      .update(outboundEnrollments)
+      .set({ status: "pending_approval", haltReason: null, haltedAt: null })
+      .where(eq(outboundEnrollments.organizationId, org));
+
+    const freshDeliveries = z
+      .array(OutboundDelivery)
+      .parse(await ownerCall("outbound.delivery.list", { ids: prep.deliveryIds }));
+    const d1Fresh = freshDeliveries.find(
+      (d) => d.recipientNormalized === "tg1@out-target.test",
+    )!;
+    const d2Fresh = freshDeliveries.find(
+      (d) => d.recipientNormalized === "tg2@out-target.test",
+    )!;
+
+    const sentBefore = sentEmails.length;
+
+    // 1. Trust Grant authorizes d1 -> worker dispatches d1 cleanly.
+    const step1Out = StepSendApprovalResult.parse(
+      await personalAiCall("outbound.step.send", {
+        deliveryId: d1Fresh.id,
+        enrollmentId: d1Fresh.enrollmentId,
+        expectedVersion: d1Fresh.version,
+        subject: d1Fresh.renderedSubject,
+        body: d1Fresh.renderedBody,
+      }),
+    );
+    assert.equal(step1Out.status, "approved_queued");
+
+    const [d1Row] = await platform.db
+      .select()
+      .from(outboundDeliveries)
+      .where(
+        and(
+          eq(outboundDeliveries.organizationId, org),
+          eq(outboundDeliveries.id, d1Fresh.id),
+        ),
+      );
+    assert.ok(d1Row?.executionAuthorizationId);
+
+    assert.equal(
+      await runOutboundSequenceOnce(
+        { db: platform.db, runtime: platform.runtime, ports: platform.ports, bus: platform.events },
+        org,
+        { encryptionKey, dnsResolver: mockDnsResolver, now: nowFn, rng: fixedRng },
+      ),
+      true,
+    );
+    const [d1After] = await platform.db
+      .select()
+      .from(outboundDeliveries)
+      .where(
+        and(
+          eq(outboundDeliveries.organizationId, org),
+          eq(outboundDeliveries.id, d1Fresh.id),
+        ),
+      );
+    assert.equal(
+      sentEmails.length,
+      sentBefore + 1,
+      `d1After=${JSON.stringify({ status: d1After?.status, blockReason: d1After?.blockReason, errorCode: d1After?.errorCode })}`,
+    );
+    assert.equal(sentEmails.at(-1)?.message.to, "tg1@out-target.test");
+
+    // 2. Trust Grant authorizes d2, then Emergency Pause blocks d2 in worker before dispatch.
+    const step2Out = StepSendApprovalResult.parse(
+      await personalAiCall("outbound.step.send", {
+        deliveryId: d2Fresh.id,
+        enrollmentId: d2Fresh.enrollmentId,
+        expectedVersion: d2Fresh.version,
+        subject: d2Fresh.renderedSubject,
+        body: d2Fresh.renderedBody,
+      }),
+    );
+    assert.equal(step2Out.status, "approved_queued");
+
+    await ownerCall("workspace.approval.emergencyPause.set", { paused: true });
+    sharedNow = new Date(sharedNow.getTime() + 20_000);
+    assert.equal(
+      await runOutboundSequenceOnce(
+        { db: platform.db, runtime: platform.runtime, ports: platform.ports, bus: platform.events },
+        org,
+        { encryptionKey, dnsResolver: mockDnsResolver, now: nowFn, rng: fixedRng },
+      ),
+      true,
+    );
+    assert.equal(sentEmails.length, sentBefore + 1);
+    const [d2AfterPause] = await platform.db
+      .select()
+      .from(outboundDeliveries)
+      .where(
+        and(
+          eq(outboundDeliveries.organizationId, org),
+          eq(outboundDeliveries.id, d2Fresh.id),
+        ),
+      );
+    assert.equal(d2AfterPause?.status, "blocked");
+    assert.ok(
+      d2AfterPause?.blockReason === "authorization_revoked" ||
+        d2AfterPause?.blockReason === "policy_revoked",
+    );
+
+    // 3. Clear emergency pause, seed 19 accepted sends on same domain, then record hard_bounce on d1Fresh
+    // -> trips circuit breaker AND auto-pauses Trust Grant so next personalAi step.send falls back to pending_approval.
+    await ownerCall("workspace.approval.emergencyPause.set", { paused: false });
+    for (let i = 0; i < 19; i++) {
+      const eid = randomUUID();
+      const cid = randomUUID();
+      await platform.db.insert(outboundEnrollments).values({
+        organizationId: org,
+        id: eid,
+        sequenceId: seq.id,
+        crmContactId: cid,
+        recipientEmail: `cb${i}@out-target.test`,
+        recipientNormalized: `cb${i}@out-target.test`,
+        recipientDomain: "out-target.test",
+        assignedMailboxId: mailbox.id,
+        currentStepOrder: 1,
+        status: "active",
+      });
+      await platform.db.insert(outboundDeliveries).values({
+        organizationId: org,
+        id: randomUUID(),
+        sequenceId: seq.id,
+        enrollmentId: eid,
+        stepOrder: 1,
+        mailboxId: mailbox.id,
+        emailSenderId: mailbox.emailSenderId,
+        idempotencyKey: `cb-seed-${eid}`,
+        fromAddress: mailbox.fromAddress,
+        recipientNormalized: `cb${i}@out-target.test`,
+        renderedSubject: "Hi",
+        renderedBody: "Body",
+        status: "accepted",
+        sentAt: nowFn(),
+        version: 1,
+      });
+    }
+    const fb = RecordDeliveryFeedbackResult.parse(
+      await ownerCall("outbound.delivery.recordFeedback", {
+        deliveryId: d1Fresh.id,
+        kind: "hard_bounce",
+        sourceEventId: `tg-cb-${randomUUID()}`,
+      }),
+    );
+    assert.equal(fb.circuitBreakerTripped, true);
+
+    const healths = z
+      .array(OutboundDomainHealth)
+      .parse(await ownerCall("outbound.domainHealth.list", {}));
+    const domHealth = healths.find(
+      (h) => h.domainNormalized === mailbox.domainNormalized,
+    )!;
+    await ownerCall("outbound.domainHealth.resetCircuitBreaker", {
+      domainNormalized: mailbox.domainNormalized,
+      expectedVersion: domHealth.version,
+    });
+    const c3 = seedCrmContact({
+      displayName: "TG Three",
+      email: "tg3@out-target.test",
+    });
+    await ownerCall("outbound.sequence.enrollContacts", {
+      sequenceId: seq.id,
+      contactIds: [c3.id],
+    });
+    const prep3 = PrepareSequenceBatchResult.parse(
+      await ownerCall("outbound.sequence.prepareBatch", { sequenceId: seq.id }),
+    );
+    const d3 = z
+      .array(OutboundDelivery)
+      .parse(await ownerCall("outbound.delivery.list", { ids: prep3.deliveryIds }))[0]!;
+    const afterBreakerOutcome = PendingApprovalOutcome.parse(
+      await personalAiCall("outbound.step.send", {
+        deliveryId: d3.id,
+        enrollmentId: d3.enrollmentId,
+        expectedVersion: d3.version,
+        subject: d3.renderedSubject,
+        body: d3.renderedBody,
+      }),
+    );
+    assert.equal(afterBreakerOutcome.status, "pending_approval");
   },
 );

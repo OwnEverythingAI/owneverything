@@ -1,6 +1,9 @@
 import { z } from "zod";
 import type {
+  ApprovalPolicyDecisionLayer,
+  ApprovalPolicyDecisionTrace,
   ApprovalStatus,
+  GovernanceCategory,
   NotificationDeliveryKind,
   WorkspaceApproval,
 } from "@owneverything/contracts";
@@ -72,10 +75,67 @@ const RISK_LABELS: Record<WorkspaceApproval["riskTier"], string> = {
   admin: "Admin",
 };
 
+export const SLACK_GOVERNANCE_CATEGORY_LABELS: Record<
+  GovernanceCategory,
+  string
+> = {
+  external_send: "External send",
+  money_movement: "Money movement",
+  compliance: "Compliance",
+  destructive: "Destructive",
+  spend: "Spend",
+};
+
+const SLACK_DECIDING_LAYER_LABELS: Record<ApprovalPolicyDecisionLayer, string> = {
+  excluded: "Excluded",
+  read_only: "Read-only",
+  explicit_deny: "Explicit deny",
+  disabled_identity: "Disabled identity",
+  schema_drift: "Schema drift",
+  emergency_pause: "Emergency pause",
+  locked_floor: "Locked security floor",
+  extra_check_block: "Extra check (blocked)",
+  extra_check_approval: "Extra check",
+  agent_ceiling: "Agent autonomy ceiling",
+  external_tool_ceiling: "External tool ceiling",
+  workspace_guardrail: "Workspace guardrail",
+  trust_grant: "Trust grant",
+  default_allow: "Default allow",
+};
+
+export interface SlackApprovalGrantSummary {
+  mode?: "auto" | "veto_window" | undefined;
+  vetoWindowMinutes?: number | null | undefined;
+  budgetSummary?: string | undefined;
+}
+
+export interface SlackApprovalCardMetadata {
+  governanceCategories?: readonly GovernanceCategory[] | undefined;
+  matchedExtraCheckCount?: number | undefined;
+  decidingLayer?: ApprovalPolicyDecisionLayer | undefined;
+  redraftAttempt?: number | undefined;
+  grantSummary?: SlackApprovalGrantSummary | undefined;
+}
+
 type CardApproval = Pick<
   WorkspaceApproval,
-  "id" | "version" | "action" | "riskTier" | "agentId" | "reason"
->;
+  "id" | "version" | "action" | "riskTier" | "agentId"
+> & {
+  reason?: string | null | undefined;
+  redraftAttempt?: number | undefined;
+  governanceCategories?: readonly GovernanceCategory[] | undefined;
+  matchedExtraCheckCount?: number | undefined;
+  grantSummary?: SlackApprovalGrantSummary | undefined;
+  policyDecision?:
+    | (Pick<ApprovalPolicyDecisionTrace, "decidingLayer"> & {
+        vetoWindowMinutes?: number | null | undefined;
+        governanceCategories?: readonly GovernanceCategory[] | undefined;
+        matchedExtraCheckCount?: number | undefined;
+        grantSummary?: SlackApprovalGrantSummary | undefined;
+      })
+    | null
+    | undefined;
+};
 
 type PendingCardApproval = CardApproval & {
   status?: ApprovalStatus | undefined;
@@ -105,43 +165,165 @@ function inboxItemUrl(inboxUrl: string, approvalId: string): string {
   }
 }
 
+const SAFE_BUDGET_SEGMENT_PATTERNS = [
+  /^\d+\s+runs\/(?:\d+h|window)$/,
+  /^\d+\s+rcpt\/(?:run|\d+h|window)$/,
+  /^\d+(?:\s+[A-Z]{3})?\/(?:\d+h|window)$/,
+  /^max\s+\d+\/(?:day|hour|week|run|\d+h)$/i,
+] as const;
+
+function sanitizeBudgetSummary(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("@") || /[<>]/.test(trimmed)) return null;
+  const safeParts = trimmed
+    .split(",")
+    .map((part) => part.trim())
+    .filter(
+      (part) =>
+        part.length > 0 &&
+        !/\b(?:undefined|null|NaN)\b|undefinedh/i.test(part) &&
+        SAFE_BUDGET_SEGMENT_PATTERNS.some((pattern) => pattern.test(part)),
+    );
+  if (safeParts.length === 0) return null;
+  return clip(escapeSlackText(safeParts.join(", ")), 100);
+}
+
+function governanceContextLines(
+  approval: CardApproval,
+  metadata?: SlackApprovalCardMetadata,
+): string[] {
+  const lines: string[] = [];
+
+  const categories =
+    metadata?.governanceCategories ??
+    approval.governanceCategories ??
+    approval.policyDecision?.governanceCategories;
+  if (categories && categories.length > 0) {
+    const labels = [...new Set(categories)]
+      .map((cat) => SLACK_GOVERNANCE_CATEGORY_LABELS[cat])
+      .filter(Boolean);
+    if (labels.length > 0) {
+      lines.push(`Categories: ${labels.join(", ")}`);
+    }
+  }
+
+  const layer =
+    metadata?.decidingLayer ?? approval.policyDecision?.decidingLayer;
+  const rawExtraCheckCount =
+    metadata?.matchedExtraCheckCount ??
+    approval.matchedExtraCheckCount ??
+    approval.policyDecision?.matchedExtraCheckCount;
+  const matchedExtraCheckCount =
+    typeof rawExtraCheckCount === "number" &&
+    Number.isFinite(rawExtraCheckCount) &&
+    rawExtraCheckCount > 0
+      ? Math.trunc(rawExtraCheckCount)
+      : 0;
+  if (layer || matchedExtraCheckCount > 0) {
+    const layerLabel = layer ? SLACK_DECIDING_LAYER_LABELS[layer] : null;
+    const countText =
+      matchedExtraCheckCount > 0
+        ? `${matchedExtraCheckCount} ${matchedExtraCheckCount === 1 ? "rule" : "rules"}`
+        : null;
+    if (layerLabel && countText) {
+      lines.push(`Policy: ${layerLabel} (${countText})`);
+    } else if (layerLabel) {
+      lines.push(`Policy: ${layerLabel}`);
+    } else if (countText) {
+      lines.push(`Policy rules: ${countText}`);
+    }
+  }
+
+  const grantSummary =
+    metadata?.grantSummary ??
+    approval.grantSummary ??
+    approval.policyDecision?.grantSummary;
+  const vetoMinutes =
+    grantSummary?.vetoWindowMinutes ??
+    approval.policyDecision?.vetoWindowMinutes;
+  if (grantSummary) {
+    const parts: string[] = [];
+    if (grantSummary.mode === "veto_window") {
+      parts.push(
+        typeof vetoMinutes === "number" && vetoMinutes > 0
+          ? `Veto window (${vetoMinutes}m)`
+          : "Veto window",
+      );
+    } else if (grantSummary.mode === "auto") {
+      parts.push("Auto-allow");
+    }
+    if (grantSummary.budgetSummary) {
+      const safeBudget = sanitizeBudgetSummary(grantSummary.budgetSummary);
+      if (safeBudget) parts.push(safeBudget);
+    }
+    if (parts.length > 0) {
+      lines.push(`Grant: ${parts.join(" · ")}`);
+    }
+  }
+
+  return lines;
+}
+
 function summaryBlocks(
   approval: CardApproval,
   heading: string,
   extraContext?: string,
+  metadata?: SlackApprovalCardMetadata,
 ): unknown[] {
-  const reason = approval.reason?.trim();
+  const attempt = metadata?.redraftAttempt ?? approval.redraftAttempt ?? 0;
+  const attemptPrefix =
+    Number.isInteger(attempt) && attempt > 0 ? ` · Redraft #${attempt}` : "";
+  const layer =
+    metadata?.decidingLayer ?? approval.policyDecision?.decidingLayer;
+  const closedDescription = extraContext
+    ? escapeSlackText(extraContext)
+    : layer
+      ? `${SLACK_DECIDING_LAYER_LABELS[layer]} — details in Approvals Inbox`
+      : "Policy review required — details in Approvals Inbox";
+  const govLines = governanceContextLines(approval, metadata);
+  const elements: Array<{ type: "mrkdwn"; text: string }> = [
+    {
+      type: "mrkdwn",
+      text: clip(
+        `Requested by ${code(approval.agentId)} · ${closedDescription}`,
+        2000,
+      ),
+    },
+  ];
+  if (govLines.length > 0) {
+    elements.push({
+      type: "mrkdwn",
+      text: clip(govLines.join(" · "), 2000),
+    });
+  }
   return [
     {
       type: "section",
       text: {
         type: "mrkdwn",
-        text: `*${heading}*\n${code(approval.action)} · ${RISK_LABELS[approval.riskTier]}`,
+        text: `*${heading}*\n${code(approval.action)} · ${RISK_LABELS[approval.riskTier]}${attemptPrefix}`,
       },
     },
     {
       type: "context",
-      elements: [
-        {
-          type: "mrkdwn",
-          text: clip(
-            `Requested by ${code(approval.agentId)}${extraContext ? ` · ${escapeSlackText(extraContext)}` : ""}${reason ? ` · ${escapeSlackText(reason)}` : ""}`,
-            2000,
-          ),
-        },
-      ],
+      elements,
     },
   ];
 }
 
 /**
  * A pending or veto-window approval as a Slack message. It names the action,
- * its risk tier, who asked and why. It never includes the action's input, which
- * may hold private text; reviewers read that in the Approvals Inbox.
+ * its risk tier, who asked, and non-PII closed-set governance metadata. It
+ * never includes the action's input, free-text reason, rendered previews, or
+ * redraft feedback text.
  */
 export function slackApprovalCard(
   approval: PendingCardApproval,
-  options: { inboxUrl: string; kind?: NotificationDeliveryKind },
+  options: {
+    inboxUrl: string;
+    kind?: NotificationDeliveryKind;
+    metadata?: SlackApprovalCardMetadata;
+  },
 ): SlackMessage {
   const value = encodeApprovalCardValue(approval);
   const isVetoWindow =
@@ -158,6 +340,7 @@ export function slackApprovalCard(
           approval,
           `Auto-runs at ${escapeSlackText(autoRunsAt)}`,
           "Veto window open unless cancelled",
+          options.metadata,
         ),
         {
           type: "actions",
@@ -193,7 +376,12 @@ export function slackApprovalCard(
   return {
     text: `Approval requested: ${approval.action}`,
     blocks: [
-      ...summaryBlocks(approval, "Approval requested"),
+      ...summaryBlocks(
+        approval,
+        "Approval requested",
+        undefined,
+        options.metadata,
+      ),
       {
         type: "actions",
         block_id: SLACK_APPROVAL_BLOCK_ID,

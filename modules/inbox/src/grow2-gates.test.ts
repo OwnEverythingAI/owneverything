@@ -13,6 +13,7 @@ import {
   InboxThreadDetail,
   IngestInboxEmailResult,
   PLUGIN_API_VERSION,
+  PendingApprovalOutcome,
   type EmailOutbound,
   type InboxProvider,
   type OutboundEmail,
@@ -30,12 +31,18 @@ import {
   WorkerLoopRegistry,
   createDb,
   migrateCore,
+  personalMcpTokens,
+  personalTokenHash,
   setWorkspaceAppEnabled,
   signStandardWebhook,
   signTimestampedHmac,
+  withDnsResolver,
+  workspaceApprovals,
+  workspaceNotificationDeliveries,
   type Principal,
   type ServerPlugin,
 } from "@owneverything/core";
+import { workspacePlugin } from "@owneverything/core/workspace";
 import { createInboxServerPlugin } from "./server.ts";
 import { gmailProvider, parseGoogleMessage } from "./gmail.ts";
 import { parseProviderInboundEmail } from "./inbound-email.ts";
@@ -76,6 +83,7 @@ function makeGmailMessage(
 }
 
 async function setupInboxModuleDb(options: {
+  withWorkspace?: boolean;
   gmailProvider?: InboxProvider;
   resendOutbound?: EmailOutbound;
   agentMailOutbound?: EmailOutbound;
@@ -102,6 +110,7 @@ async function setupInboxModuleDb(options: {
 
     const rolePermissions = {
       owner: [
+        ...(options.withWorkspace ? workspacePlugin.manifest.permissions : []),
         "inbox:read",
         "inbox:write",
         "inbox:send",
@@ -137,7 +146,10 @@ async function setupInboxModuleDb(options: {
     });
     await inboxPlugin.migrate?.(connection.db);
 
-    const list: ServerPlugin[] = [inboxPlugin];
+    const list: ServerPlugin[] = [
+      ...(options.withWorkspace ? [workspacePlugin] : []),
+      inboxPlugin,
+    ];
     if (options.gmailProvider) {
       const provider = options.gmailProvider;
       list.push({
@@ -292,6 +304,7 @@ async function setupInboxModuleDb(options: {
       runtime,
       ports,
       loop,
+      workers,
       organizationId,
       owner,
       editor,
@@ -2540,6 +2553,402 @@ test(
         );
       assert.equal(demotedRow?.syncRequested, false);
       assert.ok(Date.parse(demotedRow!.nextSyncAt) > beforeClaimDemotedMs + 60_000);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+test(
+  "inbox.reply.approve Trust Grant opt-in pins executionAuthorizationId through worker canSend, beforeClaimCheck, and chokepoint",
+  { skip },
+  async () => {
+    const sentResend: OutboundEmail[] = [];
+    const resendAdapter: EmailOutbound = {
+      provider: "resend",
+      async send({ message }) {
+        sentResend.push(message);
+        return {
+          status: "sent",
+          providerMessageId: `<re_tg_${sentResend.length}@resend.example>`,
+          internetMessageId: `<re_tg_${sentResend.length}@resend.example>`,
+          providerThreadId: null,
+        };
+      },
+    };
+    const f = await setupInboxModuleDb({
+      withWorkspace: true,
+      resendOutbound: resendAdapter,
+    });
+    try {
+      const box = InboxResult.parse(
+        await f.runtime.execute(
+          "inbox.mailbox.configureWebhook",
+          {
+            name: "TG Resend Box",
+            provider: "resend",
+            email: "support@tg-inbox.test",
+            webhookSecret: SVIX_SECRET,
+            apiKey: "re_tg_inbox_key",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      const mailboxId = box.id;
+
+      const tokenId = randomUUID();
+      await f.db.insert(personalMcpTokens).values({
+        organizationId: f.organizationId,
+        id: tokenId,
+        userId: f.ownerId,
+        name: "Inbox Grant AI",
+        authMethod: "token",
+        secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+      });
+      const personalAiP: Principal = {
+        organizationId: f.organizationId,
+        actor: {
+          kind: "user",
+          id: f.ownerId,
+          personalAi: {
+            tokenId,
+            name: "Inbox Grant AI",
+            authMethod: "token",
+          },
+        },
+        permissions: [...f.owner.permissions],
+      };
+
+      const expiresAt = new Date(Date.now() + 29 * 86_400_000).toISOString();
+      await f.runtime.execute(
+        "workspace.approval.policy.publish",
+        {
+          expectedRevision: null,
+          content: {
+            schemaVersion: 2,
+            humanConfirmationForAiSends: true,
+            fourEyesApproval: false,
+            extraChecks: [],
+            trustGrants: [
+              {
+                id: "tg-inbox-approve",
+                name: "Auto Inbox Reply Approve",
+                enabled: true,
+                actor: { kind: "personal_ai", tokenId },
+                action: "inbox.reply.approve",
+                mode: "auto",
+                duration: "30d",
+                expiresAt,
+                budget: {
+                  maxExecutionsPerWindow: 10,
+                  windowHours: 24,
+                  maxRecipientsPerExecution: 1,
+                },
+                pinnedScope: {
+                  senderIds: [mailboxId],
+                },
+                createdByUserId: f.ownerId,
+              },
+            ],
+          },
+        },
+        f.owner,
+        randomUUID(),
+      );
+
+      // 1. Grant authorizes compose reply -> worker dispatches cleanly.
+      const draft1 = InboxComposeResult.parse(
+        await f.runtime.execute(
+          "inbox.message.compose",
+          {
+            mailboxId,
+            to: "customer1@buyer.test",
+            subject: "Order update",
+            body: "Your package shipped.",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      await f.runtime.execute(
+        "inbox.reply.approve",
+        { id: draft1.id, expectedVersion: draft1.version },
+        personalAiP,
+        randomUUID(),
+      );
+      const [reply1] = await f.db
+        .select()
+        .from(replies)
+        .where(
+          and(
+            eq(replies.organizationId, f.organizationId),
+            eq(replies.id, draft1.id),
+          ),
+        );
+      assert.ok(reply1?.executionAuthorizationId);
+
+      await withDnsResolver(
+        {
+          resolveTxt: async () => [],
+          resolveMx: async () => [{ exchange: "mx.buyer.test", priority: 10 }],
+        },
+        () =>
+          runInboxOnce(
+            { runtime: f.runtime, db: f.db, ports: f.ports },
+            f.organizationId,
+            ENCRYPTION_KEY,
+            { resendOutbound: resendAdapter },
+          ),
+      );
+      assert.equal(sentResend.length, 1);
+      assert.equal(sentResend[0]?.to, "customer1@buyer.test");
+
+      // 2. Grant authorizes reply2, then Emergency Pause blocks worker before dispatch.
+      const draft2 = InboxComposeResult.parse(
+        await f.runtime.execute(
+          "inbox.message.compose",
+          {
+            mailboxId,
+            to: "customer2@buyer.test",
+            subject: "Follow up",
+            body: "Checking in.",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      await f.runtime.execute(
+        "inbox.reply.approve",
+        { id: draft2.id, expectedVersion: draft2.version },
+        personalAiP,
+        randomUUID(),
+      );
+      await f.runtime.execute(
+        "workspace.approval.emergencyPause.set",
+        { paused: true },
+        f.owner,
+        randomUUID(),
+      );
+
+      await withDnsResolver(
+        {
+          resolveTxt: async () => [],
+          resolveMx: async () => [{ exchange: "mx.buyer.test", priority: 10 }],
+        },
+        () =>
+          runInboxOnce(
+            { runtime: f.runtime, db: f.db, ports: f.ports },
+            f.organizationId,
+            ENCRYPTION_KEY,
+            { resendOutbound: resendAdapter },
+          ),
+      );
+      assert.equal(sentResend.length, 1);
+      const [reply2] = await f.db
+        .select()
+        .from(replies)
+        .where(
+          and(
+            eq(replies.organizationId, f.organizationId),
+            eq(replies.id, draft2.id),
+          ),
+        );
+      assert.equal(reply2?.status, "cancelled");
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+test(
+  "inbox.reply.approve veto_window Trust Grant expires through approval-lifecycle worker and dispatches cleanly",
+  { skip },
+  async () => {
+    const sentResend: OutboundEmail[] = [];
+    const resendAdapter: EmailOutbound = {
+      provider: "resend",
+      async send({ message }) {
+        sentResend.push(message);
+        return {
+          status: "sent",
+          providerMessageId: `<re_veto_${sentResend.length}@resend.example>`,
+          internetMessageId: `<re_veto_${sentResend.length}@resend.example>`,
+          providerThreadId: null,
+        };
+      },
+    };
+    const f = await setupInboxModuleDb({
+      withWorkspace: true,
+      resendOutbound: resendAdapter,
+    });
+    try {
+      const box = InboxResult.parse(
+        await f.runtime.execute(
+          "inbox.mailbox.configureWebhook",
+          {
+            name: "Veto Resend Box",
+            provider: "resend",
+            email: "veto@tg-inbox.test",
+            webhookSecret: SVIX_SECRET,
+            apiKey: "re_veto_inbox_key",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      const mailboxId = box.id;
+
+      const tokenId = randomUUID();
+      await f.db.insert(personalMcpTokens).values({
+        organizationId: f.organizationId,
+        id: tokenId,
+        userId: f.ownerId,
+        name: "Inbox Veto AI",
+        authMethod: "token",
+        secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+      });
+      const personalAiP: Principal = {
+        organizationId: f.organizationId,
+        actor: {
+          kind: "user",
+          id: f.ownerId,
+          personalAi: {
+            tokenId,
+            name: "Inbox Veto AI",
+            authMethod: "token",
+          },
+        },
+        permissions: [...f.owner.permissions],
+      };
+
+      const expiresAt = new Date(Date.now() + 29 * 86_400_000).toISOString();
+      await f.runtime.execute(
+        "workspace.approval.policy.publish",
+        {
+          expectedRevision: null,
+          content: {
+            schemaVersion: 2,
+            humanConfirmationForAiSends: true,
+            fourEyesApproval: false,
+            extraChecks: [],
+            trustGrants: [
+              {
+                id: "tg-inbox-veto-approve",
+                name: "Veto Window Inbox Reply Approve",
+                enabled: true,
+                actor: { kind: "personal_ai", tokenId },
+                action: "inbox.reply.approve",
+                mode: "veto_window",
+                vetoWindowMinutes: 10,
+                duration: "30d",
+                expiresAt,
+                budget: {
+                  maxExecutionsPerWindow: 10,
+                  windowHours: 24,
+                  maxRecipientsPerExecution: 1,
+                },
+                pinnedScope: {
+                  senderIds: [mailboxId],
+                },
+                createdByUserId: f.ownerId,
+              },
+            ],
+          },
+        },
+        f.owner,
+        randomUUID(),
+      );
+
+      const draft = InboxComposeResult.parse(
+        await f.runtime.execute(
+          "inbox.message.compose",
+          {
+            mailboxId,
+            to: "veto-customer@buyer.test",
+            subject: "Order ETA",
+            body: "Arriving tomorrow.",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      const pending = PendingApprovalOutcome.parse(
+        await f.runtime.execute(
+          "inbox.reply.approve",
+          { id: draft.id, expectedVersion: draft.version },
+          personalAiP,
+          randomUUID(),
+        ),
+      );
+
+      const confirmedAt = new Date(Date.now() - 20 * 60_000);
+      await f.db.insert(workspaceNotificationDeliveries).values({
+        organizationId: f.organizationId,
+        id: randomUUID(),
+        kind: "approval-veto-window",
+        provider: "slack",
+        connectionId: randomUUID(),
+        subjectId: pending.approvalId,
+        subjectVersion: 1,
+        recipientId: null,
+        address: `C-${pending.approvalId.slice(0, 8)}`,
+        status: "sent",
+        messageId: `ts-${pending.approvalId.slice(0, 8)}`,
+        sentAt: confirmedAt,
+        createdAt: confirmedAt,
+        updatedAt: confirmedAt,
+      });
+      await f.db
+        .update(workspaceApprovals)
+        .set({ vetoExpiresAt: new Date(Date.now() - 5_000) })
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, f.organizationId),
+            eq(workspaceApprovals.id, pending.approvalId),
+          ),
+        );
+
+      const lifecycle = f.workers
+        .list()
+        .find((w) => w.id === "approval-lifecycle")!;
+      assert.ok(lifecycle, "workspace approval-lifecycle worker must be registered");
+      const ran = await lifecycle.runOnce({
+        db: f.db,
+        runtime: f.runtime,
+        ports: f.ports,
+        organizationId: f.organizationId,
+        signal: new AbortController().signal,
+      });
+      assert.equal(ran, true);
+
+      const [queuedReply] = await f.db
+        .select()
+        .from(replies)
+        .where(
+          and(
+            eq(replies.organizationId, f.organizationId),
+            eq(replies.id, draft.id),
+          ),
+        );
+      assert.equal(queuedReply?.status, "queued");
+      assert.ok(queuedReply?.executionAuthorizationId);
+
+      await withDnsResolver(
+        {
+          resolveTxt: async () => [],
+          resolveMx: async () => [{ exchange: "mx.buyer.test", priority: 10 }],
+        },
+        () =>
+          runInboxOnce(
+            { runtime: f.runtime, db: f.db, ports: f.ports },
+            f.organizationId,
+            ENCRYPTION_KEY,
+            { resendOutbound: resendAdapter },
+          ),
+      );
+      assert.equal(sentResend.length, 1);
+      assert.equal(sentResend[0]?.to, "veto-customer@buyer.test");
     } finally {
       await f.close();
     }

@@ -58,6 +58,12 @@ export function computeGrantContentHash(grant: TrustGrantRule): string {
         vetoWindowMinutes: grant.vetoWindowMinutes ?? null,
         duration: grant.duration,
         expiresAt: grant.expiresAt,
+        ...(grant.promotedFromDuration !== undefined
+          ? { promotedFromDuration: grant.promotedFromDuration }
+          : {}),
+        ...(grant.promotedAt !== undefined
+          ? { promotedAt: grant.promotedAt }
+          : {}),
         budget: grant.budget,
         pinnedScope: grant.pinnedScope,
       }),
@@ -65,9 +71,12 @@ export function computeGrantContentHash(grant: TrustGrantRule): string {
     .digest("hex");
 }
 
+export const ONGOING_CHECKIN_INTERVAL_MS = 90 * 86_400_000;
+export const ONGOING_DORMANCY_MS = 30 * 86_400_000;
+
 export function validateTrustGrantRule(
   grant: TrustGrantRule,
-  options?: { nowMs?: number },
+  options?: { nowMs?: number; allowExpired?: boolean },
 ): string | null {
   const budget = grant.budget;
   const hasCap =
@@ -94,21 +103,35 @@ export function validateTrustGrantRule(
     }
   }
 
-  if (grant.expiresAt === null) {
-    return `Trust grant "${grant.id}" must specify a bounded expiresAt timestamp`;
-  }
-  const expiresMs = Date.parse(grant.expiresAt);
-  if (!Number.isFinite(expiresMs)) {
-    return `Trust grant "${grant.id}" has invalid expiresAt timestamp`;
-  }
-  if (options?.nowMs !== undefined) {
-    if (expiresMs <= options.nowMs) {
-      return `Trust grant "${grant.id}" expiresAt must be in the future`;
+  if (grant.duration === "ongoing") {
+    if (grant.expiresAt !== null) {
+      return `Ongoing trust grant "${grant.id}" must have expiresAt = null`;
     }
-    const maxDurationMs =
-      (grant.duration === "30d" ? 30 : 90) * 86_400_000 + 300_000;
-    if (expiresMs > options.nowMs + maxDurationMs) {
-      return `Trust grant "${grant.id}" expiresAt exceeds ${grant.duration} duration ceiling`;
+    if (
+      (grant.promotedFromDuration !== "30d" &&
+        grant.promotedFromDuration !== "90d") ||
+      !grant.promotedAt ||
+      !Number.isFinite(Date.parse(grant.promotedAt))
+    ) {
+      return `Ongoing trust grant "${grant.id}" must record promotedFromDuration and a valid promotedAt timestamp`;
+    }
+  } else {
+    if (grant.expiresAt === null) {
+      return `Trust grant "${grant.id}" must specify a bounded expiresAt timestamp`;
+    }
+    const expiresMs = Date.parse(grant.expiresAt);
+    if (!Number.isFinite(expiresMs)) {
+      return `Trust grant "${grant.id}" has invalid expiresAt timestamp`;
+    }
+    if (options?.nowMs !== undefined) {
+      if (!options.allowExpired && expiresMs <= options.nowMs) {
+        return `Trust grant "${grant.id}" expiresAt must be in the future`;
+      }
+      const maxDurationMs =
+        (grant.duration === "30d" ? 30 : 90) * 86_400_000 + 300_000;
+      if (expiresMs > options.nowMs + maxDurationMs) {
+        return `Trust grant "${grant.id}" expiresAt exceeds ${grant.duration} duration ceiling`;
+      }
     }
   }
 
@@ -283,6 +306,7 @@ export interface PolicyEvalInput {
     readonly identityEnabled?: boolean;
     readonly hasApprovedBy?: boolean;
     readonly forceApproval?: boolean;
+    readonly redraftAttempt?: number;
   };
   readonly agentAutonomyDecision?: AutonomyDecision | null;
   readonly agentActionOverride?: AutonomyDecision | null;
@@ -305,6 +329,13 @@ export interface PolicyEvalInput {
       readonly autoPausedByBreaker?: boolean;
       readonly revokedAt?: Date | null;
       readonly revocationGeneration?: number;
+      readonly lastCheckedInAt?: Date | null;
+      readonly nextCheckInDueAt?: Date | null;
+      readonly degradedToVetoAt?: Date | null;
+      readonly degradedReason?: string | null;
+      readonly dormantExpiredAt?: Date | null;
+      readonly lastExecutedAt?: Date | null;
+      readonly grantorStandingOk?: boolean;
     }
   >;
   readonly reservationLedgerReady?: boolean;
@@ -448,6 +479,21 @@ function matchesExtraCheck(
   return true;
 }
 
+export function resolveOngoingDormancyAnchorMs(
+  lastExecutedAt: Date | null | undefined,
+  lastCheckedInAt: Date | null | undefined,
+  promotedAt: string | null | undefined,
+): number {
+  const execMs = lastExecutedAt?.getTime() ?? NaN;
+  const checkMs = lastCheckedInAt?.getTime() ?? NaN;
+  if (Number.isFinite(execMs) && Number.isFinite(checkMs)) {
+    return Math.max(execMs, checkMs);
+  }
+  if (Number.isFinite(execMs)) return execMs;
+  if (Number.isFinite(checkMs)) return checkMs;
+  return promotedAt ? Date.parse(promotedAt) : NaN;
+}
+
 function matchesTrustGrantScope(
   grant: TrustGrantRule,
   input: PolicyEvalInput,
@@ -463,9 +509,24 @@ function matchesTrustGrantScope(
   if (
     state?.pausedAt != null ||
     state?.autoPausedByBreaker === true ||
-    state?.revokedAt != null
+    state?.revokedAt != null ||
+    state?.dormantExpiredAt != null ||
+    state?.grantorStandingOk === false
   ) {
     return false;
+  }
+  if (grant.duration === "ongoing") {
+    const anchorMs = resolveOngoingDormancyAnchorMs(
+      state?.lastExecutedAt,
+      state?.lastCheckedInAt,
+      grant.promotedAt,
+    );
+    if (
+      !Number.isFinite(anchorMs) ||
+      input.now.getTime() - anchorMs > ONGOING_DORMANCY_MS
+    ) {
+      return false;
+    }
   }
 
   const actor = grant.actor;
@@ -725,10 +786,12 @@ function evaluateApprovalPolicyInner(
   }
 
   // Layer 3: Locked Security Floor.
+  const isRedraftResubmission = (input.actor.redraftAttempt ?? 0) > 0;
   const onLockedFloor =
     input.action.riskTier === "admin" ||
     (input.action.alwaysRequireAgentApproval && !input.action.allowPolicyGrant) ||
-    input.actor.forceApproval === true;
+    input.actor.forceApproval === true ||
+    isRedraftResubmission;
 
   // Layer 4: Mathematical Extra Checks composition.
   const effectiveCategories: GovernanceCategory[] =
@@ -811,7 +874,7 @@ function evaluateApprovalPolicyInner(
   const fourEyesExternalSend =
     input.action.externalSend &&
     requireFourEyes;
-  const actorForceApproval = input.actor.forceApproval === true;
+  const actorForceApproval = input.actor.forceApproval === true || isRedraftResubmission;
   const extraCheckRequiresApproval = matchedExtraChecks.length > 0;
 
   const needsApproval =
@@ -857,7 +920,17 @@ function evaluateApprovalPolicyInner(
       matchedGrant &&
       isTrustGrantWithinBudget(matchedGrant, input, factsSnapshot)
     ) {
-      if (matchedGrant.mode === "auto") {
+      const matchedState = input.grantStates?.get(matchedGrant.id);
+      const isCheckInOverdue =
+        matchedGrant.duration === "ongoing" &&
+        (matchedState?.degradedToVetoAt != null ||
+          matchedState?.nextCheckInDueAt == null ||
+          matchedState.nextCheckInDueAt.getTime() <= input.now.getTime());
+      const effectiveMode =
+        matchedGrant.mode === "auto" && isCheckInOverdue
+          ? "veto_window"
+          : matchedGrant.mode;
+      if (effectiveMode === "auto") {
         return {
           outcome: "allow",
           matchedExtraCheckIds,

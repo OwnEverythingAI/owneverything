@@ -1434,3 +1434,255 @@ test(
     }
   },
 );
+
+test(
+  "workspace.approval.redraft_requested and internal approval events are excluded from automations.event.list, creation, dispatch, and subscriptions",
+  { skip: !process.env["DATABASE_URL"] },
+  async () => {
+    const connection = createDb(process.env["DATABASE_URL"]!);
+    try {
+      await migrateCore(connection.db);
+      const plugins = new PluginRegistry();
+      const actions = new ActionRegistry(plugins);
+      const configurationsRegistry = new ConfigurationRegistry();
+      const attributes = new AttributeRegistry(plugins);
+      const baseBus = new InMemoryEventBus();
+      const subscribedTypes: string[] = [];
+      const bus: typeof baseBus = {
+        publish: baseBus.publish.bind(baseBus),
+        subscribe(type, handler) {
+          subscribedTypes.push(type);
+          return baseBus.subscribe(type, handler);
+        },
+      } as typeof baseBus;
+      const ports = new PortRegistry(plugins);
+
+      const approvalRequested = defineEvent(
+        "workspace.approval.requested",
+        z.object({ approvalId: z.string(), action: z.string() }),
+      );
+      const approvalRedraft = defineEvent(
+        "workspace.approval.redraft_requested",
+        z.object({
+          approvalId: z.string(),
+          agentId: z.string(),
+          runId: z.string().nullable(),
+          action: z.string(),
+          redraftAttempt: z.number().int(),
+        }),
+      );
+      const approvalEdited = defineEvent(
+        "workspace.approval.edited",
+        z.object({ approvalId: z.string(), action: z.string() }),
+      );
+      const approvalResolved = defineEvent(
+        "workspace.approval.resolved",
+        z.object({ approvalId: z.string(), status: z.string() }),
+      );
+
+      const automations = createAutomationsPlugin({
+        rolePermissions: {
+          owner: ["automations:read", "configuration:publish"],
+          editor: ["automations:read"],
+          viewer: [],
+        },
+        events: [
+          happened,
+          approvalRequested,
+          approvalRedraft,
+          approvalEdited,
+          approvalResolved,
+        ],
+      });
+      const demoPlugin: ServerPlugin = {
+        manifest: {
+          name: "demo",
+          version: "1.0.0",
+          apiVersion: "*",
+          entities: [],
+          permissions: ["demo:write"],
+          publishes: [happened.type],
+          subscribes: [],
+          actions: ["demo.note.create"],
+        },
+        install(ctx: Parameters<typeof automations.install>[0]) {
+          ctx.actions.register("demo", {
+            name: "demo.note.create",
+            description: "Create a note",
+            permission: "demo:write",
+            mutation: true,
+            input: z.strictObject({ title: z.string() }),
+            output: z.strictObject({ ok: z.literal(true) }),
+            handler: async () => ({ ok: true as const }),
+          });
+        },
+      };
+
+      const runtime = new ActionRuntime(connection.db, actions, bus, ports);
+      for (const plugin of [workspacePlugin, automations, demoPlugin]) {
+        plugins.register(plugin.manifest);
+      }
+      for (const plugin of [workspacePlugin, automations, demoPlugin]) {
+        await plugin.migrate?.(connection.db);
+      }
+      for (const plugin of [workspacePlugin, automations, demoPlugin]) {
+        plugin.install({
+          actions,
+          configurations: configurationsRegistry,
+          attributes,
+          bus: plugin === automations ? bus : baseBus,
+          ports,
+          execute: (action, input, principal, idempotencyKey) =>
+            runtime.execute(action, input, principal, idempotencyKey),
+        });
+      }
+
+      assert.equal(
+        subscribedTypes.includes("workspace.approval.redraft_requested"),
+        false,
+      );
+      assert.equal(
+        subscribedTypes.includes("workspace.approval.requested"),
+        false,
+      );
+      assert.equal(
+        subscribedTypes.includes("workspace.approval.edited"),
+        false,
+      );
+      assert.equal(subscribedTypes.includes("demo.thing.happened"), true);
+
+      const orgId = `auto-redraft-excl-${randomUUID()}`;
+      const ownerId = `usr-owner-${randomUUID()}`;
+      const now = new Date();
+      try {
+        await connection.db.insert(coreSchema.user).values({
+          id: ownerId,
+          name: "Owner",
+          email: `${ownerId}@example.test`,
+          emailVerified: true,
+          createdAt: now,
+          updatedAt: now,
+        });
+        await connection.db.insert(coreSchema.memberships).values({
+          organizationId: orgId,
+          userId: ownerId,
+          role: "owner",
+        });
+        await setWorkspaceAppEnabled(connection.db, orgId, "automations", true);
+        const ownerPrincipal: Principal = {
+          organizationId: orgId,
+          actor: { kind: "user", id: ownerId },
+          permissions: ["automations:read", "configuration:publish"],
+        };
+
+        const eventList = (await runtime.execute(
+          "automations.event.list",
+          {},
+          ownerPrincipal,
+        )) as { events: Array<{ type: string }> };
+        assert.equal(
+          eventList.events.some(
+            (e) => e.type === "workspace.approval.redraft_requested",
+          ),
+          false,
+        );
+        assert.equal(
+          eventList.events.some((e) => e.type === "workspace.approval.requested"),
+          false,
+        );
+        assert.equal(
+          eventList.events.some((e) => e.type === "workspace.approval.edited"),
+          false,
+        );
+        assert.equal(
+          eventList.events.some((e) => e.type === "demo.thing.happened"),
+          true,
+        );
+        assert.equal(
+          eventList.events.some((e) => e.type === "workspace.approval.resolved"),
+          true,
+        );
+
+        await assert.rejects(
+          () =>
+            runtime.execute(
+              "automations.automation.create",
+              {
+                name: "Blocked redraft trigger",
+                enabled: true,
+                event: "workspace.approval.redraft_requested",
+                conditions: [],
+                action: "demo.note.create",
+                input: [{ property: "title", value: "never" }],
+              },
+              ownerPrincipal,
+              randomUUID(),
+            ),
+          (err: unknown) =>
+            err instanceof ActionError && err.code === "INVALID_INPUT",
+        );
+
+        const revisionId = randomUUID();
+        await connection.db.insert(coreSchema.configurationRevisions).values({
+          organizationId: orgId,
+          id: revisionId,
+          key: "automations.rules",
+          schemaVersion: 1,
+          revision: 1,
+          content: {
+            automations: [
+              {
+                id: randomUUID(),
+                name: "Legacy redraft rule",
+                enabled: true,
+                event: "workspace.approval.redraft_requested",
+                conditions: [],
+                action: "demo.note.create",
+                input: [{ property: "title", value: "loop" }],
+                responsibleMemberId: ownerId,
+              },
+            ],
+          },
+          actor: { kind: "user", id: ownerId },
+          receiptKey: `test:${revisionId}`,
+        });
+
+        const planned = (await runtime.execute(
+          "automations.dispatch.match",
+          {
+            id: randomUUID(),
+            type: "workspace.approval.redraft_requested",
+            payload: {
+              approvalId: randomUUID(),
+              agentId: "agent:x",
+              runId: null,
+              action: "demo.note.create",
+              redraftAttempt: 1,
+            },
+          },
+          {
+            organizationId: orgId,
+            actor: { kind: "service", id: serviceId },
+            permissions: ["automations:run"],
+          },
+        )) as unknown[];
+        assert.deepEqual(planned, []);
+      } finally {
+        await connection.db
+          .delete(coreSchema.configurationRevisions)
+          .where(eq(coreSchema.configurationRevisions.organizationId, orgId));
+        await connection.db
+          .delete(coreSchema.workspaceApps)
+          .where(eq(coreSchema.workspaceApps.organizationId, orgId));
+        await connection.db
+          .delete(coreSchema.memberships)
+          .where(eq(coreSchema.memberships.organizationId, orgId));
+        await connection.db
+          .delete(coreSchema.user)
+          .where(eq(coreSchema.user.id, ownerId));
+      }
+    } finally {
+      await connection.close();
+    }
+  },
+);

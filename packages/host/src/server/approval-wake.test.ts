@@ -337,6 +337,31 @@ test("collectWakeActionNames routes pendingApprovalId, pending_veto, runNow, vet
   });
   assert.deepEqual(vetoWake, ["workspace.approval.veto"]);
 
+  const plainRejectWake = collectWakeActionNames({
+    organizationId: "org-1",
+    action: "workspace.approval.reject",
+    touched: [],
+    input: { id: "11111111-1111-4111-8111-111111111111" },
+    result: { action: "broadcasts.campaign.schedule", status: "rejected" },
+  });
+  assert.deepEqual(plainRejectWake, ["workspace.approval.reject"]);
+
+  const redraftRejectWake = collectWakeActionNames({
+    organizationId: "org-1",
+    action: "workspace.approval.reject",
+    touched: [],
+    input: {
+      id: "11111111-1111-4111-8111-111111111111",
+      requestRedraft: true,
+      redraftFeedback: "Please tighten tone",
+    },
+    result: { action: "broadcasts.campaign.schedule", status: "rejected" },
+  });
+  assert.deepEqual(redraftRejectWake, [
+    "workspace.approval.reject",
+    "workspace.approval.redraft_requested",
+  ]);
+
   const noopSweepWake = collectWakeActionNames({
     organizationId: "org-1",
     action: "workspace.approval.expireSweep",
@@ -857,6 +882,7 @@ test(
             expiredCount: 0,
             vetoExecutedCount: 1,
             vetoEscalatedCount: 0,
+            grantLifecycleUpdatedCount: 0,
             executedActions: ["broadcasts.campaign.schedule"],
           },
           scheduledCampaignCalls: 1,

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { ActionError, type ServerPlugin } from "@owneverything/core";
 import {
   ComposeInboxMessage,
+  ExecutionAuthorizationPort,
   InboxChange,
   InboxComposeResult,
   InboxResult,
@@ -27,6 +28,7 @@ import { messages, replies, threads } from "./schema.ts";
 export function installReplies({
   actions,
   bus,
+  ports,
 }: Parameters<ServerPlugin["install"]>[0]) {
   actions.register("inbox", {
     name: "inbox.reply.save",
@@ -96,6 +98,7 @@ export function installReplies({
             status: "draft",
             approvedAt: null,
             approvedBy: null,
+            executionAuthorizationId: null,
             error: null,
             version,
           })
@@ -221,6 +224,7 @@ export function installReplies({
             status: "draft",
             approvedAt: null,
             approvedBy: null,
+            executionAuthorizationId: null,
             error: null,
             version: nextVersion,
           })
@@ -298,11 +302,28 @@ export function installReplies({
     mutation: true,
     riskTier: "external_effect",
     externalSend: true,
+    allowPolicyGrant: true,
     agentInvocable: true,
     input: InboxChange,
     output: InboxResult,
     authorize: async (i, c) => {
       await replyForActor(i.id, c);
+    },
+    approvalPolicyFacts: async (i, c) => {
+      const { r, m } = await replyForActor(i.id, c, true);
+      return {
+        externalSend: true,
+        recipientCount: 1,
+        recipientEmail: r.to.trim().toLowerCase(),
+        senderId: m.id,
+        mailboxId: m.id,
+        replyKind: r.kind,
+        targetRecordRef: {
+          module: "inbox",
+          type: "reply",
+          id: r.id,
+        },
+      };
     },
     approvalPreview: async (i, c) => {
       const { r, t, m } = await replyForActor(i.id, c);
@@ -351,6 +372,57 @@ export function installReplies({
           "The reply sender address is not active on this mailbox",
         );
       }
+      let persistedExecutionAuthorizationId: string | null = null;
+      if (c.executionAuthorizationId) {
+        const authPort = ports.get(ExecutionAuthorizationPort);
+        if (!authPort) {
+          if (actions.plugins.get("workspace")) {
+            throw new ActionError(
+              "CONFLICT",
+              "Execution authorization service unavailable",
+            );
+          }
+        } else {
+          persistedExecutionAuthorizationId = c.executionAuthorizationId;
+          const authRes = await authPort.verifyInTx(c.tx, {
+            organizationId: c.organizationId,
+            executionAuthorizationId: c.executionAuthorizationId,
+            action: "inbox.reply.approve",
+            expectedTargetRecordRef: {
+              module: "inbox",
+              type: "reply",
+              id: r.id,
+            },
+            ...(c.actor.kind === "user" && !c.approvedBy
+              ? { expectedResponsibleMemberId: c.actor.id }
+              : {}),
+            requireUnpausedGrant: true,
+          });
+          if (!authRes.ok) {
+            throw new ActionError("CONFLICT", authRes.reason);
+          }
+          if (authRes.factsJson != null) {
+            const authRecipient = authRes.factsJson["recipientEmail"];
+            if (
+              authRecipient != null &&
+              r.to.trim().toLowerCase() !==
+                String(authRecipient).trim().toLowerCase()
+            ) {
+              throw new ActionError(
+                "CONFLICT",
+                "Reply recipient changed after authorization",
+              );
+            }
+            const authSender = authRes.factsJson["senderId"];
+            if (authSender != null && m.id !== String(authSender)) {
+              throw new ActionError(
+                "CONFLICT",
+                "Reply mailbox changed after authorization",
+              );
+            }
+          }
+        }
+      }
       const approverId = await actorMailboxUserId(c, true);
       await c.tx
         .update(replies)
@@ -358,6 +430,7 @@ export function installReplies({
           status: "queued",
           approvedBy: approverId,
           approvedAt: now(),
+          executionAuthorizationId: persistedExecutionAuthorizationId,
           credentialVersion: m.credentialVersion,
           version: r.version + 1,
         })

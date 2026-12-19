@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { ActionRiskTier } from "./approvals.ts";
+import {
+  ActionRiskTier,
+  type ApprovalPolicyDecisionTrace,
+  type GovernanceCategory,
+} from "./approvals.ts";
 import { defineEvent } from "./events.ts";
 import { definePort } from "./ports.ts";
 
@@ -98,6 +102,26 @@ export const workspaceNotificationDeliveryEvents = [
   ),
 ] as const;
 
+export interface NotificationDeliveryGrantSummary {
+  mode?: "auto" | "veto_window" | undefined;
+  vetoWindowMinutes?: number | null | undefined;
+  budgetSummary?: string | undefined;
+}
+
+/** Non-PII policy metadata safe to render in out-of-app approval alerts. */
+export type NotificationDeliveryPolicySummary = Pick<
+  ApprovalPolicyDecisionTrace,
+  | "outcome"
+  | "decidingLayer"
+  | "requiredApproverRole"
+  | "requireFourEyes"
+  | "vetoWindowMinutes"
+> & {
+  governanceCategories?: readonly GovernanceCategory[] | undefined;
+  matchedExtraCheckCount?: number | undefined;
+  grantSummary?: NotificationDeliveryGrantSummary | undefined;
+};
+
 /** A pending approval as an alert may show it. The action's input is never included. */
 export interface NotificationDeliveryApproval {
   id: string;
@@ -108,6 +132,11 @@ export interface NotificationDeliveryApproval {
   reason: string | null;
   status?: "pending" | "pending_veto";
   vetoExpiresAt?: string | null;
+  redraftAttempt?: number | undefined;
+  governanceCategories?: readonly GovernanceCategory[] | undefined;
+  matchedExtraCheckCount?: number | undefined;
+  grantSummary?: NotificationDeliveryGrantSummary | undefined;
+  policyDecision?: NotificationDeliveryPolicySummary | null | undefined;
 }
 
 interface NotificationDeliveryRequestBase {

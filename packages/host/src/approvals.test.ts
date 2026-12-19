@@ -25,13 +25,17 @@ import {
   batchApprovalMissingRequiredPreview,
   buildApprovalNavigationSearch,
   buildMemoryEntryFromApproval,
+  buildRedraftRejectInput,
   buildSandboxedEmailSrcDoc,
   buildTrustGrantPrefillFromApproval,
   canCreateTrustGrantFromApproval,
+  canRequestRedraft,
   computeInputDiff,
   formatExpiryCountdown,
   formatVetoCountdown,
   inputPreview,
+  isKeyboardNavSuppressed,
+  nextApprovalSelectionIndex,
   nextBatchApproveKey,
   resolveDeepLinkedApprovalId,
   resolveRequestedApprovalView,
@@ -928,4 +932,115 @@ test("canCreateTrustGrantFromApproval and buildTrustGrantPrefillFromApproval enf
     senderIds: ["sender-newsletter"],
     allowedRecipientScope: "pinned_audience",
   });
+});
+
+test("canRequestRedraft and buildRedraftRejectInput enforce agent-only redrafts and attempt < 2 cap", () => {
+  assert.equal(
+    canRequestRedraft(
+      sampleApproval({ status: "pending", requesterKind: "agent", redraftAttempt: 0 }),
+    ),
+    true,
+  );
+  assert.equal(
+    canRequestRedraft(
+      sampleApproval({ status: "pending", requesterKind: "agent", redraftAttempt: 1 }),
+    ),
+    true,
+  );
+  assert.equal(
+    canRequestRedraft(
+      sampleApproval({ status: "pending", requesterKind: "agent", redraftAttempt: 2 }),
+    ),
+    false,
+  );
+  for (const kind of ["user", "personal_ai", "automation"] as const) {
+    assert.equal(
+      canRequestRedraft(
+        sampleApproval({ status: "pending", requesterKind: kind, redraftAttempt: 0 }),
+      ),
+      false,
+    );
+  }
+  assert.equal(
+    canRequestRedraft(
+      sampleApproval({ status: "pending_veto", requesterKind: "agent", redraftAttempt: 0 }),
+    ),
+    false,
+  );
+
+  const payload = buildRedraftRejectInput(
+    sampleApproval({ id: "11111111-1111-4111-8111-111111111111", version: 3 }),
+    "  Please remove the promotional discount  ",
+    "  Needs revision ",
+  );
+  assert.deepEqual(payload, {
+    id: "11111111-1111-4111-8111-111111111111",
+    expectedVersion: 3,
+    requestRedraft: true,
+    redraftFeedback: "Please remove the promotional discount",
+    note: "Needs revision",
+  });
+});
+
+test("keyboard navigation j/k/Enter navigates rows and suppresses inside inputs, textareas, contenteditable, dialogs, and buttons", () => {
+  assert.equal(nextApprovalSelectionIndex(-1, 3, "j"), 0);
+  assert.equal(nextApprovalSelectionIndex(0, 3, "j"), 1);
+  assert.equal(nextApprovalSelectionIndex(2, 3, "j"), 2);
+  assert.equal(nextApprovalSelectionIndex(2, 3, "k"), 1);
+  assert.equal(nextApprovalSelectionIndex(0, 3, "k"), 0);
+  assert.equal(nextApprovalSelectionIndex(-1, 0, "j"), -1);
+
+  assert.equal(
+    isKeyboardNavSuppressed({ key: "j", target: { tagName: "DIV" } }),
+    false,
+  );
+  assert.equal(
+    isKeyboardNavSuppressed({ key: "j", metaKey: true, target: { tagName: "DIV" } }),
+    true,
+  );
+  assert.equal(
+    isKeyboardNavSuppressed({ key: "j", ctrlKey: true, target: { tagName: "DIV" } }),
+    true,
+  );
+  assert.equal(
+    isKeyboardNavSuppressed({ key: "j", defaultPrevented: true, target: { tagName: "DIV" } }),
+    true,
+  );
+  assert.equal(
+    isKeyboardNavSuppressed({ key: "j", target: { tagName: "INPUT" } }),
+    true,
+  );
+  assert.equal(
+    isKeyboardNavSuppressed({ key: "k", target: { tagName: "TEXTAREA" } }),
+    true,
+  );
+  assert.equal(
+    isKeyboardNavSuppressed({
+      key: "j",
+      target: { tagName: "DIV", isContentEditable: true },
+    }),
+    true,
+  );
+  assert.equal(
+    isKeyboardNavSuppressed({
+      key: "j",
+      target: {
+        tagName: "DIV",
+        closest: (selector: string) =>
+          selector.includes('[role="dialog"]') ? {} : null,
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    isKeyboardNavSuppressed({ key: "Enter", target: { tagName: "BUTTON" } }),
+    true,
+  );
+  assert.equal(
+    isKeyboardNavSuppressed(
+      { key: "j", target: { tagName: "BODY" } },
+      { tagName: "INPUT" },
+    ),
+    true,
+  );
 });
