@@ -38,7 +38,9 @@ export type IconName =
   | "settings"
   | "plus"
   | "chev"
+  | "cl"
   | "cr"
+  | "key"
   | "check"
   | "panel"
   | "up"
@@ -106,7 +108,9 @@ const ICON_PATHS: Record<IconName, string> = {
     '<circle cx="8" cy="8" r="2.1"/><path d="M8 1.7v1.9M8 12.4v1.9M1.7 8h1.9M12.4 8h1.9M3.5 3.5l1.4 1.4M11.1 11.1l1.4 1.4M3.5 12.5l1.4-1.4M11.1 4.9l1.4-1.4"/>',
   plus: '<path d="M8 3.2v9.6M3.2 8h9.6"/>',
   chev: '<path d="m4.5 6.2 3.5 3.5 3.5-3.5"/>',
+  cl: '<path d="m9.8 4.5-3.5 3.5 3.5 3.5"/>',
   cr: '<path d="m6.2 4.5 3.5 3.5-3.5 3.5"/>',
+  key: '<circle cx="5.6" cy="8" r="2.8"/><path d="M8.4 8h5.4M11.6 8v2.2M13.6 8v1.6"/>',
   check: '<path d="m3.5 8.3 3 3 6-6.6"/>',
   panel: '<rect x="2.2" y="3" width="11.6" height="10" rx="1.8"/><path d="M10 3v10"/>',
   up: '<path d="M8 12.6V3.6M4.3 7.2 8 3.5l3.7 3.7"/>',
@@ -179,6 +183,7 @@ export function providerIconName(providerId: string | null | undefined): IconNam
   if (providerId === "codex") return "codex";
   if (providerId === "claude") return "claude";
   if (providerId === "gemini") return "gemini";
+  if (providerId === "byok") return "key";
   return "fake";
 }
 

@@ -933,6 +933,10 @@ export function App() {
                 recordId: rec.recordId,
               });
             }}
+            onOpenSettings={() => {
+              setSubNavIndex(0);
+              cockpitStore.setInlineView("settings");
+            }}
             onAddGrantedFolder={() => cockpitStore.addGrantedFolder()}
             onInspectGitRepo={(folderPath) =>
               cockpitStore.inspectGitRepo(folderPath)
