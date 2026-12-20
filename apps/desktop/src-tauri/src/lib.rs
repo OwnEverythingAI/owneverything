@@ -39,6 +39,7 @@ use crate::pg_supervisor::{
 use crate::sidecar::{
     LocalCredentialsPayload, SidecarInitContext, SidecarSupervisor, SidecarWorkspacePayload,
 };
+pub use crate::sidecar::ScopedGrantedFolder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -137,6 +138,8 @@ struct DesktopConfig {
     #[serde(default)]
     granted_folders: Vec<String>,
     #[serde(default)]
+    scoped_granted_folders: Vec<ScopedGrantedFolder>,
+    #[serde(default)]
     provider_overrides: HashMap<String, String>,
     #[serde(default)]
     notifications: NotificationPrefs,
@@ -149,6 +152,7 @@ impl Default for DesktopConfig {
         Self {
             workspaces: Vec::new(),
             granted_folders: Vec::new(),
+            scoped_granted_folders: Vec::new(),
             provider_overrides: HashMap::new(),
             notifications: NotificationPrefs::default(),
             keep_running_in_tray: true,
@@ -1028,10 +1032,51 @@ fn build_workspace_summaries(
         .collect()
 }
 
+pub fn normalize_grant_member_id(member_id: Option<&str>) -> String {
+    match member_id.map(str::trim) {
+        None | Some("") | Some("paired-member") => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+pub fn scoped_grant_matches(
+    grant: &ScopedGrantedFolder,
+    workspace_id: &str,
+    member_id: Option<&str>,
+) -> bool {
+    let ws = workspace_id.trim();
+    if ws.is_empty() || grant.workspace_connection_id.trim() != ws {
+        return false;
+    }
+    let grant_member = normalize_grant_member_id(Some(&grant.member_id));
+    let query_member = normalize_grant_member_id(member_id);
+    // Unresolved/placeholder grants ("", "paired-member") only match unresolved queries
+    // and never wildcard-match an authenticated explicit member_id.
+    grant_member == query_member
+}
+
+fn list_scoped_folder_paths(
+    grants: &[ScopedGrantedFolder],
+    workspace_id: &str,
+    member_id: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for grant in grants {
+        if scoped_grant_matches(grant, workspace_id, member_id) && !out.contains(&grant.path) {
+            out.push(grant.path.clone());
+        }
+    }
+    out
+}
+
 fn collect_sidecar_payloads(
     config: &DesktopConfig,
     token_store: &dyn TokenStore,
-) -> (Vec<SidecarWorkspacePayload>, Vec<String>) {
+) -> (
+    Vec<SidecarWorkspacePayload>,
+    Vec<String>,
+    Vec<ScopedGrantedFolder>,
+) {
     let mut workspaces = Vec::new();
     for ws in &config.workspaces {
         if let Ok(Some(token)) = get_paired_workspace_token(token_store, &ws.id)
@@ -1045,7 +1090,11 @@ fn collect_sidecar_payloads(
             });
         }
     }
-    (workspaces, config.granted_folders.clone())
+    (
+        workspaces,
+        config.granted_folders.clone(),
+        config.scoped_granted_folders.clone(),
+    )
 }
 
 fn collect_local_credentials_payload(
@@ -1131,7 +1180,8 @@ fn build_sidecar_init_context(
     config: &DesktopConfig,
     token_store: &dyn TokenStore,
 ) -> SidecarInitContext {
-    let (workspaces, granted_folders) = collect_sidecar_payloads(config, token_store);
+    let (workspaces, granted_folders, scoped_granted_folders) =
+        collect_sidecar_payloads(config, token_store);
     let local_credentials = collect_local_credentials_payload(token_store).ok();
     let byok_credentials = collect_byok_init_credentials(token_store);
     SidecarInitContext {
@@ -1140,6 +1190,7 @@ fn build_sidecar_init_context(
         provider_overrides: config.provider_overrides.clone(),
         workspaces,
         granted_folders,
+        scoped_granted_folders,
         local_credentials,
         byok_credentials,
     }
@@ -1224,7 +1275,7 @@ fn is_local_mode_active(state: &AppState) -> bool {
 }
 
 async fn sync_sidecar(state: &AppState) -> Result<(), String> {
-    let (workspaces, granted_folders) = {
+    let (workspaces, granted_folders, scoped_granted_folders) = {
         let cfg = state
             .config
             .lock()
@@ -1233,15 +1284,8 @@ async fn sync_sidecar(state: &AppState) -> Result<(), String> {
     };
     state
         .sidecar
-        .send_command(
-            "sync_workspaces",
-            serde_json::json!({
-                "workspaces": workspaces,
-                "grantedFolders": granted_folders,
-            }),
-        )
-        .await?;
-    Ok(())
+        .sync_workspaces(&workspaces, &granted_folders, &scoped_granted_folders)
+        .await
 }
 
 async fn stop_local_mode_inner<R: tauri::Runtime>(
@@ -2930,17 +2974,198 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
     })
 }
 
+fn list_granted_folders_in_config(
+    cfg: &DesktopConfig,
+    workspace_id: Option<&str>,
+    member_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    match workspace_id {
+        Some(raw_ws_id) => {
+            let ws_id = raw_ws_id.trim();
+            validate_paired_workspace_id(ws_id)?;
+            Ok(list_scoped_folder_paths(
+                &cfg.scoped_granted_folders,
+                ws_id,
+                member_id,
+            ))
+        }
+        None => Ok(cfg.granted_folders.clone()),
+    }
+}
+
+fn adopt_unresolved_granted_folder_in_config(
+    cfg: &mut DesktopConfig,
+    config_path: &Path,
+    path: &str,
+    workspace_id: &str,
+    explicit_member_id: &str,
+) -> Result<bool, String> {
+    let canonical_str = validate_granted_folder_path(path)?;
+    let ws_id = workspace_id.trim();
+    validate_paired_workspace_id(ws_id)?;
+    let norm_member = normalize_grant_member_id(Some(explicit_member_id));
+    if norm_member.is_empty() {
+        return Err(
+            "Explicit authenticated member_id is required to adopt an unresolved grant".to_string(),
+        );
+    }
+
+    let had_unresolved = cfg.scoped_granted_folders.iter().any(|g| {
+        g.workspace_connection_id.trim() == ws_id
+            && normalize_grant_member_id(Some(&g.member_id)).is_empty()
+            && g.path == canonical_str
+    });
+    if !had_unresolved {
+        return Ok(false);
+    }
+
+    cfg.scoped_granted_folders.retain(|g| {
+        !(g.workspace_connection_id.trim() == ws_id
+            && normalize_grant_member_id(Some(&g.member_id)).is_empty()
+            && g.path == canonical_str)
+    });
+    let explicit_exists = cfg.scoped_granted_folders.iter().any(|g| {
+        g.workspace_connection_id.trim() == ws_id
+            && normalize_grant_member_id(Some(&g.member_id)) == norm_member
+            && g.path == canonical_str
+    });
+    if !explicit_exists {
+        cfg.scoped_granted_folders.push(ScopedGrantedFolder {
+            workspace_connection_id: ws_id.to_string(),
+            member_id: norm_member,
+            path: canonical_str,
+        });
+    }
+    save_config(config_path, cfg)?;
+    Ok(true)
+}
+
+fn add_granted_folder_in_config(
+    cfg: &mut DesktopConfig,
+    config_path: &Path,
+    path: &str,
+    workspace_id: Option<&str>,
+    member_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let canonical_str = validate_granted_folder_path(path)?;
+    match workspace_id {
+        Some(raw_ws_id) => {
+            let ws_id = raw_ws_id.trim();
+            validate_paired_workspace_id(ws_id)?;
+            let norm_member = normalize_grant_member_id(member_id);
+
+            let adopted = if !norm_member.is_empty() {
+                adopt_unresolved_granted_folder_in_config(
+                    cfg,
+                    config_path,
+                    &canonical_str,
+                    ws_id,
+                    &norm_member,
+                )?
+            } else {
+                false
+            };
+
+            if !adopted {
+                let exact_exists = cfg.scoped_granted_folders.iter().any(|g| {
+                    g.workspace_connection_id.trim() == ws_id
+                        && normalize_grant_member_id(Some(&g.member_id)) == norm_member
+                        && g.path == canonical_str
+                });
+                if !exact_exists {
+                    cfg.scoped_granted_folders.push(ScopedGrantedFolder {
+                        workspace_connection_id: ws_id.to_string(),
+                        member_id: norm_member.clone(),
+                        path: canonical_str,
+                    });
+                    save_config(config_path, cfg)?;
+                }
+            }
+            Ok(list_scoped_folder_paths(
+                &cfg.scoped_granted_folders,
+                ws_id,
+                Some(&norm_member),
+            ))
+        }
+        None => {
+            if !cfg.granted_folders.contains(&canonical_str) {
+                cfg.granted_folders.push(canonical_str);
+                save_config(config_path, cfg)?;
+            }
+            Ok(cfg.granted_folders.clone())
+        }
+    }
+}
+
+fn remove_granted_folder_in_config(
+    cfg: &mut DesktopConfig,
+    config_path: &Path,
+    path: &str,
+    workspace_id: Option<&str>,
+    member_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let trimmed = path.trim();
+    let canonical_opt = fs::canonicalize(trimmed)
+        .ok()
+        .and_then(|p| p.to_str().map(ToString::to_string));
+    match workspace_id {
+        Some(raw_ws_id) => {
+            let ws_id = raw_ws_id.trim();
+            validate_paired_workspace_id(ws_id)?;
+            let before_len = cfg.scoped_granted_folders.len();
+            cfg.scoped_granted_folders.retain(|g| {
+                let path_matches = g.path == path
+                    || g.path == trimmed
+                    || canonical_opt.as_deref().is_some_and(|c| g.path == c);
+                !(path_matches && scoped_grant_matches(g, ws_id, member_id))
+            });
+            if cfg.scoped_granted_folders.len() != before_len {
+                save_config(config_path, cfg)?;
+            }
+            Ok(list_scoped_folder_paths(
+                &cfg.scoped_granted_folders,
+                ws_id,
+                member_id,
+            ))
+        }
+        None => {
+            let before_len = cfg.granted_folders.len();
+            cfg.granted_folders
+                .retain(|f| f != path && canonical_opt.as_deref() != Some(f.as_str()));
+            if cfg.granted_folders.len() != before_len {
+                save_config(config_path, cfg)?;
+            }
+            Ok(cfg.granted_folders.clone())
+        }
+    }
+}
+
 #[tauri::command]
 fn desktop_list_granted_folders<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     state: State<'_, Arc<AppState>>,
+    workspace_id: Option<String>,
+    member_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     assert_main_cockpit_caller(&webview)?;
     let cfg = state
         .config
         .lock()
         .map_err(|_| "Desktop config lock poisoned".to_string())?;
-    Ok(cfg.granted_folders.clone())
+    list_granted_folders_in_config(&cfg, workspace_id.as_deref(), member_id.as_deref())
+}
+
+#[tauri::command]
+fn desktop_list_scoped_granted_folders<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ScopedGrantedFolder>, String> {
+    assert_main_cockpit_caller(&webview)?;
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Desktop config lock poisoned".to_string())?;
+    Ok(cfg.scoped_granted_folders.clone())
 }
 
 pub fn validate_granted_folder_path(raw_path: &str) -> Result<String, String> {
@@ -2982,30 +3207,146 @@ async fn desktop_add_granted_folder<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     state: State<'_, Arc<AppState>>,
     path: String,
+    workspace_id: Option<String>,
+    member_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     assert_main_cockpit_caller(&webview)?;
-    let canonical_str = validate_granted_folder_path(&path)?;
 
-    let updated = {
+    let (returned, legacy_all, scoped_all) = {
         let mut cfg = state
             .config
             .lock()
             .map_err(|_| "Desktop config lock poisoned".to_string())?;
-        if !cfg.granted_folders.contains(&canonical_str) {
-            cfg.granted_folders.push(canonical_str);
-            save_config(&state.config_path, &cfg)?;
-        }
-        cfg.granted_folders.clone()
+        let returned = add_granted_folder_in_config(
+            &mut cfg,
+            &state.config_path,
+            &path,
+            workspace_id.as_deref(),
+            member_id.as_deref(),
+        )?;
+        (
+            returned,
+            cfg.granted_folders.clone(),
+            cfg.scoped_granted_folders.clone(),
+        )
     };
 
     state
         .sidecar
-        .send_command(
-            "set_granted_folders",
-            serde_json::json!({ "grantedFolders": updated }),
-        )
+        .set_granted_folders(&legacy_all, &scoped_all)
         .await?;
-    Ok(updated)
+    Ok(returned)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct PrepareCloneFolderResult {
+    target_dir: String,
+    granted_folders: Vec<String>,
+}
+
+fn validate_clone_repo_name(raw_name: &str) -> Result<&str, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 120
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(format!("Invalid repository directory name: {raw_name}"));
+    }
+    Ok(trimmed)
+}
+
+fn prepare_clone_folder_in_config(
+    cfg: &mut DesktopConfig,
+    config_path: &Path,
+    parent_dir: &str,
+    repo_name: &str,
+    workspace_id: Option<&str>,
+    member_id: Option<&str>,
+) -> Result<PrepareCloneFolderResult, String> {
+    let canonical_parent = validate_granted_folder_path(parent_dir)?;
+    let safe_repo = validate_clone_repo_name(repo_name)?;
+    let target_path = Path::new(&canonical_parent).join(safe_repo);
+    if fs::symlink_metadata(&target_path).is_ok() {
+        return Err(format!(
+            "Target directory already exists: {}",
+            target_path.display()
+        ));
+    }
+    fs::create_dir(&target_path)
+        .map_err(|e| format!("Failed to create clone directory {}: {e}", target_path.display()))?;
+    let target_str = match target_path.to_str() {
+        Some(s) => s.to_string(),
+        None => {
+            let _ = fs::remove_dir(&target_path);
+            return Err("Clone target path must be valid UTF-8".to_string());
+        }
+    };
+    let granted_folders = match add_granted_folder_in_config(
+        cfg,
+        config_path,
+        &target_str,
+        workspace_id,
+        member_id,
+    ) {
+        Ok(list) => list,
+        Err(err) => {
+            let _ = fs::remove_dir(&target_path);
+            return Err(err);
+        }
+    };
+    let canonical_target =
+        fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+    let canonical_target_str = canonical_target
+        .to_str()
+        .map(|s| s.to_string())
+        .unwrap_or(target_str);
+    Ok(PrepareCloneFolderResult {
+        target_dir: canonical_target_str,
+        granted_folders,
+    })
+}
+
+#[tauri::command]
+async fn desktop_prepare_clone_folder<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppState>>,
+    parent_dir: String,
+    repo_name: String,
+    workspace_id: Option<String>,
+    member_id: Option<String>,
+) -> Result<PrepareCloneFolderResult, String> {
+    assert_main_cockpit_caller(&webview)?;
+
+    let (result, legacy_all, scoped_all) = {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Desktop config lock poisoned".to_string())?;
+        let result = prepare_clone_folder_in_config(
+            &mut cfg,
+            &state.config_path,
+            &parent_dir,
+            &repo_name,
+            workspace_id.as_deref(),
+            member_id.as_deref(),
+        )?;
+        (
+            result,
+            cfg.granted_folders.clone(),
+            cfg.scoped_granted_folders.clone(),
+        )
+    };
+
+    state
+        .sidecar
+        .set_granted_folders(&legacy_all, &scoped_all)
+        .await?;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -3013,26 +3354,34 @@ async fn desktop_remove_granted_folder<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     state: State<'_, Arc<AppState>>,
     path: String,
+    workspace_id: Option<String>,
+    member_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     assert_main_cockpit_caller(&webview)?;
-    let updated = {
+    let (returned, legacy_all, scoped_all) = {
         let mut cfg = state
             .config
             .lock()
             .map_err(|_| "Desktop config lock poisoned".to_string())?;
-        cfg.granted_folders.retain(|f| f != &path);
-        save_config(&state.config_path, &cfg)?;
-        cfg.granted_folders.clone()
+        let returned = remove_granted_folder_in_config(
+            &mut cfg,
+            &state.config_path,
+            &path,
+            workspace_id.as_deref(),
+            member_id.as_deref(),
+        )?;
+        (
+            returned,
+            cfg.granted_folders.clone(),
+            cfg.scoped_granted_folders.clone(),
+        )
     };
 
     state
         .sidecar
-        .send_command(
-            "set_granted_folders",
-            serde_json::json!({ "grantedFolders": updated }),
-        )
+        .set_granted_folders(&legacy_all, &scoped_all)
         .await?;
-    Ok(updated)
+    Ok(returned)
 }
 
 #[tauri::command]
@@ -4297,7 +4646,9 @@ pub fn run() {
             desktop_open_local_workspace_window,
             desktop_migrate_local_to_cloud,
             desktop_list_granted_folders,
+            desktop_list_scoped_granted_folders,
             desktop_add_granted_folder,
+            desktop_prepare_clone_folder,
             desktop_remove_granted_folder,
             desktop_probe_clis,
             desktop_list_approvals,
@@ -4427,9 +4778,12 @@ mod tests {
         assert!(summaries[0].has_token);
         assert!(!summaries[1].has_token);
 
-        let (sidecar_ws, _) = collect_sidecar_payloads(&cfg, &store);
+        let (sidecar_ws, sidecar_legacy_grants, sidecar_scoped_grants) =
+            collect_sidecar_payloads(&cfg, &store);
         assert_eq!(sidecar_ws.len(), 1);
         assert_eq!(sidecar_ws[0].token, "oe_user_super_secret_token");
+        assert_eq!(sidecar_legacy_grants, vec!["/tmp".to_string()]);
+        assert!(sidecar_scoped_grants.is_empty());
     }
 
     #[test]
@@ -4554,7 +4908,9 @@ mod tests {
                 super::desktop_open_local_workspace_window,
                 super::desktop_migrate_local_to_cloud,
                 super::desktop_list_granted_folders,
+                super::desktop_list_scoped_granted_folders,
                 super::desktop_add_granted_folder,
+                super::desktop_prepare_clone_folder,
                 super::desktop_remove_granted_folder,
                 super::desktop_probe_clis,
                 super::desktop_list_approvals,
@@ -5062,9 +5418,17 @@ mod tests {
                 })),
             ),
             ("desktop_list_granted_folders", tauri::ipc::InvokeBody::default()),
+            ("desktop_list_scoped_granted_folders", tauri::ipc::InvokeBody::default()),
             (
                 "desktop_add_granted_folder",
                 tauri::ipc::InvokeBody::Json(serde_json::json!({ "path": "/tmp" })),
+            ),
+            (
+                "desktop_prepare_clone_folder",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "parentDir": "/tmp",
+                    "repoName": "demo-repo"
+                })),
             ),
             (
                 "desktop_remove_granted_folder",
@@ -5247,6 +5611,85 @@ mod tests {
         let guard2 =
             acquire_instance_lock(&lock_path).expect("lock succeeds again after guard drops");
         drop(guard2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_clone_folder_grants_only_cloned_repo_not_parent() {
+        let base = std::env::temp_dir().join(format!(
+            "oe-prepare-clone-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let parent = base.join("Code");
+        std::fs::create_dir_all(&parent).unwrap();
+        let config_path = base.join("config.json");
+        let mut cfg = DesktopConfig::default();
+
+        let prepared = super::prepare_clone_folder_in_config(
+            &mut cfg,
+            &config_path,
+            parent.to_str().unwrap(),
+            "owneverything-cloud",
+            Some("ws_hq"),
+            Some("mem_1"),
+        )
+        .expect("prepare_clone_folder_in_config should succeed");
+
+        let canonical_parent = std::fs::canonicalize(&parent)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let expected_target = std::fs::canonicalize(parent.join("owneverything-cloud"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        assert_eq!(prepared.target_dir, expected_target);
+        assert!(std::path::Path::new(&prepared.target_dir).is_dir());
+        assert_eq!(prepared.granted_folders, vec![expected_target.clone()]);
+        assert!(
+            !cfg.scoped_granted_folders
+                .iter()
+                .any(|g| g.path == canonical_parent),
+            "Parent directory must never be granted when preparing a clone folder"
+        );
+        assert!(
+            !cfg.granted_folders.iter().any(|p| p == &canonical_parent),
+            "Legacy global grants must never include parent directory"
+        );
+
+        // Existing target directory is rejected
+        let conflict = super::prepare_clone_folder_in_config(
+            &mut cfg,
+            &config_path,
+            parent.to_str().unwrap(),
+            "owneverything-cloud",
+            Some("ws_hq"),
+            Some("mem_1"),
+        )
+        .unwrap_err();
+        assert!(conflict.contains("already exists"));
+
+        // Path traversal / invalid repo names are rejected
+        for bad in ["", ".", "..", "../escape", "a/b", "repo name"] {
+            assert!(
+                super::prepare_clone_folder_in_config(
+                    &mut cfg,
+                    &config_path,
+                    parent.to_str().unwrap(),
+                    bad,
+                    Some("ws_hq"),
+                    Some("mem_1"),
+                )
+                .is_err(),
+                "expected invalid repo name {bad:?} to fail"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -6299,6 +6742,395 @@ mod tests {
         assert!(super::DESKTOP_EMBED_INIT_SCRIPT.contains("MutationObserver"));
         assert!(super::DESKTOP_EMBED_REINFORCE_SCRIPT.contains("oeDesktopEmbed"));
 
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn scoped_granted_folders_enforce_workspace_and_member_isolation_and_preserve_legacy_none() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "oe-scoped-grants-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_a = temp_root.join("repo-a");
+        let repo_b = temp_root.join("repo-b");
+        let repo_shared = temp_root.join("repo-shared");
+        let legacy_dir = temp_root.join("legacy-dir");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::create_dir_all(&repo_shared).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+
+        let canon_a = std::fs::canonicalize(&repo_a).unwrap().to_string_lossy().into_owned();
+        let canon_b = std::fs::canonicalize(&repo_b).unwrap().to_string_lossy().into_owned();
+        let canon_shared = std::fs::canonicalize(&repo_shared).unwrap().to_string_lossy().into_owned();
+        let canon_legacy = std::fs::canonicalize(&legacy_dir).unwrap().to_string_lossy().into_owned();
+
+        let config_path = temp_root.join("paired-desktop.json");
+        let mut cfg = DesktopConfig {
+            granted_folders: vec![canon_legacy.clone()],
+            ..DesktopConfig::default()
+        };
+
+        // Legacy granted_folders is returned ONLY when workspace_id is None and NEVER leaks to workspaces.
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, None, None).unwrap(),
+            vec![canon_legacy.clone()]
+        );
+        assert!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), None)
+                .unwrap()
+                .is_empty(),
+            "legacy global granted_folders must never be silently assigned to a workspace"
+        );
+        assert!(super::list_granted_folders_in_config(&cfg, Some("   "), None).is_err());
+
+        // Unresolved/placeholder grants ("" or "paired-member") match ONLY unresolved queries
+        // and must NEVER match an authenticated explicit member_id.
+        let added_unbound = super::add_granted_folder_in_config(
+            &mut cfg,
+            &config_path,
+            &repo_shared.to_string_lossy(),
+            Some("ws-1"),
+            Some(" paired-member "),
+        )
+        .unwrap();
+        assert_eq!(added_unbound, vec![canon_shared.clone()]);
+        assert_eq!(cfg.scoped_granted_folders[0].member_id, "");
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), None).unwrap(),
+            vec![canon_shared.clone()]
+        );
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("")).unwrap(),
+            vec![canon_shared.clone()]
+        );
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("paired-member"))
+                .unwrap(),
+            vec![canon_shared.clone()]
+        );
+        assert!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("mem_alice"))
+                .unwrap()
+                .is_empty(),
+            "unresolved grant must NEVER match authenticated explicit member_id mem_alice"
+        );
+        assert!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("mem_bob"))
+                .unwrap()
+                .is_empty(),
+            "unresolved grant must NEVER match authenticated explicit member_id mem_bob"
+        );
+        assert!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-2"), None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Explicit member_id grants are strictly isolated across members and workspaces.
+        super::add_granted_folder_in_config(
+            &mut cfg,
+            &config_path,
+            &repo_a.to_string_lossy(),
+            Some("ws-1"),
+            Some(" mem_alice "),
+        )
+        .unwrap();
+        super::add_granted_folder_in_config(
+            &mut cfg,
+            &config_path,
+            &repo_b.to_string_lossy(),
+            Some("ws-2"),
+            Some("mem_bob"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("mem_alice")).unwrap(),
+            vec![canon_a.clone()]
+        );
+        assert!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("mem_bob"))
+                .unwrap()
+                .is_empty(),
+            "mem_bob must never see mem_alice's or unresolved grants"
+        );
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), None).unwrap(),
+            vec![canon_shared.clone()],
+            "unresolved query must not see mem_alice's explicit bound grant"
+        );
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("paired-member"))
+                .unwrap(),
+            vec![canon_shared.clone()]
+        );
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-2"), Some("mem_bob")).unwrap(),
+            vec![canon_b.clone()]
+        );
+
+        // Explicit adoption binds an unresolved grant to explicit member_id and removes unresolved entry.
+        assert!(
+            super::adopt_unresolved_granted_folder_in_config(
+                &mut cfg,
+                &config_path,
+                &repo_shared.to_string_lossy(),
+                "ws-1",
+                "mem_alice",
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("mem_alice")).unwrap(),
+            vec![canon_a.clone(), canon_shared.clone()]
+        );
+        assert!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), None)
+                .unwrap()
+                .is_empty(),
+            "adopted grant must no longer remain unresolved"
+        );
+        assert!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("mem_bob"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Removing a grant with the wrong member_id or workspace_id is a no-op.
+        super::remove_granted_folder_in_config(
+            &mut cfg,
+            &config_path,
+            &canon_a,
+            Some("ws-1"),
+            Some("mem_bob"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("mem_alice")).unwrap(),
+            vec![canon_a.clone(), canon_shared.clone()]
+        );
+
+        // Removing with matching member_id removes only that grant.
+        super::remove_granted_folder_in_config(
+            &mut cfg,
+            &config_path,
+            &repo_a.to_string_lossy(),
+            Some("ws-1"),
+            Some("mem_alice"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-1"), Some("mem_alice")).unwrap(),
+            vec![canon_shared.clone()]
+        );
+
+        // Stored "paired-member" in config JSON matches only unresolved queries, never explicit members.
+        cfg.scoped_granted_folders.push(super::ScopedGrantedFolder {
+            workspace_connection_id: "ws-3".to_string(),
+            member_id: "paired-member".to_string(),
+            path: canon_b.clone(),
+        });
+        assert!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-3"), Some("mem-9"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-3"), None).unwrap(),
+            vec![canon_b.clone()]
+        );
+        assert_eq!(
+            super::list_granted_folders_in_config(&cfg, Some("ws-3"), Some("paired-member"))
+                .unwrap(),
+            vec![canon_b.clone()]
+        );
+
+        // Sidecar init context forwards both legacy granted_folders and scoped_granted_folders.
+        let store = InMemoryTokenStore::default();
+        let ctx = build_sidecar_init_context(
+            temp_root.join("app-data"),
+            temp_root.join("data"),
+            &cfg,
+            &store,
+        );
+        assert_eq!(ctx.granted_folders, vec![canon_legacy.clone()]);
+        assert_eq!(ctx.scoped_granted_folders, cfg.scoped_granted_folders);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn desktop_granted_folder_commands_enforce_scope_via_tauri_ipc() {
+        use tauri::Manager;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "oe-ipc-scoped-grants-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let state = create_test_app_state(&temp_root);
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.granted_folders.push("/legacy/global".to_string());
+            cfg.scoped_granted_folders.push(super::ScopedGrantedFolder {
+                workspace_connection_id: "ws-1".to_string(),
+                member_id: "mem-1".to_string(),
+                path: "/repos/ws1-mem1".to_string(),
+            });
+            cfg.scoped_granted_folders.push(super::ScopedGrantedFolder {
+                workspace_connection_id: "ws-1".to_string(),
+                member_id: "paired-member".to_string(),
+                path: "/repos/ws1-unbound".to_string(),
+            });
+            cfg.scoped_granted_folders.push(super::ScopedGrantedFolder {
+                workspace_connection_id: "ws-2".to_string(),
+                member_id: "mem-1".to_string(),
+                path: "/repos/ws2-mem1".to_string(),
+            });
+        }
+
+        let app = build_mock_cockpit_app(Arc::clone(&state));
+        let main_window = tauri::window::WindowBuilder::new(&app, "main")
+            .inner_size(1220.0, 820.0)
+            .build()
+            .expect("main mock window");
+        let main_wv = main_window
+            .add_child(
+                tauri::webview::WebviewBuilder::new(
+                    "main",
+                    tauri::WebviewUrl::App("index.html".into()),
+                ),
+                tauri::LogicalPosition::new(0.0, 0.0),
+                tauri::LogicalSize::new(1220.0, 820.0),
+            )
+            .expect("main mock webview");
+
+        let local_ipc_url: url::Url = if cfg!(any(windows, target_os = "android")) {
+            "https://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        }
+        .parse()
+        .unwrap();
+
+        struct RefWv(tauri::Webview<tauri::test::MockRuntime>);
+        impl AsRef<tauri::Webview<tauri::test::MockRuntime>> for RefWv {
+            fn as_ref(&self) -> &tauri::Webview<tauri::test::MockRuntime> {
+                &self.0
+            }
+        }
+        let main_ref = RefWv(main_wv);
+
+        // Empty body -> legacy granted_folders
+        let legacy_res = tauri::test::get_ipc_response(
+            &main_ref,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_list_granted_folders".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .unwrap()
+        .deserialize::<Vec<String>>()
+        .unwrap();
+        assert_eq!(legacy_res, vec!["/legacy/global".to_string()]);
+
+        // Scoped workspace + member -> strictly isolated
+        let ws1_mem1 = tauri::test::get_ipc_response(
+            &main_ref,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_list_granted_folders".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "workspaceId": "ws-1",
+                    "memberId": "mem-1",
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .unwrap()
+        .deserialize::<Vec<String>>()
+        .unwrap();
+        assert_eq!(
+            ws1_mem1,
+            vec!["/repos/ws1-mem1".to_string()]
+        );
+
+        let ws1_mem2 = tauri::test::get_ipc_response(
+            &main_ref,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_list_granted_folders".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "workspaceId": "ws-1",
+                    "memberId": "mem-2",
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .unwrap()
+        .deserialize::<Vec<String>>()
+        .unwrap();
+        assert!(ws1_mem2.is_empty());
+
+        let ws1_unresolved = tauri::test::get_ipc_response(
+            &main_ref,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_list_granted_folders".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "workspaceId": "ws-1",
+                    "memberId": "paired-member",
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .unwrap()
+        .deserialize::<Vec<String>>()
+        .unwrap();
+        assert_eq!(ws1_unresolved, vec!["/repos/ws1-unbound".to_string()]);
+
+        // desktop_list_scoped_granted_folders returns all ScopedGrantedFolder records
+        let scoped_all = tauri::test::get_ipc_response(
+            &main_ref,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_list_scoped_granted_folders".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url,
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .unwrap()
+        .deserialize::<Vec<super::ScopedGrantedFolder>>()
+        .unwrap();
+        assert_eq!(scoped_all.len(), 3);
+        assert_eq!(scoped_all[0].workspace_connection_id, "ws-1");
+        assert_eq!(scoped_all[0].member_id, "mem-1");
+
+        let _ = app.get_window("main");
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

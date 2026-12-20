@@ -1,11 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ActionError } from "@owneverything/core";
+import { ActionError, type Principal } from "@owneverything/core";
 import {
+  createGitHubAppCallbackHandler,
   createGitHubWebhookHandler,
   MAX_GITHUB_BODY_BYTES,
   normalizeGitHubEvent,
+  normalizeGitHubInstallationEvent,
   signGitHub,
+  signGitHubAppState,
+  signGitHubInstallationEntitlementProof,
+  verifyGitHubAppState,
+  verifyGitHubInstallationEntitlementProof,
 } from "./webhook.ts";
 import { detectReferences } from "./references.ts";
 
@@ -288,4 +294,411 @@ test("reference detection finds identifiers and explicit record references", () 
     body: Array.from({ length: 30 }, (_, i) => `AB-${i + 1}`).join(" "),
   });
   assert.equal(many.identifiers.length, 10);
+});
+
+test("installation and installation_repositories webhooks verify signature and route to github.installation.webhook", async () => {
+  const { calls, runtime } = recorder({
+    installationId: "11111111-1111-4111-8111-111111111111",
+    applied: true,
+    change: "suspended",
+  });
+  const handle = createGitHubWebhookHandler(runtime, config);
+
+  const suspendBody = JSON.stringify({
+    action: "suspend",
+    installation: {
+      id: 987654,
+      account: { login: "acme-org", type: "Organization" },
+      repository_selection: "selected",
+      suspended_at: "2026-12-19T12:00:00Z",
+    },
+  });
+  const res = await handle(
+    request(suspendBody, {
+      event: "installation",
+      delivery: "8b1f2c3d-5c63-11ef-9b31-2f7d7f0c2a22",
+    }),
+  );
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]![0], "github.installation.webhook");
+  assert.equal(calls[0]![3], "github:8b1f2c3d-5c63-11ef-9b31-2f7d7f0c2a22");
+  assert.deepEqual(calls[0]![2], {
+    organizationId: "workspace-a",
+    actor: { kind: "service", id: "github.events" },
+    permissions: ["github:ingest"],
+  });
+
+  const reposAddedBody = JSON.stringify({
+    action: "added",
+    repository_selection: "selected",
+    installation: { id: 987654 },
+    repositories_added: [
+      { id: 101, name: "app", full_name: "acme-org/app" },
+    ],
+    repositories_removed: [],
+  });
+  const res2 = await handle(
+    request(reposAddedBody, {
+      event: "installation_repositories",
+      delivery: "9c2e3d4f-5c63-11ef-9b31-2f7d7f0c2a33",
+    }),
+  );
+  assert.equal(res2.status, 200);
+  assert.equal(calls.length, 2);
+
+  const ignored = await handle(
+    request(JSON.stringify({ action: "unknown_action", installation: { id: 1 } }), {
+      event: "installation",
+      delivery: "1a2b3c4d-5c63-11ef-9b31-2f7d7f0c2a44",
+    }),
+  );
+  assert.equal(ignored.status, 202);
+  assert.equal(calls.length, 2);
+
+  const norm = normalizeGitHubInstallationEvent("installation_repositories", {
+    action: "removed",
+    installation: { id: 987654, repository_selection: "selected" },
+    repositories_added: [],
+    repositories_removed: [{ id: 101, name: "app", full_name: "acme-org/app" }],
+  });
+  assert.equal(norm.ignored, false);
+  if (!norm.ignored && norm.event.kind === "installation_repositories") {
+    assert.equal(norm.event.repositoriesRemoved[0]?.externalId, "101");
+  }
+});
+
+test("GitHub App callback verifies owner session, HMAC state, installation_id, and deterministic retryKey", async () => {
+  const nowMs = Date.UTC(2026, 11, 19, 12, 0, 0);
+  const ownerPrincipal: Principal = {
+    organizationId: "workspace-a",
+    actor: { kind: "user", id: "user-owner-1" },
+    permissions: ["github:read", "github:write", "github:configure"],
+  };
+  const editorPrincipal: Principal = {
+    organizationId: "workspace-a",
+    actor: { kind: "user", id: "user-editor-1" },
+    permissions: ["github:read", "github:write"],
+  };
+  const state = signGitHubAppState({
+    secret,
+    organizationId: "workspace-a",
+    userId: "user-owner-1",
+    nonce: "nonce-value-1234567890",
+    returnTo: "https://evil.example/phish",
+    nowMs,
+  });
+  const verified = verifyGitHubAppState({
+    secret,
+    organizationId: "workspace-a",
+    userId: "user-owner-1",
+    state,
+    nowMs: nowMs + 60_000,
+  });
+  assert.ok(verified);
+  assert.equal(verified?.returnTo, "/github?view=repositories");
+  assert.equal(
+    verifyGitHubAppState({
+      secret,
+      organizationId: "workspace-a",
+      userId: "user-other",
+      state,
+      nowMs: nowMs + 60_000,
+    }),
+    null,
+  );
+  assert.equal(
+    verifyGitHubAppState({
+      secret,
+      organizationId: "workspace-a",
+      userId: "user-owner-1",
+      state,
+      nowMs: nowMs + 3600_000,
+    }),
+    null,
+  );
+
+  const calls: unknown[][] = [];
+  const runtime = {
+    async execute(...args: unknown[]) {
+      calls.push(args);
+      if (args[0] === "github.installation.list") {
+        return [];
+      }
+      return { id: "11111111-1111-4111-8111-111111111111", version: 1 };
+    },
+  };
+  const handler = createGitHubAppCallbackHandler(
+    runtime,
+    {
+      organizationId: "workspace-a",
+      secret,
+      baseURL: "https://workspace.example.test",
+    },
+    () => nowMs + 30_000,
+    {
+      async exchangeUserOAuthCode({ code }) {
+        return { accessToken: `tok:${code}` };
+      },
+      async verifyUserInstallationAccess({ userAccessToken, githubInstallationId }) {
+        return userAccessToken === "tok:ok" && githubInstallationId === "456789";
+      },
+    },
+  );
+
+  // Unconfigured OAuth verifier must fail closed with 503 and never call connect
+  const unconfiguredHandler = createGitHubAppCallbackHandler(
+    runtime,
+    {
+      organizationId: "workspace-a",
+      secret,
+      entitlementSecret: "entitlement-hmac-secret-for-tests-32bytes",
+      baseURL: "https://workspace.example.test",
+    },
+    () => nowMs + 30_000,
+  );
+  const unconfiguredRes = await unconfiguredHandler(
+    new Request(`https://workspace.example.test/api/github/app/callback?installation_id=456789&setup_action=install&code=ok&state=${encodeURIComponent(state)}`),
+    ownerPrincipal,
+  );
+  assert.equal(unconfiguredRes.status, 503);
+  assert.equal(calls.filter((c) => c[0] === "github.installation.connect").length, 0);
+
+  // Editor rejected
+  const editorRes = await handler(
+    new Request(`https://workspace.example.test/api/github/app/callback?installation_id=456&code=ok&state=${encodeURIComponent(state)}`),
+    editorPrincipal,
+  );
+  assert.equal(editorRes.status, 403);
+
+  // Invalid state rejected
+  const badStateRes = await handler(
+    new Request("https://workspace.example.test/api/github/app/callback?installation_id=456&code=ok&state=tampered.sig"),
+    ownerPrincipal,
+  );
+  assert.equal(badStateRes.status, 403);
+
+  // Invalid installation_id rejected
+  const badIdRes = await handler(
+    new Request(`https://workspace.example.test/api/github/app/callback?installation_id=abc&code=ok&state=${encodeURIComponent(state)}`),
+    ownerPrincipal,
+  );
+  assert.equal(badIdRes.status, 400);
+
+  // Pending approval request handled cleanly
+  const reqRes = await handler(
+    new Request(`https://workspace.example.test/api/github/app/callback?setup_action=request&state=${encodeURIComponent(state)}`),
+    ownerPrincipal,
+  );
+  assert.equal(reqRes.status, 202);
+
+  // Valid callback connects and produces deterministic retryKey across retries
+  const ok1 = await handler(
+    new Request(`https://workspace.example.test/api/github/app/callback?installation_id=456789&setup_action=install&code=ok&state=${encodeURIComponent(state)}`),
+    ownerPrincipal,
+  );
+  const ok2 = await handler(
+    new Request(`https://workspace.example.test/api/github/app/callback?installation_id=456789&setup_action=install&code=ok&state=${encodeURIComponent(state)}`),
+    ownerPrincipal,
+  );
+  assert.equal(ok1.status, 303);
+  assert.equal(
+    ok1.headers.get("location"),
+    "https://workspace.example.test/github?view=repositories",
+  );
+  assert.equal(ok2.status, 303);
+  const connectCalls = calls.filter((c) => c[0] === "github.installation.connect");
+  assert.equal(connectCalls.length, 2);
+  assert.equal(connectCalls[0]![3], connectCalls[1]![3]);
+  assert.match(String(connectCalls[0]![3]), /^github:app:456789:[0-9a-f]{32}$/);
+});
+
+test("GitHub App callback idempotent replay of setup_action=update succeeds with 303 instead of 409 CONFLICT when installation version advances", async () => {
+  const nowMs = Date.UTC(2026, 11, 19, 12, 0, 0);
+  const ownerPrincipal: Principal = {
+    organizationId: "workspace-a",
+    actor: { kind: "user", id: "user-owner-1" },
+    permissions: ["github:read", "github:write", "github:configure"],
+  };
+  const state = signGitHubAppState({
+    secret,
+    organizationId: "workspace-a",
+    userId: "user-owner-1",
+    nonce: "update-replay-nonce-123456",
+    nowMs,
+  });
+
+  // Simulate ActionRuntime receipt + input fingerprint check on mutations:
+  // a replay with the same retryKey must supply the same action input fingerprint.
+  const receipts = new Map<string, { fingerprint: string; result: unknown }>();
+  let currentInstallation = {
+    id: "11111111-1111-4111-8111-111111111111",
+    organizationId: "workspace-a",
+    githubInstallationId: "456789",
+    accountLogin: "acme-org",
+    accountType: "Organization",
+    repositorySelection: "selected",
+    suspendedAt: null,
+    createdAt: "2026-12-19T12:00:00.000Z",
+    updatedAt: "2026-12-19T12:00:00.000Z",
+    version: 1,
+  };
+
+  const runtime = {
+    async execute(
+      action: string,
+      input: unknown,
+      _principal: Principal,
+      retryKey?: string,
+    ) {
+      if (action === "github.installation.list") {
+        return [currentInstallation];
+      }
+      if (action === "github.installation.connect") {
+        const fp = JSON.stringify({ action, input });
+        if (retryKey && receipts.has(retryKey)) {
+          const prior = receipts.get(retryKey)!;
+          if (prior.fingerprint !== fp) {
+            throw new ActionError(
+              "CONFLICT",
+              "Idempotency key already used for a different request",
+            );
+          }
+          return prior.result;
+        }
+        currentInstallation = {
+          ...currentInstallation,
+          version: currentInstallation.version + 1,
+        };
+        if (retryKey) {
+          receipts.set(retryKey, { fingerprint: fp, result: currentInstallation });
+        }
+        return currentInstallation;
+      }
+      throw new Error(`Unexpected action ${action}`);
+    },
+  };
+
+  const handler = createGitHubAppCallbackHandler(
+    runtime,
+    {
+      organizationId: "workspace-a",
+      secret,
+      baseURL: "https://workspace.example.test",
+    },
+    () => nowMs + 30_000,
+    {
+      async exchangeUserOAuthCode({ code }) {
+        return { accessToken: `tok:${code}` };
+      },
+      async verifyUserInstallationAccess({ githubInstallationId }) {
+        return githubInstallationId === "456789";
+      },
+    },
+  );
+  const url = `https://workspace.example.test/api/github/app/callback?installation_id=456789&setup_action=update&state=${encodeURIComponent(state)}`;
+
+  const first = await handler(new Request(url), ownerPrincipal);
+  assert.equal(first.status, 303);
+
+  const replay = await handler(new Request(url), ownerPrincipal);
+  assert.equal(
+    replay.status,
+    303,
+    "Replaying setup_action=update callback URL must return 303 instead of 409 CONFLICT when installation version incremented",
+  );
+});
+
+test("GitHub App callback verifies OAuth installation entitlement and mints user-bound entitlementProof", async () => {
+  const nowMs = Date.UTC(2026, 11, 19, 12, 0, 0);
+  const entitlementSecret = "entitlement-hmac-secret-for-tests-32bytes";
+  const ownerPrincipal: Principal = {
+    organizationId: "workspace-a",
+    actor: { kind: "user", id: "user-owner-1" },
+    permissions: ["github:read", "github:write", "github:configure"],
+  };
+  const state = signGitHubAppState({
+    secret,
+    organizationId: "workspace-a",
+    userId: "user-owner-1",
+    nonce: "oauth-entitlement-nonce-12345",
+    nowMs,
+  });
+
+  const connectInputs: unknown[] = [];
+  const runtime = {
+    async execute(action: string, input: unknown) {
+      if (action === "github.installation.list") return [];
+      if (action === "github.installation.connect") {
+        connectInputs.push(input);
+        return { id: "11111111-1111-4111-8111-111111111111", version: 1 };
+      }
+      throw new Error(`Unexpected action ${action}`);
+    },
+  };
+
+  const handler = createGitHubAppCallbackHandler(
+    runtime,
+    {
+      organizationId: "workspace-a",
+      secret,
+      entitlementSecret,
+      baseURL: "https://workspace.example.test",
+    },
+    () => nowMs + 30_000,
+    {
+      requireOnInstall: true,
+      async exchangeUserOAuthCode({ code }) {
+        if (code === "bad-code") throw new Error("invalid code");
+        return { accessToken: `tok:${code}` };
+      },
+      async verifyUserInstallationAccess({ userAccessToken, githubInstallationId }) {
+        return userAccessToken === "tok:good-code" && githubInstallationId === "456789";
+      },
+    },
+  );
+
+  // Missing code on install fails closed
+  const noCode = await handler(
+    new Request(`https://workspace.example.test/api/github/app/callback?installation_id=456789&setup_action=install&state=${encodeURIComponent(state)}`),
+    ownerPrincipal,
+  );
+  assert.equal(noCode.status, 403);
+
+  // Spoofed installation_id not accessible to user fails closed
+  const spoofed = await handler(
+    new Request(`https://workspace.example.test/api/github/app/callback?installation_id=999999&setup_action=install&code=good-code&state=${encodeURIComponent(state)}`),
+    ownerPrincipal,
+  );
+  assert.equal(spoofed.status, 403);
+
+  // Valid code & authorized installation succeeds and attaches verifiable entitlementProof
+  const ok = await handler(
+    new Request(`https://workspace.example.test/api/github/app/callback?installation_id=456789&setup_action=install&code=good-code&state=${encodeURIComponent(state)}`),
+    ownerPrincipal,
+  );
+  assert.equal(ok.status, 303);
+  assert.equal(connectInputs.length, 1);
+  const proof = (connectInputs[0] as { entitlementProof?: string }).entitlementProof;
+  assert.ok(proof);
+  const verified = verifyGitHubInstallationEntitlementProof({
+    secret: entitlementSecret,
+    organizationId: "workspace-a",
+    userId: "user-owner-1",
+    githubInstallationId: "456789",
+    proof,
+    nowMs: nowMs + 30_000,
+  });
+  assert.ok(verified);
+  assert.equal(
+    verifyGitHubInstallationEntitlementProof({
+      secret: entitlementSecret,
+      organizationId: "workspace-a",
+      userId: "user-owner-1",
+      githubInstallationId: "999999",
+      proof,
+      nowMs: nowMs + 30_000,
+    }),
+    null,
+  );
 });

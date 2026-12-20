@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { hasCodePanelCapability, type ThreadSummary } from "../../types.ts";
-import { CodePanel, mergeGitFiles } from "./CodePanel.tsx";
+import {
+  CodePanel,
+  buildChangeSetKey,
+  mergeGitFiles,
+  type CodePanelChangeSet,
+} from "./CodePanel.tsx";
 
 function makeThread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   return {
@@ -278,5 +283,296 @@ describe("CodePanel & ADR 0092 capability gate", () => {
 
     const merged = mergeGitFiles(gitRepoThread, null, null);
     assert.deepEqual(merged, []);
+  });
+
+  it("mounts on 0-primary parent via child changeSets keyed by ${authoringThreadId}:${repositoryId}, renders .rsw pills and .via Peek banner", () => {
+    const parentLead = makeThread({
+      id: "th_lead",
+      title: "Migrate OAuth across repos",
+      isLead: true,
+      environmentKind: "workspace-only",
+      executionPolicy: {
+        ...makeThread().executionPolicy,
+        capabilityProfile: "business",
+      },
+    });
+    const childA = makeThread({
+      id: "th_child_a",
+      parentThreadId: "th_lead",
+      title: "Update core OAuth client",
+      environmentKind: "git-worktree",
+      environmentConfig: { cwd: "/wt/a", branch: "wt/oauth-core" },
+      executionPolicy: {
+        ...makeThread().executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+    });
+    const childB = makeThread({
+      id: "th_child_b",
+      parentThreadId: "th_lead",
+      title: "Add OAuth integration test",
+      environmentKind: "git-worktree",
+      environmentConfig: { cwd: "/wt/b", branch: "wt/oauth-test" },
+      executionPolicy: {
+        ...makeThread().executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+    });
+
+    const keyA = buildChangeSetKey(childA.id, "repo_oe");
+    const keyB = buildChangeSetKey(childB.id, "repo_oe");
+    assert.notEqual(
+      keyA,
+      keyB,
+      "Two child threads touching the same repository must remain distinct by authoringThreadId",
+    );
+
+    const changeSets: CodePanelChangeSet[] = [
+      {
+        key: keyA,
+        authoringThread: childA,
+        repositoryId: "repo_oe",
+        repositoryName: "owneverything",
+        gitStatus: {
+          isGitRepo: true,
+          repoRoot: "/repos/oe",
+          worktreePath: "/wt/a",
+          branch: "wt/oauth-core",
+          headSha: "aaaa111",
+          isDetached: false,
+          isWorktree: true,
+          truncated: false,
+          files: [
+            {
+              path: "src/oauth.ts",
+              indexStatus: " ",
+              worktreeStatus: "M",
+              staged: false,
+              unstaged: true,
+              untracked: false,
+              additions: 12,
+              deletions: 3,
+            },
+          ],
+        },
+        gitDiff: null,
+      },
+      {
+        key: keyB,
+        authoringThread: childB,
+        repositoryId: "repo_oe",
+        repositoryName: "owneverything",
+        gitStatus: {
+          isGitRepo: true,
+          repoRoot: "/repos/oe",
+          worktreePath: "/wt/b",
+          branch: "wt/oauth-test",
+          headSha: "bbbb222",
+          isDetached: false,
+          isWorktree: true,
+          truncated: false,
+          files: [
+            {
+              path: "tests/oauth.test.ts",
+              indexStatus: "?",
+              worktreeStatus: "?",
+              staged: false,
+              unstaged: false,
+              untracked: true,
+              additions: 24,
+              deletions: 0,
+            },
+            {
+              path: "tests/helpers.ts",
+              indexStatus: " ",
+              worktreeStatus: "M",
+              staged: false,
+              unstaged: true,
+              untracked: false,
+              additions: 5,
+              deletions: 1,
+            },
+          ],
+        },
+        gitDiff: null,
+      },
+    ];
+
+    const htmlA = renderToStaticMarkup(
+      <CodePanel
+        thread={parentLead}
+        changeSets={changeSets}
+        selectedChangeKey={keyA}
+        onOpenPeek={() => {}}
+      />,
+    );
+    assert.match(htmlA, /data-extension="code-panel"/);
+    assert.match(htmlA, /class="rsw"/);
+    assert.match(htmlA, /owneverything · Update core OAuth client/);
+    assert.match(htmlA, /owneverything · Add OAuth integration test/);
+    assert.match(htmlA, /class="n">3</);
+    assert.match(htmlA, /wt\/oauth-core/);
+    assert.match(htmlA, /class="via"/);
+    assert.match(htmlA, /via subthread ↳/);
+    assert.match(htmlA, /Update core OAuth client/);
+    assert.match(htmlA, /src\/oauth\.ts/);
+    assert.doesNotMatch(htmlA, /tests\/oauth\.test\.ts/);
+
+    const htmlB = renderToStaticMarkup(
+      <CodePanel
+        thread={parentLead}
+        changeSets={changeSets}
+        selectedChangeKey={keyB}
+        onOpenPeek={() => {}}
+      />,
+    );
+    assert.match(htmlB, /wt\/oauth-test/);
+    assert.match(htmlB, /Add OAuth integration test/);
+    assert.match(htmlB, /tests\/oauth\.test\.ts/);
+    assert.doesNotMatch(htmlB, /src\/oauth\.ts/);
+  });
+
+  it("renders GitHub PR/CI badge when connected + syncEnabled and hides it when disconnected, sync disabled, or in Local Mode", () => {
+    const wtThread = makeThread({
+      id: "th_gh_pr",
+      environmentKind: "git-worktree",
+      environmentConfig: {
+        cwd: "/wt/th_gh_pr",
+        branch: "oe/usage-metering",
+        repositoryId: "wrep_cloud",
+      },
+      executionPolicy: {
+        ...makeThread().executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+    });
+
+    const prMap = {
+      [buildChangeSetKey("th_gh_pr", "wrep_cloud")]: [
+        {
+          repositoryId: "gh_repo_cloud",
+          repositoryFullName: "OwnEverythingAI/owneverything-cloud",
+          number: 214,
+          title: "Usage metering",
+          state: "open" as const,
+          draft: true,
+          headRef: "oe/usage-metering",
+          headSha: "4be1f07",
+          url: "https://github.com/OwnEverythingAI/owneverything-cloud/pull/214",
+          checksConclusion: "success",
+          syncedAt: "2026-12-19T00:00:00.000Z",
+        },
+      ],
+    };
+
+    const connectedStatus = {
+      workspaceConnectionId: "ws_1",
+      available: true,
+      mode: "connected" as const,
+      connected: true,
+      syncEnabled: true,
+      installation: {
+        id: "inst_1",
+        githubInstallationId: "777001",
+        accountLogin: "OwnEverythingAI",
+        accountType: "Organization" as const,
+        repositorySelection: "selected" as const,
+        suspendedAt: null,
+        version: 1,
+      },
+      repositories: [
+        {
+          id: "gh_repo_cloud",
+          owner: "OwnEverythingAI",
+          name: "owneverything-cloud",
+          fullName: "OwnEverythingAI/owneverything-cloud",
+          enabled: true,
+          autoLink: true,
+          installationId: "inst_1",
+          externalId: "1002",
+          version: 1,
+          matchedLocalRepositoryId: "wrep_cloud",
+          matchedLocalCheckoutPath: "/repos/cloud",
+          cloneUrlHttps: "https://github.com/OwnEverythingAI/owneverything-cloud.git",
+        },
+      ],
+      message: null,
+    };
+
+    const connectedHtml = renderToStaticMarkup(
+      <CodePanel
+        thread={wtThread}
+        githubAppStatus={connectedStatus}
+        githubPrsByThreadRepo={prMap}
+        onSyncThreadGitHubPr={async () => {}}
+        onOpenExternalUrl={() => {}}
+      />,
+    );
+    assert.match(connectedHtml, /PR #214 · draft/);
+    assert.match(connectedHtml, /checks passing/);
+    assert.match(connectedHtml, /class="badge ok"/);
+    assert.match(connectedHtml, /Sync PR/);
+
+    const failedCheckHtml = renderToStaticMarkup(
+      <CodePanel
+        thread={wtThread}
+        githubAppStatus={connectedStatus}
+        githubPrsByThreadRepo={{
+          [buildChangeSetKey("th_gh_pr", "wrep_cloud")]: [
+            {
+              ...prMap[buildChangeSetKey("th_gh_pr", "wrep_cloud")]![0]!,
+              draft: false,
+              checksConclusion: "failure",
+            },
+          ],
+        }}
+      />,
+    );
+    assert.match(failedCheckHtml, /PR #214 · open/);
+    assert.match(failedCheckHtml, /checks failure/);
+    assert.match(failedCheckHtml, /class="badge warn"/);
+
+    const syncDisabledHtml = renderToStaticMarkup(
+      <CodePanel
+        thread={wtThread}
+        githubAppStatus={{ ...connectedStatus, syncEnabled: false }}
+        githubPrsByThreadRepo={prMap}
+      />,
+    );
+    assert.doesNotMatch(syncDisabledHtml, /PR #214/);
+
+    const disconnectedHtml = renderToStaticMarkup(
+      <CodePanel
+        thread={wtThread}
+        githubAppStatus={{
+          ...connectedStatus,
+          mode: "disconnected",
+          connected: false,
+          syncEnabled: false,
+          installation: null,
+          repositories: [],
+        }}
+        githubPrsByThreadRepo={prMap}
+      />,
+    );
+    assert.doesNotMatch(disconnectedHtml, /PR #214/);
+
+    const localModeHtml = renderToStaticMarkup(
+      <CodePanel
+        thread={wtThread}
+        githubAppStatus={{
+          workspaceConnectionId: "local",
+          available: false,
+          mode: "local",
+          connected: false,
+          syncEnabled: false,
+          installation: null,
+          repositories: [],
+          message: "Local mode",
+        }}
+        githubPrsByThreadRepo={prMap}
+      />,
+    );
+    assert.doesNotMatch(localModeHtml, /PR #214/);
   });
 });

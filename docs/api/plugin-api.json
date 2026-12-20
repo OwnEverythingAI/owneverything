@@ -562,6 +562,14 @@
     "github": {
       "actions": [
         "github.event.ingest",
+        "github.installation.connect",
+        "github.installation.disconnect",
+        "github.installation.discover",
+        "github.installation.list",
+        "github.installation.selectRepositories",
+        "github.installation.setSync",
+        "github.installation.syncPrs",
+        "github.installation.webhook",
         "github.item.get",
         "github.item.linked",
         "github.item.list",
@@ -583,10 +591,19 @@
       ],
       "provides": [],
       "publishes": [
+        "github.installation.changed",
         "github.item.changed",
         "github.pull_request.merged",
         "github.repository.changed"
       ],
+      "subscribes": []
+    },
+    "github-app": {
+      "actions": [],
+      "entities": [],
+      "permissions": [],
+      "provides": [],
+      "publishes": [],
       "subscribes": []
     },
     "inbox": {
@@ -61004,6 +61021,1161 @@
       },
       "permission": "github:ingest"
     },
+    "github.installation.connect": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "accountLogin": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\\[bot\\])?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "accountType": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Organization",
+                  "User"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entitlementProof": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "githubInstallationId": {
+            "pattern": "^\\d{1,20}$",
+            "type": "string"
+          },
+          "repositorySelection": {
+            "default": "selected",
+            "enum": [
+              "all",
+              "selected"
+            ],
+            "type": "string"
+          },
+          "setupAction": {
+            "enum": [
+              "install",
+              "update"
+            ],
+            "type": "string"
+          },
+          "syncPrsEnabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "githubInstallationId"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "accountLogin": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accountType": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Organization",
+                  "User"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+            "type": "string"
+          },
+          "githubInstallationId": {
+            "pattern": "^\\d{1,20}$",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "repositorySelection": {
+            "enum": [
+              "all",
+              "selected"
+            ],
+            "type": "string"
+          },
+          "suspendedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "syncPrsEnabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "accountLogin",
+          "accountType",
+          "createdAt",
+          "githubInstallationId",
+          "id",
+          "repositorySelection",
+          "suspendedAt",
+          "syncPrsEnabled",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "github:configure"
+    },
+    "github.installation.disconnect": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "github:configure"
+    },
+    "github.installation.discover": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "pattern": "^\\d{1,9}$",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "installationId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repositories": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "cloneUrlHttps": {
+                  "format": "uri",
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                "defaultBranch": {
+                  "anyOf": [
+                    {
+                      "maxLength": 255,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "externalId": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "fullName": {
+                  "maxLength": 401,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "isPrivate": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "owner": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cloneUrlHttps",
+                "defaultBranch",
+                "externalId",
+                "fullName",
+                "isPrivate",
+                "name",
+                "owner"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "totalCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installationId",
+          "nextCursor",
+          "repositories",
+          "totalCount"
+        ],
+        "type": "object"
+      },
+      "permission": "github:configure"
+    },
+    "github.installation.list": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "accountLogin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "accountType": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "Organization",
+                    "User"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "createdAt": {
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+              "type": "string"
+            },
+            "githubInstallationId": {
+              "pattern": "^\\d{1,20}$",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            "repositorySelection": {
+              "enum": [
+                "all",
+                "selected"
+              ],
+              "type": "string"
+            },
+            "suspendedAt": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "syncPrsEnabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "updatedAt": {
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+              "type": "string"
+            },
+            "version": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "accountLogin",
+            "accountType",
+            "createdAt",
+            "githubInstallationId",
+            "id",
+            "repositorySelection",
+            "suspendedAt",
+            "syncPrsEnabled",
+            "updatedAt",
+            "version"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "permission": "github:read"
+    },
+    "github.installation.selectRepositories": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "addRepositoryIds": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 2000,
+            "type": "array"
+          },
+          "autoLink": {
+            "default": true,
+            "type": "boolean"
+          },
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "externalIds": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 2000,
+            "type": "array"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "removeRepositoryIds": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 2000,
+            "type": "array"
+          },
+          "repositorySelection": {
+            "enum": [
+              "all",
+              "selected"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "installation": {
+            "additionalProperties": false,
+            "properties": {
+              "accountLogin": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "accountType": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "Organization",
+                      "User"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "createdAt": {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+                "type": "string"
+              },
+              "githubInstallationId": {
+                "pattern": "^\\d{1,20}$",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              "repositorySelection": {
+                "enum": [
+                  "all",
+                  "selected"
+                ],
+                "type": "string"
+              },
+              "suspendedAt": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "syncPrsEnabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "updatedAt": {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+                "type": "string"
+              },
+              "version": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "accountLogin",
+              "accountType",
+              "createdAt",
+              "githubInstallationId",
+              "id",
+              "repositorySelection",
+              "suspendedAt",
+              "syncPrsEnabled",
+              "updatedAt",
+              "version"
+            ],
+            "type": "object"
+          },
+          "repositories": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "autoLink": {
+                  "type": "boolean"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "externalId": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "hookId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                  "type": "string"
+                },
+                "installationAvailable": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "installationId": {
+                  "anyOf": [
+                    {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "name": {
+                  "type": "string"
+                },
+                "owner": {
+                  "type": "string"
+                },
+                "version": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "workspaceSelected": {
+                  "default": true,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "autoLink",
+                "enabled",
+                "externalId",
+                "hookId",
+                "id",
+                "installationAvailable",
+                "installationId",
+                "name",
+                "owner",
+                "version",
+                "workspaceSelected"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "installation",
+          "repositories"
+        ],
+        "type": "object"
+      },
+      "permission": "github:configure"
+    },
+    "github.installation.setSync": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "syncPrsEnabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id",
+          "syncPrsEnabled"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "accountLogin": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accountType": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Organization",
+                  "User"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+            "type": "string"
+          },
+          "githubInstallationId": {
+            "pattern": "^\\d{1,20}$",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "repositorySelection": {
+            "enum": [
+              "all",
+              "selected"
+            ],
+            "type": "string"
+          },
+          "suspendedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "syncPrsEnabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "accountLogin",
+          "accountType",
+          "createdAt",
+          "githubInstallationId",
+          "id",
+          "repositorySelection",
+          "suspendedAt",
+          "syncPrsEnabled",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "github:configure"
+    },
+    "github.installation.syncPrs": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "headRef": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repositoryId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "headRef",
+          "repositoryId"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "headRef": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "pullRequests": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "checksConclusion": {
+                  "anyOf": [
+                    {
+                      "maxLength": 100,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "draft": {
+                  "type": "boolean"
+                },
+                "headRef": {
+                  "maxLength": 255,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "headSha": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "number": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "state": {
+                  "enum": [
+                    "open",
+                    "closed",
+                    "merged"
+                  ],
+                  "type": "string"
+                },
+                "title": {
+                  "maxLength": 1000,
+                  "type": "string"
+                },
+                "url": {
+                  "format": "uri",
+                  "maxLength": 2000,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "checksConclusion",
+                "draft",
+                "headRef",
+                "headSha",
+                "number",
+                "state",
+                "title",
+                "url"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "repositoryId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "syncedCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "headRef",
+          "pullRequests",
+          "repositoryId",
+          "syncedCount"
+        ],
+        "type": "object"
+      },
+      "permission": "github:write"
+    },
+    "github.installation.webhook": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "deliveryId": {
+            "pattern": "^[A-Za-z0-9-]{1,100}$",
+            "type": "string"
+          },
+          "event": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "accountLogin": {
+                    "anyOf": [
+                      {
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\\[bot\\])?$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "accountType": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "Organization",
+                          "User"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "action": {
+                    "enum": [
+                      "created",
+                      "deleted",
+                      "suspend",
+                      "unsuspend",
+                      "new_permissions_accepted"
+                    ],
+                    "type": "string"
+                  },
+                  "githubInstallationId": {
+                    "pattern": "^\\d{1,20}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "installation",
+                    "type": "string"
+                  },
+                  "repositorySelection": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "all",
+                          "selected"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "suspendedAt": {
+                    "anyOf": [
+                      {
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "accountLogin",
+                  "accountType",
+                  "action",
+                  "githubInstallationId",
+                  "kind",
+                  "repositorySelection",
+                  "suspendedAt"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "added",
+                      "removed"
+                    ],
+                    "type": "string"
+                  },
+                  "githubInstallationId": {
+                    "pattern": "^\\d{1,20}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "installation_repositories",
+                    "type": "string"
+                  },
+                  "repositoriesAdded": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "externalId": {
+                          "pattern": "^\\d{1,20}$",
+                          "type": "string"
+                        },
+                        "fullName": {
+                          "maxLength": 202,
+                          "minLength": 3,
+                          "type": "string"
+                        },
+                        "name": {
+                          "pattern": "^[A-Za-z0-9._-]{1,100}$",
+                          "type": "string"
+                        },
+                        "owner": {
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\\[bot\\])?$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "externalId",
+                        "fullName",
+                        "name",
+                        "owner"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 500,
+                    "type": "array"
+                  },
+                  "repositoriesRemoved": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "externalId": {
+                          "pattern": "^\\d{1,20}$",
+                          "type": "string"
+                        },
+                        "fullName": {
+                          "maxLength": 202,
+                          "minLength": 3,
+                          "type": "string"
+                        },
+                        "name": {
+                          "pattern": "^[A-Za-z0-9._-]{1,100}$",
+                          "type": "string"
+                        },
+                        "owner": {
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\\[bot\\])?$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "externalId",
+                        "fullName",
+                        "name",
+                        "owner"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 500,
+                    "type": "array"
+                  },
+                  "repositorySelection": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "all",
+                          "selected"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "action",
+                  "githubInstallationId",
+                  "kind",
+                  "repositoriesAdded",
+                  "repositoriesRemoved",
+                  "repositorySelection"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "deliveryId",
+          "event"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "change": {
+            "anyOf": [
+              {
+                "enum": [
+                  "connected",
+                  "repositories_selected",
+                  "disconnected",
+                  "suspended",
+                  "unsuspended",
+                  "updated"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "installationId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "applied",
+          "change",
+          "installationId"
+        ],
+        "type": "object"
+      },
+      "permission": "github:ingest"
+    },
     "github.item.get": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -61039,6 +62211,13 @@
           },
           "bodyTruncated": {
             "type": "boolean"
+          },
+          "checksConclusion": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "conclusion": {
             "anyOf": [
@@ -61352,6 +62531,7 @@
           "authorLogin",
           "body",
           "bodyTruncated",
+          "checksConclusion",
           "conclusion",
           "draft",
           "events",
@@ -61432,6 +62612,13 @@
             },
             "bodyTruncated": {
               "type": "boolean"
+            },
+            "checksConclusion": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "conclusion": {
               "anyOf": [
@@ -61712,6 +62899,7 @@
             "authorLogin",
             "body",
             "bodyTruncated",
+            "checksConclusion",
             "conclusion",
             "draft",
             "headRef",
@@ -61811,6 +62999,13 @@
                 },
                 "bodyTruncated": {
                   "type": "boolean"
+                },
+                "checksConclusion": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "conclusion": {
                   "anyOf": [
@@ -62091,6 +63286,7 @@
                 "authorLogin",
                 "body",
                 "bodyTruncated",
+                "checksConclusion",
                 "conclusion",
                 "draft",
                 "headRef",
@@ -62458,6 +63654,13 @@
             "enabled": {
               "type": "boolean"
             },
+            "externalId": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "hookId": {
               "type": [
                 "string",
@@ -62469,6 +63672,23 @@
               "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
               "type": "string"
             },
+            "installationAvailable": {
+              "default": true,
+              "type": "boolean"
+            },
+            "installationId": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "name": {
               "type": "string"
             },
@@ -62479,16 +63699,24 @@
               "exclusiveMinimum": 0,
               "maximum": 9007199254740991,
               "type": "integer"
+            },
+            "workspaceSelected": {
+              "default": true,
+              "type": "boolean"
             }
           },
           "required": [
             "autoLink",
             "enabled",
+            "externalId",
             "hookId",
             "id",
+            "installationAvailable",
+            "installationId",
             "name",
             "owner",
-            "version"
+            "version",
+            "workspaceSelected"
           ],
           "type": "object"
         },
@@ -165472,6 +166700,46 @@
           "status",
           "threadId",
           "threadVersion"
+        ],
+        "type": "object"
+      }
+    },
+    "github.installation.changed": {
+      "payload": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "change": {
+            "enum": [
+              "connected",
+              "repositories_selected",
+              "disconnected",
+              "suspended",
+              "unsuspended",
+              "updated"
+            ],
+            "type": "string"
+          },
+          "githubInstallationId": {
+            "pattern": "^\\d{1,20}$",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "change",
+          "githubInstallationId",
+          "id",
+          "version"
         ],
         "type": "object"
       }

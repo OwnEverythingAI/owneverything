@@ -6,6 +6,7 @@ import type {
 } from "@owneverything/contracts";
 import type {
   CapabilityProfile,
+  DraftEnvironmentSelection,
   DriverCapabilities,
   DriverHealth,
   EnvironmentKind,
@@ -26,9 +27,20 @@ export {
   type AttentionEventKind,
   type ByokProviderId,
   type CapabilityProfile,
+  type ChildOutcomeSummary,
   type ComposeDraftState,
   type CreateAndSendInput,
   type CreateAndSendResult,
+  type DelegationBatch,
+  type DesktopGitHubAvailabilityMode,
+  type DesktopGitHubConnectStartResult,
+  type DesktopGitHubDiscoveredRepositoryItem,
+  type DesktopGitHubInstallationSummary,
+  type DesktopGitHubPrBadge,
+  type DesktopGitHubRepositoryItem,
+  type DesktopGitHubStatusResult,
+  type DesktopGitHubSyncThreadPrResult,
+  type DraftEnvironmentSelection,
   type DriverAuthStatus,
   type DriverCapabilities,
   type DriverDiscoveryStatus,
@@ -39,6 +51,8 @@ export {
   type EnvironmentKind,
   type EnvironmentUpdatedEvent,
   type ExecutionPolicy,
+  type GhProbeResult,
+  type GhRepoEntry,
   type InteractionDecision,
   type InteractionExpiredEvent,
   type InteractionKind,
@@ -46,6 +60,8 @@ export {
   type InteractionResolvedEvent,
   type InteractionStatus,
   type LocalApprovalMode,
+  type LocalCheckoutValidationState,
+  type LocalRepositoryCheckout,
   type MessageBlockKind,
   type MessageContentBlock,
   type MessageRole,
@@ -65,13 +81,21 @@ export {
   type QueuedInputsReorderedEvent,
   type RateLimitUpdatedEvent,
   type RecordAttachedEvent,
+  type ReferenceIsolationKind,
   type RememberedComposerDefaults,
+  type RepoRootAccess,
+  type RepoRootRole,
+  type RepositoryKind,
   type RiskTier,
+  type ScopedGrantedFolder,
   type SendTurnResult,
+  type SpawnChildThreadSpec,
   type StreamDeltaPayload,
   type ThreadArchivedEvent,
   type ThreadAttachment,
   type ThreadCreatedEvent,
+  type ThreadEnvironmentRevision,
+  type ThreadEnvironmentRoot,
   type ThreadEvent,
   type ThreadEventBase,
   type ThreadGetEventsResult,
@@ -81,6 +105,8 @@ export {
   type ThreadMessage,
   type ThreadMessageContent,
   type ThreadRecord,
+  type ThreadRecordLinkRole,
+  type ThreadResolutionState,
   type ThreadRpcContractMap,
   type ThreadSearchHit,
   type ThreadSearchMatchKind,
@@ -110,9 +136,13 @@ export {
   type TurnWaitingEvent,
   type WorkspaceAuthority,
   type WorkspaceAuthorityPolicy,
+  type WorkspaceRepository,
+  type WorkspaceRepositoryWithCheckout,
   type WorkspaceStreamEvent,
   type WorkspaceSubscribeResult,
 } from "../shared/thread-contract.ts";
+
+export type SidebarGroupMode = "recent" | "repo" | "project";
 
 export interface WorkspaceSummary {
   readonly id: string;
@@ -512,6 +542,7 @@ export interface OptimisticRetryContext {
   readonly executionPolicy?: ExecutionPolicy;
   readonly environmentKind?: EnvironmentKind;
   readonly environmentConfig?: Record<string, unknown>;
+  readonly environmentSelection?: DraftEnvironmentSelection | null;
   readonly confirmEscalation?: boolean;
   readonly originKind?: string;
   readonly originRef?: string | null;
@@ -656,6 +687,17 @@ export function hasCodePanelCapability(
     thread.environmentKind === "git-worktree" ||
     (thread.environmentKind === "granted-folder" &&
       Boolean(thread.environmentConfig["isGitRepo"]))
+  );
+}
+
+export function hasThreadChangesPanel(
+  thread: ThreadSummary | null | undefined,
+  childThreads?: readonly ThreadSummary[],
+): boolean {
+  if (hasCodePanelCapability(thread)) return true;
+  if (!childThreads || childThreads.length === 0) return false;
+  return childThreads.some(
+    (child) => !child.archivedAt && hasCodePanelCapability(child),
   );
 }
 

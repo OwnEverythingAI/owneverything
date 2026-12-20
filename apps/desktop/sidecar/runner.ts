@@ -23,6 +23,8 @@ import {
   assertAllowedCliPreset,
   assertAllowedScriptSpec,
   assertGrantedWorkingDir,
+  normalizeGrantMemberId,
+  resolveScopedGrantedFolderPaths,
 } from "./policy.ts";
 import { OE_LEDGER_MARKER, type ProcessLedger } from "./process-ledger.ts";
 import type { ExecutionPolicy } from "./providers/types.ts";
@@ -40,6 +42,7 @@ import {
   type PausedCheckpointEntry,
   type RunUpdateEvent,
   type ScheduledJobWithWorkspace,
+  type ScopedGrantedFolder,
   type WorkspaceApprovalDecision,
   type WorkspaceSyncState,
 } from "./types.ts";
@@ -677,6 +680,9 @@ export class PairedRunner {
   readonly #abortController = new AbortController();
   #localWorkspaceConfig: PairedWorkspaceConfig | null = null;
   #grantedFolders: string[] = [];
+  #scopedGrantedFolders: ScopedGrantedFolder[] = [];
+  #grantedFoldersByPrincipal = new Map<string, string[]>();
+  #hasExplicitScopedGrants = false;
   #closed = false;
 
   constructor(options: PairedRunnerOptions = {}) {
@@ -1148,14 +1154,70 @@ export class PairedRunner {
     return this.#grantedFolders;
   }
 
+  get scopedGrantedFolders(): readonly ScopedGrantedFolder[] {
+    return this.#scopedGrantedFolders;
+  }
+
+  #getGrantedFoldersForWorkspace(workspaceId: string): readonly string[] {
+    if (!this.#hasExplicitScopedGrants) {
+      return this.#grantedFolders;
+    }
+    const memberId =
+      this.#connectionRegistry?.getConnection(workspaceId)?.memberId ?? "";
+    const normalizedMember = normalizeGrantMemberId(memberId);
+    const cacheKey = `${workspaceId}::${normalizedMember}`;
+    return (
+      this.#grantedFoldersByPrincipal.get(cacheKey) ??
+      resolveScopedGrantedFolderPaths(
+        this.#scopedGrantedFolders,
+        workspaceId,
+        memberId,
+      )
+    );
+  }
+
   get pausedCheckpointCount(): number {
     return this.#pausedCheckpoints.size;
   }
 
-  setGrantedFolders(folders: readonly string[]): void {
+  setGrantedFolders(
+    folders: readonly string[],
+    scopedFolders?: readonly ScopedGrantedFolder[],
+  ): void {
     this.#grantedFolders = folders
       .map((f) => f.trim())
       .filter((f) => f.length > 0);
+    if (scopedFolders !== undefined) {
+      this.#hasExplicitScopedGrants = true;
+      this.#scopedGrantedFolders = scopedFolders
+        .filter(
+          (g) =>
+            g &&
+            typeof g.workspaceConnectionId === "string" &&
+            typeof g.path === "string" &&
+            g.workspaceConnectionId.trim().length > 0 &&
+            g.path.trim().length > 0,
+        )
+        .map((g) => ({
+          workspaceConnectionId: g.workspaceConnectionId.trim(),
+          memberId: normalizeGrantMemberId(g.memberId),
+          path: g.path.trim(),
+        }));
+      this.#grantedFoldersByPrincipal.clear();
+      for (const grant of this.#scopedGrantedFolders) {
+        const key = `${grant.workspaceConnectionId}::${grant.memberId}`;
+        const list = this.#grantedFoldersByPrincipal.get(key);
+        if (list) {
+          if (!list.includes(grant.path)) list.push(grant.path);
+        } else {
+          this.#grantedFoldersByPrincipal.set(key, [grant.path]);
+        }
+      }
+    } else {
+      this.#hasExplicitScopedGrants = false;
+      this.#scopedGrantedFolders = [];
+      this.#grantedFoldersByPrincipal.clear();
+    }
   }
 
   setLocalWorkspace(config: PairedWorkspaceConfig | null): void {
@@ -1270,9 +1332,10 @@ export class PairedRunner {
   async syncWorkspaces(
     workspaces: readonly PairedWorkspaceConfig[],
     grantedFolders: readonly string[],
+    scopedGrantedFolders?: readonly ScopedGrantedFolder[],
   ): Promise<void> {
     if (this.#closed) return;
-    this.setGrantedFolders(grantedFolders);
+    this.setGrantedFolders(grantedFolders, scopedGrantedFolders);
 
     const incomingIds = new Set(workspaces.map((w) => w.id));
     for (const [id, existing] of this.#workspaces.entries()) {
@@ -2601,9 +2664,10 @@ export class PairedRunner {
       let projectedThreadId: string | null = null;
       const scriptAbort = new AbortController();
       try {
+        const wsGrantedFolders = this.#getGrantedFoldersForWorkspace(rt.config.id);
         const workingDir = resolveRequestedWorkingDir(
           cfg?.workingDir,
-          this.#grantedFolders,
+          wsGrantedFolders,
         );
         const spec = assertAllowedScriptSpec(
           {
@@ -2614,7 +2678,7 @@ export class PairedRunner {
             shell: false,
             ...(cfg?.timeoutMs ? { timeoutMs: cfg.timeoutMs } : {}),
           },
-          this.#grantedFolders,
+          wsGrantedFolders,
         );
         await this.#assertDeviceGrant({
           workspaceId: rt.config.id,
@@ -2826,7 +2890,10 @@ export class PairedRunner {
       );
     }
     const preset = assertAllowedCliPreset(params.preset);
-    const cwd = assertGrantedWorkingDir(params.workingDir, this.#grantedFolders);
+    const cwd = assertGrantedWorkingDir(
+      params.workingDir,
+      this.#getGrantedFoldersForWorkspace(params.workspaceId),
+    );
     const cliSpec = resolveCliCommand(preset, this.#cliCommands);
     const spec: AllowedScriptSpec = {
       command: cliSpec.command,
@@ -2864,7 +2931,7 @@ export class PairedRunner {
       const presetRaw = cfg?.commandId ?? "claude";
       const workingDir = resolveRequestedWorkingDir(
         cfg?.workingDir,
-        this.#grantedFolders,
+        this.#getGrantedFoldersForWorkspace(rt.config.id),
       );
       const timeoutMs = cfg?.timeoutMs ?? 120_000;
       await this.#assertCliDeviceGrant({
@@ -2902,6 +2969,7 @@ export class PairedRunner {
         leaseToken,
         (leaseSignal) =>
           this.#runCliExecution({
+            workspaceId: rt.config.id,
             preset: presetRaw,
             prompt,
             workingDir,
@@ -3202,7 +3270,7 @@ export class PairedRunner {
       try {
         validatedPipelineCwd = assertGrantedWorkingDir(
           pipelineCwdCandidate,
-          this.#grantedFolders,
+          this.#getGrantedFoldersForWorkspace(params.rt.config.id),
         );
       } catch {
         validatedPipelineCwd = null;
@@ -3420,7 +3488,10 @@ export class PairedRunner {
             : params.defaultWorkingDir;
         let validatedWd: string | null = null;
         if (rawWd && rawWd.trim().length > 0) {
-          validatedWd = assertGrantedWorkingDir(rawWd, this.#grantedFolders);
+          validatedWd = assertGrantedWorkingDir(
+            rawWd,
+            this.#getGrantedFoldersForWorkspace(params.rt.config.id),
+          );
         }
 
         const checkpoint: RunnerStepCheckpoint = {
@@ -3582,11 +3653,14 @@ export class PairedRunner {
 
       try {
         if (step.kind === "script") {
+          const wsGrantedFolders = this.#getGrantedFoldersForWorkspace(
+            params.rt.config.id,
+          );
           const workingDir = resolveRequestedWorkingDir(
             typeof step.spec["workingDir"] === "string"
               ? step.spec["workingDir"]
               : params.defaultWorkingDir,
-            this.#grantedFolders,
+            wsGrantedFolders,
           );
           const spec = assertAllowedScriptSpec(
             {
@@ -3611,7 +3685,7 @@ export class PairedRunner {
                   ? step.spec["timeoutMs"]
                   : undefined,
             },
-            this.#grantedFolders,
+            wsGrantedFolders,
           );
           if (!params.configVersion) {
             throw new PolicyError(
@@ -3753,7 +3827,7 @@ export class PairedRunner {
             typeof step.spec["workingDir"] === "string"
               ? step.spec["workingDir"]
               : params.defaultWorkingDir,
-            this.#grantedFolders,
+            this.#getGrantedFoldersForWorkspace(params.rt.config.id),
           );
           const preset =
             typeof step.spec["preset"] === "string"
@@ -3793,6 +3867,7 @@ export class PairedRunner {
             fallbackCliThreadId = legacyProjected?.threadId ?? null;
           }
           const outcome = await this.#runCliExecution({
+            workspaceId: params.rt.config.id,
             preset,
             prompt: stepPrompt,
             workingDir,
@@ -4255,7 +4330,7 @@ export class PairedRunner {
     try {
       const workingDir = resolveRequestedWorkingDir(
         request.cliWorkingDir,
-        this.#grantedFolders,
+        this.#getGrantedFoldersForWorkspace(rt.config.id),
       );
       const preset = request.cliPreset ?? "claude";
       const timeoutMs = request.cliTimeoutMs ?? 120_000;
@@ -4355,6 +4430,7 @@ export class PairedRunner {
         leaseToken,
         (leaseSignal) =>
           this.#runCliExecution({
+            workspaceId: rt.config.id,
             preset,
             prompt,
             workingDir,
@@ -4517,6 +4593,7 @@ export class PairedRunner {
   }
 
   async #runCliExecution(params: {
+    readonly workspaceId?: string | undefined;
     readonly preset: string;
     readonly prompt: string;
     readonly workingDir: string;
@@ -4534,7 +4611,10 @@ export class PairedRunner {
     readonly error?: string | undefined;
   }> {
     const preset = assertAllowedCliPreset(params.preset);
-    const cwd = assertGrantedWorkingDir(params.workingDir, this.#grantedFolders);
+    const grantedFolders = params.workspaceId
+      ? this.#getGrantedFoldersForWorkspace(params.workspaceId)
+      : this.#grantedFolders;
+    const cwd = assertGrantedWorkingDir(params.workingDir, grantedFolders);
     const spec = resolveCliCommand(preset, this.#cliCommands);
     const tempDir = await mkdtemp(
       path.join(this.#tempRoot ?? tmpdir(), "oe-desktop-cli-"),

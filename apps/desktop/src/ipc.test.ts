@@ -9,6 +9,7 @@ import {
   createTauriChannel,
   desktopIpc,
   desktopThreadRpc,
+  formatIpcError,
   isTauriRuntime,
 } from "./ipc.ts";
 
@@ -726,6 +727,300 @@ describe("Cockpit IPC isolation boundary", () => {
       assert.equal(queueParams["effort"], "high");
       assert.equal(queueParams["localApprovalMode"], "accept-edits");
       assert.equal(Object.hasOwn(queueParams, "modelOverride"), true);
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
+
+  it("formatIpcError handles Error, string, { message } objects, and fallbacks", () => {
+    assert.equal(
+      formatIpcError(new Error("  NOT_A_GIT_REPO: bad path "), "Fallback"),
+      "NOT_A_GIT_REPO: bad path",
+    );
+    assert.equal(formatIpcError(new Error("   "), "Fallback"), "Fallback");
+    assert.equal(
+      formatIpcError("  WORKTREE_NOT_OWNED: foreign worktree  ", "Fallback"),
+      "WORKTREE_NOT_OWNED: foreign worktree",
+    );
+    assert.equal(formatIpcError("   ", "Fallback"), "Fallback");
+    assert.equal(
+      formatIpcError({ message: " CONFLICT: branch exists " }, "Fallback"),
+      "CONFLICT: branch exists",
+    );
+    assert.equal(formatIpcError({ message: "" }, "Fallback"), "Fallback");
+    assert.equal(formatIpcError(null, "Fallback"), "Fallback");
+    assert.equal(formatIpcError(42, "Fallback"), "Fallback");
+  });
+
+  it("normalizes raw string and object Tauri rejections into Error instances with optional .code", async () => {
+    let nextRejection: unknown = "NOT_A_GIT_REPO: /tmp/plain is not a git repo";
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        invoke: async () => {
+          throw nextRejection;
+        },
+      },
+    };
+
+    try {
+      await assert.rejects(
+        () =>
+          desktopIpc.updateThreadEnvironment({
+            threadId: "th_1",
+            capabilityProfile: "code-execution",
+            environmentKind: "git-worktree",
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(
+            err.message,
+            "NOT_A_GIT_REPO: /tmp/plain is not a git repo",
+          );
+          assert.equal((err as { code?: string }).code, "NOT_A_GIT_REPO");
+          return true;
+        },
+      );
+
+      nextRejection = "[CONFLICT] Active checkout already exists";
+      await assert.rejects(
+        () =>
+          desktopIpc.registerLocalRepository({
+            workspaceConnectionId: "ws_1",
+            folderPath: "/tmp/repo",
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(
+            err.message,
+            "[CONFLICT] Active checkout already exists",
+          );
+          assert.equal((err as { code?: string }).code, "CONFLICT");
+          return true;
+        },
+      );
+
+      nextRejection = "Plain string rejection";
+      await assert.rejects(
+        () => desktopIpc.listWorkspaces(),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message, "Plain string rejection");
+          assert.equal((err as { code?: string }).code, undefined);
+          return true;
+        },
+      );
+
+      nextRejection = { message: "WORKTREE_NOT_OWNED: cannot remove" };
+      await assert.rejects(
+        () => desktopIpc.removeThreadWorktree({ threadId: "th_1" }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message, "WORKTREE_NOT_OWNED: cannot remove");
+          assert.equal((err as { code?: string }).code, "WORKTREE_NOT_OWNED");
+          return true;
+        },
+      );
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
+
+  it("routes workspace-scoped folder grants and Phase 1/2/3 repo + subthread RPCs", async () => {
+    const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd, args) => {
+          recorded.push({ cmd, ...(args !== undefined ? { args } : {}) });
+          return {};
+        },
+      },
+    };
+
+    try {
+      await desktopIpc.listGrantedFolders();
+      await desktopIpc.listGrantedFolders("ws_1", "mem_1");
+      await desktopIpc.listScopedGrantedFolders();
+      await desktopIpc.addGrantedFolder("/repos/oe", "ws_1", "mem_1");
+      await desktopIpc.prepareCloneFolder("/repos", "new-repo", "ws_1", "mem_1");
+      await desktopIpc.removeGrantedFolder("/repos/oe", "ws_1", "mem_1");
+
+      await desktopIpc.listRepositories({ workspaceConnectionId: "ws_1" });
+      await desktopIpc.registerLocalRepository({
+        workspaceConnectionId: "ws_1",
+        folderPath: "/repos/oe",
+        name: "OwnEverything",
+        shortTag: "oe",
+      });
+      await desktopIpc.updateRepository({
+        workspaceConnectionId: "ws_1",
+        repositoryId: "wrep_1",
+        shortTag: "oe-main",
+      });
+      await desktopIpc.removeRepositoryCheckout({
+        workspaceConnectionId: "ws_1",
+        checkoutId: "chk_1",
+      });
+      await desktopIpc.ghProbe();
+      await desktopIpc.ghList({ org: "owneverythingai", query: "oe", limit: 10 });
+      await desktopIpc.ghClone({
+        workspaceConnectionId: "ws_1",
+        ownerWithName: "owneverythingai/owneverything",
+        targetParentDir: "/repos",
+      });
+      await desktopIpc.spawnChildThread({
+        parentThreadId: "th_parent",
+        confirmEscalation: true,
+        spec: {
+          clientRequestId: "child_req_1",
+          title: "Backend fix",
+          prompt: "Fix endpoint",
+          repositoryId: "wrep_1",
+          useWorktree: true,
+        },
+      });
+      await desktopIpc.spawnChildBatch({
+        parentThreadId: "th_parent",
+        idempotencyKey: "batch_1",
+        confirmEscalation: true,
+        maxConcurrency: 2,
+        specs: [
+          {
+            clientRequestId: "child_req_2",
+            title: "Frontend fix",
+            prompt: "Fix UI",
+          },
+        ],
+      });
+      await desktopIpc.setThreadLead({ threadId: "th_parent", isLead: true });
+      await desktopIpc.setThreadResolution({
+        threadId: "th_child",
+        resolutionState: "resolved",
+        outcome: { summary: "Done" },
+      });
+      await desktopIpc.listChildThreads({ parentThreadId: "th_parent" });
+      await desktopIpc.attachThreadRecord({
+        threadId: "th_parent",
+        module: "projects",
+        entity: "task",
+        recordId: "task_1",
+        label: "PROD-31",
+        linkRole: "primary",
+      });
+      await desktopIpc.getGitHubStatus({ workspaceConnectionId: "ws_1" });
+      await desktopIpc.startGitHubConnect({
+        workspaceConnectionId: "ws_1",
+        returnTo: "/github?view=repositories",
+      });
+      await desktopIpc.selectGitHubRepos({
+        workspaceConnectionId: "ws_1",
+        installationId: "inst_1",
+        expectedVersion: 1,
+        addRepositoryIds: ["1001"],
+        removeRepositoryIds: ["1002"],
+      });
+      await desktopIpc.setGitHubSync({
+        workspaceConnectionId: "ws_1",
+        syncEnabled: true,
+      });
+      await desktopIpc.disconnectGitHub({
+        workspaceConnectionId: "ws_1",
+        installationId: "inst_1",
+        expectedVersion: 2,
+      });
+      await desktopIpc.syncThreadGitHubPr({
+        workspaceConnectionId: "ws_1",
+        threadId: "th_1",
+        repositoryId: "wrep_1",
+        headRef: "feat/m5b",
+      });
+      await desktopIpc.discoverGitHub({
+        workspaceConnectionId: "ws_1",
+        installationId: "inst_1",
+        cursor: "cursor_2",
+        limit: 25,
+      });
+      await desktopIpc.retargetQueuedInput({
+        threadId: "th_1",
+        inputId: "qin_1",
+      });
+      await desktopIpc.inspectGitRepo("/repos/oe", "ws_1");
+
+      assert.deepEqual(recorded.slice(0, 6), [
+        { cmd: "desktop_list_granted_folders" },
+        {
+          cmd: "desktop_list_granted_folders",
+          args: { workspaceId: "ws_1", memberId: "mem_1" },
+        },
+        { cmd: "desktop_list_scoped_granted_folders" },
+        {
+          cmd: "desktop_add_granted_folder",
+          args: { path: "/repos/oe", workspaceId: "ws_1", memberId: "mem_1" },
+        },
+        {
+          cmd: "desktop_prepare_clone_folder",
+          args: {
+            parentDir: "/repos",
+            repoName: "new-repo",
+            workspaceId: "ws_1",
+            memberId: "mem_1",
+          },
+        },
+        {
+          cmd: "desktop_remove_granted_folder",
+          args: { path: "/repos/oe", workspaceId: "ws_1", memberId: "mem_1" },
+        },
+      ]);
+
+      assert.deepEqual(
+        recorded.slice(6).map((r) => ({
+          cmd: r.cmd,
+          method: r.args?.["method"],
+        })),
+        [
+          { cmd: "desktop_thread_rpc", method: "repo.list" },
+          { cmd: "desktop_thread_rpc", method: "repo.registerLocal" },
+          { cmd: "desktop_thread_rpc", method: "repo.update" },
+          { cmd: "desktop_thread_rpc", method: "repo.removeCheckout" },
+          { cmd: "desktop_thread_rpc", method: "repo.ghProbe" },
+          { cmd: "desktop_thread_rpc", method: "repo.ghList" },
+          { cmd: "desktop_thread_rpc", method: "repo.ghClone" },
+          { cmd: "desktop_thread_rpc", method: "thread.spawnChild" },
+          { cmd: "desktop_thread_rpc", method: "thread.spawnBatch" },
+          { cmd: "desktop_thread_rpc", method: "thread.setLead" },
+          { cmd: "desktop_thread_rpc", method: "thread.setResolution" },
+          { cmd: "desktop_thread_rpc", method: "thread.listChildren" },
+          { cmd: "desktop_thread_rpc", method: "thread.attachRecord" },
+          { cmd: "desktop_thread_rpc", method: "github.status" },
+          { cmd: "desktop_thread_rpc", method: "github.connectStart" },
+          { cmd: "desktop_thread_rpc", method: "github.selectRepos" },
+          { cmd: "desktop_thread_rpc", method: "github.setSync" },
+          { cmd: "desktop_thread_rpc", method: "github.disconnect" },
+          { cmd: "desktop_thread_rpc", method: "github.syncThreadPr" },
+          { cmd: "desktop_thread_rpc", method: "github.discover" },
+          { cmd: "desktop_thread_rpc", method: "thread.retargetQueuedInput" },
+          { cmd: "desktop_thread_rpc", method: "git.inspectRepo" },
+        ],
+      );
     } finally {
       globalObj.window = prevWindow;
     }

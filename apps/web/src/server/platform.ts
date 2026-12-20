@@ -35,7 +35,12 @@ import {
   SlackOutboundConfig,
 } from "@owneverything/mod-memory/slack-outbound";
 import { serverPlugin as ops } from "@owneverything/mod-ops/server";
-import { serverPlugin as github } from "@owneverything/mod-github/server";
+import {
+  createGitHubServerPlugin,
+  githubAppPlugin,
+  type GitHubAppClientConfigInput,
+} from "@owneverything/mod-github/server";
+import { deriveGitHubEntitlementSecret } from "@owneverything/mod-github/webhook";
 import { createCalendarServerPlugin } from "@owneverything/mod-calendar/server";
 import { serverPlugin as reports } from "@owneverything/mod-reports/server";
 import { createBillingServerPlugin } from "@owneverything/mod-billing/server";
@@ -86,6 +91,41 @@ export function resolveCaptureTokenSecret(
       32,
     ),
   ).toString("hex");
+}
+
+export function resolveGitHubEntitlementSecret(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const authSecret = env["OWNEVERYTHING_AUTH_SECRET"]?.trim();
+  if (!authSecret) return undefined;
+  return deriveGitHubEntitlementSecret(authSecret);
+}
+
+export function resolveGitHubAppConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): GitHubAppClientConfigInput | undefined {
+  const appId = (
+    env["GITHUB_APP_ID"] ?? env["OWNEVERYTHING_GITHUB_APP_ID"]
+  )?.trim();
+  const privateKey = (
+    env["GITHUB_APP_PRIVATE_KEY"] ?? env["OWNEVERYTHING_GITHUB_APP_PRIVATE_KEY"]
+  )?.trim();
+  const appSlug = (
+    env["GITHUB_APP_SLUG"] ?? env["OWNEVERYTHING_GITHUB_APP_SLUG"]
+  )?.trim();
+  if (!appId || !privateKey || !appSlug) return undefined;
+  const clientId = (
+    env["GITHUB_CLIENT_ID"] ?? env["OWNEVERYTHING_GITHUB_CLIENT_ID"]
+  )?.trim();
+  const clientSecret = (
+    env["GITHUB_CLIENT_SECRET"] ?? env["OWNEVERYTHING_GITHUB_CLIENT_SECRET"]
+  )?.trim();
+  return {
+    appId,
+    privateKey,
+    appSlug,
+    ...(clientId && clientSecret ? { clientId, clientSecret } : {}),
+  };
 }
 
 export function resolveCapturePublicBaseUrl(
@@ -355,6 +395,8 @@ export function createDefaultPlugins(
     env["OWNEVERYTHING_GOOGLE_PLACES_API_KEY"]?.trim();
   const rawPublicUrl = env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
   const captureTokenSecret = resolveCaptureTokenSecret(env);
+  const githubEntitlementSecret = resolveGitHubEntitlementSecret(env);
+  const githubAppConfig = resolveGitHubAppConfig(env);
   const capturePublicBaseUrl = resolveCapturePublicBaseUrl(env);
   const broadcastsEncryptionKey = resolveBroadcastsEncryptionKey(env);
   const broadcastsUnsubscribeSecret = resolveUnsubscribeSecret(env);
@@ -415,7 +457,12 @@ export function createDefaultPlugins(
         : undefined,
     ),
     ops,
-    github,
+    createGitHubServerPlugin(
+      githubEntitlementSecret
+        ? { entitlementSecret: githubEntitlementSecret }
+        : {},
+    ),
+    githubAppPlugin(githubAppConfig),
     // Shared and personal calendars (ADR 0050). Feeds recheck the member's current role.
     createCalendarServerPlugin({ rolePermissions }),
     // Read-only operating reports over other modules' public read actions (ADR 0055).

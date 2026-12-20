@@ -1,6 +1,8 @@
 import {
   defineEvent,
   GitHubChange,
+  GitHubInstallationChange,
+  GitHubInstallationId,
   GitHubItemKind,
   GitHubItemState,
   PLUGIN_API_VERSION,
@@ -8,7 +10,7 @@ import {
 } from "@owneverything/contracts";
 import { z } from "zod";
 
-/** The only actor that may call `github.event.ingest`. No browser role can hold it. */
+/** The only actor that may call `github.event.ingest` or `github.installation.webhook`. No browser role can hold it. */
 export const GITHUB_EVENT_SERVICE = "github.events";
 
 /** Metadata only: never titles, bodies, branch names, logins or URLs. */
@@ -46,10 +48,21 @@ export const GitHubRepositoryChanged = defineEvent(
     enabled: z.boolean(),
   }),
 );
+/** Metadata only: never installation tokens, private keys, or account logins. */
+export const GitHubInstallationChanged = defineEvent(
+  "github.installation.changed",
+  z.strictObject({
+    id: z.uuid(),
+    githubInstallationId: GitHubInstallationId,
+    version: z.number().int().positive(),
+    change: GitHubInstallationChange,
+  }),
+);
 export const events = [
   GitHubItemChanged,
   GitHubPullRequestMerged,
   GitHubRepositoryChanged,
+  GitHubInstallationChanged,
 ];
 export const manifest: PluginManifest = {
   name: "github",
@@ -68,6 +81,14 @@ export const manifest: PluginManifest = {
     "github.repository.connect",
     "github.repository.update",
     "github.repository.list",
+    "github.installation.connect",
+    "github.installation.list",
+    "github.installation.discover",
+    "github.installation.setSync",
+    "github.installation.selectRepositories",
+    "github.installation.disconnect",
+    "github.installation.syncPrs",
+    "github.installation.webhook",
     "github.event.ingest",
     "github.item.list",
     "github.item.get",
@@ -82,6 +103,7 @@ export const manifest: PluginManifest = {
     GitHubItemChanged.type,
     GitHubPullRequestMerged.type,
     GitHubRepositoryChanged.type,
+    GitHubInstallationChanged.type,
   ],
   subscribes: [],
 };

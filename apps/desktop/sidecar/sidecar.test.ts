@@ -9232,4 +9232,329 @@ describe("Wave 2 Track D: Sidecar approval veto, runNow, and version-skew tolera
       await new Promise<void>((r) => server.close(() => r()));
     }
   });
+
+  it("M1C: PairedRunner enforces workspace- and member-scoped folder grants", async () => {
+    const appDataDir = makeTempDir("oe-m1c-runner-");
+    const ws1Dir = fs.realpathSync(makeTempDir("oe-m1c-rws1-"));
+    const ws2Dir = fs.realpathSync(makeTempDir("oe-m1c-rws2-"));
+    const reported: Array<{ workspaceId: string; runId: string; exitCode: number; error?: string }> = [];
+    const sockets = new Set<Socket>();
+    let claimedWs2 = false;
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => {
+          raw += c;
+        });
+        req.on("end", () => {
+          const auth = req.headers.authorization ?? "";
+          const wsId = auth.includes("tok-1") ? "ws-1" : "ws-2";
+          const memberId = wsId === "ws-1" ? "mem-1" : "mem-2";
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const reply = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          if (body.action === "workspace.member.whoami") {
+            reply({ memberId, role: "owner", organizationId: `org-${wsId}` });
+            return;
+          }
+          if (body.action === "workspace.approval.list") {
+            reply({ rows: [], nextAfter: null });
+            return;
+          }
+          if (body.action === "automations.schedule.list") {
+            reply([]);
+            return;
+          }
+          if (body.action === "agents.paired.claimRun") {
+            reply({ claim: null });
+            return;
+          }
+          if (body.action === "automations.schedule.claimPaired") {
+            if (wsId === "ws-2" && !claimedWs2) {
+              claimedWs2 = true;
+              reply({
+                runs: [
+                  {
+                    run: { id: "run-cross-ws", leaseToken: "lease-cross-ws" },
+                    job: {
+                      id: "sched-cross-ws",
+                      name: "Cross Workspace Test",
+                      mode: "script",
+                      version: 1,
+                      scriptConfig: {
+                        commandId: "node",
+                        args: ["-e", "console.log('should-not-run')"],
+                        workingDir: ws1Dir,
+                      },
+                    },
+                  },
+                ],
+              });
+              return;
+            }
+            reply({ runs: [] });
+            return;
+          }
+          if (body.action === "automations.schedule.reportPaired") {
+            reported.push({
+              workspaceId: wsId,
+              runId: String(body.input?.["runId"] ?? ""),
+              exitCode: Number(body.input?.["exitCode"] ?? 1),
+              ...(typeof body.input?.["error"] === "string"
+                ? { error: body.input["error"] }
+                : {}),
+            });
+            reply({ id: body.input?.["runId"], status: "failed" });
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const runner = new PairedRunner({
+      store,
+      connectionRegistry: registry,
+      verifyDeviceGrant: () => true,
+      minBackoffMs: 80,
+      maxBackoffMs: 250,
+    });
+
+    try {
+      const wsCfg = [
+        { id: "ws-1", name: "WS1", baseUrl, token: "oe_user_tok-1" },
+        { id: "ws-2", name: "WS2", baseUrl, token: "oe_user_tok-2" },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      // Even though legacy grantedFolders includes ws1Dir, explicit scopedGrantedFolders MUST isolate ws-2 from ws1Dir!
+      await runner.syncWorkspaces(wsCfg, [ws1Dir, ws2Dir], [
+        { workspaceConnectionId: "ws-1", memberId: "mem-1", path: ws1Dir },
+        { workspaceConnectionId: "ws-2", memberId: "mem-2", path: ws2Dir },
+      ]);
+
+      await waitUntil(() => reported.length >= 1, 6_000);
+      assert.equal(reported[0]!.workspaceId, "ws-2");
+      assert.equal(reported[0]!.runId, "run-cross-ws");
+      assert.equal(reported[0]!.exitCode, 1);
+      assert.match(reported[0]!.error ?? "", /outside all user-granted folders/i);
+    } finally {
+      await runner.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("M1C: sidecar index handles scopedGrantedFolders and repo.* NDJSON RPCs", async () => {
+    const dir = fs.realpathSync(makeTempDir("oe-m1c-idx-"));
+    const grantDir = fs.realpathSync(makeTempDir("oe-m1c-idx-grant-"));
+    const otherGrantDir = fs.realpathSync(makeTempDir("oe-m1c-idx-other-"));
+    const repoDir = path.join(grantDir, "owneverything");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "Test"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# idx\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync(
+      "git",
+      ["remote", "add", "origin", "https://github.com/OwnEverythingAI/owneverything.git"],
+      { cwd: repoDir, stdio: "ignore" },
+    );
+
+    const indexPath = path.join(
+      path.dirname(new URL(import.meta.url).pathname),
+      "index.ts",
+    );
+    const activeSockets = new Set<Socket>();
+    const wsServer = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              memberId: "mem-m1c",
+              role: "owner",
+              organizationId: "org-m1c",
+              tokenId: "tok-m1c",
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    wsServer.on("connection", (s) => {
+      activeSockets.add(s);
+      s.on("close", () => activeSockets.delete(s));
+    });
+    await new Promise<void>((r) => wsServer.listen(0, "127.0.0.1", r));
+    const wsBaseUrl = `http://127.0.0.1:${(wsServer.address() as { port: number }).port}`;
+
+    const child = spawn(process.execPath, [indexPath], {
+      cwd: os.tmpdir(),
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const messages: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+    const sendRpc = async (id: string, method: string, params: unknown) => {
+      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      await waitUntil(() =>
+        messages.some((m) => m["type"] === "response" && m["id"] === id),
+      );
+      return messages.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+
+    try {
+      await waitUntil(() => messages.some((m) => m["type"] === "ready"));
+      const initRes = await sendRpc("i-1", "initialize", {
+        protocolVersion: 1,
+        generation: 1,
+        appDataDir: dir,
+        grantedFolders: [otherGrantDir],
+        scopedGrantedFolders: [
+          { workspaceConnectionId: "ws-m1c", memberId: "mem-m1c", path: grantDir },
+        ],
+        workspaces: [
+          {
+            id: "ws-m1c",
+            name: "M1C WS",
+            baseUrl: wsBaseUrl,
+            token: "oe_user_m1c",
+          },
+        ],
+      });
+      assert.equal(initRes["ok"], true);
+
+      // Legacy grantedFolders entry (otherGrantDir) must NOT be accessible when scopedGrantedFolders is active
+      const deniedRes = await sendRpc("reg-denied", "repo.registerLocal", {
+        workspaceConnectionId: "ws-m1c",
+        folderPath: otherGrantDir,
+      });
+      assert.equal(deniedRes["ok"], false);
+      assert.equal(deniedRes["code"], "WORKING_DIR_NOT_GRANTED");
+
+      // Register valid repo
+      const regRes = await sendRpc("reg-ok", "repo.registerLocal", {
+        workspaceConnectionId: "ws-m1c",
+        folderPath: repoDir,
+      });
+      assert.equal(regRes["ok"], true);
+      const regResult = regRes["result"] as {
+        repository: { id: string; shortTag: string };
+        checkout: { id: string; validationState: string };
+      };
+      assert.equal(regResult.repository.shortTag, "oe");
+      assert.equal(regResult.checkout.validationState, "valid");
+
+      const listRes = await sendRpc("list-1", "repo.list", {
+        workspaceConnectionId: "ws-m1c",
+      });
+      assert.equal(listRes["ok"], true);
+      assert.equal(
+        (listRes["result"] as { repositories: unknown[] }).repositories.length,
+        1,
+      );
+
+      const updRes = await sendRpc("upd-1", "repo.update", {
+        workspaceConnectionId: "ws-m1c",
+        repositoryId: regResult.repository.id,
+        shortTag: "core",
+      });
+      assert.equal(updRes["ok"], true);
+      assert.equal(
+        (updRes["result"] as { repository: { shortTag: string } }).repository
+          .shortTag,
+        "core",
+      );
+
+      // set_granted_folders revoking grant marks checkout as grant_revoked
+      const revokeRes = await sendRpc("set-gf-1", "set_granted_folders", {
+        grantedFolders: [],
+        scopedGrantedFolders: [],
+      });
+      assert.equal(revokeRes["ok"], true);
+
+      const listAfterRevoke = await sendRpc("list-2", "repo.list", {
+        workspaceConnectionId: "ws-m1c",
+      });
+      assert.equal(listAfterRevoke["ok"], true);
+      const listedAfterRevoke = listAfterRevoke["result"] as {
+        repositories: Array<{
+          activeCheckout: { validationState: string } | null;
+          checkouts: Array<{ validationState: string }>;
+        }>;
+      };
+      assert.equal(listedAfterRevoke.repositories[0]?.activeCheckout, null);
+      assert.equal(
+        listedAfterRevoke.repositories[0]?.checkouts[0]?.validationState,
+        "grant_revoked",
+      );
+
+      const ghProbeRes = await sendRpc("gh-p", "repo.ghProbe", {});
+      assert.equal(ghProbeRes["ok"], true);
+
+      const rmRes = await sendRpc("rm-chk", "repo.removeCheckout", {
+        workspaceConnectionId: "ws-m1c",
+        checkoutId: regResult.checkout.id,
+      });
+      assert.equal(rmRes["ok"], true);
+
+      await sendRpc("sd-1", "shutdown", {});
+    } finally {
+      child.kill("SIGKILL");
+      for (const s of activeSockets) s.destroy();
+      wsServer.closeAllConnections?.();
+      await new Promise<void>((r) => wsServer.close(() => r()));
+    }
+  });
 });

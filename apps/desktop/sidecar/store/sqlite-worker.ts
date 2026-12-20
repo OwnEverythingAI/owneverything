@@ -12,12 +12,18 @@ import type {
 import {
   ATTENTION_EVENT_KINDS,
   deriveTitleFallback,
+  type ChildOutcomeSummary,
   type ChildProcessRecord,
   type ComposeDraftState,
+  type DelegationBatch,
+  type DelegationBatchChildStatus,
   type DeviceExecutionGrant,
+  type DraftEnvironmentSelection,
   type InteractionKind,
   type InteractionStatus,
   type LocalApprovalMode,
+  type LocalCheckoutValidationState,
+  type LocalRepositoryCheckout,
   type MessageContentBlock,
   type MessageRole,
   type PausedCheckpointEntry,
@@ -26,11 +32,19 @@ import {
   type QueuedInput,
   type QueuedInputStatus,
   type RememberedComposerDefaults,
+  type RepoRootAccess,
+  type RepoRootRole,
+  type RepositoryKind,
+  type SpawnChildThreadSpec,
+  type ThreadEnvironmentRevision,
+  type ThreadEnvironmentRoot,
   type ThreadEvent,
   type ThreadInteraction,
   type ThreadMessage,
   type ThreadMessageContent,
   type ThreadRecord,
+  type ThreadRecordLinkRole,
+  type ThreadResolutionState,
   type ThreadSearchHit,
   type ThreadSearchMatchKind,
   type ThreadSnapshot,
@@ -44,6 +58,8 @@ import {
   type ToolExecutionStatus,
   type TurnStatus,
   type WorkspaceConnection,
+  type WorkspaceRepository,
+  type WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
 
 export const BLOB_SPILL_THRESHOLD_BYTES = 32 * 1024;
@@ -570,6 +586,154 @@ const MIGRATIONS: ReadonlyArray<{
       -- provider_specified INTEGER NOT NULL DEFAULT 0, model_specified INTEGER NOT NULL DEFAULT 0, effort_specified INTEGER NOT NULL DEFAULT 0
     `,
   },
+  {
+    version: 12,
+    sql: `
+      CREATE TABLE IF NOT EXISTS workspace_repositories (
+        id TEXT PRIMARY KEY,
+        workspace_connection_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('git','folder')),
+        name TEXT NOT NULL,
+        short_tag TEXT NOT NULL,
+        normalized_remote_url TEXT,
+        scm_host TEXT,
+        external_repo_full_name TEXT,
+        external_repo_id TEXT,
+        archived_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_repos_remote
+        ON workspace_repositories(workspace_connection_id, normalized_remote_url)
+        WHERE normalized_remote_url IS NOT NULL AND archived_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_ws_repos_ws
+        ON workspace_repositories(workspace_connection_id, archived_at);
+
+      CREATE TABLE IF NOT EXISTS local_repository_checkouts (
+        id TEXT PRIMARY KEY,
+        repository_id TEXT NOT NULL REFERENCES workspace_repositories(id) ON DELETE CASCADE,
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        canonical_path TEXT NOT NULL,
+        grant_ref TEXT NOT NULL,
+        is_primary_checkout INTEGER NOT NULL DEFAULT 1,
+        validation_state TEXT NOT NULL DEFAULT 'valid'
+          CHECK(validation_state IN ('valid','missing','grant_revoked','remote_mismatch')),
+        detected_remote_url TEXT,
+        current_branch TEXT,
+        head_sha TEXT,
+        dirty_file_count INTEGER NOT NULL DEFAULT 0,
+        active_worktree_count INTEGER NOT NULL DEFAULT 0,
+        last_inspected_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_local_checkouts_path
+        ON local_repository_checkouts(workspace_connection_id, member_id, canonical_path);
+      CREATE INDEX IF NOT EXISTS idx_local_checkouts_repo
+        ON local_repository_checkouts(repository_id, member_id);
+
+      -- environment_selection_json columns on compose_drafts and workspace_composer_defaults
+      -- are added idempotently in #applyMigrations via PRAGMA table_info checks.
+    `,
+  },
+  {
+    version: 13,
+    sql: `
+      CREATE TABLE IF NOT EXISTS thread_environment_revisions (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        revision_number INTEGER NOT NULL,
+        environment_kind TEXT NOT NULL CHECK(environment_kind IN ('workspace-only','granted-folder','git-worktree')),
+        capability_profile TEXT NOT NULL,
+        local_approval_mode TEXT NOT NULL DEFAULT 'standard',
+        primary_repository_id TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (thread_id, revision_number)
+      );
+
+      CREATE TABLE IF NOT EXISTS thread_environment_roots (
+        id TEXT PRIMARY KEY,
+        revision_id TEXT NOT NULL REFERENCES thread_environment_revisions(id) ON DELETE CASCADE,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        repository_id TEXT REFERENCES workspace_repositories(id) ON DELETE SET NULL,
+        checkout_id TEXT REFERENCES local_repository_checkouts(id) ON DELETE SET NULL,
+        role TEXT NOT NULL CHECK(role IN ('primary','reference')),
+        access TEXT NOT NULL CHECK(access IN ('ro','rw')),
+        resolved_root_path TEXT NOT NULL,
+        repo_root_path TEXT,
+        worktree_path TEXT,
+        worktree_branch TEXT,
+        base_ref TEXT,
+        managed_worktree INTEGER NOT NULL DEFAULT 0,
+        worktree_removed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_env_roots_rev ON thread_environment_roots(revision_id);
+      CREATE INDEX IF NOT EXISTS idx_env_roots_thread ON thread_environment_roots(thread_id);
+
+      -- Columns on threads, provider_sessions, and thread_records plus backfill
+      -- are applied idempotently in #applyMigrations via PRAGMA table_info checks.
+    `,
+  },
+  {
+    version: 14,
+    sql: `
+      CREATE TABLE IF NOT EXISTS delegation_batches (
+        id TEXT PRIMARY KEY,
+        parent_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('confirmed','launching','partial','completed','failed')),
+        max_concurrency INTEGER NOT NULL DEFAULT 2,
+        child_specs_json TEXT NOT NULL,
+        child_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (parent_thread_id, workspace_connection_id, member_id, idempotency_key)
+      );
+
+      -- is_lead, resolution_state, and child_outcome_json on threads
+      -- are added idempotently in #applyMigrations via PRAGMA table_info checks.
+    `,
+  },
+  {
+    version: 15,
+    sql: `
+      CREATE TABLE IF NOT EXISTS principal_grant_epochs (
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        grant_epoch INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_connection_id, member_id)
+      );
+
+      -- Columns on provider_sessions, queued_inputs, delegation_batches
+      -- plus folder-read root access='ro' backfill are applied in #applyMigrations.
+    `,
+  },
+  {
+    version: 16,
+    sql: `
+      -- local_repository_checkouts.deleted_at tombstone column and partial unique index
+      -- are applied idempotently in #applyMigrations.
+    `,
+  },
+  {
+    version: 17,
+    sql: `
+      CREATE TABLE IF NOT EXISTS principal_grant_pins (
+        principal_key TEXT NOT NULL,
+        grant_path TEXT NOT NULL,
+        pinned_real_path TEXT NOT NULL,
+        dev INTEGER NOT NULL,
+        ino INTEGER NOT NULL,
+        pin_error TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (principal_key, grant_path)
+      );
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -718,12 +882,21 @@ function mapProviderSession(row: Record<string, unknown>): ProviderSession {
     model: row["model"] != null ? String(row["model"]) : null,
     effort: row["effort"] != null ? String(row["effort"]) : null,
     configGeneration: Number(row["config_generation"]),
+    connectionGeneration:
+      row["connection_generation"] != null
+        ? Number(row["connection_generation"])
+        : null,
+    grantEpoch: Number(row["grant_epoch"] ?? 0),
     capabilityProfile:
       row["capability_profile"] != null
         ? (String(row["capability_profile"]) as CapabilityProfile)
         : null,
     environmentKind: String(row["environment_kind"]) as ProviderSession["environmentKind"],
     cwd: String(row["cwd"]),
+    environmentRevisionId:
+      row["environment_revision_id"] != null
+        ? String(row["environment_revision_id"])
+        : null,
     status: String(row["status"]) as ProviderSessionStatus,
     createdAt: String(row["created_at"]),
     updatedAt: String(row["updated_at"]),
@@ -1012,6 +1185,10 @@ function mapQueuedInput(row: Record<string, unknown>): QueuedInput {
     modelSpecified: Number(row["model_specified"] ?? 0) === 1,
     effortSpecified: Number(row["effort_specified"] ?? 0) === 1,
     executionPolicy: parsedPolicy,
+    originatingEnvironmentRevisionId:
+      row["originating_environment_revision_id"] != null
+        ? String(row["originating_environment_revision_id"])
+        : null,
     status: String(row["status"]) as QueuedInputStatus,
     createdAt: String(row["created_at"]),
     updatedAt: String(row["updated_at"]),
@@ -1063,6 +1240,13 @@ function mapThreadWorkspaceBinding(
   };
 }
 
+function normalizeThreadRecordLinkRole(raw: unknown): ThreadRecordLinkRole {
+  if (raw === "primary" || raw === "linked" || raw === "referenced") {
+    return raw;
+  }
+  return "referenced";
+}
+
 function mapThreadRecord(row: Record<string, unknown>): ThreadRecord {
   return {
     threadId: String(row["thread_id"]),
@@ -1071,7 +1255,61 @@ function mapThreadRecord(row: Record<string, unknown>): ThreadRecord {
     entity: String(row["entity"]),
     recordId: String(row["record_id"]),
     label: String(row["label"]),
+    linkRole: normalizeThreadRecordLinkRole(row["link_role"]),
     createdAt: String(row["created_at"]),
+  };
+}
+
+function mapThreadEnvironmentRoot(
+  row: Record<string, unknown>,
+): ThreadEnvironmentRoot {
+  return {
+    id: String(row["id"]),
+    revisionId: String(row["revision_id"]),
+    threadId: String(row["thread_id"]),
+    repositoryId:
+      row["repository_id"] != null ? String(row["repository_id"]) : null,
+    checkoutId:
+      row["checkout_id"] != null ? String(row["checkout_id"]) : null,
+    role: (row["role"] === "reference" ? "reference" : "primary") as RepoRootRole,
+    access: (row["access"] === "ro" ? "ro" : "rw") as RepoRootAccess,
+    resolvedRootPath: String(row["resolved_root_path"]),
+    repoRootPath:
+      row["repo_root_path"] != null ? String(row["repo_root_path"]) : null,
+    worktreePath:
+      row["worktree_path"] != null ? String(row["worktree_path"]) : null,
+    worktreeBranch:
+      row["worktree_branch"] != null ? String(row["worktree_branch"]) : null,
+    baseRef: row["base_ref"] != null ? String(row["base_ref"]) : null,
+    managedWorktree: Number(row["managed_worktree"] ?? 0) === 1,
+    worktreeRemovedAt:
+      row["worktree_removed_at"] != null
+        ? String(row["worktree_removed_at"])
+        : null,
+  };
+}
+
+function mapThreadEnvironmentRevision(
+  revRow: Record<string, unknown>,
+  rootRows: readonly Record<string, unknown>[],
+): ThreadEnvironmentRevision {
+  return {
+    id: String(revRow["id"]),
+    threadId: String(revRow["thread_id"]),
+    revisionNumber: Number(revRow["revision_number"]),
+    environmentKind: normalizeEnvironmentKind(revRow["environment_kind"]),
+    capabilityProfile: String(
+      revRow["capability_profile"],
+    ) as CapabilityProfile,
+    localApprovalMode: normalizeLocalApprovalMode(
+      revRow["local_approval_mode"],
+    ),
+    primaryRepositoryId:
+      revRow["primary_repository_id"] != null
+        ? String(revRow["primary_repository_id"])
+        : null,
+    roots: rootRows.map(mapThreadEnvironmentRoot),
+    createdAt: String(revRow["created_at"]),
   };
 }
 
@@ -1121,6 +1359,21 @@ function normalizeEnvironmentKind(raw: unknown): EnvironmentKind {
   return "workspace-only";
 }
 
+interface ThreadEnvironmentRootInput {
+  readonly id?: string;
+  readonly repositoryId?: string | null;
+  readonly checkoutId?: string | null;
+  readonly role: RepoRootRole;
+  readonly access: RepoRootAccess;
+  readonly resolvedRootPath: string;
+  readonly repoRootPath?: string | null;
+  readonly worktreePath?: string | null;
+  readonly worktreeBranch?: string | null;
+  readonly baseRef?: string | null;
+  readonly managedWorktree?: boolean;
+  readonly worktreeRemovedAt?: string | null;
+}
+
 function normalizeLocalApprovalMode(raw: unknown): LocalApprovalMode {
   if (raw === "accept-edits" || raw === "full-access") {
     return raw;
@@ -1142,9 +1395,237 @@ function clampDefaultApprovalMode(
   return "standard";
 }
 
+function parseDraftEnvironmentSelection(
+  raw: unknown,
+): DraftEnvironmentSelection | null {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return null;
+  }
+  const parsed = safeJsonParse<unknown>(raw, null);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const mode = obj["mode"] === "repos" ? "repos" : obj["mode"] === "workspace" ? "workspace" : null;
+  if (!mode) {
+    return null;
+  }
+  const primaryRepositoryId =
+    typeof obj["primaryRepositoryId"] === "string"
+      ? obj["primaryRepositoryId"]
+      : null;
+  const worktree = Boolean(obj["worktree"]);
+  const branchName =
+    typeof obj["branchName"] === "string"
+      ? obj["branchName"]
+      : obj["branchName"] === null
+        ? null
+        : undefined;
+  const baseRef =
+    typeof obj["baseRef"] === "string"
+      ? obj["baseRef"]
+      : obj["baseRef"] === null
+        ? null
+        : undefined;
+  const rawRefs = Array.isArray(obj["referenceRepositoryIds"])
+    ? obj["referenceRepositoryIds"]
+    : [];
+  const referenceRepositoryIds = rawRefs.filter(
+    (v): v is string => typeof v === "string" && v.length > 0,
+  );
+  return {
+    mode,
+    primaryRepositoryId,
+    worktree,
+    ...(branchName !== undefined ? { branchName } : {}),
+    ...(baseRef !== undefined ? { baseRef } : {}),
+    referenceRepositoryIds,
+  };
+}
+
+function serializeDraftEnvironmentSelection(
+  selection: DraftEnvironmentSelection | null | undefined,
+): string | null {
+  if (!selection) return null;
+  return JSON.stringify({
+    mode: selection.mode,
+    primaryRepositoryId: selection.primaryRepositoryId ?? null,
+    worktree: Boolean(selection.worktree),
+    ...(selection.branchName !== undefined
+      ? { branchName: selection.branchName }
+      : {}),
+    ...(selection.baseRef !== undefined ? { baseRef: selection.baseRef } : {}),
+    referenceRepositoryIds: [...(selection.referenceRepositoryIds ?? [])],
+  });
+}
+
+function mapWorkspaceRepository(
+  row: Record<string, unknown>,
+): WorkspaceRepository {
+  return {
+    id: String(row["id"]),
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    kind: (row["kind"] === "folder" ? "folder" : "git") as RepositoryKind,
+    name: String(row["name"]),
+    shortTag: String(row["short_tag"]),
+    normalizedRemoteUrl:
+      row["normalized_remote_url"] != null
+        ? String(row["normalized_remote_url"])
+        : null,
+    scmHost: row["scm_host"] != null ? String(row["scm_host"]) : null,
+    externalRepoFullName:
+      row["external_repo_full_name"] != null
+        ? String(row["external_repo_full_name"])
+        : null,
+    externalRepoId:
+      row["external_repo_id"] != null
+        ? String(row["external_repo_id"])
+        : null,
+    archivedAt: row["archived_at"] != null ? String(row["archived_at"]) : null,
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function normalizeCheckoutValidationState(
+  raw: unknown,
+): LocalCheckoutValidationState {
+  if (
+    raw === "missing" ||
+    raw === "grant_revoked" ||
+    raw === "remote_mismatch"
+  ) {
+    return raw;
+  }
+  return "valid";
+}
+
+function mapLocalRepositoryCheckout(
+  row: Record<string, unknown>,
+): LocalRepositoryCheckout {
+  return {
+    id: String(row["id"]),
+    repositoryId: String(row["repository_id"]),
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    memberId: String(row["member_id"]),
+    canonicalPath: String(row["canonical_path"]),
+    grantRef: String(row["grant_ref"]),
+    isPrimaryCheckout: Number(row["is_primary_checkout"]) === 1,
+    validationState: normalizeCheckoutValidationState(row["validation_state"]),
+    detectedRemoteUrl:
+      row["detected_remote_url"] != null
+        ? String(row["detected_remote_url"])
+        : null,
+    currentBranch:
+      row["current_branch"] != null ? String(row["current_branch"]) : null,
+    headSha: row["head_sha"] != null ? String(row["head_sha"]) : null,
+    dirtyFileCount: Number(row["dirty_file_count"] ?? 0),
+    activeWorktreeCount: Number(row["active_worktree_count"] ?? 0),
+    lastInspectedAt:
+      row["last_inspected_at"] != null
+        ? String(row["last_inspected_at"])
+        : null,
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function normalizeResolutionState(raw: unknown): ThreadResolutionState {
+  if (raw === "resolved" || raw === "reopened" || raw === "open") {
+    return raw;
+  }
+  return "open";
+}
+
+function parseChildOutcomeSummary(
+  raw: unknown,
+  fallbackResolutionState: ThreadResolutionState,
+): ChildOutcomeSummary | null {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return null;
+  }
+  const parsed = safeJsonParse<unknown>(raw, null);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const toStringList = (val: unknown): string[] =>
+    Array.isArray(val)
+      ? val.filter((item): item is string => typeof item === "string")
+      : [];
+  return {
+    resolutionState:
+      obj["resolutionState"] !== undefined
+        ? normalizeResolutionState(obj["resolutionState"])
+        : fallbackResolutionState,
+    summary: typeof obj["summary"] === "string" ? obj["summary"] : "",
+    artifacts: toStringList(obj["artifacts"]),
+    decisions: toStringList(obj["decisions"]),
+    blockers: toStringList(obj["blockers"]),
+    nextActions: toStringList(obj["nextActions"]),
+    updatedAt:
+      typeof obj["updatedAt"] === "string" && obj["updatedAt"].trim()
+        ? obj["updatedAt"]
+        : nowIso(),
+  };
+}
+
+function normalizeDelegationBatchStatus(
+  raw: unknown,
+): DelegationBatch["status"] {
+  if (
+    raw === "confirmed" ||
+    raw === "launching" ||
+    raw === "partial" ||
+    raw === "completed" ||
+    raw === "failed"
+  ) {
+    return raw;
+  }
+  return "failed";
+}
+
+function mapDelegationBatch(row: Record<string, unknown>): DelegationBatch {
+  const specs = safeJsonParse<SpawnChildThreadSpec[]>(
+    String(row["child_specs_json"]),
+    [],
+  );
+  const childThreadIds = safeJsonParse<string[]>(
+    String(row["child_thread_ids_json"]),
+    [],
+  );
+  const perChildStatus =
+    row["per_child_status_json"] != null
+      ? safeJsonParse<Record<string, DelegationBatchChildStatus>>(
+          String(row["per_child_status_json"]),
+          {},
+        )
+      : {};
+  return {
+    id: String(row["id"]),
+    parentThreadId: String(row["parent_thread_id"]),
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    idempotencyKey: String(row["idempotency_key"]),
+    status: normalizeDelegationBatchStatus(row["status"]),
+    maxConcurrency: Number(row["max_concurrency"] ?? 2),
+    specsHash: row["specs_hash"] != null ? String(row["specs_hash"]) : null,
+    childSpecs: Array.isArray(specs) ? specs : [],
+    childThreadIds: Array.isArray(childThreadIds)
+      ? childThreadIds.filter((id): id is string => typeof id === "string")
+      : [],
+    perChildStatus:
+      perChildStatus && typeof perChildStatus === "object" ? perChildStatus : {},
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
 function mapComposeDraft(row: Record<string, unknown>): ComposeDraftState {
   const envKind = normalizeEnvironmentKind(row["environment_kind"]);
   const rawMode = normalizeLocalApprovalMode(row["local_approval_mode"]);
+  const environmentSelection = parseDraftEnvironmentSelection(
+    row["environment_selection_json"],
+  );
   return {
     workspaceConnectionId: String(row["workspace_connection_id"]),
     draftId: String(row["draft_id"]),
@@ -1160,6 +1641,7 @@ function mapComposeDraft(row: Record<string, unknown>): ComposeDraftState {
     folderPath: row["folder_path"] != null ? String(row["folder_path"]) : null,
     useWorktree: Number(row["use_worktree"]) === 1,
     localApprovalMode: envKind === "workspace-only" ? "standard" : rawMode,
+    environmentSelection,
     updatedAt: String(row["updated_at"]),
   };
 }
@@ -1172,6 +1654,9 @@ function mapComposerDefaults(
   const autoAcceptEditsOptIn =
     envKind !== "workspace-only" &&
     Number(row["auto_accept_edits_opt_in"]) === 1;
+  const environmentSelection = parseDraftEnvironmentSelection(
+    row["environment_selection_json"],
+  );
   return {
     workspaceConnectionId: String(row["workspace_connection_id"]),
     memberId: String(row["member_id"]),
@@ -1188,6 +1673,7 @@ function mapComposerDefaults(
       rawMode,
     ),
     autoAcceptEditsOptIn,
+    environmentSelection,
     updatedAt: String(row["updated_at"]),
   };
 }
@@ -1283,6 +1769,244 @@ class SqliteWorkerEngine {
               "UPDATE queued_inputs SET effort_specified = CASE WHEN effort IS NOT NULL THEN 1 ELSE 0 END",
             );
           }
+        } else if (migration.version === 12) {
+          this.#db.exec(migration.sql);
+          const draftCols = this.#db
+            .prepare("PRAGMA table_info('compose_drafts')")
+            .all() as Array<{ name: string }>;
+          const existingDraftCols = new Set(
+            draftCols.map((c) => String(c.name)),
+          );
+          if (!existingDraftCols.has("environment_selection_json")) {
+            this.#db.exec(
+              "ALTER TABLE compose_drafts ADD COLUMN environment_selection_json TEXT",
+            );
+          }
+
+          const defaultCols = this.#db
+            .prepare("PRAGMA table_info('workspace_composer_defaults')")
+            .all() as Array<{ name: string }>;
+          const existingDefaultCols = new Set(
+            defaultCols.map((c) => String(c.name)),
+          );
+          if (!existingDefaultCols.has("environment_selection_json")) {
+            this.#db.exec(
+              "ALTER TABLE workspace_composer_defaults ADD COLUMN environment_selection_json TEXT",
+            );
+          }
+        } else if (migration.version === 13) {
+          this.#db.exec(migration.sql);
+
+          const threadCols = this.#db
+            .prepare("PRAGMA table_info('threads')")
+            .all() as Array<{ name: string }>;
+          const existingThreadCols = new Set(
+            threadCols.map((c) => String(c.name)),
+          );
+          if (!existingThreadCols.has("parent_thread_id")) {
+            this.#db.exec(
+              "ALTER TABLE threads ADD COLUMN parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL",
+            );
+          }
+          if (!existingThreadCols.has("active_environment_revision_id")) {
+            this.#db.exec(
+              "ALTER TABLE threads ADD COLUMN active_environment_revision_id TEXT",
+            );
+          }
+          if (!existingThreadCols.has("primary_repository_id")) {
+            this.#db.exec(
+              "ALTER TABLE threads ADD COLUMN primary_repository_id TEXT",
+            );
+          }
+          this.#db.exec(
+            "CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id) WHERE parent_thread_id IS NOT NULL",
+          );
+
+          const sessionCols = this.#db
+            .prepare("PRAGMA table_info('provider_sessions')")
+            .all() as Array<{ name: string }>;
+          const existingSessionCols = new Set(
+            sessionCols.map((c) => String(c.name)),
+          );
+          if (!existingSessionCols.has("environment_revision_id")) {
+            this.#db.exec(
+              "ALTER TABLE provider_sessions ADD COLUMN environment_revision_id TEXT",
+            );
+          }
+
+          const recordCols = this.#db
+            .prepare("PRAGMA table_info('thread_records')")
+            .all() as Array<{ name: string }>;
+          const existingRecordCols = new Set(
+            recordCols.map((c) => String(c.name)),
+          );
+          if (!existingRecordCols.has("link_role")) {
+            this.#db.exec(
+              "ALTER TABLE thread_records ADD COLUMN link_role TEXT NOT NULL DEFAULT 'referenced' CHECK(link_role IN ('primary','linked','referenced'))",
+            );
+          }
+
+          // Mandatory forward-only backfill for pre-v13 threads & matching provider sessions:
+          this.#db.exec(`
+            INSERT OR IGNORE INTO thread_environment_revisions (
+              id, thread_id, revision_number, environment_kind, capability_profile,
+              local_approval_mode, primary_repository_id, created_at
+            )
+            SELECT
+              'rev_' || id || '_1',
+              id,
+              1,
+              environment_kind,
+              COALESCE(json_extract(execution_policy_json, '$.capabilityProfile'), 'business'),
+              COALESCE(json_extract(execution_policy_json, '$.localApprovalMode'), 'standard'),
+              NULL,
+              created_at
+            FROM threads
+            WHERE active_environment_revision_id IS NULL;
+
+            UPDATE threads
+            SET active_environment_revision_id = 'rev_' || id || '_1'
+            WHERE active_environment_revision_id IS NULL;
+
+            INSERT OR IGNORE INTO thread_environment_roots (
+              id, revision_id, thread_id, repository_id, checkout_id, role, access,
+              resolved_root_path, repo_root_path, worktree_path, worktree_branch, base_ref,
+              managed_worktree, worktree_removed_at
+            )
+            SELECT
+              'root_' || id || '_1',
+              'rev_' || id || '_1',
+              id,
+              NULL,
+              NULL,
+              'primary',
+              'rw',
+              COALESCE(json_extract(environment_config_json, '$.cwd'), ''),
+              json_extract(environment_config_json, '$.repoDir'),
+              CASE WHEN environment_kind = 'git-worktree' THEN json_extract(environment_config_json, '$.cwd') ELSE NULL END,
+              json_extract(environment_config_json, '$.branchName'),
+              json_extract(environment_config_json, '$.baseRef'),
+              COALESCE(json_extract(environment_config_json, '$.managedWorktree'), 0),
+              json_extract(environment_config_json, '$.worktreeRemovedAt')
+            FROM threads
+            WHERE environment_kind IN ('granted-folder', 'git-worktree')
+              AND COALESCE(json_extract(environment_config_json, '$.cwd'), '') != '';
+
+            UPDATE provider_sessions
+            SET environment_revision_id = 'rev_' || thread_id || '_1'
+            WHERE environment_revision_id IS NULL
+              AND EXISTS (
+                SELECT 1 FROM threads t
+                WHERE t.id = provider_sessions.thread_id
+                  AND t.environment_kind = provider_sessions.environment_kind
+                  AND COALESCE(json_extract(t.execution_policy_json, '$.capabilityProfile'), 'business') = COALESCE(provider_sessions.capability_profile, 'business')
+                  AND (
+                    t.environment_kind = 'workspace-only'
+                    OR COALESCE(json_extract(t.environment_config_json, '$.cwd'), '') = provider_sessions.cwd
+                  )
+              );
+          `);
+        } else if (migration.version === 14) {
+          this.#db.exec(migration.sql);
+          const threadCols = this.#db
+            .prepare("PRAGMA table_info('threads')")
+            .all() as Array<{ name: string }>;
+          const existingThreadCols = new Set(
+            threadCols.map((c) => String(c.name)),
+          );
+          if (!existingThreadCols.has("is_lead")) {
+            this.#db.exec(
+              "ALTER TABLE threads ADD COLUMN is_lead INTEGER NOT NULL DEFAULT 0",
+            );
+          }
+          if (!existingThreadCols.has("resolution_state")) {
+            this.#db.exec(
+              "ALTER TABLE threads ADD COLUMN resolution_state TEXT NOT NULL DEFAULT 'open' CHECK(resolution_state IN ('open','resolved','reopened'))",
+            );
+          }
+          if (!existingThreadCols.has("child_outcome_json")) {
+            this.#db.exec(
+              "ALTER TABLE threads ADD COLUMN child_outcome_json TEXT",
+            );
+          }
+        } else if (migration.version === 15) {
+          this.#db.exec(migration.sql);
+
+          const sessionCols = this.#db
+            .prepare("PRAGMA table_info('provider_sessions')")
+            .all() as Array<{ name: string }>;
+          const existingSessionCols = new Set(
+            sessionCols.map((c) => String(c.name)),
+          );
+          if (!existingSessionCols.has("connection_generation")) {
+            this.#db.exec(
+              "ALTER TABLE provider_sessions ADD COLUMN connection_generation INTEGER",
+            );
+          }
+          if (!existingSessionCols.has("grant_epoch")) {
+            this.#db.exec(
+              "ALTER TABLE provider_sessions ADD COLUMN grant_epoch INTEGER NOT NULL DEFAULT 0",
+            );
+          }
+
+          const qiCols = this.#db
+            .prepare("PRAGMA table_info('queued_inputs')")
+            .all() as Array<{ name: string }>;
+          const existingQiCols = new Set(qiCols.map((c) => String(c.name)));
+          if (!existingQiCols.has("originating_environment_revision_id")) {
+            this.#db.exec(
+              "ALTER TABLE queued_inputs ADD COLUMN originating_environment_revision_id TEXT",
+            );
+          }
+
+          const batchCols = this.#db
+            .prepare("PRAGMA table_info('delegation_batches')")
+            .all() as Array<{ name: string }>;
+          const existingBatchCols = new Set(
+            batchCols.map((c) => String(c.name)),
+          );
+          if (!existingBatchCols.has("specs_hash")) {
+            this.#db.exec(
+              "ALTER TABLE delegation_batches ADD COLUMN specs_hash TEXT",
+            );
+          }
+          if (!existingBatchCols.has("per_child_status_json")) {
+            this.#db.exec(
+              "ALTER TABLE delegation_batches ADD COLUMN per_child_status_json TEXT NOT NULL DEFAULT '{}'",
+            );
+          }
+
+          // Fix pre-v15 primary roots that had folder-read incorrectly stored as access='rw'
+          this.#db.exec(`
+            UPDATE thread_environment_roots
+            SET access = 'ro'
+            WHERE role = 'primary'
+              AND access = 'rw'
+              AND EXISTS (
+                SELECT 1 FROM thread_environment_revisions r
+                WHERE r.id = thread_environment_roots.revision_id
+                  AND r.capability_profile = 'folder-read'
+              );
+          `);
+        } else if (migration.version === 16) {
+          this.#db.exec(migration.sql);
+          const checkoutCols = this.#db
+            .prepare("PRAGMA table_info('local_repository_checkouts')")
+            .all() as Array<{ name: string }>;
+          const existingCheckoutCols = new Set(
+            checkoutCols.map((c) => String(c.name)),
+          );
+          if (!existingCheckoutCols.has("deleted_at")) {
+            this.#db.exec(
+              "ALTER TABLE local_repository_checkouts ADD COLUMN deleted_at TEXT",
+            );
+          }
+          this.#db.exec(`
+            DROP INDEX IF EXISTS idx_local_checkouts_path;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_local_checkouts_path
+              ON local_repository_checkouts(workspace_connection_id, member_id, canonical_path)
+              WHERE deleted_at IS NULL;
+          `);
         } else {
           this.#db.exec(migration.sql);
         }
@@ -1356,6 +2080,140 @@ class SqliteWorkerEngine {
     } as unknown as ThreadEvent;
   }
 
+  #deriveDefaultEnvironmentRoots(
+    environmentKind: EnvironmentKind,
+    environmentConfig: Record<string, unknown>,
+  ): ThreadEnvironmentRootInput[] {
+    if (environmentKind === "workspace-only") return [];
+    const cwd =
+      typeof environmentConfig["cwd"] === "string"
+        ? environmentConfig["cwd"].trim()
+        : "";
+    if (!cwd) return [];
+    const rawRepoId =
+      typeof environmentConfig["repositoryId"] === "string" &&
+      environmentConfig["repositoryId"].trim()
+        ? environmentConfig["repositoryId"].trim()
+        : null;
+    const validRepoId =
+      rawRepoId &&
+      this.#db
+        .prepare("SELECT 1 FROM workspace_repositories WHERE id = ?")
+        .get(rawRepoId)
+        ? rawRepoId
+        : null;
+    const repoRootPath =
+      typeof environmentConfig["repoDir"] === "string" &&
+      environmentConfig["repoDir"].trim()
+        ? environmentConfig["repoDir"].trim()
+        : typeof environmentConfig["repoRoot"] === "string" &&
+            environmentConfig["repoRoot"].trim()
+          ? environmentConfig["repoRoot"].trim()
+          : null;
+    return [
+      {
+        repositoryId: validRepoId,
+        checkoutId: null,
+        role: "primary",
+        access: "rw",
+        resolvedRootPath: cwd,
+        repoRootPath,
+        worktreePath: environmentKind === "git-worktree" ? cwd : null,
+        worktreeBranch:
+          typeof environmentConfig["branchName"] === "string"
+            ? environmentConfig["branchName"]
+            : null,
+        baseRef:
+          typeof environmentConfig["baseRef"] === "string"
+            ? environmentConfig["baseRef"]
+            : null,
+        managedWorktree: Boolean(environmentConfig["managedWorktree"]),
+        worktreeRemovedAt:
+          typeof environmentConfig["worktreeRemovedAt"] === "string"
+            ? environmentConfig["worktreeRemovedAt"]
+            : null,
+      },
+    ];
+  }
+
+  #createEnvironmentRevisionInTx(params: {
+    readonly threadId: string;
+    readonly environmentKind: EnvironmentKind;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly localApprovalMode: LocalApprovalMode;
+    readonly primaryRepositoryId: string | null;
+    readonly roots: readonly ThreadEnvironmentRootInput[];
+    readonly createdAt: string;
+  }): ThreadEnvironmentRevision {
+    const seqRow = this.#db
+      .prepare(
+        "SELECT COALESCE(MAX(revision_number), 0) + 1 AS next_rev FROM thread_environment_revisions WHERE thread_id = ?",
+      )
+      .get(params.threadId) as { next_rev: number };
+    const revisionNumber = Number(seqRow.next_rev);
+    const revisionId = `rev_${randomUUID()}`;
+
+    this.#db
+      .prepare(
+        `INSERT INTO thread_environment_revisions
+         (id, thread_id, revision_number, environment_kind, capability_profile, local_approval_mode, primary_repository_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        revisionId,
+        params.threadId,
+        revisionNumber,
+        params.environmentKind,
+        params.capabilityProfile,
+        params.localApprovalMode,
+        params.primaryRepositoryId,
+        params.createdAt,
+      );
+
+    const insertRoot = this.#db.prepare(
+      `INSERT INTO thread_environment_roots
+       (id, revision_id, thread_id, repository_id, checkout_id, role, access, resolved_root_path, repo_root_path, worktree_path, worktree_branch, base_ref, managed_worktree, worktree_removed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const root of params.roots) {
+      const rootId = root.id ?? `root_${randomUUID()}`;
+      insertRoot.run(
+        rootId,
+        revisionId,
+        params.threadId,
+        root.repositoryId ?? null,
+        root.checkoutId ?? null,
+        root.role,
+        root.access,
+        root.resolvedRootPath,
+        root.repoRootPath ?? null,
+        root.worktreePath ?? null,
+        root.worktreeBranch ?? null,
+        root.baseRef ?? null,
+        root.managedWorktree ? 1 : 0,
+        root.worktreeRemovedAt ?? null,
+      );
+    }
+
+    this.#db
+      .prepare(
+        `UPDATE threads
+         SET active_environment_revision_id = ?, primary_repository_id = ?
+         WHERE id = ?`,
+      )
+      .run(revisionId, params.primaryRepositoryId, params.threadId);
+
+    const revRow = this.#db
+      .prepare("SELECT * FROM thread_environment_revisions WHERE id = ?")
+      .get(revisionId) as Record<string, unknown>;
+    const rootRows = this.#db
+      .prepare(
+        "SELECT * FROM thread_environment_roots WHERE revision_id = ? ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, id ASC",
+      )
+      .all(revisionId) as Array<Record<string, unknown>>;
+    return mapThreadEnvironmentRevision(revRow, rootRows);
+  }
+
   #buildThreadSummary(row: Record<string, unknown>): ThreadSummary {
     const threadId = String(row["id"]);
     const latestTurnRow = this.#db
@@ -1401,6 +2259,60 @@ class SqliteWorkerEngine {
         "SELECT COUNT(*) AS cnt FROM queued_inputs WHERE thread_id = ? AND status = 'queued'",
       )
       .get(threadId) as { cnt: number };
+
+    const childCountRow = this.#db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM threads WHERE parent_thread_id = ? AND archived_at IS NULL",
+      )
+      .get(threadId) as { cnt: number };
+
+    const childPendingInterRow = this.#db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM interactions i
+         INNER JOIN threads c ON c.id = i.thread_id
+         WHERE c.parent_thread_id = ? AND c.archived_at IS NULL AND i.status = 'pending'`,
+      )
+      .get(threadId) as { cnt: number };
+
+    const activeEnvironmentRevisionId =
+      row["active_environment_revision_id"] != null
+        ? String(row["active_environment_revision_id"])
+        : null;
+    const environmentRoots = activeEnvironmentRevisionId
+      ? (
+          this.#db
+            .prepare(
+              "SELECT * FROM thread_environment_roots WHERE revision_id = ? ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, id ASC",
+            )
+            .all(activeEnvironmentRevisionId) as Array<Record<string, unknown>>
+        ).map(mapThreadEnvironmentRoot)
+      : [];
+
+    const explicitRecordRows = this.#db
+      .prepare(
+        `SELECT * FROM thread_records
+         WHERE thread_id = ? AND link_role IN ('primary', 'linked')
+         ORDER BY CASE WHEN link_role = 'primary' THEN 0 ELSE 1 END, created_at ASC`,
+      )
+      .all(threadId) as Array<Record<string, unknown>>;
+    const explicitRecords = explicitRecordRows.map(mapThreadRecord);
+
+    const parentThreadId =
+      row["parent_thread_id"] != null ? String(row["parent_thread_id"]) : null;
+    const originPromptRow = parentThreadId
+      ? (this.#db
+          .prepare(
+            "SELECT json_extract(content_json, '$.text') AS text FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY seq ASC LIMIT 1",
+          )
+          .get(threadId) as { text: unknown } | undefined)
+      : undefined;
+    const originPrompt =
+      parentThreadId &&
+      originPromptRow &&
+      typeof originPromptRow.text === "string"
+        ? originPromptRow.text
+        : null;
 
     const turnStatus = latestTurnRow ? String(latestTurnRow["status"]) : null;
     let status: ThreadSummaryStatus = "idle";
@@ -1487,6 +2399,20 @@ class SqliteWorkerEngine {
       pendingInteractionCount: Number(pendingInterRow.cnt),
       queuedInputCount: Number(queuedRow.cnt),
       hasTurns: latestTurnRow !== undefined,
+      parentThreadId,
+      originPrompt,
+      isLead: Number(row["is_lead"] ?? 0) === 1,
+      resolutionState: normalizeResolutionState(row["resolution_state"]),
+      childOutcome: parseChildOutcomeSummary(
+        row["child_outcome_json"],
+        normalizeResolutionState(row["resolution_state"]),
+      ),
+      activeEnvironmentRevisionId,
+      environmentRoots,
+      explicitRecords,
+      aggregatedWaitingCount:
+        Number(pendingInterRow.cnt) + Number(childPendingInterRow.cnt),
+      childCount: Number(childCountRow.cnt),
     };
   }
 
@@ -1577,25 +2503,39 @@ class SqliteWorkerEngine {
           threadKey?: string | null;
           section?: string;
           pinned?: boolean;
+          parentThreadId?: string | null;
+          primaryRepositoryId?: string | null;
+          environmentRoots?: readonly ThreadEnvironmentRootInput[];
           connection?: WorkspaceConnection | null;
         };
         const ts = nowIso();
+        const envKind = normalizeEnvironmentKind(p.environmentKind);
+        const envCfg = p.environmentConfig ?? {};
+        const primaryRepositoryId =
+          p.primaryRepositoryId !== undefined
+            ? p.primaryRepositoryId
+            : typeof envCfg["repositoryId"] === "string" &&
+                envCfg["repositoryId"].trim()
+              ? envCfg["repositoryId"].trim()
+              : null;
         return this.#withTx(() => {
           this.#db
             .prepare(
               `INSERT INTO threads
-               (id, title, workspace_connection_id, archived_at, pinned, section, execution_policy_json, environment_kind, environment_config_json, origin_kind, origin_ref, schedule_id, schedule_run_id, agent_run_id, thread_key, created_at, updated_at)
-               VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               (id, title, workspace_connection_id, parent_thread_id, primary_repository_id, archived_at, pinned, section, execution_policy_json, environment_kind, environment_config_json, origin_kind, origin_ref, schedule_id, schedule_run_id, agent_run_id, thread_key, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               p.id,
               p.title,
               p.workspaceConnectionId,
+              p.parentThreadId ?? null,
+              primaryRepositoryId,
               p.pinned ? 1 : 0,
               p.section ?? "default",
               JSON.stringify(p.executionPolicy),
-              p.environmentKind,
-              JSON.stringify(p.environmentConfig ?? {}),
+              envKind,
+              JSON.stringify(envCfg),
               p.originKind,
               p.originRef ?? null,
               p.scheduleId ?? null,
@@ -1631,6 +2571,22 @@ class SqliteWorkerEngine {
                 ts,
               );
           }
+
+          const rootsToInsert =
+            p.environmentRoots !== undefined
+              ? p.environmentRoots
+              : this.#deriveDefaultEnvironmentRoots(envKind, envCfg);
+          this.#createEnvironmentRevisionInTx({
+            threadId: p.id,
+            environmentKind: envKind,
+            capabilityProfile: p.executionPolicy.capabilityProfile,
+            localApprovalMode: normalizeLocalApprovalMode(
+              p.executionPolicy.localApprovalMode,
+            ),
+            primaryRepositoryId,
+            roots: rootsToInsert,
+            createdAt: ts,
+          });
 
           const threadRow = this.#db
             .prepare("SELECT * FROM threads WHERE id = ?")
@@ -2404,6 +3360,8 @@ class SqliteWorkerEngine {
           environmentKind: string;
           localApprovalMode?: LocalApprovalMode;
           environmentConfig: Record<string, unknown>;
+          primaryRepositoryId?: string | null;
+          environmentRoots?: readonly ThreadEnvironmentRootInput[];
         };
         const ts = nowIso();
         const effectiveLocalApprovalMode =
@@ -2414,6 +3372,15 @@ class SqliteWorkerEngine {
               localApprovalMode: effectiveLocalApprovalMode,
             }
           : p.executionPolicy;
+        const envKind = normalizeEnvironmentKind(p.environmentKind);
+        const envCfg = p.environmentConfig ?? {};
+        const primaryRepositoryId =
+          p.primaryRepositoryId !== undefined
+            ? p.primaryRepositoryId
+            : typeof envCfg["repositoryId"] === "string" &&
+                envCfg["repositoryId"].trim()
+              ? envCfg["repositoryId"].trim()
+              : null;
         return this.#withTx(() => {
           const existing = this.#db
             .prepare("SELECT id FROM threads WHERE id = ?")
@@ -2430,12 +3397,28 @@ class SqliteWorkerEngine {
             )
             .run(
               JSON.stringify(storedPolicy),
-              p.environmentKind,
-              JSON.stringify(p.environmentConfig ?? {}),
+              envKind,
+              JSON.stringify(envCfg),
               ts,
               p.threadId,
             );
-          const envCfg = p.environmentConfig ?? {};
+
+          const rootsToInsert =
+            p.environmentRoots !== undefined
+              ? p.environmentRoots
+              : this.#deriveDefaultEnvironmentRoots(envKind, envCfg);
+          this.#createEnvironmentRevisionInTx({
+            threadId: p.threadId,
+            environmentKind: envKind,
+            capabilityProfile: storedPolicy.capabilityProfile,
+            localApprovalMode: normalizeLocalApprovalMode(
+              storedPolicy.localApprovalMode,
+            ),
+            primaryRepositoryId,
+            roots: rootsToInsert,
+            createdAt: ts,
+          });
+
           const updatedRow = this.#db
             .prepare("SELECT * FROM threads WHERE id = ?")
             .get(p.threadId) as Record<string, unknown>;
@@ -2445,7 +3428,7 @@ class SqliteWorkerEngine {
             kind: "environment_updated",
             payload: {
               capabilityProfile: storedPolicy.capabilityProfile,
-              environmentKind: p.environmentKind,
+              environmentKind: envKind,
               ...(effectiveLocalApprovalMode
                 ? { localApprovalMode: effectiveLocalApprovalMode }
                 : {}),
@@ -2465,21 +3448,629 @@ class SqliteWorkerEngine {
         });
       }
 
+      case "get_active_environment_revision": {
+        const threadId = String(params["threadId"]);
+        const threadRow = this.#db
+          .prepare("SELECT active_environment_revision_id FROM threads WHERE id = ?")
+          .get(threadId) as { active_environment_revision_id: string | null } | undefined;
+        if (!threadRow || !threadRow.active_environment_revision_id) {
+          return null;
+        }
+        const revRow = this.#db
+          .prepare("SELECT * FROM thread_environment_revisions WHERE id = ?")
+          .get(threadRow.active_environment_revision_id) as
+          | Record<string, unknown>
+          | undefined;
+        if (!revRow) return null;
+        const rootRows = this.#db
+          .prepare(
+            "SELECT * FROM thread_environment_roots WHERE revision_id = ? ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, id ASC",
+          )
+          .all(threadRow.active_environment_revision_id) as Array<
+          Record<string, unknown>
+        >;
+        return mapThreadEnvironmentRevision(revRow, rootRows);
+      }
+
+      case "list_environment_revisions": {
+        const threadId = String(params["threadId"]);
+        const revRows = this.#db
+          .prepare(
+            "SELECT * FROM thread_environment_revisions WHERE thread_id = ? ORDER BY revision_number ASC",
+          )
+          .all(threadId) as Array<Record<string, unknown>>;
+        return revRows.map((revRow) => {
+          const revId = String(revRow["id"]);
+          const rootRows = this.#db
+            .prepare(
+              "SELECT * FROM thread_environment_roots WHERE revision_id = ? ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, id ASC",
+            )
+            .all(revId) as Array<Record<string, unknown>>;
+          return mapThreadEnvironmentRevision(revRow, rootRows);
+        });
+      }
+
+      case "list_child_threads": {
+        const parentThreadId = String(params["parentThreadId"]);
+        const includeArchived = Boolean(params["includeArchived"]);
+        const rows = (
+          includeArchived
+            ? this.#db
+                .prepare(
+                  "SELECT * FROM threads WHERE parent_thread_id = ? ORDER BY created_at ASC",
+                )
+                .all(parentThreadId)
+            : this.#db
+                .prepare(
+                  "SELECT * FROM threads WHERE parent_thread_id = ? AND archived_at IS NULL ORDER BY created_at ASC",
+                )
+                .all(parentThreadId)
+        ) as Array<Record<string, unknown>>;
+        return rows.map((row) => this.#buildThreadSummary(row));
+      }
+
+      case "set_thread_lead": {
+        const threadId = String(params["threadId"]);
+        const isLead = Boolean(params["isLead"]);
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(threadId) as Record<string, unknown> | undefined;
+          if (!existing) {
+            throw new Error(`Thread not found: ${threadId}`);
+          }
+          if (existing["parent_thread_id"] != null) {
+            throw new Error("Cannot set lead flag on a child subthread");
+          }
+          this.#db
+            .prepare(
+              "UPDATE threads SET is_lead = ?, updated_at = ? WHERE id = ?",
+            )
+            .run(isLead ? 1 : 0, ts, threadId);
+          const updatedRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(threadId) as Record<string, unknown>;
+          const updatedSummary = this.#buildThreadSummary(updatedRow);
+          const event = this.#appendEventInTx({
+            threadId,
+            kind: "thread_updated",
+            payload: {
+              thread: updatedSummary,
+              reason: "metadata",
+            },
+            createdAt: ts,
+          });
+          const refreshedRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(threadId) as Record<string, unknown>;
+          return {
+            thread: this.#buildThreadSummary(refreshedRow),
+            event,
+          };
+        });
+      }
+
+      case "set_thread_resolution": {
+        const p = params as {
+          threadId: string;
+          resolutionState: ThreadResolutionState;
+          outcome?: Partial<ChildOutcomeSummary> | null;
+        };
+        const resolutionState = normalizeResolutionState(p.resolutionState);
+        if (
+          p.resolutionState !== "open" &&
+          p.resolutionState !== "resolved" &&
+          p.resolutionState !== "reopened"
+        ) {
+          throw new Error(
+            `Invalid resolutionState: ${String(p.resolutionState)}`,
+          );
+        }
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown> | undefined;
+          if (!existing) {
+            throw new Error(`Thread not found: ${p.threadId}`);
+          }
+          const existingOutcome = parseChildOutcomeSummary(
+            existing["child_outcome_json"],
+            resolutionState,
+          );
+          let nextOutcomeJson: string | null = null;
+          if (p.outcome === null) {
+            nextOutcomeJson = null;
+          } else if (p.outcome !== undefined) {
+            const toStrings = (
+              incoming: readonly string[] | undefined,
+              fallback: readonly string[],
+            ): string[] =>
+              Array.isArray(incoming)
+                ? incoming.filter((s): s is string => typeof s === "string")
+                : [...fallback];
+            const nextOutcome: ChildOutcomeSummary = {
+              resolutionState,
+              summary:
+                typeof p.outcome.summary === "string"
+                  ? p.outcome.summary
+                  : (existingOutcome?.summary ?? ""),
+              artifacts: toStrings(
+                p.outcome.artifacts,
+                existingOutcome?.artifacts ?? [],
+              ),
+              decisions: toStrings(
+                p.outcome.decisions,
+                existingOutcome?.decisions ?? [],
+              ),
+              blockers: toStrings(
+                p.outcome.blockers,
+                existingOutcome?.blockers ?? [],
+              ),
+              nextActions: toStrings(
+                p.outcome.nextActions,
+                existingOutcome?.nextActions ?? [],
+              ),
+              updatedAt:
+                typeof p.outcome.updatedAt === "string" &&
+                p.outcome.updatedAt.trim()
+                  ? p.outcome.updatedAt
+                  : ts,
+            };
+            nextOutcomeJson = JSON.stringify(nextOutcome);
+          } else if (existingOutcome !== null) {
+            nextOutcomeJson = JSON.stringify({
+              ...existingOutcome,
+              resolutionState,
+              updatedAt: ts,
+            });
+          }
+
+          this.#db
+            .prepare(
+              `UPDATE threads
+               SET resolution_state = ?, child_outcome_json = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(resolutionState, nextOutcomeJson, ts, p.threadId);
+          const updatedRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown>;
+          const updatedSummary = this.#buildThreadSummary(updatedRow);
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "thread_updated",
+            payload: {
+              thread: updatedSummary,
+              reason: "metadata",
+            },
+            createdAt: ts,
+          });
+          const refreshedRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown>;
+          return {
+            thread: this.#buildThreadSummary(refreshedRow),
+            event,
+          };
+        });
+      }
+
+      case "create_or_get_delegation_batch": {
+        const p = params as {
+          id?: string;
+          parentThreadId: string;
+          workspaceConnectionId: string;
+          memberId: string;
+          idempotencyKey: string;
+          status?: DelegationBatch["status"];
+          maxConcurrency?: number;
+          specsHash?: string | null;
+          childSpecs: readonly SpawnChildThreadSpec[];
+        };
+        const ts = nowIso();
+        const maxConcurrency =
+          typeof p.maxConcurrency === "number" && Number.isFinite(p.maxConcurrency)
+            ? Math.max(1, Math.min(4, Math.floor(p.maxConcurrency)))
+            : 2;
+        const status = normalizeDelegationBatchStatus(p.status ?? "launching");
+        const specsHash =
+          typeof p.specsHash === "string" && p.specsHash.trim()
+            ? p.specsHash.trim()
+            : createHash("sha256")
+                .update(JSON.stringify(p.childSpecs ?? []), "utf8")
+                .digest("hex");
+        return this.#withTx(() => {
+          const existingRow = this.#db
+            .prepare(
+              `SELECT * FROM delegation_batches
+               WHERE parent_thread_id = ?
+                 AND workspace_connection_id = ?
+                 AND member_id = ?
+                 AND idempotency_key = ?
+               LIMIT 1`,
+            )
+            .get(
+              p.parentThreadId,
+              p.workspaceConnectionId,
+              p.memberId,
+              p.idempotencyKey,
+            ) as Record<string, unknown> | undefined;
+          if (existingRow) {
+            const batch = mapDelegationBatch(existingRow);
+            const conflict = Boolean(
+              batch.specsHash && batch.specsHash !== specsHash,
+            );
+            return {
+              batch,
+              existing: true,
+              conflict,
+            };
+          }
+          const batchId =
+            typeof p.id === "string" && p.id.trim()
+              ? p.id.trim()
+              : `batch_${randomUUID()}`;
+          const initialPerChild: Record<string, DelegationBatchChildStatus> = {};
+          for (const spec of p.childSpecs ?? []) {
+            initialPerChild[spec.clientRequestId] = { status: "pending" };
+          }
+          this.#db
+            .prepare(
+              `INSERT INTO delegation_batches
+               (id, parent_thread_id, workspace_connection_id, member_id, idempotency_key, status, max_concurrency, specs_hash, child_specs_json, child_thread_ids_json, per_child_status_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)`,
+            )
+            .run(
+              batchId,
+              p.parentThreadId,
+              p.workspaceConnectionId,
+              p.memberId,
+              p.idempotencyKey,
+              status,
+              maxConcurrency,
+              specsHash,
+              JSON.stringify(p.childSpecs ?? []),
+              JSON.stringify(initialPerChild),
+              ts,
+              ts,
+            );
+          const insertedRow = this.#db
+            .prepare("SELECT * FROM delegation_batches WHERE id = ?")
+            .get(batchId) as Record<string, unknown>;
+          return {
+            batch: mapDelegationBatch(insertedRow),
+            existing: false,
+            conflict: false,
+          };
+        });
+      }
+
+      case "update_delegation_batch": {
+        const p = params as {
+          id: string;
+          status?: DelegationBatch["status"];
+          childThreadIds?: readonly string[];
+          addChildThreadId?: string;
+          perChildStatusPatch?: Record<string, DelegationBatchChildStatus>;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare("SELECT * FROM delegation_batches WHERE id = ?")
+            .get(p.id) as Record<string, unknown> | undefined;
+          if (!existing) {
+            throw new Error(`Delegation batch not found: ${p.id}`);
+          }
+          const nextStatus =
+            p.status !== undefined
+              ? normalizeDelegationBatchStatus(p.status)
+              : normalizeDelegationBatchStatus(existing["status"]);
+          let childIds: string[] =
+            p.childThreadIds !== undefined
+              ? [...p.childThreadIds]
+              : safeJsonParse<string[]>(
+                  String(existing["child_thread_ids_json"]),
+                  [],
+                );
+          if (p.addChildThreadId && !childIds.includes(p.addChildThreadId)) {
+            childIds.push(p.addChildThreadId);
+          }
+          const currentPerChild = safeJsonParse<
+            Record<string, DelegationBatchChildStatus>
+          >(String(existing["per_child_status_json"] ?? "{}"), {});
+          const mergedPerChild = p.perChildStatusPatch
+            ? { ...currentPerChild, ...p.perChildStatusPatch }
+            : currentPerChild;
+
+          this.#db
+            .prepare(
+              `UPDATE delegation_batches
+               SET status = ?, child_thread_ids_json = ?, per_child_status_json = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(
+              nextStatus,
+              JSON.stringify(childIds),
+              JSON.stringify(mergedPerChild),
+              ts,
+              p.id,
+            );
+          const updatedRow = this.#db
+            .prepare("SELECT * FROM delegation_batches WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          return mapDelegationBatch(updatedRow);
+        });
+      }
+
+      case "list_delegation_batches": {
+        const parentThreadId = String(params["parentThreadId"]);
+        const rows = this.#db
+          .prepare(
+            "SELECT * FROM delegation_batches WHERE parent_thread_id = ? ORDER BY created_at ASC",
+          )
+          .all(parentThreadId) as Array<Record<string, unknown>>;
+        return rows.map(mapDelegationBatch);
+      }
+
+      case "list_launching_delegation_batches": {
+        const rows = this.#db
+          .prepare(
+            "SELECT * FROM delegation_batches WHERE status = 'launching' ORDER BY created_at ASC",
+          )
+          .all() as Array<Record<string, unknown>>;
+        return rows.map(mapDelegationBatch);
+      }
+
+      case "get_grant_epoch": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : "";
+        const row = this.#db
+          .prepare(
+            "SELECT grant_epoch FROM principal_grant_epochs WHERE workspace_connection_id = ? AND member_id = ?",
+          )
+          .get(workspaceConnectionId, memberId) as
+          | { grant_epoch: number }
+          | undefined;
+        return { grantEpoch: row ? Number(row.grant_epoch) : 0 };
+      }
+
+      case "bump_grant_epoch": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : "";
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO principal_grant_epochs
+               (workspace_connection_id, member_id, grant_epoch, updated_at)
+               VALUES (?, ?, 1, ?)
+               ON CONFLICT(workspace_connection_id, member_id)
+               DO UPDATE SET grant_epoch = principal_grant_epochs.grant_epoch + 1, updated_at = excluded.updated_at`,
+            )
+            .run(workspaceConnectionId, memberId, ts);
+          const row = this.#db
+            .prepare(
+              "SELECT grant_epoch FROM principal_grant_epochs WHERE workspace_connection_id = ? AND member_id = ?",
+            )
+            .get(workspaceConnectionId, memberId) as { grant_epoch: number };
+          return { grantEpoch: Number(row.grant_epoch) };
+        });
+      }
+
+      case "retire_provider_sessions_for_workspace": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : undefined;
+        const ts = nowIso();
+        return this.#withTx(() => {
+          let info;
+          if (memberId !== undefined) {
+            info = this.#db
+              .prepare(
+                `UPDATE provider_sessions
+                 SET remote_session_id = NULL,
+                     status = CASE WHEN status = 'broken' THEN 'broken' ELSE 'closed' END,
+                     updated_at = ?
+                 WHERE EXISTS (
+                   SELECT 1 FROM threads t
+                   LEFT JOIN thread_workspaces tw ON tw.thread_id = t.id AND tw.workspace_connection_id = t.workspace_connection_id AND tw.detached_at IS NULL
+                   WHERE t.id = provider_sessions.thread_id
+                     AND t.workspace_connection_id = ?
+                     AND (tw.member_id = ? OR (? = '' AND tw.member_id IS NULL))
+                 )
+                 AND (remote_session_id IS NOT NULL OR status NOT IN ('closed', 'broken'))`,
+              )
+              .run(ts, workspaceConnectionId, memberId, memberId);
+          } else {
+            info = this.#db
+              .prepare(
+                `UPDATE provider_sessions
+                 SET remote_session_id = NULL,
+                     status = CASE WHEN status = 'broken' THEN 'broken' ELSE 'closed' END,
+                     updated_at = ?
+                 WHERE EXISTS (
+                   SELECT 1 FROM threads t
+                   WHERE t.id = provider_sessions.thread_id
+                     AND t.workspace_connection_id = ?
+                 )
+                 AND (remote_session_id IS NOT NULL OR status NOT IN ('closed', 'broken'))`,
+              )
+              .run(ts, workspaceConnectionId);
+          }
+          return { retired: Number(info.changes) };
+        });
+      }
+
+      case "retire_provider_sessions_for_checkout": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : "";
+        const checkoutId = String(params["checkoutId"]);
+        const repositoryId =
+          typeof params["repositoryId"] === "string"
+            ? params["repositoryId"]
+            : "";
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const info = this.#db
+            .prepare(
+              `UPDATE provider_sessions
+               SET remote_session_id = NULL,
+                   status = CASE WHEN status = 'broken' THEN 'broken' ELSE 'closed' END,
+                   updated_at = ?
+               WHERE EXISTS (
+                 SELECT 1 FROM threads t
+                 LEFT JOIN thread_workspaces tw ON tw.thread_id = t.id AND tw.workspace_connection_id = t.workspace_connection_id AND tw.detached_at IS NULL
+                 WHERE t.id = provider_sessions.thread_id
+                   AND t.workspace_connection_id = ?
+                   AND (tw.member_id = ? OR (? = '' AND tw.member_id IS NULL))
+                   AND (
+                     t.primary_repository_id = ?
+                     OR EXISTS (
+                       SELECT 1 FROM thread_environment_roots r
+                       WHERE r.thread_id = t.id
+                         AND (r.checkout_id = ? OR (? != '' AND r.repository_id = ?))
+                     )
+                   )
+               )
+               AND (remote_session_id IS NOT NULL OR status NOT IN ('closed', 'broken'))`,
+            )
+            .run(
+              ts,
+              workspaceConnectionId,
+              memberId,
+              memberId,
+              repositoryId,
+              checkoutId,
+              repositoryId,
+              repositoryId,
+            );
+          return { retired: Number(info.changes) };
+        });
+      }
+
+      case "list_principal_grant_pins": {
+        const principalKey =
+          typeof params["principalKey"] === "string"
+            ? params["principalKey"]
+            : null;
+        const rows = (
+          principalKey !== null
+            ? this.#db
+                .prepare(
+                  `SELECT principal_key, grant_path, pinned_real_path, dev, ino, pin_error, updated_at
+                   FROM principal_grant_pins
+                   WHERE principal_key = ?
+                   ORDER BY grant_path ASC`,
+                )
+                .all(principalKey)
+            : this.#db
+                .prepare(
+                  `SELECT principal_key, grant_path, pinned_real_path, dev, ino, pin_error, updated_at
+                   FROM principal_grant_pins
+                   ORDER BY principal_key ASC, grant_path ASC`,
+                )
+                .all()
+        ) as Array<Record<string, unknown>>;
+        return rows.map((row) => ({
+          principalKey: String(row["principal_key"]),
+          grantPath: String(row["grant_path"]),
+          pinnedRealPath: String(row["pinned_real_path"]),
+          dev: Number(row["dev"]),
+          ino: Number(row["ino"]),
+          pinError: row["pin_error"] != null ? String(row["pin_error"]) : null,
+          updatedAt: String(row["updated_at"]),
+        }));
+      }
+
+      case "upsert_principal_grant_pin": {
+        const p = params as {
+          principalKey: string;
+          grantPath: string;
+          pinnedRealPath: string;
+          dev: number;
+          ino: number;
+          pinError?: string | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO principal_grant_pins
+               (principal_key, grant_path, pinned_real_path, dev, ino, pin_error, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(principal_key, grant_path) DO UPDATE SET
+                 pinned_real_path = excluded.pinned_real_path,
+                 dev = excluded.dev,
+                 ino = excluded.ino,
+                 pin_error = excluded.pin_error,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              p.principalKey,
+              p.grantPath,
+              p.pinnedRealPath,
+              p.dev,
+              p.ino,
+              p.pinError ?? null,
+              ts,
+            );
+          return { ok: true as const };
+        });
+      }
+
+      case "delete_principal_grant_pin": {
+        const principalKey = String(params["principalKey"]);
+        const grantPath = String(params["grantPath"]);
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `DELETE FROM principal_grant_pins
+               WHERE principal_key = ? AND grant_path = ?`,
+            )
+            .run(principalKey, grantPath);
+          return { ok: true as const };
+        });
+      }
+
+      case "get_local_checkout": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : "";
+        const checkoutId = String(params["checkoutId"]);
+        const row = this.#db
+          .prepare(
+            `SELECT * FROM local_repository_checkouts
+             WHERE id = ? AND workspace_connection_id = ? AND member_id = ? AND deleted_at IS NULL`,
+          )
+          .get(checkoutId, workspaceConnectionId, memberId) as
+          | Record<string, unknown>
+          | undefined;
+        return row ? mapLocalRepositoryCheckout(row) : null;
+      }
+
       case "upsert_provider_session": {
         const s = params["session"] as ProviderSession;
         this.#withTx(() => {
           this.#db
             .prepare(
               `INSERT INTO provider_sessions
-               (id, thread_id, provider_id, provider_version, remote_session_id, model, effort, config_generation, capability_profile, environment_kind, cwd, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (id, thread_id, provider_id, provider_version, remote_session_id, model, effort, config_generation, connection_generation, grant_epoch, capability_profile, environment_kind, cwd, environment_revision_id, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  provider_version = excluded.provider_version,
                  remote_session_id = excluded.remote_session_id,
                  model = excluded.model,
                  effort = excluded.effort,
                  config_generation = excluded.config_generation,
+                 connection_generation = excluded.connection_generation,
+                 grant_epoch = excluded.grant_epoch,
                  capability_profile = excluded.capability_profile,
+                 environment_revision_id = excluded.environment_revision_id,
                  status = excluded.status,
                  updated_at = excluded.updated_at`,
             )
@@ -2492,9 +4083,12 @@ class SqliteWorkerEngine {
               s.model,
               s.effort,
               s.configGeneration,
+              s.connectionGeneration ?? null,
+              s.grantEpoch ?? 0,
               s.capabilityProfile ?? null,
               s.environmentKind,
               s.cwd,
+              s.environmentRevisionId ?? null,
               s.status,
               s.createdAt,
               s.updatedAt,
@@ -2702,11 +4296,15 @@ class SqliteWorkerEngine {
               p.modelSpecified ??
               (p.modelOverride !== undefined || p.model !== undefined);
             const effortSpecified = p.effortSpecified ?? p.effort !== undefined;
+            const originatingRevisionId =
+              threadRow["active_environment_revision_id"] != null
+                ? String(threadRow["active_environment_revision_id"])
+                : null;
             this.#db
               .prepare(
                 `INSERT INTO queued_inputs
-                 (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, provider_specified, model_specified, effort_specified, execution_policy_json, status, client_request_id, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+                 (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, provider_specified, model_specified, effort_specified, execution_policy_json, originating_environment_revision_id, status, client_request_id, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
               )
               .run(
                 qiId,
@@ -2721,6 +4319,7 @@ class SqliteWorkerEngine {
                 modelSpecified ? 1 : 0,
                 effortSpecified ? 1 : 0,
                 p.executionPolicy ? JSON.stringify(p.executionPolicy) : null,
+                originatingRevisionId,
                 clientRequestId,
                 ts,
                 ts,
@@ -3676,11 +5275,18 @@ class SqliteWorkerEngine {
           const modelSpecified =
             p.modelSpecified ?? p.modelOverride !== undefined;
           const effortSpecified = p.effortSpecified ?? p.effort !== undefined;
+          const tRevRow = this.#db
+            .prepare("SELECT active_environment_revision_id FROM threads WHERE id = ?")
+            .get(p.threadId) as
+            | { active_environment_revision_id: string | null }
+            | undefined;
+          const originatingRevisionId =
+            tRevRow?.active_environment_revision_id ?? null;
           this.#db
             .prepare(
               `INSERT INTO queued_inputs
-               (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, provider_specified, model_specified, effort_specified, execution_policy_json, status, client_request_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+               (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, provider_specified, model_specified, effort_specified, execution_policy_json, originating_environment_revision_id, status, client_request_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
             )
             .run(
               p.id,
@@ -3695,6 +5301,7 @@ class SqliteWorkerEngine {
               modelSpecified ? 1 : 0,
               effortSpecified ? 1 : 0,
               p.executionPolicy ? JSON.stringify(p.executionPolicy) : null,
+              originatingRevisionId,
               p.clientRequestId ?? null,
               ts,
               ts,
@@ -3741,6 +5348,46 @@ class SqliteWorkerEngine {
             threadId: p.threadId,
             kind: "queued_input_updated",
             payload: { inputId: p.inputId, text: p.text, queuedInput },
+            createdAt: ts,
+          });
+          return { queuedInput, event };
+        });
+      }
+
+      case "retarget_queued_input": {
+        const p = params as { threadId: string; inputId: string };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const threadRow = this.#db
+            .prepare("SELECT active_environment_revision_id FROM threads WHERE id = ?")
+            .get(p.threadId) as
+            | { active_environment_revision_id: string | null }
+            | undefined;
+          if (!threadRow) {
+            throw new Error(`Thread not found: ${p.threadId}`);
+          }
+          const targetRevisionId = threadRow.active_environment_revision_id ?? null;
+          const res = this.#db
+            .prepare(
+              "UPDATE queued_inputs SET originating_environment_revision_id = ?, updated_at = ? WHERE id = ? AND thread_id = ? AND status = 'queued'",
+            )
+            .run(targetRevisionId, ts, p.inputId, p.threadId);
+          if (res.changes === 0) {
+            throw new Error(`Queued input not found or not queued: ${p.inputId}`);
+          }
+          const row = this.#db
+            .prepare("SELECT * FROM queued_inputs WHERE id = ?")
+            .get(p.inputId) as Record<string, unknown>;
+          const queuedInput = mapQueuedInput(row);
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "queued_input_updated",
+            payload: {
+              inputId: p.inputId,
+              text: queuedInput.text,
+              queuedInput,
+              retargeted: true,
+            },
             createdAt: ts,
           });
           return { queuedInput, event };
@@ -4204,14 +5851,23 @@ class SqliteWorkerEngine {
           createdAt?: string;
         };
         const ts = r.createdAt ?? nowIso();
+        const incomingRole = normalizeThreadRecordLinkRole(r.linkRole);
         return this.#withTx(() => {
           this.#db
             .prepare(
               `INSERT INTO thread_records
-               (thread_id, workspace_id, module, entity, record_id, label, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
+               (thread_id, workspace_id, module, entity, record_id, label, link_role, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(thread_id, workspace_id, module, entity, record_id)
-               DO UPDATE SET label = excluded.label`,
+               DO UPDATE SET
+                 label = excluded.label,
+                 link_role = CASE
+                   WHEN thread_records.link_role = 'primary' THEN 'primary'
+                   WHEN excluded.link_role = 'primary' THEN 'primary'
+                   WHEN thread_records.link_role = 'linked' THEN 'linked'
+                   WHEN excluded.link_role = 'linked' THEN 'linked'
+                   ELSE 'referenced'
+                 END`,
             )
             .run(
               r.threadId,
@@ -4220,17 +5876,22 @@ class SqliteWorkerEngine {
               r.entity,
               r.recordId,
               r.label,
+              incomingRole,
               ts,
             );
-          const record: ThreadRecord = {
-            threadId: r.threadId,
-            workspaceId: r.workspaceId,
-            module: r.module,
-            entity: r.entity,
-            recordId: r.recordId,
-            label: r.label,
-            createdAt: ts,
-          };
+          const row = this.#db
+            .prepare(
+              `SELECT * FROM thread_records
+               WHERE thread_id = ? AND workspace_id = ? AND module = ? AND entity = ? AND record_id = ?`,
+            )
+            .get(
+              r.threadId,
+              r.workspaceId,
+              r.module,
+              r.entity,
+              r.recordId,
+            ) as Record<string, unknown>;
+          const record = mapThreadRecord(row);
           const event = this.#appendEventInTx({
             threadId: r.threadId,
             kind: "record_attached",
@@ -4240,6 +5901,7 @@ class SqliteWorkerEngine {
               entity: r.entity,
               recordId: r.recordId,
               label: r.label,
+              linkRole: record.linkRole,
               record,
             },
             createdAt: ts,
@@ -4824,6 +6486,17 @@ class SqliteWorkerEngine {
           threadKey?: string | null;
           section?: string;
           pinned?: boolean;
+          parentThreadId?: string | null;
+          primaryRepositoryId?: string | null;
+          environmentRoots?: readonly ThreadEnvironmentRootInput[];
+          linkedRecords?: readonly {
+            readonly workspaceId: string;
+            readonly module: string;
+            readonly entity: string;
+            readonly recordId: string;
+            readonly label: string;
+            readonly linkRole: "primary" | "linked";
+          }[];
           connection?: WorkspaceConnection | null;
           memberId?: string;
           draftId?: string;
@@ -4991,22 +6664,32 @@ class SqliteWorkerEngine {
               : typeof nextEnvConfig["effort"] === "string"
                 ? nextEnvConfig["effort"]
                 : null;
+          const envKind = normalizeEnvironmentKind(p.environmentKind);
+          const primaryRepositoryId =
+            p.primaryRepositoryId !== undefined
+              ? p.primaryRepositoryId
+              : typeof nextEnvConfig["repositoryId"] === "string" &&
+                  nextEnvConfig["repositoryId"].trim()
+                ? nextEnvConfig["repositoryId"].trim()
+                : null;
 
           this.#db
             .prepare(
               `INSERT INTO threads
-               (id, title, workspace_connection_id, member_id, archived_at, pinned, section, execution_policy_json, environment_kind, environment_config_json, origin_kind, origin_ref, schedule_id, schedule_run_id, agent_run_id, thread_key, client_request_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               (id, title, workspace_connection_id, member_id, parent_thread_id, primary_repository_id, archived_at, pinned, section, execution_policy_json, environment_kind, environment_config_json, origin_kind, origin_ref, schedule_id, schedule_run_id, agent_run_id, thread_key, client_request_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               p.id,
               finalTitle,
               p.workspaceConnectionId,
               principalMemberId,
+              p.parentThreadId ?? null,
+              primaryRepositoryId,
               p.pinned ? 1 : 0,
               p.section ?? "default",
               JSON.stringify(p.executionPolicy),
-              p.environmentKind,
+              envKind,
               JSON.stringify(nextEnvConfig),
               p.originKind,
               p.originRef ?? null,
@@ -5043,6 +6726,84 @@ class SqliteWorkerEngine {
                 p.connection.generation,
                 ts,
               );
+          }
+
+          const rootsToInsert =
+            p.environmentRoots !== undefined
+              ? p.environmentRoots
+              : this.#deriveDefaultEnvironmentRoots(envKind, nextEnvConfig);
+          this.#createEnvironmentRevisionInTx({
+            threadId: p.id,
+            environmentKind: envKind,
+            capabilityProfile: p.executionPolicy.capabilityProfile,
+            localApprovalMode: normalizeLocalApprovalMode(
+              p.executionPolicy.localApprovalMode,
+            ),
+            primaryRepositoryId,
+            roots: rootsToInsert,
+            createdAt: ts,
+          });
+
+          const recordEvents: ThreadEvent[] = [];
+          if (Array.isArray(p.linkedRecords)) {
+            for (const rec of p.linkedRecords) {
+              const role = normalizeThreadRecordLinkRole(rec.linkRole);
+              this.#db
+                .prepare(
+                  `INSERT INTO thread_records
+                   (thread_id, workspace_id, module, entity, record_id, label, link_role, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(thread_id, workspace_id, module, entity, record_id)
+                   DO UPDATE SET
+                     label = excluded.label,
+                     link_role = CASE
+                       WHEN thread_records.link_role = 'primary' THEN 'primary'
+                       WHEN excluded.link_role = 'primary' THEN 'primary'
+                       WHEN thread_records.link_role = 'linked' THEN 'linked'
+                       WHEN excluded.link_role = 'linked' THEN 'linked'
+                       ELSE 'referenced'
+                     END`,
+                )
+                .run(
+                  p.id,
+                  rec.workspaceId,
+                  rec.module,
+                  rec.entity,
+                  rec.recordId,
+                  rec.label,
+                  role,
+                  ts,
+                );
+              const recRow = this.#db
+                .prepare(
+                  `SELECT * FROM thread_records
+                   WHERE thread_id = ? AND workspace_id = ? AND module = ? AND entity = ? AND record_id = ?`,
+                )
+                .get(
+                  p.id,
+                  rec.workspaceId,
+                  rec.module,
+                  rec.entity,
+                  rec.recordId,
+                ) as Record<string, unknown>;
+              const mappedRec = mapThreadRecord(recRow);
+              recordEvents.push(
+                this.#appendEventInTx({
+                  threadId: p.id,
+                  kind: "record_attached",
+                  payload: {
+                    workspaceId: mappedRec.workspaceId,
+                    module: mappedRec.module,
+                    entity: mappedRec.entity,
+                    recordId: mappedRec.recordId,
+                    label: mappedRec.label,
+                    linkRole: mappedRec.linkRole,
+                    record: mappedRec,
+                  },
+                  createdAt: ts,
+                }),
+              );
+            }
           }
 
           const initialThreadRow = this.#db
@@ -5170,7 +6931,7 @@ class SqliteWorkerEngine {
             event: turnAcceptedEvent,
             threadCreatedEvent,
             turnAcceptedEvent,
-            updatedThreadEvents: [] as ThreadEvent[],
+            updatedThreadEvents: recordEvents,
           };
         });
       }
@@ -5238,6 +6999,7 @@ class SqliteWorkerEngine {
           folderPath?: string | null;
           useWorktree?: boolean;
           localApprovalMode?: LocalApprovalMode;
+          environmentSelection?: DraftEnvironmentSelection | null;
         };
         const memberId = p.memberId ?? "";
         const connectionGeneration = p.connectionGeneration ?? 1;
@@ -5317,12 +7079,18 @@ class SqliteWorkerEngine {
               : sameDraft
                 ? Number(existing["use_worktree"])
                 : 0;
+          const nextEnvironmentSelectionJson =
+            p.environmentSelection !== undefined
+              ? serializeDraftEnvironmentSelection(p.environmentSelection)
+              : sameDraft && existing["environment_selection_json"] != null
+                ? String(existing["environment_selection_json"])
+                : null;
 
           this.#db
             .prepare(
               `INSERT INTO compose_drafts
-               (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, environment_selection_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(workspace_connection_id, member_id) DO UPDATE SET
                  connection_generation = excluded.connection_generation,
                  draft_id = excluded.draft_id,
@@ -5335,6 +7103,7 @@ class SqliteWorkerEngine {
                  folder_path = excluded.folder_path,
                  use_worktree = excluded.use_worktree,
                  local_approval_mode = excluded.local_approval_mode,
+                 environment_selection_json = excluded.environment_selection_json,
                  updated_at = excluded.updated_at`,
             )
             .run(
@@ -5351,6 +7120,7 @@ class SqliteWorkerEngine {
               nextFolderPath,
               nextUseWorktree,
               nextLocalApprovalMode,
+              nextEnvironmentSelectionJson,
               ts,
             );
 
@@ -5419,8 +7189,8 @@ class SqliteWorkerEngine {
             this.#db
               .prepare(
                 `INSERT INTO compose_drafts
-                 (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, updated_at)
-                 VALUES (?, ?, ?, ?, '', ?, NULL, NULL, NULL, 'workspace-only', NULL, 0, 'standard', ?)
+                 (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, environment_selection_json, updated_at)
+                 VALUES (?, ?, ?, ?, '', ?, NULL, NULL, NULL, 'workspace-only', NULL, 0, 'standard', NULL, ?)
                  ON CONFLICT(workspace_connection_id, member_id) DO UPDATE SET
                    connection_generation = excluded.connection_generation,
                    draft_id = excluded.draft_id,
@@ -5433,6 +7203,7 @@ class SqliteWorkerEngine {
                    folder_path = NULL,
                    use_worktree = 0,
                    local_approval_mode = 'standard',
+                   environment_selection_json = NULL,
                    updated_at = excluded.updated_at`,
               )
               .run(
@@ -5600,6 +7371,7 @@ class SqliteWorkerEngine {
           preferWorktree?: boolean;
           localApprovalMode?: LocalApprovalMode;
           autoAcceptEditsOptIn?: boolean;
+          environmentSelection?: DraftEnvironmentSelection | null;
         };
         const memberId = p.memberId ?? "";
         const connectionGeneration = p.connectionGeneration ?? 1;
@@ -5679,12 +7451,18 @@ class SqliteWorkerEngine {
               : sameGeneration
                 ? Number(existing["prefer_worktree"])
                 : 0;
+          const nextEnvironmentSelectionJson =
+            p.environmentSelection !== undefined
+              ? serializeDraftEnvironmentSelection(p.environmentSelection)
+              : sameGeneration && existing["environment_selection_json"] != null
+                ? String(existing["environment_selection_json"])
+                : null;
 
           this.#db
             .prepare(
               `INSERT INTO workspace_composer_defaults
-               (workspace_connection_id, member_id, connection_generation, provider_id, model, effort, environment_kind, folder_path, prefer_worktree, local_approval_mode, auto_accept_edits_opt_in, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (workspace_connection_id, member_id, connection_generation, provider_id, model, effort, environment_kind, folder_path, prefer_worktree, local_approval_mode, auto_accept_edits_opt_in, environment_selection_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(workspace_connection_id, member_id) DO UPDATE SET
                  connection_generation = excluded.connection_generation,
                  provider_id = excluded.provider_id,
@@ -5695,6 +7473,7 @@ class SqliteWorkerEngine {
                  prefer_worktree = excluded.prefer_worktree,
                  local_approval_mode = excluded.local_approval_mode,
                  auto_accept_edits_opt_in = excluded.auto_accept_edits_opt_in,
+                 environment_selection_json = excluded.environment_selection_json,
                  updated_at = excluded.updated_at`,
             )
             .run(
@@ -5709,6 +7488,7 @@ class SqliteWorkerEngine {
               nextPreferWorktree,
               nextLocalApprovalMode,
               nextAutoAcceptOptIn ? 1 : 0,
+              nextEnvironmentSelectionJson,
               ts,
             );
 
@@ -5753,6 +7533,7 @@ class SqliteWorkerEngine {
                 .prepare(
                   `SELECT t.* FROM threads t
                    WHERE t.workspace_connection_id = ?
+                     AND t.parent_thread_id IS NULL
                      AND t.environment_kind = 'workspace-only'
                      AND t.title = 'New thread'
                      AND t.origin_kind = 'user'
@@ -5770,7 +7551,8 @@ class SqliteWorkerEngine {
             : this.#db
                 .prepare(
                   `SELECT t.* FROM threads t
-                   WHERE t.environment_kind = 'workspace-only'
+                   WHERE t.parent_thread_id IS NULL
+                     AND t.environment_kind = 'workspace-only'
                      AND t.title = 'New thread'
                      AND t.origin_kind = 'user'
                      AND t.archived_at IS NULL
@@ -5795,6 +7577,7 @@ class SqliteWorkerEngine {
             .prepare(
               `DELETE FROM threads
                WHERE id = ?
+                 AND parent_thread_id IS NULL
                  AND environment_kind = 'workspace-only'
                  AND title = 'New thread'
                  AND origin_kind = 'user'
@@ -5810,6 +7593,452 @@ class SqliteWorkerEngine {
             )
             .run(threadId);
           return { deleted: Number(info.changes) > 0 };
+        });
+      }
+
+      case "list_workspace_repositories": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : "";
+        const includeArchived = Boolean(params["includeArchived"]);
+
+        const repoRows = (
+          includeArchived
+            ? this.#db
+                .prepare(
+                  "SELECT * FROM workspace_repositories WHERE workspace_connection_id = ? ORDER BY name ASC, created_at ASC",
+                )
+                .all(workspaceConnectionId)
+            : this.#db
+                .prepare(
+                  "SELECT * FROM workspace_repositories WHERE workspace_connection_id = ? AND archived_at IS NULL ORDER BY name ASC, created_at ASC",
+                )
+                .all(workspaceConnectionId)
+        ) as Array<Record<string, unknown>>;
+
+        const checkoutRows = this.#db
+          .prepare(
+            `SELECT * FROM local_repository_checkouts
+             WHERE workspace_connection_id = ? AND member_id = ? AND deleted_at IS NULL
+             ORDER BY is_primary_checkout DESC, created_at ASC`,
+          )
+          .all(workspaceConnectionId, memberId) as Array<Record<string, unknown>>;
+
+        const checkoutsByRepo = new Map<string, LocalRepositoryCheckout[]>();
+        for (const row of checkoutRows) {
+          const checkout = mapLocalRepositoryCheckout(row);
+          const list = checkoutsByRepo.get(checkout.repositoryId);
+          if (list) {
+            list.push(checkout);
+          } else {
+            checkoutsByRepo.set(checkout.repositoryId, [checkout]);
+          }
+        }
+
+        return repoRows.map((row): WorkspaceRepositoryWithCheckout => {
+          const repository = mapWorkspaceRepository(row);
+          const checkouts = checkoutsByRepo.get(repository.id) ?? [];
+          const activeCheckout =
+            checkouts.find(
+              (c) => c.validationState === "valid" && c.isPrimaryCheckout,
+            ) ??
+            checkouts.find((c) => c.validationState === "valid") ??
+            null;
+          return {
+            repository,
+            checkouts,
+            activeCheckout,
+          };
+        });
+      }
+
+      case "upsert_workspace_repository_and_checkout": {
+        const p = params as {
+          workspaceConnectionId: string;
+          memberId: string;
+          repositoryId?: string;
+          kind: RepositoryKind;
+          name: string;
+          shortTag: string;
+          normalizedRemoteUrl?: string | null;
+          scmHost?: string | null;
+          externalRepoFullName?: string | null;
+          externalRepoId?: string | null;
+          canonicalPath: string;
+          grantRef: string;
+          isPrimaryCheckout?: boolean;
+          validationState?: LocalCheckoutValidationState;
+          detectedRemoteUrl?: string | null;
+          currentBranch?: string | null;
+          headSha?: string | null;
+          dirtyFileCount?: number;
+          activeWorktreeCount?: number;
+          lastInspectedAt?: string | null;
+        };
+        const ts = nowIso();
+        const normalizedRemoteUrl =
+          typeof p.normalizedRemoteUrl === "string" &&
+          p.normalizedRemoteUrl.trim().length > 0
+            ? p.normalizedRemoteUrl.trim()
+            : null;
+        const kind: RepositoryKind = p.kind === "folder" ? "folder" : "git";
+        const validationState = normalizeCheckoutValidationState(
+          p.validationState,
+        );
+
+        return this.#withTx(() => {
+          let existingRepoRow: Record<string, unknown> | undefined;
+          if (p.repositoryId) {
+            existingRepoRow = this.#db
+              .prepare(
+                "SELECT * FROM workspace_repositories WHERE id = ? AND workspace_connection_id = ? AND archived_at IS NULL",
+              )
+              .get(p.repositoryId, p.workspaceConnectionId) as
+              | Record<string, unknown>
+              | undefined;
+            if (!existingRepoRow) {
+              throw new Error(
+                `Workspace repository not found: ${p.repositoryId}`,
+              );
+            }
+          } else if (normalizedRemoteUrl !== null) {
+            existingRepoRow = this.#db
+              .prepare(
+                `SELECT * FROM workspace_repositories
+                 WHERE workspace_connection_id = ?
+                   AND normalized_remote_url = ?
+                   AND archived_at IS NULL
+                 LIMIT 1`,
+              )
+              .get(p.workspaceConnectionId, normalizedRemoteUrl) as
+              | Record<string, unknown>
+              | undefined;
+          } else {
+            existingRepoRow = this.#db
+              .prepare(
+                `SELECT r.* FROM local_repository_checkouts c
+                 JOIN workspace_repositories r ON r.id = c.repository_id
+                 WHERE c.workspace_connection_id = ?
+                   AND c.member_id = ?
+                   AND c.canonical_path = ?
+                   AND c.deleted_at IS NULL
+                   AND r.archived_at IS NULL
+                 LIMIT 1`,
+              )
+              .get(
+                p.workspaceConnectionId,
+                p.memberId,
+                p.canonicalPath,
+              ) as Record<string, unknown> | undefined;
+          }
+
+          let repositoryId: string;
+          let createdRepository = false;
+          if (existingRepoRow) {
+            repositoryId = String(existingRepoRow["id"]);
+            this.#db
+              .prepare(
+                `UPDATE workspace_repositories
+                 SET scm_host = COALESCE(scm_host, ?),
+                     external_repo_full_name = COALESCE(external_repo_full_name, ?),
+                     external_repo_id = COALESCE(?, external_repo_id),
+                     updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(
+                p.scmHost ?? null,
+                p.externalRepoFullName ?? null,
+                p.externalRepoId ?? null,
+                ts,
+                repositoryId,
+              );
+          } else {
+            repositoryId = `wrep_${randomUUID()}`;
+            createdRepository = true;
+            this.#db
+              .prepare(
+                `INSERT INTO workspace_repositories
+                 (id, workspace_connection_id, kind, name, short_tag, normalized_remote_url, scm_host, external_repo_full_name, external_repo_id, archived_at, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+              )
+              .run(
+                repositoryId,
+                p.workspaceConnectionId,
+                kind,
+                p.name,
+                p.shortTag,
+                normalizedRemoteUrl,
+                p.scmHost ?? null,
+                p.externalRepoFullName ?? null,
+                p.externalRepoId ?? null,
+                ts,
+                ts,
+              );
+          }
+
+          const existingCheckoutRow = this.#db
+            .prepare(
+              `SELECT * FROM local_repository_checkouts
+               WHERE workspace_connection_id = ? AND member_id = ? AND canonical_path = ? AND deleted_at IS NULL`,
+            )
+            .get(p.workspaceConnectionId, p.memberId, p.canonicalPath) as
+            | Record<string, unknown>
+            | undefined;
+
+          const otherCheckoutsCountRow = this.#db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM local_repository_checkouts
+               WHERE repository_id = ? AND workspace_connection_id = ? AND member_id = ? AND canonical_path != ? AND deleted_at IS NULL`,
+            )
+            .get(
+              repositoryId,
+              p.workspaceConnectionId,
+              p.memberId,
+              p.canonicalPath,
+            ) as { cnt: number };
+          const hasOtherCheckouts = Number(otherCheckoutsCountRow.cnt) > 0;
+
+          const isPrimaryCheckout =
+            p.isPrimaryCheckout !== undefined
+              ? p.isPrimaryCheckout
+              : existingCheckoutRow
+                ? Number(existingCheckoutRow["is_primary_checkout"]) === 1 ||
+                  !hasOtherCheckouts
+                : !hasOtherCheckouts;
+
+          if (isPrimaryCheckout) {
+            this.#db
+              .prepare(
+                `UPDATE local_repository_checkouts
+                 SET is_primary_checkout = 0, updated_at = ?
+                 WHERE repository_id = ? AND workspace_connection_id = ? AND member_id = ? AND canonical_path != ? AND deleted_at IS NULL`,
+              )
+              .run(
+                ts,
+                repositoryId,
+                p.workspaceConnectionId,
+                p.memberId,
+                p.canonicalPath,
+              );
+          }
+
+          const checkoutId = existingCheckoutRow
+            ? String(existingCheckoutRow["id"])
+            : `lchk_${randomUUID()}`;
+          const createdCheckout = !existingCheckoutRow;
+
+          this.#db
+            .prepare(
+              `INSERT INTO local_repository_checkouts
+               (id, repository_id, workspace_connection_id, member_id, canonical_path, grant_ref, is_primary_checkout, validation_state, detected_remote_url, current_branch, head_sha, dirty_file_count, active_worktree_count, last_inspected_at, deleted_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+               ON CONFLICT(workspace_connection_id, member_id, canonical_path) WHERE deleted_at IS NULL DO UPDATE SET
+                 repository_id = excluded.repository_id,
+                 grant_ref = excluded.grant_ref,
+                 is_primary_checkout = excluded.is_primary_checkout,
+                 validation_state = excluded.validation_state,
+                 detected_remote_url = excluded.detected_remote_url,
+                 current_branch = excluded.current_branch,
+                 head_sha = excluded.head_sha,
+                 dirty_file_count = excluded.dirty_file_count,
+                 active_worktree_count = excluded.active_worktree_count,
+                 last_inspected_at = excluded.last_inspected_at,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              checkoutId,
+              repositoryId,
+              p.workspaceConnectionId,
+              p.memberId,
+              p.canonicalPath,
+              p.grantRef,
+              isPrimaryCheckout ? 1 : 0,
+              validationState,
+              p.detectedRemoteUrl ?? null,
+              p.currentBranch ?? null,
+              p.headSha ?? null,
+              p.dirtyFileCount ?? 0,
+              p.activeWorktreeCount ?? 0,
+              p.lastInspectedAt ?? ts,
+              ts,
+              ts,
+            );
+
+          const repoRow = this.#db
+            .prepare("SELECT * FROM workspace_repositories WHERE id = ?")
+            .get(repositoryId) as Record<string, unknown>;
+          const checkoutRow = this.#db
+            .prepare("SELECT * FROM local_repository_checkouts WHERE id = ?")
+            .get(checkoutId) as Record<string, unknown>;
+
+          return {
+            repository: mapWorkspaceRepository(repoRow),
+            checkout: mapLocalRepositoryCheckout(checkoutRow),
+            createdRepository,
+            createdCheckout,
+          };
+        });
+      }
+
+      case "update_workspace_repository": {
+        const p = params as {
+          workspaceConnectionId: string;
+          repositoryId: string;
+          name?: string;
+          shortTag?: string;
+          archive?: boolean;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare(
+              "SELECT * FROM workspace_repositories WHERE id = ? AND workspace_connection_id = ?",
+            )
+            .get(p.repositoryId, p.workspaceConnectionId) as
+            | Record<string, unknown>
+            | undefined;
+          if (!existing) {
+            throw new Error(
+              `Workspace repository not found: ${p.repositoryId}`,
+            );
+          }
+
+          const nextName =
+            typeof p.name === "string" && p.name.trim().length > 0
+              ? p.name.trim()
+              : String(existing["name"]);
+          const nextShortTag =
+            typeof p.shortTag === "string" && p.shortTag.trim().length > 0
+              ? p.shortTag.trim()
+              : String(existing["short_tag"]);
+          const nextArchivedAt =
+            p.archive === true
+              ? ts
+              : p.archive === false
+                ? null
+                : existing["archived_at"] != null
+                  ? String(existing["archived_at"])
+                  : null;
+
+          this.#db
+            .prepare(
+              `UPDATE workspace_repositories
+               SET name = ?, short_tag = ?, archived_at = ?, updated_at = ?
+               WHERE id = ? AND workspace_connection_id = ?`,
+            )
+            .run(
+              nextName,
+              nextShortTag,
+              nextArchivedAt,
+              ts,
+              p.repositoryId,
+              p.workspaceConnectionId,
+            );
+
+          const updated = this.#db
+            .prepare("SELECT * FROM workspace_repositories WHERE id = ?")
+            .get(p.repositoryId) as Record<string, unknown>;
+          return mapWorkspaceRepository(updated);
+        });
+      }
+
+      case "remove_local_checkout": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string" ? params["memberId"] : "";
+        const checkoutId = String(params["checkoutId"]);
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const info = this.#db
+            .prepare(
+              `UPDATE local_repository_checkouts
+               SET deleted_at = ?, updated_at = ?
+               WHERE id = ? AND workspace_connection_id = ? AND member_id = ? AND deleted_at IS NULL`,
+            )
+            .run(ts, ts, checkoutId, workspaceConnectionId, memberId);
+          return { ok: true as const, deleted: Number(info.changes) > 0 };
+        });
+      }
+
+      case "update_local_checkout_validation": {
+        const p = params as {
+          workspaceConnectionId: string;
+          memberId: string;
+          checkoutId: string;
+          validationState: LocalCheckoutValidationState;
+          detectedRemoteUrl?: string | null;
+          currentBranch?: string | null;
+          headSha?: string | null;
+          dirtyFileCount?: number;
+          activeWorktreeCount?: number;
+          lastInspectedAt?: string | null;
+        };
+        const ts = nowIso();
+        const validationState = normalizeCheckoutValidationState(
+          p.validationState,
+        );
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare(
+              `SELECT * FROM local_repository_checkouts
+               WHERE id = ? AND workspace_connection_id = ? AND member_id = ? AND deleted_at IS NULL`,
+            )
+            .get(p.checkoutId, p.workspaceConnectionId, p.memberId) as
+            | Record<string, unknown>
+            | undefined;
+          if (!existing) {
+            return null;
+          }
+
+          this.#db
+            .prepare(
+              `UPDATE local_repository_checkouts
+               SET validation_state = ?,
+                   detected_remote_url = ?,
+                   current_branch = ?,
+                   head_sha = ?,
+                   dirty_file_count = ?,
+                   active_worktree_count = ?,
+                   last_inspected_at = ?,
+                   updated_at = ?
+               WHERE id = ? AND workspace_connection_id = ? AND member_id = ?`,
+            )
+            .run(
+              validationState,
+              p.detectedRemoteUrl !== undefined
+                ? p.detectedRemoteUrl
+                : existing["detected_remote_url"] != null
+                  ? String(existing["detected_remote_url"])
+                  : null,
+              p.currentBranch !== undefined
+                ? p.currentBranch
+                : existing["current_branch"] != null
+                  ? String(existing["current_branch"])
+                  : null,
+              p.headSha !== undefined
+                ? p.headSha
+                : existing["head_sha"] != null
+                  ? String(existing["head_sha"])
+                  : null,
+              p.dirtyFileCount !== undefined
+                ? p.dirtyFileCount
+                : Number(existing["dirty_file_count"] ?? 0),
+              p.activeWorktreeCount !== undefined
+                ? p.activeWorktreeCount
+                : Number(existing["active_worktree_count"] ?? 0),
+              p.lastInspectedAt !== undefined
+                ? p.lastInspectedAt
+                : ts,
+              ts,
+              p.checkoutId,
+              p.workspaceConnectionId,
+              p.memberId,
+            );
+
+          const updated = this.#db
+            .prepare("SELECT * FROM local_repository_checkouts WHERE id = ?")
+            .get(p.checkoutId) as Record<string, unknown>;
+          return mapLocalRepositoryCheckout(updated);
         });
       }
 

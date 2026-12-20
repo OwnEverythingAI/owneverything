@@ -1,7 +1,14 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
+import { assertGrantedWorkingDir, pinDirectoryIdentity } from "../policy.ts";
 import type { ExecutionPolicy, RiskTier, TierDecision } from "../providers/types.ts";
+import {
+  executeReferenceToolAsync,
+  getReferenceToolDescriptors,
+  isReferenceToolName,
+  type ReferenceRepoRoot,
+} from "../reference-tools.ts";
 import type { ThreadStore } from "../store/thread-store.ts";
 import type {
   ThreadEvent,
@@ -104,6 +111,9 @@ export interface GatewaySessionBinding {
   readonly runId?: string | null | undefined;
   readonly expiresAtMs?: number | null | undefined;
   readonly upstreamClient?: WorkspaceClient | undefined;
+  readonly referenceRoots?: readonly ReferenceRepoRoot[] | undefined;
+  readonly getGrantedFolders?: (() => readonly string[]) | undefined;
+  readonly grantedFolders?: readonly string[] | undefined;
 }
 
 export interface IssuedGatewaySession {
@@ -181,6 +191,8 @@ interface ActiveSessionState {
   runId: string | null;
   readonly expiresAtMs: number | null;
   readonly upstreamClient?: WorkspaceClient | undefined;
+  readonly referenceRoots: readonly ReferenceRepoRoot[];
+  readonly getGrantedFolders: () => readonly string[];
   revoked: boolean;
 }
 
@@ -782,9 +794,14 @@ export class SemanticMcpGateway {
       throw new Error("SemanticMcpGateway is closed");
     }
     const conn = this.#registry.getConnection(binding.workspaceConnectionId);
+    const hasReferenceRoots = Boolean(
+      binding.referenceRoots && binding.referenceRoots.length > 0,
+    );
+    const allowOfflineReferenceOnly =
+      hasReferenceRoots && conn?.status === "offline";
     if (
       !conn ||
-      conn.status !== "connected" ||
+      (conn.status !== "connected" && !allowOfflineReferenceOnly) ||
       conn.memberId !== binding.memberId ||
       conn.generation !== binding.generation
     ) {
@@ -795,6 +812,23 @@ export class SemanticMcpGateway {
 
     const sessionId = binding.sessionId?.trim() || `gw-${randomUUID()}`;
     const token = `oe_gw_${randomBytes(32).toString("base64url")}`;
+    const fallbackGrantedFolders = [...(binding.grantedFolders ?? [])];
+    const pinnedReferenceRoots: ReferenceRepoRoot[] = (
+      binding.referenceRoots ?? []
+    ).map((root) => {
+      if (root.pinnedIdentity) return root;
+      try {
+        return {
+          ...root,
+          pinnedIdentity: pinDirectoryIdentity(root.rootPath),
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `PIN_FAILED: Unable to pin reference repository root "${root.rootPath}": ${msg}`,
+        );
+      }
+    });
     const state: ActiveSessionState = {
       sessionId,
       tokenDigest: sha256Digest(token),
@@ -816,6 +850,9 @@ export class SemanticMcpGateway {
       runId: binding.runId ?? null,
       expiresAtMs: binding.expiresAtMs ?? null,
       upstreamClient: binding.upstreamClient,
+      referenceRoots: pinnedReferenceRoots,
+      getGrantedFolders:
+        binding.getGrantedFolders ?? (() => fallbackGrantedFolders),
       revoked: false,
     };
     this.#sessions.set(sessionId, state);
@@ -1224,9 +1261,11 @@ export class SemanticMcpGateway {
     }
 
     const conn = this.#registry.getConnection(matched.workspaceConnectionId);
+    const allowOfflineReferenceOnly =
+      matched.referenceRoots.length > 0 && conn?.status === "offline";
     if (
       !conn ||
-      conn.status !== "connected" ||
+      (conn.status !== "connected" && !allowOfflineReferenceOnly) ||
       conn.memberId !== matched.memberId ||
       conn.generation !== matched.generation
     ) {
@@ -1495,6 +1534,50 @@ export class SemanticMcpGateway {
       res.removeListener("close", onEarlyDisconnect);
       req.removeListener("aborted", onEarlyDisconnect);
     }
+  }
+
+  #requireValidSessionForLocalTools(
+    session: ActiveSessionState,
+    expectedTurnId?: string,
+  ): WorkspaceConnectionRecord {
+    if (
+      this.#closed ||
+      session.revoked ||
+      this.#sessions.get(session.sessionId) !== session
+    ) {
+      throw new GatewayAuthError("Gateway session has been revoked");
+    }
+    if (session.expiresAtMs !== null && Date.now() > session.expiresAtMs) {
+      session.revoked = true;
+      this.#sessions.delete(session.sessionId);
+      throw new GatewayAuthError("Gateway session has expired");
+    }
+    const checkTurnId = expectedTurnId ?? session.turnId;
+    if (
+      (expectedTurnId !== undefined && session.turnId !== expectedTurnId) ||
+      this.#fencedTurns.get(session.sessionId)?.has(checkTurnId) ||
+      this.#fencedTurnIds.has(checkTurnId)
+    ) {
+      throw new GatewayAuthError(
+        `Turn "${checkTurnId}" is no longer active or was interrupted`,
+      );
+    }
+    const conn = this.#registry.getConnection(session.workspaceConnectionId);
+    const allowOfflineReferenceOnly =
+      session.referenceRoots.length > 0 && conn?.status === "offline";
+    if (
+      !conn ||
+      conn.status === "revoked" ||
+      conn.status === "auth_required" ||
+      (conn.status !== "connected" && !allowOfflineReferenceOnly) ||
+      conn.memberId !== session.memberId ||
+      conn.generation !== session.generation
+    ) {
+      throw new GatewayAuthError(
+        `Workspace connection "${session.workspaceConnectionId}" is unavailable or principal/generation changed`,
+      );
+    }
+    return conn;
   }
 
   #requireValidSessionForUpstream(
@@ -1782,94 +1865,126 @@ export class SemanticMcpGateway {
     capturedTurnId: string,
   ): Promise<{ tools: Array<Record<string, unknown>> }> {
     const activeTurnId = capturedTurnId;
-    const { conn, client } = this.#requireValidSessionForUpstream(
-      session,
-      activeTurnId,
-    );
-
-    let catalog = await this.#ensureCatalog(conn);
-    this.#requireValidSessionForUpstream(session, activeTurnId);
-
-    let observedHeaderVersion: string | null = null;
-    const hybridResp = await client.callMcp<{
-      result?: {
-        tools?: Array<Record<string, unknown>>;
-        _meta?: Record<string, unknown>;
-      };
-      error?: { message?: string };
-    }>(
-      {
-        jsonrpc: "2.0",
-        id: `list-${randomUUID()}`,
-        method: "tools/list",
-        params: rawParams ?? {},
-      },
-      {
-        tools: "hybrid",
-        meta: true,
-        onResponseHeaders: (headers) => {
-          observedHeaderVersion = this.#extractObservedCatalogVersion(headers);
-        },
-      },
-    );
-
-    if (hybridResp?.error) {
-      throw new Error(
-        hybridResp.error.message ?? "Upstream hybrid tools/list failed",
-      );
-    }
-
-    const upstreamVersion =
-      observedHeaderVersion ??
-      this.#extractObservedCatalogVersion(undefined, hybridResp?.result);
-    if (
-      upstreamVersion &&
-      catalog.catalogVersion !== null &&
-      upstreamVersion !== catalog.catalogVersion
-    ) {
-      this.#requireValidSessionForUpstream(session, activeTurnId);
-      catalog = await this.#ensureCatalog(conn, true);
-    }
-
-    const rawTools = Array.isArray(hybridResp?.result?.tools)
-      ? hybridResp.result.tools
-      : [];
+    this.#requireValidSessionForLocalTools(session, activeTurnId);
 
     const filteredTools: Array<Record<string, unknown>> = [];
-    for (const tool of rawTools) {
-      if (!tool || typeof tool !== "object") continue;
-      const name = typeof tool["name"] === "string" ? tool["name"] : "";
-      if (!name) continue;
+    try {
+      const { conn, client } = this.#requireValidSessionForUpstream(
+        session,
+        activeTurnId,
+      );
 
-      if (!HYBRID_META_TOOLS.has(name)) {
-        const metaAction = (
-          tool["_meta"] as Record<string, unknown> | undefined
-        )?.["owneverything/action"] as Record<string, unknown> | undefined;
-        const canonicalCandidate =
-          typeof metaAction?.["canonicalName"] === "string"
-            ? metaAction["canonicalName"]
-            : (this.#lookupCatalogAction(catalog, name)?.canonicalName ?? name);
-        const block = evaluateHardBlock(
-          canonicalCandidate,
-          session.principalKind,
-          session.triggerKind,
+      let catalog = await this.#ensureCatalog(conn);
+      this.#requireValidSessionForUpstream(session, activeTurnId);
+
+      let observedHeaderVersion: string | null = null;
+      const hybridResp = await client.callMcp<{
+        result?: {
+          tools?: Array<Record<string, unknown>>;
+          _meta?: Record<string, unknown>;
+        };
+        error?: { message?: string };
+      }>(
+        {
+          jsonrpc: "2.0",
+          id: `list-${randomUUID()}`,
+          method: "tools/list",
+          params: rawParams ?? {},
+        },
+        {
+          tools: "hybrid",
+          meta: true,
+          onResponseHeaders: (headers) => {
+            observedHeaderVersion = this.#extractObservedCatalogVersion(headers);
+          },
+        },
+      );
+
+      if (hybridResp?.error) {
+        throw new Error(
+          hybridResp.error.message ?? "Upstream hybrid tools/list failed",
         );
-        if (block.blocked) continue;
-        if (!this.#lookupCatalogAction(catalog, canonicalCandidate)) continue;
       }
 
-      const cleaned: Record<string, unknown> = { ...tool };
-      if (cleaned["_meta"] && typeof cleaned["_meta"] === "object") {
-        const metaCopy = { ...(cleaned["_meta"] as Record<string, unknown>) };
-        delete metaCopy["owneverything/action"];
-        delete metaCopy["owneverything/catalogVersion"];
-        if (Object.keys(metaCopy).length === 0) {
-          delete cleaned["_meta"];
-        } else {
-          cleaned["_meta"] = metaCopy;
+      const upstreamVersion =
+        observedHeaderVersion ??
+        this.#extractObservedCatalogVersion(undefined, hybridResp?.result);
+      if (
+        upstreamVersion &&
+        catalog.catalogVersion !== null &&
+        upstreamVersion !== catalog.catalogVersion
+      ) {
+        this.#requireValidSessionForUpstream(session, activeTurnId);
+        catalog = await this.#ensureCatalog(conn, true);
+      }
+
+      const rawTools = Array.isArray(hybridResp?.result?.tools)
+        ? hybridResp.result.tools
+        : [];
+
+      for (const tool of rawTools) {
+        if (!tool || typeof tool !== "object") continue;
+        const name = typeof tool["name"] === "string" ? tool["name"] : "";
+        if (!name) continue;
+
+        if (!HYBRID_META_TOOLS.has(name)) {
+          const metaAction = (
+            tool["_meta"] as Record<string, unknown> | undefined
+          )?.["owneverything/action"] as Record<string, unknown> | undefined;
+          const canonicalCandidate =
+            typeof metaAction?.["canonicalName"] === "string"
+              ? metaAction["canonicalName"]
+              : (this.#lookupCatalogAction(catalog, name)?.canonicalName ?? name);
+          const block = evaluateHardBlock(
+            canonicalCandidate,
+            session.principalKind,
+            session.triggerKind,
+          );
+          if (block.blocked) continue;
+          if (!this.#lookupCatalogAction(catalog, canonicalCandidate)) continue;
+        }
+
+        const cleaned: Record<string, unknown> = { ...tool };
+        if (cleaned["_meta"] && typeof cleaned["_meta"] === "object") {
+          const metaCopy = { ...(cleaned["_meta"] as Record<string, unknown>) };
+          delete metaCopy["owneverything/action"];
+          delete metaCopy["owneverything/catalogVersion"];
+          if (Object.keys(metaCopy).length === 0) {
+            delete cleaned["_meta"];
+          } else {
+            cleaned["_meta"] = metaCopy;
+          }
+        }
+        filteredTools.push(cleaned);
+      }
+    } catch (err) {
+      const localConn = this.#requireValidSessionForLocalTools(
+        session,
+        activeTurnId,
+      );
+      if (
+        session.referenceRoots.length === 0 ||
+        (err instanceof GatewayAuthError && localConn.status !== "offline")
+      ) {
+        throw err;
+      }
+    }
+
+    if (
+      session.referenceRoots.length > 0 &&
+      session.executionPolicy.workspaceAuthority.read === "allow"
+    ) {
+      const existingNames = new Set(
+        filteredTools
+          .map((t) => (typeof t["name"] === "string" ? t["name"] : ""))
+          .filter(Boolean),
+      );
+      for (const refTool of getReferenceToolDescriptors()) {
+        const refName = String(refTool["name"]);
+        if (!existingNames.has(refName)) {
+          filteredTools.push(refTool);
         }
       }
-      filteredTools.push(cleaned);
     }
 
     return { tools: filteredTools };
@@ -2003,6 +2118,148 @@ export class SemanticMcpGateway {
         : {};
 
     const activeTurnId = capturedTurnId;
+
+    // 0. Host-mediated read-only reference repository tools (intercepted before upstream checks)
+    if (isReferenceToolName(toolName)) {
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected before local reference tool execution");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+      if (session.referenceRoots.length === 0) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `UNKNOWN_ACTION: Reference tool "${toolName}" is unavailable because no reference repositories are attached to this turn`,
+            },
+          ],
+        };
+      }
+      const readPolicyDecision = session.executionPolicy.workspaceAuthority.read;
+      if (readPolicyDecision !== "allow") {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `DENIED: Reference tool "${toolName}" requires read='allow' (got '${String(readPolicyDecision)}')`,
+            },
+          ],
+        };
+      }
+
+      const toolCallId =
+        typeof params._meta?.["toolCallId"] === "string" &&
+        params._meta["toolCallId"].trim()
+          ? params._meta["toolCallId"].trim()
+          : typeof rpcId === "string" || typeof rpcId === "number"
+            ? String(rpcId)
+            : randomUUID();
+      const inputSummary = summarizeInput(rawArgs);
+
+      const startedEv = await this.#store.appendThreadEvent({
+        threadId: session.threadId,
+        turnId: activeTurnId,
+        providerSessionId: session.sessionId,
+        kind: "tool_call",
+        payload: {
+          toolCallId,
+          toolName,
+          canonicalAction: toolName,
+          riskTier: "read",
+          inputSummary,
+          status: "started",
+        },
+      });
+      this.#hooks.onThreadEvent?.(startedEv);
+
+      // Re-verify session/turn/connection after async event persistence and before I/O
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected before reference tool I/O");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+
+      const abortController = new AbortController();
+      const unsubDisc = connTracker.onDisconnect(() => {
+        abortController.abort();
+      });
+
+      let result: Awaited<ReturnType<typeof executeReferenceToolAsync>>;
+      try {
+        result = await executeReferenceToolAsync(toolName, rawArgs, {
+          referenceRoots: session.referenceRoots,
+          getGrantedFolders: () => {
+            if (connTracker.isDisconnected()) {
+              return [];
+            }
+            this.#requireValidSessionForLocalTools(session, activeTurnId);
+            return session.getGrantedFolders();
+          },
+          signal: abortController.signal,
+        });
+      } finally {
+        unsubDisc();
+      }
+
+      // Re-verify session/turn/generation/disconnect AFTER I/O and BEFORE returning data
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected during local reference tool execution");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+
+      const textOut = result.content[0]?.text ?? "";
+      let outputFields: Record<string, unknown> = {};
+      if (result.isError) {
+        outputFields = { error: textOut };
+      } else if (textOut.length > 0) {
+        const spill = await this.#store.spillBlob(textOut);
+        outputFields = spill.spilled
+          ? {
+              output: spill.preview,
+              outputBlobPath: spill.blobPath,
+              outputByteLen: spill.byteLen,
+              outputTruncated: true,
+            }
+          : { output: textOut };
+      }
+
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected before returning reference tool output");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+
+      const doneEv = await this.#store.appendThreadEvent({
+        threadId: session.threadId,
+        turnId: activeTurnId,
+        providerSessionId: session.sessionId,
+        kind: "tool_call",
+        payload: {
+          toolCallId,
+          toolName,
+          canonicalAction: toolName,
+          riskTier: "read",
+          inputSummary,
+          status: result.isError ? "failed" : "succeeded",
+          ...outputFields,
+        },
+      });
+      this.#hooks.onThreadEvent?.(doneEv);
+
+      // Final post-persistence revalidation immediately before returning local reference data
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected before returning reference tool output");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+      if (!result.isError) {
+        const finalGrants = session.getGrantedFolders();
+        for (const root of session.referenceRoots) {
+          assertGrantedWorkingDir(root.rootPath, finalGrants);
+        }
+      }
+      return result;
+    }
+
     const { conn, client } = this.#requireValidSessionForUpstream(
       session,
       activeTurnId,
@@ -2461,7 +2718,10 @@ export class SemanticMcpGateway {
 
     if (!isGatedExecution) {
       // Permitted read action
-      this.#requireValidSessionForUpstream(session, activeTurnId);
+      const initialLive = this.#requireValidSessionForUpstream(
+        session,
+        activeTurnId,
+      );
       let observedHeaders: Headers | undefined;
       const upstream = await client.callMcp<{
         result?: unknown;
@@ -2491,6 +2751,36 @@ export class SemanticMcpGateway {
             },
           ],
         };
+      }
+      const readResult = upstream?.result as
+        | { isError?: boolean; content?: unknown; structuredContent?: unknown }
+        | undefined;
+      if (readResult && readResult.isError !== true) {
+        const refs = extractRecordReferences(
+          resolvedMeta.canonicalName,
+          readResult,
+        );
+        if (refs.length > 0) {
+          const workspaceId =
+            this.#registry.getConnection(session.workspaceConnectionId)
+              ?.installationId ?? initialLive.conn.installationId;
+          for (const ref of refs) {
+            try {
+              const attached = await this.#store.upsertThreadRecord({
+                threadId: session.threadId,
+                workspaceId,
+                module: ref.module,
+                entity: ref.type,
+                recordId: ref.id,
+                label: ref.label ?? `${ref.type} ${ref.id}`,
+                linkRole: "referenced",
+              });
+              this.#hooks.onThreadEvent?.(attached.event);
+            } catch {
+              // Best-effort record attachment
+            }
+          }
+        }
       }
       return upstream?.result ?? { content: [] };
     }
@@ -3041,6 +3331,7 @@ export class SemanticMcpGateway {
               entity: ref.type,
               recordId: ref.id,
               label: ref.label ?? `${ref.type} ${ref.id}`,
+              linkRole: "referenced",
             });
             this.#hooks.onThreadEvent?.(attached.event);
           } catch {

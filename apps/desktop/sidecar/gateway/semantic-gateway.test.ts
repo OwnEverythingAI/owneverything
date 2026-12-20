@@ -2541,4 +2541,500 @@ describe("SemanticMcpGateway", () => {
       await store.close();
     }
   });
+
+  it("M3A: exposes and executes oe_ref_* tools before upstream/catalog checks (including when offline), enforces grants/fencing, and writes linkRole='referenced' without downgrading primary/linked records", async () => {
+    const appDataDir = makeTempDir("oe-gw-m3a-");
+    const refRepoDir = makeTempDir("oe-gw-ref-repo-");
+    fs.mkdirSync(path.join(refRepoDir, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(refRepoDir, "src", "auth.ts"),
+      "export function verifyToken() {\n  return 'ok';\n}\n",
+      "utf8",
+    );
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const upstream = await startMockWorkspaceServer({
+      onToolCall: async (name) => {
+        if (name === "crm_deal_search") {
+          const deals = [
+            { id: "deal-primary-existing", name: "Primary Deal" },
+            { id: "deal-linked-existing", name: "Linked Deal" },
+            { id: "deal-auto-referenced", name: "Auto Referenced Deal" },
+          ];
+          return {
+            content: [{ type: "text", text: JSON.stringify({ deals }) }],
+            structuredContent: { deals },
+          };
+        }
+        return { content: [{ type: "text", text: "{}" }] };
+      },
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const emitted: ThreadEvent[] = [];
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: {
+        onThreadEvent: (e) => emitted.push(e),
+      },
+    });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        upstream.baseUrl,
+        { threadId: "th-gw-m3a", turnId: "turn-gw-m3a" },
+      );
+
+      // Seed existing primary and linked records before auto-extraction
+      await store.upsertThreadRecord({
+        threadId,
+        workspaceId: conn.installationId!,
+        module: "crm",
+        entity: "deal",
+        recordId: "deal-primary-existing",
+        label: "Primary Deal",
+        linkRole: "primary",
+      });
+      await store.upsertThreadRecord({
+        threadId,
+        workspaceId: conn.installationId!,
+        module: "crm",
+        entity: "deal",
+        recordId: "deal-linked-existing",
+        label: "Linked Deal",
+        linkRole: "linked",
+      });
+
+      let activeGrants = [fs.realpathSync(refRepoDir)];
+      const refRoots = [
+        {
+          repositoryId: "repo-ref-1",
+          shortTag: "ref-repo",
+          name: "ref-repo",
+          rootPath: fs.realpathSync(refRepoDir),
+        },
+      ];
+
+      const session = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "folder-read",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        referenceRoots: refRoots,
+        getGrantedFolders: () => activeGrants,
+      });
+
+      // 1. tools/list appends oe_ref_* alongside upstream tools
+      const listRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "list-1",
+          method: "tools/list",
+        }),
+      });
+      assert.equal(listRes.status, 200);
+      const listJson = (await listRes.json()) as {
+        result: { tools: Array<{ name: string }> };
+      };
+      const listedNames = listJson.result.tools.map((t) => t.name);
+      assert.ok(listedNames.includes("oe_ref_list_files"));
+      assert.ok(listedNames.includes("oe_ref_read_file"));
+      assert.ok(listedNames.includes("oe_ref_search"));
+      assert.ok(listedNames.includes("crm_deal_search"));
+
+      // 2. tools/call on oe_ref_* intercepts before upstream, emits tool_call (read), and writes zero tool_executions
+      const upstreamBeforeRef = upstream.upstreamToolCalls.length;
+      const readRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "ref-read-1",
+          method: "tools/call",
+          params: {
+            name: "oe_ref_read_file",
+            arguments: { repoTagOrId: "repo-ref-1", relativePath: "src/auth.ts" },
+          },
+        }),
+      });
+      assert.equal(readRes.status, 200);
+      const readJson = (await readRes.json()) as {
+        result: {
+          isError?: boolean;
+          content: Array<{ text: string }>;
+          structuredContent: { content: string };
+        };
+      };
+      assert.notEqual(readJson.result.isError, true);
+      assert.match(readJson.result.structuredContent.content, /verifyToken/);
+      assert.equal(upstream.upstreamToolCalls.length, upstreamBeforeRef);
+
+      const searchRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "ref-search-1",
+          method: "tools/call",
+          params: {
+            name: "oe_ref_search",
+            arguments: { query: "verifyToken" },
+          },
+        }),
+      });
+      assert.equal(searchRes.status, 200);
+      const searchJson = (await searchRes.json()) as {
+        result: { structuredContent: { hits: Array<{ path: string }> } };
+      };
+      assert.equal(searchJson.result.structuredContent.hits[0]?.path, "src/auth.ts");
+      assert.ok(
+        emitted.some(
+          (e) =>
+            e.kind === "tool_call" &&
+            e.payload.toolName === "oe_ref_read_file" &&
+            e.payload.riskTier === "read",
+        ),
+      );
+
+      const snapBeforeUpstream = await store.getThreadSnapshot(threadId);
+      assert.equal(
+        snapBeforeUpstream.toolExecutions.filter(
+          (te) =>
+            te.canonicalAction.startsWith("oe_ref_") ||
+            te.viaTool.startsWith("oe_ref_"),
+        ).length,
+        0,
+      );
+
+      // 3. Revoking folder grant immediately blocks subsequent oe_ref_* calls
+      activeGrants = [];
+      const revokedGrantRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "ref-read-revoked",
+          method: "tools/call",
+          params: {
+            name: "oe_ref_read_file",
+            arguments: { repoTagOrId: "repo-ref-1", relativePath: "src/auth.ts" },
+          },
+        }),
+      });
+      assert.equal(revokedGrantRes.status, 200);
+      const revokedGrantJson = (await revokedGrantRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(revokedGrantJson.result.isError, true);
+      assert.match(revokedGrantJson.result.content[0]!.text, /NO_GRANTED_FOLDERS|FOLDER_NOT_GRANTED/);
+      activeGrants = [fs.realpathSync(refRepoDir)];
+
+      // 4. Upstream record auto-extraction writes linkRole='referenced' without downgrading primary/linked
+      const dealCallRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "deal-search-1",
+          method: "tools/call",
+          params: {
+            name: "crm_deal_search",
+            arguments: { query: "Deal" },
+          },
+        }),
+      });
+      assert.equal(dealCallRes.status, 200);
+      const dealJson = (await dealCallRes.json()) as {
+        result: { isError?: boolean; content?: Array<{ text: string }> };
+      };
+      assert.notEqual(
+        dealJson.result.isError,
+        true,
+        `Unexpected crm_deal_search error: ${dealJson.result.content?.[0]?.text}`,
+      );
+      const snapAfterDeal = await store.getThreadSnapshot(threadId);
+      const byId = new Map(
+        snapAfterDeal.records.map((r) => [r.recordId, r.linkRole]),
+      );
+      assert.equal(byId.get("deal-primary-existing"), "primary");
+      assert.equal(byId.get("deal-linked-existing"), "linked");
+      assert.equal(byId.get("deal-auto-referenced"), "referenced");
+
+      // 5. Offline WorkspaceConnection gracefully serves oe_ref_* tools when referenceRoots.length > 0
+      await upstream.close();
+      await registry.markOffline(conn.id);
+      assert.equal(registry.getConnection(conn.id)?.status, "offline");
+
+      const offlineSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "folder-read",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        referenceRoots: refRoots,
+        getGrantedFolders: () => activeGrants,
+      });
+
+      const offlineListRes = await fetch(offlineSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${offlineSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "offline-list",
+          method: "tools/list",
+        }),
+      });
+      assert.equal(offlineListRes.status, 200);
+      const offlineListJson = (await offlineListRes.json()) as {
+        result: { tools: Array<{ name: string }> };
+      };
+      assert.deepEqual(
+        offlineListJson.result.tools.map((t) => t.name),
+        ["oe_ref_list_files", "oe_ref_read_file", "oe_ref_search"],
+      );
+
+      const offlineCallRes = await fetch(offlineSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${offlineSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "offline-read",
+          method: "tools/call",
+          params: {
+            name: "oe_ref_list_files",
+            arguments: { repoTagOrId: "repo-ref-1" },
+          },
+        }),
+      });
+      assert.equal(offlineCallRes.status, 200);
+      const offlineCallJson = (await offlineCallRes.json()) as {
+        result: { structuredContent: { entries: Array<{ path: string }> } };
+      };
+      assert.ok(
+        offlineCallJson.result.structuredContent.entries.some(
+          (e) => e.path === "src/auth.ts",
+        ),
+      );
+
+      // 6. Fencing turn or revoking connection rejects subsequent oe_ref_* calls with 401
+      gateway.fenceTurn(offlineSession.sessionId, turnId);
+      const fencedRes = await fetch(offlineSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${offlineSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "offline-fenced",
+          method: "tools/call",
+          params: { name: "oe_ref_list_files", arguments: {} },
+        }),
+      });
+      assert.equal(fencedRes.status, 401);
+
+      await registry.unpairWorkspace(conn.id);
+      assert.throws(
+        () =>
+          gateway.issueSession({
+            threadId,
+            turnId,
+            workspaceConnectionId: conn.id,
+            memberId: conn.memberId,
+            generation: conn.generation,
+            executionPolicy: {
+              workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+              capabilityProfile: "folder-read",
+            },
+            principalKind: "human",
+            triggerKind: "user_message",
+            referenceRoots: refRoots,
+          }),
+        /not active|not connected|revoked/i,
+      );
+    } finally {
+      await gateway.close();
+      await upstream.close();
+      await store.close();
+    }
+  });
+
+  it("Astra #4 & #10: rejects oe_ref_* when workspaceAuthority.read is 'confirm' and aborts mid-call if session/turn is invalidated", async () => {
+    const appDataDir = makeTempDir("oe-gw-ref-policy-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const upstream = await startMockWorkspaceServer();
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+    const grantedDir = makeTempDir("oe-gw-ref-grant-");
+    const refDir = path.join(grantedDir, "ref-repo");
+    fs.mkdirSync(refDir, { recursive: true });
+    fs.writeFileSync(path.join(refDir, "note.md"), "secret note\n");
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        upstream.baseUrl,
+      );
+
+      // 1. workspaceAuthority.read = "confirm" omits oe_ref_* from tools/list and denies tools/call
+      const confirmSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: {
+            ...DEFAULT_WORKSPACE_AUTHORITY,
+            read: "confirm",
+          },
+          capabilityProfile: "folder-read",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        referenceRoots: [
+          {
+            repositoryId: "wrep_ref_confirm",
+            shortTag: "rc",
+            name: "Ref Confirm",
+            rootPath: refDir,
+          },
+        ],
+        getGrantedFolders: () => [grantedDir],
+      });
+
+      const listRes = await fetch(confirmSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${confirmSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "list-confirm", method: "tools/list" }),
+      });
+      assert.equal(listRes.status, 200);
+      const listJson = (await listRes.json()) as {
+        result: { tools: Array<{ name: string }> };
+      };
+      assert.equal(
+        listJson.result.tools.some((t) => t.name.startsWith("oe_ref_")),
+        false,
+      );
+
+      const callConfirmRes = await fetch(confirmSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${confirmSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "call-confirm",
+          method: "tools/call",
+          params: { name: "oe_ref_list_files", arguments: {} },
+        }),
+      });
+      const callConfirmJson = (await callConfirmRes.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(callConfirmJson.result.isError, true);
+      assert.match(callConfirmJson.result.content[0]!.text, /requires read='allow'/i);
+
+      // 2. Grant revoked mid-call (before returning local data) rejects with 403 / error
+      let grantActive = true;
+      const allowSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "folder-read",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        referenceRoots: [
+          {
+            repositoryId: "wrep_ref_allow",
+            shortTag: "ra",
+            name: "Ref Allow",
+            rootPath: refDir,
+          },
+        ],
+        getGrantedFolders: () => {
+          if (!grantActive) return [];
+          // First read sees [grantedDir]; fence the turn during read so post-I/O revalidation catches it
+          grantActive = false;
+          return [grantedDir];
+        },
+      });
+      const midRevokeRes = await fetch(allowSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${allowSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "mid-revoke",
+          method: "tools/call",
+          params: { name: "oe_ref_read_file", arguments: { repoTagOrId: "ra", relativePath: "note.md" } },
+        }),
+      });
+      const midRevokeJson = (await midRevokeRes.json()) as {
+        result?: { isError?: boolean; content?: Array<{ text: string }> };
+        error?: { code: number; message: string };
+      };
+      assert.ok(midRevokeJson.result?.isError === true || midRevokeJson.error !== undefined);
+    } finally {
+      await gateway.close();
+      await upstream.close();
+      await store.close();
+    }
+  });
 });

@@ -11,23 +11,33 @@ import {
 } from "../App.tsx";
 import type {
   LocalModeStatus,
+  ThreadRecord,
   ThreadSummary,
   ThreadTurn,
+  WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
 import { AppViewport, formatOAuthHost } from "./AppViewport.tsx";
+import { ContextRail } from "./ContextRail.tsx";
 import {
   PairWorkspaceModal,
   validateWorkspaceUrlInput,
 } from "./PairWorkspaceModal.tsx";
 import { Rail } from "./Rail.tsx";
+import { SearchPalette } from "./SearchPalette.tsx";
 import {
   Sidebar,
+  buildSidebarSections,
   buildWorkspaceOptions,
+  getExplicitProjectLabelForThread,
   isHiddenLegacyEmptyThread,
   type SidebarWorkspaceOption,
 } from "./Sidebar.tsx";
 import { SettingsView } from "./SettingsView.tsx";
-import { ThreadCanvas, type ThreadCanvasProps } from "./ThreadCanvas.tsx";
+import {
+  SuggestedSubthreadsCard,
+  ThreadCanvas,
+  type ThreadCanvasProps,
+} from "./ThreadCanvas.tsx";
 
 const SAMPLE_WORKSPACES: readonly SidebarWorkspaceOption[] = [
   {
@@ -873,7 +883,7 @@ describe("True Single-Rail Desktop Shell", () => {
     );
     assert.match(
       revokedHtml,
-      /<button[^>]*aria-label="Attach file"[^>]*disabled=""/,
+      /<button[^>]*aria-label="Attach folder or option"[^>]*disabled=""/,
     );
 
     // 6. .modal-backdrop renders directly under <section className="main"> outside .comp (no createPortal)
@@ -1592,7 +1602,7 @@ describe("True Single-Rail Desktop Shell", () => {
     );
     assert.equal(canvasSource.includes("Folder read"), false);
     assert.equal(canvasSource.includes("Folder write"), false);
-    assert.match(canvasSource, /Attach folder \/ repo…/);
+    assert.match(canvasSource, /Workspace repos &amp; folders|Workspace repos & folders/);
     assert.match(canvasSource, /Use isolated Git worktree/);
     assert.match(canvasSource, /Confirm Full access/);
     assert.match(canvasSource, /Confirm local folder access/);
@@ -1939,5 +1949,1521 @@ describe("True Single-Rail Desktop Shell", () => {
     assert.match(settingsHtml, /discovery: fallback/);
     assert.match(settingsHtml, /not installed/);
     assert.match(settingsHtml, /sign in required/);
+  });
+});
+
+describe("M2B + M3C Multi-Repo & Explicit Subthreads Shell", () => {
+  const repoOe: WorkspaceRepositoryWithCheckout = {
+    repository: {
+      id: "repo_oe",
+      workspaceConnectionId: "ws_north",
+      kind: "git",
+      name: "owneverything",
+      shortTag: "oe",
+      normalizedRemoteUrl: "github.com/acme/owneverything",
+      scmHost: "github.com",
+      externalRepoFullName: "acme/owneverything",
+      externalRepoId: null,
+      archivedAt: null,
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+    },
+    checkouts: [
+      {
+        id: "chk_oe",
+        repositoryId: "repo_oe",
+        workspaceConnectionId: "ws_north",
+        memberId: "mem_1",
+        canonicalPath: "/Users/dev/code/owneverything",
+        grantRef: "grant_oe",
+        isPrimaryCheckout: true,
+        validationState: "valid",
+        detectedRemoteUrl: "https://github.com/acme/owneverything.git",
+        currentBranch: "main",
+        headSha: "1112223",
+        dirtyFileCount: 0,
+        activeWorktreeCount: 1,
+        lastInspectedAt: "2026-12-19T00:00:00.000Z",
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-19T00:00:00.000Z",
+      },
+    ],
+    activeCheckout: {
+      id: "chk_oe",
+      repositoryId: "repo_oe",
+      workspaceConnectionId: "ws_north",
+      memberId: "mem_1",
+      canonicalPath: "/Users/dev/code/owneverything",
+      grantRef: "grant_oe",
+      isPrimaryCheckout: true,
+      validationState: "valid",
+      detectedRemoteUrl: "https://github.com/acme/owneverything.git",
+      currentBranch: "main",
+      headSha: "1112223",
+      dirtyFileCount: 0,
+      activeWorktreeCount: 1,
+      lastInspectedAt: "2026-12-19T00:00:00.000Z",
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-19T00:00:00.000Z",
+    },
+  };
+
+  const repoCloud: WorkspaceRepositoryWithCheckout = {
+    repository: {
+      id: "repo_cloud",
+      workspaceConnectionId: "ws_north",
+      kind: "folder",
+      name: "owneverything-cloud",
+      shortTag: "cloud",
+      normalizedRemoteUrl: null,
+      scmHost: null,
+      externalRepoFullName: null,
+      externalRepoId: null,
+      archivedAt: null,
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+    },
+    checkouts: [
+      {
+        id: "chk_cloud",
+        repositoryId: "repo_cloud",
+        workspaceConnectionId: "ws_north",
+        memberId: "mem_1",
+        canonicalPath: "/Users/dev/docs/cloud-notes",
+        grantRef: "grant_cloud",
+        isPrimaryCheckout: true,
+        validationState: "valid",
+        detectedRemoteUrl: null,
+        currentBranch: null,
+        headSha: null,
+        dirtyFileCount: 0,
+        activeWorktreeCount: 0,
+        lastInspectedAt: null,
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      },
+    ],
+    activeCheckout: null,
+  };
+
+  function makeShellThread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
+    return {
+      id: "th_shell_1",
+      title: "Shell test thread",
+      workspaceConnectionId: "ws_north",
+      archivedAt: null,
+      pinned: false,
+      section: "default",
+      executionPolicy: {
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "business",
+        localApprovalMode: "standard",
+      },
+      environmentKind: "workspace-only",
+      environmentConfig: {},
+      originKind: "user",
+      originRef: null,
+      scheduleId: null,
+      scheduleRunId: null,
+      agentRunId: null,
+      threadKey: null,
+      createdAt: "2026-12-19T00:00:00.000Z",
+      updatedAt: "2026-12-19T12:00:00.000Z",
+      status: "idle",
+      activeTurnId: null,
+      providerId: "claude",
+      model: null,
+      lastSeq: 2,
+      lastReadSeq: 2,
+      unreadCount: 0,
+      pendingInteractionCount: 0,
+      queuedInputCount: 0,
+      hasTurns: true,
+      ...overrides,
+    };
+  }
+
+  it("Sidebar renders .repo-badge, Recent/Repo/Project groups (ignoring incidental referenced records in Project), Needs you tab, and Settings Repos & folders subnav", () => {
+    const leadParent = makeShellThread({
+      id: "th_lead_1",
+      title: "Coordinate multi-repo OAuth",
+      isLead: true,
+      environmentKind: "workspace-only",
+      environmentRoots: [
+        {
+          id: "root_ref_cloud",
+          revisionId: "rev_lead_1",
+          threadId: "th_lead_1",
+          repositoryId: "repo_cloud",
+          checkoutId: "chk_cloud",
+          role: "reference",
+          access: "ro",
+          resolvedRootPath: "/Users/dev/docs/cloud-notes",
+          repoRootPath: "/Users/dev/docs/cloud-notes",
+          worktreePath: null,
+          worktreeBranch: null,
+          baseRef: null,
+          managedWorktree: false,
+          worktreeRemovedAt: null,
+        },
+      ],
+      childCount: 1,
+    });
+    const childWaiting = makeShellThread({
+      id: "th_child_wait",
+      parentThreadId: "th_lead_1",
+      title: "Implement token refresh",
+      status: "waiting_interaction",
+      pendingInteractionCount: 1,
+      environmentKind: "git-worktree",
+      executionPolicy: {
+        ...makeShellThread().executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+      environmentConfig: {
+        repositoryId: "repo_oe",
+        cwd: "/wt/oauth",
+      },
+      environmentRoots: [
+        {
+          id: "root_prim_oe",
+          revisionId: "rev_child_1",
+          threadId: "th_child_wait",
+          repositoryId: "repo_oe",
+          checkoutId: "chk_oe",
+          role: "primary",
+          access: "rw",
+          resolvedRootPath: "/wt/oauth",
+          repoRootPath: "/Users/dev/code/owneverything",
+          worktreePath: "/wt/oauth",
+          worktreeBranch: "wt/oauth",
+          baseRef: "main",
+          managedWorktree: true,
+          worktreeRemovedAt: null,
+        },
+      ],
+    });
+    const incidentalReadThread = makeShellThread({
+      id: "th_incidental",
+      title: "Weekly ops summary",
+    });
+    const explicitProjectThread = makeShellThread({
+      id: "th_explicit",
+      title: "Ship billing v2",
+      environmentKind: "granted-folder",
+      environmentConfig: { repositoryId: "repo_oe" },
+    });
+    const zeroPrimaryRefThread = makeShellThread({
+      id: "th_zero_ref",
+      title: "Review cloud architecture",
+      environmentKind: "granted-folder",
+      executionPolicy: {
+        ...makeShellThread().executionPolicy,
+        capabilityProfile: "folder-read",
+      },
+      environmentConfig: { zeroPrimary: true, cwd: "" },
+      environmentRoots: [
+        {
+          id: "root_zero_ref",
+          revisionId: "rev_zero_1",
+          threadId: "th_zero_ref",
+          repositoryId: "repo_cloud",
+          checkoutId: "chk_cloud",
+          role: "reference",
+          access: "ro",
+          resolvedRootPath: "/Users/dev/docs/cloud-notes",
+          repoRootPath: "/Users/dev/docs/cloud-notes",
+          worktreePath: null,
+          worktreeBranch: null,
+          baseRef: null,
+          managedWorktree: false,
+          worktreeRemovedAt: null,
+        },
+      ],
+    });
+
+    const recordsByThread: Record<string, readonly ThreadRecord[]> = {
+      [incidentalReadThread.id]: [
+        {
+          threadId: incidentalReadThread.id,
+          workspaceId: "ws_north",
+          module: "projects",
+          entity: "project",
+          recordId: "proj_hidden",
+          label: "Incidental Ref Project",
+          linkRole: "referenced",
+          createdAt: "2026-12-19T00:00:00.000Z",
+        },
+      ],
+      [explicitProjectThread.id]: [
+        {
+          threadId: explicitProjectThread.id,
+          workspaceId: "ws_north",
+          module: "projects",
+          entity: "project",
+          recordId: "proj_billing",
+          label: "Billing V2",
+          linkRole: "primary",
+          createdAt: "2026-12-19T00:00:00.000Z",
+        },
+      ],
+    };
+
+    assert.equal(
+      getExplicitProjectLabelForThread(
+        recordsByThread[incidentalReadThread.id],
+      ),
+      null,
+      "Incidental linkRole='referenced' records must NOT group a thread under a Project",
+    );
+    assert.equal(
+      getExplicitProjectLabelForThread(
+        recordsByThread[explicitProjectThread.id],
+      ),
+      "Billing V2",
+    );
+
+    const projectSections = buildSidebarSections({
+      filterMode: "all",
+      threads: [leadParent, childWaiting, incidentalReadThread, explicitProjectThread],
+      groupMode: "project",
+      workspaceRepositories: [repoOe, repoCloud],
+      recordsByThread,
+      nowMs: Date.parse("2026-12-19T15:00:00.000Z"),
+    }).sections;
+    assert.ok(
+      projectSections.some((s) => s.heading === "Billing V2"),
+      "Explicit primary/linked project section must appear",
+    );
+    assert.equal(
+      projectSections.some((s) => s.heading === "Incidental Ref Project"),
+      false,
+      "Referenced project must NOT appear as a Project section",
+    );
+    const noProjectSection = projectSections.find((s) => s.heading === "No project");
+    assert.ok(
+      noProjectSection?.items.some((t) => t.id === incidentalReadThread.id),
+      "Thread with only referenced records belongs under No project",
+    );
+
+    // Task-only threads share a single "Linked tasks" section rather than creating per-task Project groups
+    const taskOnlyA = makeShellThread({ id: "th_task_only_a", title: "Task A work" });
+    const taskOnlyB = makeShellThread({ id: "th_task_only_b", title: "Task B work" });
+    const taskOnlySections = buildSidebarSections({
+      filterMode: "all",
+      threads: [explicitProjectThread, taskOnlyA, taskOnlyB],
+      groupMode: "project",
+      workspaceRepositories: [repoOe, repoCloud],
+      recordsByThread: {
+        ...recordsByThread,
+        [taskOnlyA.id]: [
+          {
+            threadId: taskOnlyA.id,
+            workspaceId: "ws_1",
+            module: "projects",
+            entity: "task",
+            recordId: "task_1",
+            label: "CLOUD-10",
+            linkRole: "linked",
+            createdAt: "2026-12-19T00:00:00.000Z",
+          },
+        ],
+        [taskOnlyB.id]: [
+          {
+            threadId: taskOnlyB.id,
+            workspaceId: "ws_1",
+            module: "projects",
+            entity: "task",
+            recordId: "task_2",
+            label: "CLOUD-11",
+            linkRole: "primary",
+            createdAt: "2026-12-19T00:00:00.000Z",
+          },
+        ],
+      },
+      nowMs: Date.parse("2026-12-19T15:00:00.000Z"),
+    }).sections;
+    assert.equal(
+      taskOnlySections.some((s) => s.heading === "CLOUD-10" || s.heading === "CLOUD-11"),
+      false,
+      "Individual task labels must not become Project group headings",
+    );
+    const linkedTasksSection = taskOnlySections.find(
+      (s) => s.heading === "Linked tasks",
+    );
+    assert.deepEqual(
+      linkedTasksSection?.items.map((t) => t.id).sort(),
+      [taskOnlyA.id, taskOnlyB.id].sort(),
+    );
+
+    const repoSections = buildSidebarSections({
+      filterMode: "all",
+      threads: [leadParent, incidentalReadThread, explicitProjectThread],
+      groupMode: "repo",
+      workspaceRepositories: [repoOe, repoCloud],
+      recordsByThread,
+      nowMs: Date.parse("2026-12-19T15:00:00.000Z"),
+    }).sections;
+    assert.ok(repoSections.some((s) => s.heading === "Pinned"));
+    assert.ok(repoSections.some((s) => s.heading === "owneverything"));
+    assert.ok(repoSections.some((s) => s.heading === "Workspace only"));
+
+    // Cold-boot Project grouping works solely from thread.explicitRecords without recordsByThread
+    const coldBootProjectThread = makeShellThread({
+      id: "th_cold_proj",
+      title: "Cold boot project thread",
+      explicitRecords: [
+        {
+          threadId: "th_cold_proj",
+          workspaceId: "ws_north",
+          module: "projects",
+          entity: "project",
+          recordId: "proj_cold",
+          label: "Cold Boot Project",
+          linkRole: "primary",
+          createdAt: "2026-12-19T00:00:00.000Z",
+        },
+      ],
+    });
+    const coldBootSections = buildSidebarSections({
+      filterMode: "all",
+      threads: [leadParent, coldBootProjectThread],
+      groupMode: "project",
+      workspaceRepositories: [repoOe, repoCloud],
+      recordsByThread: {},
+      nowMs: Date.parse("2026-12-19T15:00:00.000Z"),
+    }).sections;
+    assert.ok(coldBootSections.some((s) => s.heading === "Pinned"));
+    assert.ok(coldBootSections.some((s) => s.heading === "Cold Boot Project"));
+
+    const sidebarHtml = renderToStaticMarkup(
+      createElement(Sidebar, {
+        activeInlineView: "threads",
+        workspaces: SAMPLE_WORKSPACES,
+        activeWorkspaceId: "ws_north",
+        localStatus: STOPPED_LOCAL,
+        threads: [leadParent, childWaiting, explicitProjectThread, zeroPrimaryRefThread],
+        activeThreadId: leadParent.id,
+        workspaceRepositories: [repoOe, repoCloud],
+        recordsByThread,
+        groupMode: "recent",
+        onChangeGroupMode: () => {},
+        onOpenReposSettings: () => {},
+        onCreateThread: () => {},
+        onSelectThread: () => {},
+        onArchiveThread: () => {},
+      }),
+    );
+    assert.match(sidebarHtml, /aria-label="Workspace list options"/);
+    assert.match(sidebarHtml, /Needs you \(1\)/);
+    assert.match(sidebarHtml, /Pinned/);
+    assert.match(sidebarHtml, /class="kc\b/);
+    assert.match(sidebarHtml, /class="kids"/);
+    assert.match(sidebarHtml, /cloud<span class="k">ro<\/span>/);
+
+    const settingsSidebarHtml = renderToStaticMarkup(
+      createElement(Sidebar, {
+        activeInlineView: "settings",
+        workspaces: SAMPLE_WORKSPACES,
+        activeWorkspaceId: "ws_north",
+        localStatus: STOPPED_LOCAL,
+        threads: [],
+        activeThreadId: null,
+        subNavIndex: 1,
+        onCreateThread: () => {},
+        onSelectThread: () => {},
+        onArchiveThread: () => {},
+      }),
+    );
+    assert.match(settingsSidebarHtml, /Repos &amp; folders/);
+  });
+
+  it("ThreadCanvas renders Workspace-only new-thread empty state, topbar child breadcrumb + Lead + .pchip, and removes grantedFolders[0] fallback", () => {
+    const emptyDraftHtml = renderToStaticMarkup(
+      createElement(ThreadCanvas, {
+        workspaceName: "Northstar Studio",
+        workspaceId: "ws_north",
+        composeMode: "draft",
+        thread: null,
+        workspaceRepositories: [repoOe, repoCloud],
+        rememberedDefaults: {
+          workspaceConnectionId: "ws_north",
+          memberId: "mem_1",
+          connectionGeneration: 1,
+          providerId: "claude",
+          model: null,
+          effort: null,
+          environmentKind: "workspace-only",
+          folderPath: null,
+          preferWorktree: true,
+          localApprovalMode: "standard",
+          autoAcceptEditsOptIn: false,
+          environmentSelection: {
+            mode: "repos",
+            primaryRepositoryId: "repo_oe",
+            worktree: true,
+            referenceRepositoryIds: ["repo_cloud"],
+          },
+          updatedAt: "2026-12-19T00:00:00.000Z",
+        },
+        messages: [],
+        turns: [],
+        streamingDelta: null,
+        interactions: [],
+        queuedInputs: [],
+        records: [],
+        toolExecutions: [],
+        rateLimitState: null,
+        principalMismatchError: null,
+        draftText: "",
+        scrollOffset: 0,
+        snapshotLoaded: true,
+        unreadCutoffSeq: null,
+        stagedAttachments: [],
+        contextRailOpen: false,
+        providers: [
+          {
+            id: "claude",
+            displayName: "Claude Code",
+            supportedProfiles: ["business", "code-execution"],
+            streaming: true,
+            durableResume: true,
+            cooperativeInterrupt: true,
+            steerWhileRunning: false,
+            compaction: false,
+            supportsMcpHttp: true,
+          },
+        ],
+        providerHealthById: {},
+        grantedFolders: ["/Users/dev/code/should-never-preselect"],
+        operationsByKey: {},
+        onToggleContextRail: () => {},
+        onCreateThread: async () => {},
+        onSendTurn: async () => {},
+        onEnqueueFollowUp: async () => {},
+        onAddGrantedFolder: async () => null,
+        onInspectGitRepo: async () => ({
+          isGitRepo: true,
+          repoRoot: "/Users/dev/code/owneverything",
+          currentBranch: "main",
+          headSha: "1112223",
+          isDetached: false,
+          dirtyFileCount: 0,
+          branches: ["main"],
+        }),
+        onUpdateThreadEnvironment: async () => {},
+        onEditQueuedInput: async () => {},
+        onReorderQueuedInput: async () => {},
+        onCancelQueuedInput: async () => {},
+        onInterruptTurn: async () => {},
+        onResolveInteraction: async () => {},
+        onDraftChange: () => {},
+        onScrollOffsetChange: () => {},
+        onStageAttachment: async () => ({ threadId: "th_1" }),
+        onRemoveStagedAttachment: async () => {},
+        onOpenExternalUrl: () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.match(emptyDraftHtml, /New thread in Northstar Studio/);
+    assert.match(
+      emptyDraftHtml,
+      /Starts as Workspace only: OwnEverything data, no local files\./,
+    );
+    assert.match(emptyDraftHtml, /Add code/);
+    assert.match(emptyDraftHtml, /last used/);
+    assert.match(emptyDraftHtml, /Choose repos…/);
+    assert.doesNotMatch(
+      emptyDraftHtml,
+      /should-never-preselect/,
+      "Draft composer must NEVER silently preselect grantedFolders[0]",
+    );
+
+    const parentThread = makeShellThread({
+      id: "th_lead_top",
+      title: "Roll out Billing V2",
+      isLead: true,
+    });
+    const childThread = makeShellThread({
+      id: "th_child_top",
+      parentThreadId: "th_lead_top",
+      title: "Fix Stripe webhook",
+      environmentKind: "git-worktree",
+      executionPolicy: {
+        ...makeShellThread().executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+      environmentConfig: { repositoryId: "repo_oe", branch: "wt/stripe" },
+    });
+
+    const childTopbarHtml = renderToStaticMarkup(
+      createElement(ThreadCanvas, {
+        workspaceName: "Northstar Studio",
+        workspaceId: "ws_north",
+        composeMode: "thread",
+        thread: childThread,
+        parentThread,
+        workspaceRepositories: [repoOe],
+        panelHasChanges: true,
+        panelRepoCount: 1,
+        messages: [],
+        turns: [],
+        streamingDelta: null,
+        interactions: [],
+        queuedInputs: [],
+        records: [
+          {
+            threadId: childThread.id,
+            workspaceId: "ws_north",
+            module: "projects",
+            entity: "task",
+            recordId: "task_1",
+            label: "OE-42 Webhook retry",
+            linkRole: "primary",
+            createdAt: "2026-12-19T00:00:00.000Z",
+          },
+        ],
+        toolExecutions: [],
+        rateLimitState: null,
+        principalMismatchError: null,
+        draftText: "",
+        scrollOffset: 0,
+        snapshotLoaded: true,
+        unreadCutoffSeq: null,
+        stagedAttachments: [],
+        contextRailOpen: false,
+        providers: [
+          {
+            id: "codex",
+            displayName: "Codex",
+            supportedProfiles: ["business", "code-execution"],
+            supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+            shellSandboxEnforced: true,
+            streaming: true,
+            durableResume: true,
+            cooperativeInterrupt: true,
+            steerWhileRunning: true,
+            compaction: false,
+            supportsMcpHttp: true,
+          },
+        ],
+        providerHealthById: {},
+        grantedFolders: [],
+        operationsByKey: {},
+        onToggleContextRail: () => {},
+        onCreateThread: async () => {},
+        onSendTurn: async () => {},
+        onEnqueueFollowUp: async () => {},
+        onAddGrantedFolder: async () => null,
+        onInspectGitRepo: async () => ({
+          isGitRepo: true,
+          repoRoot: "/Users/dev/code/owneverything",
+          currentBranch: "main",
+          headSha: "1112223",
+          isDetached: false,
+          dirtyFileCount: 0,
+          branches: ["main"],
+        }),
+        onUpdateThreadEnvironment: async () => {},
+        onEditQueuedInput: async () => {},
+        onReorderQueuedInput: async () => {},
+        onCancelQueuedInput: async () => {},
+        onInterruptTurn: async () => {},
+        onResolveInteraction: async () => {},
+        onDraftChange: () => {},
+        onScrollOffsetChange: () => {},
+        onStageAttachment: async () => ({ threadId: "th_1" }),
+        onRemoveStagedAttachment: async () => {},
+        onOpenExternalUrl: () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.match(childTopbarHtml, /Roll out Billing V2/);
+    assert.match(childTopbarHtml, /Fix Stripe webhook/);
+    assert.match(childTopbarHtml, /class="tchip"/);
+    assert.match(childTopbarHtml, /OE-42 Webhook retry/);
+    assert.match(childTopbarHtml, /class="pchip"/);
+    assert.match(childTopbarHtml, /Changes/);
+
+    const canvasSource = fs.readFileSync(
+      path.join(
+        path.dirname(new URL(import.meta.url).pathname),
+        "ThreadCanvas.tsx",
+      ),
+      "utf8",
+    );
+    assert.equal(
+      canvasSource.includes("grantedFolders[0]"),
+      false,
+      "ThreadCanvas.tsx must never reference grantedFolders[0]",
+    );
+    assert.match(
+      canvasSource,
+      /Codex's OS sandbox prevents writes outside your primary repo\/worktree \(with temp-dir and Full-access escalation caveats\)\./,
+    );
+    assert.match(
+      canvasSource,
+      /runs shell commands as your OS user, so treat read-only here as a guardrail and not a sandbox\./,
+    );
+
+    // Astra #8: SuggestedSubthreadsCard displays full normalized prompt, Direct checkout warning, and blocks full-access
+    const sugHtml = renderToStaticMarkup(
+      createElement(SuggestedSubthreadsCard, {
+        cardKey: "sug_astra8",
+        parentThread: makeShellThread({ id: "th_lead_s", isLead: true }),
+        suggestions: [
+          {
+            id: "s1",
+            title: "Patch gateway",
+            description: "Summary only",
+            prompt: "Edit packages/gateway/src/auth.ts and run tests",
+            repositoryId: "repo_oe",
+            useWorktree: false,
+            localApprovalMode: "full-access",
+          },
+        ],
+        workspaceRepositories: [repoOe, repoCloud],
+        childThreads: [],
+        onSpawnChildBatch: async () => ({} as never),
+      }),
+    );
+    assert.match(sugHtml, /Prompt:/);
+    assert.match(sugHtml, /Edit packages\/gateway\/src\/auth\.ts and run tests/);
+    assert.match(sugHtml, /Direct checkout/);
+    assert.match(sugHtml, /full-access blocked/);
+
+    // Gate: non-Lead / child threads never parse coordinator JSON blocks as cards
+    const nonLeadWithFenceHtml = renderToStaticMarkup(
+      createElement(ThreadCanvas, {
+        workspaceName: "Northstar Studio",
+        workspaceId: "ws_north",
+        composeMode: "thread",
+        thread: makeShellThread({ id: "th_nonlead", isLead: false }),
+        messages: [
+          {
+            id: "m_fence",
+            threadId: "th_nonlead",
+            turnId: "t_1",
+            role: "assistant",
+            content: {
+              text: "```oe-subthreads\n[{\"title\":\"Sneaky\",\"description\":\"Should stay code\"}]\n```",
+            },
+            attachments: [],
+            blobPath: null,
+            seq: 1,
+            finalized: true,
+            createdAt: "2026-12-19T00:00:00.000Z",
+            updatedAt: "2026-12-19T00:00:00.000Z",
+          },
+        ],
+        turns: [],
+        streamingDelta: null,
+        interactions: [],
+        queuedInputs: [],
+        records: [],
+        toolExecutions: [],
+        rateLimitState: null,
+        principalMismatchError: null,
+        draftText: "",
+        scrollOffset: 0,
+        snapshotLoaded: true,
+        unreadCutoffSeq: null,
+        stagedAttachments: [],
+        contextRailOpen: false,
+        providers: [
+          {
+            id: "claude",
+            displayName: "Claude Code",
+            supportedProfiles: ["business", "code-execution"],
+            streaming: true,
+            durableResume: true,
+            cooperativeInterrupt: true,
+            steerWhileRunning: false,
+            compaction: false,
+            supportsMcpHttp: true,
+          },
+        ],
+        providerHealthById: {},
+        grantedFolders: [],
+        operationsByKey: {},
+        onToggleContextRail: () => {},
+        onCreateThread: async () => {},
+        onSendTurn: async () => {},
+        onEnqueueFollowUp: async () => {},
+        onAddGrantedFolder: async () => null,
+        onInspectGitRepo: async () => ({
+          isGitRepo: true,
+          repoRoot: "/Users/dev/code/owneverything",
+          currentBranch: "main",
+          headSha: "1112223",
+          isDetached: false,
+          dirtyFileCount: 0,
+          branches: ["main"],
+        }),
+        onUpdateThreadEnvironment: async () => {},
+        onEditQueuedInput: async () => {},
+        onReorderQueuedInput: async () => {},
+        onCancelQueuedInput: async () => {},
+        onInterruptTurn: async () => {},
+        onResolveInteraction: async () => {},
+        onDraftChange: () => {},
+        onScrollOffsetChange: () => {},
+        onStageAttachment: async () => ({ threadId: "th_nonlead" }),
+        onRemoveStagedAttachment: async () => {},
+        onOpenExternalUrl: () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.doesNotMatch(nonLeadWithFenceHtml, /Suggested subthreads/);
+  });
+
+  it("ContextRail renders Subthreads/Changes/Context tabs, bubbled child approvals, Peek drawer, and responsive <940px styles", () => {
+    const leadThread = makeShellThread({
+      id: "th_lead_ctx",
+      title: "Ship multi-repo feature",
+      isLead: true,
+      environmentKind: "workspace-only",
+      environmentRoots: [
+        {
+          id: "root_ref_1",
+          revisionId: "rev_ctx_1",
+          threadId: "th_lead_ctx",
+          repositoryId: "repo_cloud",
+          checkoutId: "chk_cloud",
+          role: "reference",
+          access: "ro",
+          resolvedRootPath: "/Users/dev/docs/cloud-notes",
+          repoRootPath: "/Users/dev/docs/cloud-notes",
+          worktreePath: null,
+          worktreeBranch: null,
+          baseRef: null,
+          managedWorktree: false,
+          worktreeRemovedAt: null,
+        },
+      ],
+    });
+    const childOne = makeShellThread({
+      id: "th_child_ctx",
+      parentThreadId: "th_lead_ctx",
+      title: "Patch backend auth",
+      status: "waiting_interaction",
+      pendingInteractionCount: 1,
+      environmentKind: "git-worktree",
+      executionPolicy: {
+        ...makeShellThread().executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+      environmentConfig: { repositoryId: "repo_oe", branch: "wt/auth" },
+    });
+
+    const subsHtml = renderToStaticMarkup(
+      createElement(ContextRail, {
+        open: true,
+        thread: leadThread,
+        childThreads: [childOne],
+        workspaceRepositories: [repoOe, repoCloud],
+        records: [],
+        interactions: [],
+        interactionsByThread: {
+          [childOne.id]: [
+            {
+              id: "ix_child_1",
+              threadId: childOne.id,
+              turnId: null,
+              kind: "provider_permission",
+              status: "pending",
+              title: "Run database migration",
+              payload: { command: "npx prisma migrate dev" },
+              resolution: null,
+              createdAt: "2026-12-19T01:00:00.000Z",
+              resolvedAt: null,
+            },
+          ],
+        },
+        activeTab: "subs",
+        onSpawnChildThread: async () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.match(subsHtml, /class="ptabs"/);
+    assert.match(subsHtml, /Subthreads/);
+    assert.match(subsHtml, /\+ New subthread/);
+    assert.match(subsHtml, /Changes/);
+    assert.match(subsHtml, /Context/);
+    assert.match(subsHtml, /Needs you · 1/);
+    assert.match(subsHtml, /Patch backend auth/);
+
+    // Bubbled waiting child appears in Context -> Waiting on you even before child interactions load
+    const unloadedWaitingContextHtml = renderToStaticMarkup(
+      createElement(ContextRail, {
+        open: true,
+        thread: leadThread,
+        childThreads: [childOne],
+        workspaceRepositories: [repoOe, repoCloud],
+        records: [],
+        interactions: [],
+        interactionsByThread: {},
+        activeTab: "context",
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.match(unloadedWaitingContextHtml, /Waiting on you/);
+    assert.match(unloadedWaitingContextHtml, /Patch backend auth/);
+    assert.match(unloadedWaitingContextHtml, /↳ subthread/);
+
+    // Peek renders user_question + workspace_approval_link with dedicated controls (not generic Approve/Deny)
+    const peekQuestionHtml = renderToStaticMarkup(
+      createElement(ContextRail, {
+        open: true,
+        thread: leadThread,
+        childThreads: [childOne],
+        workspaceRepositories: [repoOe, repoCloud],
+        records: [],
+        interactions: [],
+        interactionsByThread: {
+          [childOne.id]: [
+            {
+              id: "ix_q1",
+              threadId: childOne.id,
+              turnId: null,
+              kind: "user_question",
+              status: "pending",
+              title: "Choose environment",
+              payload: { prompt: "Target staging or prod?", options: ["Staging", "Prod"] },
+              resolution: null,
+              createdAt: "2026-12-19T01:00:00.000Z",
+              resolvedAt: null,
+            },
+            {
+              id: "ix_wa1",
+              threadId: childOne.id,
+              turnId: null,
+              kind: "workspace_approval_link",
+              status: "pending",
+              title: "Publish release",
+              payload: { workspaceId: "ws_north", approvalId: "apr_1", action: "release.publish", riskTier: "high" },
+              resolution: null,
+              createdAt: "2026-12-19T01:00:00.000Z",
+              resolvedAt: null,
+            },
+          ],
+        },
+        activeTab: "context",
+        peekThreadId: childOne.id,
+        onOpenApprovalInApp: () => {},
+        onResolveChildInteraction: async () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.match(peekQuestionHtml, /Target staging or prod\?/);
+    assert.match(peekQuestionHtml, /Send answer/);
+    assert.match(peekQuestionHtml, /Open in Workspace App/);
+
+    const peekAndContextHtml = renderToStaticMarkup(
+      createElement(ContextRail, {
+        open: true,
+        thread: leadThread,
+        childThreads: [childOne],
+        workspaceRepositories: [repoOe, repoCloud],
+        records: [],
+        interactions: [],
+        interactionsByThread: {
+          [childOne.id]: [
+            {
+              id: "ix_child_1",
+              threadId: childOne.id,
+              turnId: null,
+              kind: "provider_permission",
+              status: "pending",
+              title: "Run database migration",
+              payload: { command: "npx prisma migrate dev" },
+              resolution: null,
+              createdAt: "2026-12-19T01:00:00.000Z",
+              resolvedAt: null,
+            },
+          ],
+        },
+        messagesByThread: {
+          [childOne.id]: [
+            {
+              id: "msg_c1",
+              threadId: childOne.id,
+              turnId: null,
+              seq: 1,
+              role: "assistant",
+              content: { text: "Prepared the auth migration." },
+              attachments: [],
+              blobPath: null,
+              finalized: true,
+              createdAt: "2026-12-19T01:00:00.000Z",
+              updatedAt: "2026-12-19T01:00:00.000Z",
+            },
+          ],
+        },
+        activeTab: "context",
+        peekThreadId: childOne.id,
+        onOpenPeek: () => {},
+        onClosePeek: () => {},
+        onSelectThread: () => {},
+        onResolveChildInteraction: async () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.match(peekAndContextHtml, /Waiting on you/);
+    assert.match(peekAndContextHtml, /↳ subthread/);
+    assert.match(peekAndContextHtml, /Run database migration/);
+    assert.match(peekAndContextHtml, /class="peek\b/);
+    assert.match(peekAndContextHtml, /Prepared the auth migration\./);
+    assert.match(peekAndContextHtml, /Approve once/);
+    assert.match(peekAndContextHtml, /Open full thread/);
+
+    const cssSource = fs.readFileSync(
+      path.join(path.dirname(new URL(import.meta.url).pathname), "../styles.css"),
+      "utf8",
+    );
+    assert.match(cssSource, /@media\s*\(max-width:\s*939px\)/);
+    assert.match(cssSource, /var\(--shadow-panel\)/);
+  });
+
+  it("SettingsView subNavIndex=1 renders Repos & folders, gh clone CTA, legacy adoption banner, and SearchPalette shows active workspace scope", () => {
+    const settingsReposHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        subNavIndex: 1,
+        localStatus: STOPPED_LOCAL,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        activeWorkspaceName: "Northstar Studio",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: [],
+        workspaceRepositories: [repoOe, repoCloud],
+        rememberedDefaults: {
+          workspaceConnectionId: "ws_north",
+          memberId: "mem_1",
+          connectionGeneration: 1,
+          providerId: "claude",
+          model: null,
+          effort: null,
+          environmentKind: "workspace-only",
+          folderPath: null,
+          preferWorktree: true,
+          localApprovalMode: "standard",
+          autoAcceptEditsOptIn: false,
+          environmentSelection: {
+            mode: "repos",
+            primaryRepositoryId: "repo_oe",
+            worktree: true,
+            referenceRepositoryIds: ["repo_cloud"],
+          },
+          updatedAt: "2026-12-19T00:00:00.000Z",
+        },
+        ghProbeResult: {
+          installed: true,
+          authenticated: true,
+          username: "dev",
+        },
+        legacyGlobalFolders: ["/Users/dev/legacy-repo"],
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onAddLocalRepo: async () => {},
+        onUpdateRepo: async () => {},
+        onRemoveCheckout: async () => {},
+        onGhList: async () => [],
+        onGhClone: async () => {},
+        onAdoptLegacyFolder: async () => {},
+        onDismissLegacyAdoption: () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+    assert.match(settingsReposHtml, /class="rl"/);
+    assert.match(settingsReposHtml, /remote detected/);
+    assert.match(settingsReposHtml, /Folder · no Git/);
+    assert.match(settingsReposHtml, /Remove checkout/);
+    assert.match(settingsReposHtml, /Add local folder/);
+    assert.match(settingsReposHtml, /Clone with gh/);
+    assert.match(settingsReposHtml, /Existing device folders/);
+    assert.match(settingsReposHtml, /\/Users\/dev\/legacy-repo/);
+    assert.match(settingsReposHtml, /last-used|last used/);
+
+    const repoMissingCheckout: WorkspaceRepositoryWithCheckout = {
+      ...repoOe,
+      checkouts: [
+        {
+          ...repoOe.checkouts[0]!,
+          validationState: "missing",
+        },
+      ],
+      activeCheckout: {
+        ...repoOe.activeCheckout!,
+        validationState: "missing",
+      },
+    };
+    const settingsMissingHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        subNavIndex: 1,
+        localStatus: STOPPED_LOCAL,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        activeWorkspaceName: "Northstar Studio",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: ["/Users/dev/code/owneverything"],
+        workspaceRepositories: [repoMissingCheckout],
+        githubStatus: {
+          workspaceConnectionId: "ws_north",
+          available: true,
+          mode: "connected",
+          connected: true,
+          syncEnabled: true,
+          installation: {
+            id: "inst_1",
+            githubInstallationId: "12345",
+            accountLogin: "acme",
+            accountType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            version: 1,
+          },
+          repositories: [
+            {
+              id: "ghr_active",
+              owner: "acme",
+              name: "repo-from-active-inst",
+              fullName: "acme/repo-from-active-inst",
+              enabled: true,
+              autoLink: true,
+              installationId: "inst_disc",
+              externalId: "ext_active",
+              version: 1,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+              cloneUrlHttps: "https://github.com/acme/repo-from-active-inst.git",
+            },
+            {
+              id: "ghr_other",
+              owner: "other-org",
+              name: "repo-from-other-inst",
+              fullName: "other-org/repo-from-other-inst",
+              enabled: true,
+              autoLink: true,
+              installationId: "inst_other",
+              externalId: "ext_other",
+              version: 1,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+              cloneUrlHttps: "https://github.com/other-org/repo-from-other-inst.git",
+            },
+            {
+              id: "ghr_legacy",
+              owner: "acme",
+              name: "legacy-null-inst",
+              fullName: "acme/legacy-null-inst",
+              enabled: false,
+              autoLink: false,
+              installationId: null,
+              externalId: "ext_legacy",
+              version: 1,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+              cloneUrlHttps: "https://github.com/acme/legacy-null-inst.git",
+            },
+          ],
+          message: null,
+        },
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onDiscoverGitHub: async () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+    assert.match(settingsMissingHtml, /Missing on disk/);
+    assert.match(settingsMissingHtml, /Discover repos/);
+    assert.doesNotMatch(
+      settingsMissingHtml,
+      /Granted Local Folders/,
+      "Redundant Granted Local Folders card must stay hidden when all grants back active checkouts",
+    );
+
+    const searchHtml = renderToStaticMarkup(
+      createElement(SearchPalette, {
+        open: true,
+        query: "",
+        results: [],
+        searching: false,
+        activeWorkspaceName: "Northstar Studio",
+        workspacesById: {},
+        onSearch: () => {},
+        onSelectHit: () => {},
+        onClose: () => {},
+      }),
+    );
+    assert.match(searchHtml, /Search threads in Northstar Studio/);
+  });
+
+  it("Final Polish: Sidebar hooks precede early return, SettingsView renders discoveredRepositories + Load more, SuggestedSubthreadsCard shows baseRef & Reference only (0 primary), non-Lead threads allow + New subthread, and ENVIRONMENT_CHANGED shows Retarget", () => {
+    // 1. Reviewer 3 Blocking: Sidebar hooks precede `if (activeInlineView === "app")` and transitions render cleanly
+    const sidebarSrc = fs.readFileSync(
+      path.join(path.dirname(new URL(import.meta.url).pathname), "Sidebar.tsx"),
+      "utf8",
+    );
+    const appReturnIdx = sidebarSrc.indexOf('if (activeInlineView === "app")');
+    assert.ok(appReturnIdx > 0);
+    const afterReturnSrc = sidebarSrc.slice(appReturnIdx);
+    assert.equal(
+      /\buse(Effect|Memo|State|Ref|Callback)\s*\(/.test(afterReturnSrc),
+      false,
+      "Sidebar must not call React hooks after early return",
+    );
+    const appHtml = renderToStaticMarkup(
+      createElement(Sidebar, {
+        activeInlineView: "app",
+        workspaces: SAMPLE_WORKSPACES,
+        activeWorkspaceId: "ws_north",
+        localStatus: STOPPED_LOCAL,
+        threads: [],
+        activeThreadId: null,
+        onCreateThread: () => {},
+        onSelectThread: () => {},
+        onArchiveThread: () => {},
+      }),
+    );
+    assert.equal(appHtml, "");
+
+    // 2. Astra #5: SettingsView renders discoveredRepositories + Load more pagination
+    const discoveredSettingsHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        subNavIndex: 1,
+        localStatus: STOPPED_LOCAL,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        activeWorkspaceName: "Northstar Studio",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: [],
+        workspaceRepositories: [],
+        githubStatus: {
+          workspaceConnectionId: "ws_north",
+          available: true,
+          mode: "connected",
+          connected: true,
+          syncEnabled: true,
+          installation: {
+            id: "inst_disc",
+            githubInstallationId: "44",
+            accountLogin: "acme",
+            accountType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            version: 1,
+          },
+          repositories: [
+            {
+              id: "ghr_active",
+              owner: "acme",
+              name: "repo-from-active-inst",
+              fullName: "acme/repo-from-active-inst",
+              enabled: true,
+              autoLink: true,
+              installationId: "inst_disc",
+              externalId: "ext_active",
+              version: 1,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+              cloneUrlHttps: "https://github.com/acme/repo-from-active-inst.git",
+            },
+            {
+              id: "ghr_other",
+              owner: "other-org",
+              name: "repo-from-other-inst",
+              fullName: "other-org/repo-from-other-inst",
+              enabled: true,
+              autoLink: true,
+              installationId: "inst_other",
+              externalId: "ext_other",
+              version: 1,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+              cloneUrlHttps: "https://github.com/other-org/repo-from-other-inst.git",
+            },
+            {
+              id: "ghr_legacy",
+              owner: "acme",
+              name: "legacy-null-inst",
+              fullName: "acme/legacy-null-inst",
+              enabled: false,
+              autoLink: false,
+              installationId: null,
+              externalId: "ext_legacy",
+              version: 1,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+              cloneUrlHttps: "https://github.com/acme/legacy-null-inst.git",
+            },
+          ],
+          discoveredRepositories: [
+            {
+              externalId: "ext_disc_1",
+              owner: "acme",
+              name: "discovered-app",
+              fullName: "acme/discovered-app",
+              defaultBranch: "main",
+              isPrivate: true,
+              cloneUrlHttps: "https://github.com/acme/discovered-app.git",
+              enabled: false,
+              matchedLocalRepositoryId: null,
+              matchedLocalCheckoutPath: null,
+            },
+          ],
+          nextCursor: "next_cursor_1",
+          message: null,
+        },
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onDiscoverGitHub: async () => {},
+        onSelectGitHubRepos: async () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+    assert.match(discoveredSettingsHtml, /Discovered installation repositories/);
+    assert.match(discoveredSettingsHtml, /discovered-app/);
+    assert.match(discoveredSettingsHtml, />Load more</);
+    assert.match(discoveredSettingsHtml, /repo-from-active-inst/);
+    assert.match(discoveredSettingsHtml, /legacy-null-inst/);
+    assert.doesNotMatch(
+      discoveredSettingsHtml,
+      /repo-from-other-inst/,
+      "SettingsView must filter out GitHub repositories from another installationId",
+    );
+
+    // 3. Astra Additional: SuggestedSubthreadsCard shows baseRef and "Reference only (0 primary)"
+    const refOnlySugHtml = renderToStaticMarkup(
+      createElement(SuggestedSubthreadsCard, {
+        cardKey: "sug_ref_only",
+        parentThread: makeShellThread({ id: "th_lead_ref", isLead: true }),
+        suggestions: [
+          {
+            id: "s_wt",
+            title: "Patch API",
+            description: "Fix endpoint",
+            repositoryId: "repo_oe",
+            useWorktree: true,
+            branchName: "oe/patch-api",
+            baseRef: "release/v2",
+          },
+          {
+            id: "s_ref",
+            title: "Audit docs",
+            description: "Read-only check",
+            referenceRepositoryIds: ["repo_cloud"],
+          },
+        ],
+        workspaceRepositories: [repoOe, repoCloud],
+        childThreads: [],
+        onSpawnChildBatch: async () => ({} as never),
+      }),
+    );
+    assert.match(refOnlySugHtml, /base release\/v2/);
+    assert.match(refOnlySugHtml, /Reference only \(0 primary\)/);
+
+    // 4. Fable follow-up + ENVIRONMENT_CHANGED retarget: non-Lead top-level thread renders + New subthread & ENVIRONMENT_CHANGED shows Retarget to current environment
+    const regularThread = makeShellThread({
+      id: "th_regular_top",
+      title: "Top level thread",
+      isLead: false,
+      activeEnvironmentRevisionId: "rev_new",
+    });
+    const regularCanvasHtml = renderToStaticMarkup(
+      createElement(ThreadCanvas, {
+        workspaceName: "Northstar Studio",
+        workspaceId: "ws_north",
+        composeMode: "thread",
+        thread: regularThread,
+        messages: [],
+        turns: [],
+        streamingDelta: null,
+        interactions: [],
+        queuedInputs: [
+          {
+            id: "qin_mismatch",
+            threadId: regularThread.id,
+            position: 0,
+            text: "Run follow up",
+            attachments: [],
+            modelOverride: null,
+            originatingEnvironmentRevisionId: "rev_old",
+            status: "queued",
+            createdAt: "2026-12-19T00:00:00.000Z",
+            updatedAt: "2026-12-19T00:00:00.000Z",
+          },
+        ],
+        records: [],
+        toolExecutions: [],
+        rateLimitState: null,
+        principalMismatchError: null,
+        draftText: "",
+        scrollOffset: 0,
+        snapshotLoaded: true,
+        unreadCutoffSeq: null,
+        stagedAttachments: [],
+        contextRailOpen: false,
+        providers: [
+          {
+            id: "claude",
+            displayName: "Claude Code",
+            supportedProfiles: ["business", "code-execution"],
+            streaming: true,
+            durableResume: true,
+            cooperativeInterrupt: true,
+            steerWhileRunning: false,
+            compaction: false,
+            supportsMcpHttp: true,
+          },
+        ],
+        providerHealthById: {},
+        grantedFolders: [],
+        operationsByKey: {
+          [`thread:send:${regularThread.id}`]: {
+            busy: false,
+            error: "Queued follow-up created under a different environment revision",
+            errorCode: "ENVIRONMENT_CHANGED",
+          },
+        },
+        onToggleContextRail: () => {},
+        onOpenNewSubthread: () => {},
+        onCreateThread: async () => {},
+        onSendTurn: async () => {},
+        onEnqueueFollowUp: async () => {},
+        onAddGrantedFolder: async () => null,
+        onInspectGitRepo: async () => ({
+          isGitRepo: true,
+          repoRoot: "/Users/dev/code/owneverything",
+          currentBranch: "main",
+          headSha: "1112223",
+          isDetached: false,
+          dirtyFileCount: 0,
+          branches: ["main"],
+        }),
+        onUpdateThreadEnvironment: async () => {},
+        onEditQueuedInput: async () => {},
+        onReorderQueuedInput: async () => {},
+        onCancelQueuedInput: async () => {},
+        onRetargetQueuedInput: async () => {},
+        onInterruptTurn: async () => {},
+        onResolveInteraction: async () => {},
+        onDraftChange: () => {},
+        onScrollOffsetChange: () => {},
+        onStageAttachment: async () => ({ threadId: regularThread.id }),
+        onRemoveStagedAttachment: async () => {},
+        onOpenExternalUrl: () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.match(regularCanvasHtml, /aria-label="Thread actions"/);
+    assert.match(regularCanvasHtml, /Retarget to current environment/);
+    assert.match(regularCanvasHtml, />Cancel</);
+
+    const regularContextHtml = renderToStaticMarkup(
+      createElement(ContextRail, {
+        open: true,
+        thread: regularThread,
+        childThreads: [],
+        workspaceRepositories: [repoOe, repoCloud],
+        records: [],
+        interactions: [],
+        onSpawnChildThread: async () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.match(regularContextHtml, /\+ New subthread/);
   });
 });

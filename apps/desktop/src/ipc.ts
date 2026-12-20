@@ -15,6 +15,7 @@ import type {
   CreateAndSendInput,
   CreateAndSendResult,
   DesktopPrefsResponse,
+  DraftEnvironmentSelection,
   DriverCapabilities,
   EnvironmentKind,
   ExecutionPolicy,
@@ -39,6 +40,7 @@ import type {
   RememberedComposerDefaults,
   RunUpdateEvent,
   ScheduledJobWithWorkspace,
+  ScopedGrantedFolder,
   SendTurnResult,
   SetInlineWorkspaceViewInput,
   SidecarStatusEvent,
@@ -47,6 +49,7 @@ import type {
   ThreadGetEventsResult,
   ThreadGetMessageBlobResult,
   ThreadGetMessagesResult,
+  ThreadRpcContractMap,
   ThreadSearchHit,
   ThreadSnapshot,
   ThreadStreamEvent,
@@ -90,7 +93,9 @@ export type DesktopCommandName =
   | "desktop_start_oauth_pairing"
   | "desktop_cancel_oauth_pairing"
   | "desktop_list_granted_folders"
+  | "desktop_list_scoped_granted_folders"
   | "desktop_add_granted_folder"
+  | "desktop_prepare_clone_folder"
   | "desktop_remove_granted_folder"
   | "desktop_probe_clis"
   | "desktop_list_approvals"
@@ -134,11 +139,82 @@ function getInternals(): TauriInternals {
   return window.__TAURI_INTERNALS__;
 }
 
+export function formatIpcError(err: unknown, fallback: string): string {
+  if (err instanceof Error) {
+    const msg = err.message.trim();
+    return msg.length > 0 ? msg : fallback;
+  }
+  if (typeof err === "string") {
+    const msg = err.trim();
+    return msg.length > 0 ? msg : fallback;
+  }
+  if (err && typeof err === "object" && "message" in err) {
+    const rawMsg = (err as { message?: unknown }).message;
+    if (typeof rawMsg === "string") {
+      const msg = rawMsg.trim();
+      if (msg.length > 0) return msg;
+    }
+  }
+  return fallback;
+}
+
+function extractIpcErrorCode(message: string): string | undefined {
+  const bracketed = /^\[([A-Z][A-Z0-9_]+)\]\s*/.exec(message);
+  if (bracketed?.[1]) {
+    return bracketed[1];
+  }
+  const prefixed = /^([A-Z][A-Z0-9_]+):\s+/.exec(message);
+  if (prefixed?.[1]) {
+    return prefixed[1];
+  }
+  return undefined;
+}
+
+function normalizeIpcError(
+  err: unknown,
+  fallback = "Desktop IPC command failed",
+): Error & { code?: string } {
+  if (err instanceof Error) {
+    const typed = err as Error & { code?: string };
+    if (
+      (typeof typed.code !== "string" || !typed.code.trim()) &&
+      Object.isExtensible(typed)
+    ) {
+      const extracted = extractIpcErrorCode(typed.message.trim());
+      if (extracted) {
+        typed.code = extracted;
+      }
+    }
+    return typed;
+  }
+
+  const msg = formatIpcError(err, fallback);
+  const wrapped = new Error(msg) as Error & { code?: string };
+  let code: string | undefined;
+  if (err && typeof err === "object" && "code" in err) {
+    const rawCode = (err as { code?: unknown }).code;
+    if (typeof rawCode === "string" && rawCode.trim()) {
+      code = rawCode.trim();
+    }
+  }
+  if (!code) {
+    code = extractIpcErrorCode(msg);
+  }
+  if (code) {
+    wrapped.code = code;
+  }
+  return wrapped;
+}
+
 async function invokeDesktop<T>(
   command: DesktopCommandName,
   args?: Record<string, unknown>,
 ): Promise<T> {
-  return getInternals().invoke<T>(command, args);
+  try {
+    return await getInternals().invoke<T>(command, args);
+  } catch (err) {
+    throw normalizeIpcError(err);
+  }
 }
 
 export const MAX_PENDING_FRAMES = 512;
@@ -375,19 +451,60 @@ export const desktopIpc = {
     return invokeDesktop<boolean>("desktop_cancel_oauth_pairing", { flowId });
   },
 
-  listGrantedFolders(): Promise<string[]> {
-    return invokeDesktop<string[]>("desktop_list_granted_folders");
+  listGrantedFolders(workspaceId?: string, memberId?: string): Promise<string[]> {
+    const args: Record<string, unknown> = {};
+    if (workspaceId !== undefined) args["workspaceId"] = workspaceId;
+    if (memberId !== undefined) args["memberId"] = memberId;
+    return invokeDesktop<string[]>(
+      "desktop_list_granted_folders",
+      Object.keys(args).length > 0 ? args : undefined,
+    );
   },
 
-  addGrantedFolder(folderPath: string): Promise<string[]> {
+  listScopedGrantedFolders(): Promise<ScopedGrantedFolder[]> {
+    return invokeDesktop<ScopedGrantedFolder[]>(
+      "desktop_list_scoped_granted_folders",
+    );
+  },
+
+  addGrantedFolder(
+    folderPath: string,
+    workspaceId?: string,
+    memberId?: string,
+  ): Promise<string[]> {
     return invokeDesktop<string[]>("desktop_add_granted_folder", {
       path: folderPath,
+      ...(workspaceId !== undefined ? { workspaceId } : {}),
+      ...(memberId !== undefined ? { memberId } : {}),
     });
   },
 
-  removeGrantedFolder(folderPath: string): Promise<string[]> {
+  prepareCloneFolder(
+    parentDir: string,
+    repoName: string,
+    workspaceId?: string,
+    memberId?: string,
+  ): Promise<{ readonly targetDir: string; readonly grantedFolders: string[] }> {
+    return invokeDesktop<{
+      readonly targetDir: string;
+      readonly grantedFolders: string[];
+    }>("desktop_prepare_clone_folder", {
+      parentDir,
+      repoName,
+      ...(workspaceId !== undefined ? { workspaceId } : {}),
+      ...(memberId !== undefined ? { memberId } : {}),
+    });
+  },
+
+  removeGrantedFolder(
+    folderPath: string,
+    workspaceId?: string,
+    memberId?: string,
+  ): Promise<string[]> {
     return invokeDesktop<string[]>("desktop_remove_granted_folder", {
       path: folderPath,
+      ...(workspaceId !== undefined ? { workspaceId } : {}),
+      ...(memberId !== undefined ? { memberId } : {}),
     });
   },
 
@@ -633,6 +750,7 @@ export const desktopIpc = {
     readonly folderPath?: string | null;
     readonly useWorktree?: boolean;
     readonly localApprovalMode?: LocalApprovalMode;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
   }): Promise<{ readonly draft: ComposeDraftState }> {
     return desktopThreadRpc<{ readonly draft: ComposeDraftState }>(
       "draft.set",
@@ -682,11 +800,187 @@ export const desktopIpc = {
     readonly preferWorktree?: boolean;
     readonly localApprovalMode?: LocalApprovalMode;
     readonly autoAcceptEditsOptIn?: boolean;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
   }): Promise<{ readonly defaults: RememberedComposerDefaults }> {
     return desktopThreadRpc<{ readonly defaults: RememberedComposerDefaults }>(
       "defaults.set",
       params,
     );
+  },
+
+  listRepositories(
+    params: ThreadRpcContractMap["repo.list"]["params"],
+  ): Promise<ThreadRpcContractMap["repo.list"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["repo.list"]["result"]>(
+      "repo.list",
+      params,
+    );
+  },
+
+  registerLocalRepository(
+    params: ThreadRpcContractMap["repo.registerLocal"]["params"],
+  ): Promise<ThreadRpcContractMap["repo.registerLocal"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["repo.registerLocal"]["result"]
+    >("repo.registerLocal", params);
+  },
+
+  updateRepository(
+    params: ThreadRpcContractMap["repo.update"]["params"],
+  ): Promise<ThreadRpcContractMap["repo.update"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["repo.update"]["result"]>(
+      "repo.update",
+      params,
+    );
+  },
+
+  removeRepositoryCheckout(
+    params: ThreadRpcContractMap["repo.removeCheckout"]["params"],
+  ): Promise<ThreadRpcContractMap["repo.removeCheckout"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["repo.removeCheckout"]["result"]
+    >("repo.removeCheckout", params);
+  },
+
+  ghProbe(): Promise<ThreadRpcContractMap["repo.ghProbe"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["repo.ghProbe"]["result"]>(
+      "repo.ghProbe",
+      {},
+    );
+  },
+
+  ghList(
+    params: ThreadRpcContractMap["repo.ghList"]["params"] = {},
+  ): Promise<ThreadRpcContractMap["repo.ghList"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["repo.ghList"]["result"]>(
+      "repo.ghList",
+      params,
+    );
+  },
+
+  ghClone(
+    params: ThreadRpcContractMap["repo.ghClone"]["params"],
+  ): Promise<ThreadRpcContractMap["repo.ghClone"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["repo.ghClone"]["result"]>(
+      "repo.ghClone",
+      params,
+    );
+  },
+
+  spawnChildThread(
+    params: ThreadRpcContractMap["thread.spawnChild"]["params"],
+  ): Promise<ThreadRpcContractMap["thread.spawnChild"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["thread.spawnChild"]["result"]
+    >("thread.spawnChild", params);
+  },
+
+  spawnChildBatch(
+    params: ThreadRpcContractMap["thread.spawnBatch"]["params"],
+  ): Promise<ThreadRpcContractMap["thread.spawnBatch"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["thread.spawnBatch"]["result"]
+    >("thread.spawnBatch", params);
+  },
+
+  setThreadLead(
+    params: ThreadRpcContractMap["thread.setLead"]["params"],
+  ): Promise<ThreadRpcContractMap["thread.setLead"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["thread.setLead"]["result"]>(
+      "thread.setLead",
+      params,
+    );
+  },
+
+  setThreadResolution(
+    params: ThreadRpcContractMap["thread.setResolution"]["params"],
+  ): Promise<ThreadRpcContractMap["thread.setResolution"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["thread.setResolution"]["result"]
+    >("thread.setResolution", params);
+  },
+
+  listChildThreads(
+    params: ThreadRpcContractMap["thread.listChildren"]["params"],
+  ): Promise<ThreadRpcContractMap["thread.listChildren"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["thread.listChildren"]["result"]
+    >("thread.listChildren", params);
+  },
+
+  attachThreadRecord(
+    params: ThreadRpcContractMap["thread.attachRecord"]["params"],
+  ): Promise<ThreadRpcContractMap["thread.attachRecord"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["thread.attachRecord"]["result"]
+    >("thread.attachRecord", params);
+  },
+
+  getGitHubStatus(
+    params: ThreadRpcContractMap["github.status"]["params"],
+  ): Promise<ThreadRpcContractMap["github.status"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["github.status"]["result"]>(
+      "github.status",
+      params,
+    );
+  },
+
+  startGitHubConnect(
+    params: ThreadRpcContractMap["github.connectStart"]["params"],
+  ): Promise<ThreadRpcContractMap["github.connectStart"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["github.connectStart"]["result"]
+    >("github.connectStart", params);
+  },
+
+  selectGitHubRepos(
+    params: ThreadRpcContractMap["github.selectRepos"]["params"],
+  ): Promise<ThreadRpcContractMap["github.selectRepos"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["github.selectRepos"]["result"]
+    >("github.selectRepos", params);
+  },
+
+  setGitHubSync(
+    params: ThreadRpcContractMap["github.setSync"]["params"],
+  ): Promise<ThreadRpcContractMap["github.setSync"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["github.setSync"]["result"]>(
+      "github.setSync",
+      params,
+    );
+  },
+
+  disconnectGitHub(
+    params: ThreadRpcContractMap["github.disconnect"]["params"],
+  ): Promise<ThreadRpcContractMap["github.disconnect"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["github.disconnect"]["result"]
+    >("github.disconnect", params);
+  },
+
+  syncThreadGitHubPr(
+    params: ThreadRpcContractMap["github.syncThreadPr"]["params"],
+  ): Promise<ThreadRpcContractMap["github.syncThreadPr"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["github.syncThreadPr"]["result"]
+    >("github.syncThreadPr", params);
+  },
+
+  discoverGitHub(
+    params: ThreadRpcContractMap["github.discover"]["params"],
+  ): Promise<ThreadRpcContractMap["github.discover"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["github.discover"]["result"]>(
+      "github.discover",
+      params,
+    );
+  },
+
+  retargetQueuedInput(
+    params: ThreadRpcContractMap["thread.retargetQueuedInput"]["params"],
+  ): Promise<ThreadRpcContractMap["thread.retargetQueuedInput"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["thread.retargetQueuedInput"]["result"]
+    >("thread.retargetQueuedInput", params);
   },
 
   getProviderUsage(
@@ -783,9 +1077,13 @@ export const desktopIpc = {
     });
   },
 
-  inspectGitRepo(folderPath: string): Promise<GitRepoInspection> {
+  inspectGitRepo(
+    folderPath: string,
+    workspaceConnectionId?: string,
+  ): Promise<GitRepoInspection> {
     return desktopThreadRpc<GitRepoInspection>("git.inspectRepo", {
       folderPath,
+      ...(workspaceConnectionId ? { workspaceConnectionId } : {}),
     });
   },
 
@@ -859,6 +1157,7 @@ export const desktopIpc = {
     readonly environmentKind: EnvironmentKind;
     readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
     readonly confirmEscalation?: boolean;
   }): Promise<{
     readonly thread: ThreadSummary;
@@ -931,7 +1230,7 @@ export const desktopIpc = {
     );
   },
 
-  async pickDirectory(): Promise<string | null> {
+  async pickDirectory(title = "Grant Local Working Folder"): Promise<string | null> {
     const internals = getInternals();
     const selected = await internals.invoke<string | string[] | null>(
       "plugin:dialog|open",
@@ -939,7 +1238,7 @@ export const desktopIpc = {
         options: {
           directory: true,
           multiple: false,
-          title: "Grant Local Working Folder",
+          title,
         },
       },
     );

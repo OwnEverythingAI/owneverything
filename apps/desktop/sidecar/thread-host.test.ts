@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http, { type Server } from "node:http";
 import type { Socket } from "node:net";
@@ -8,6 +8,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
+import { PolicyError } from "./policy.ts";
 import {
   ProcessLedger,
   buildChildLedgerEnv,
@@ -17,6 +18,17 @@ import {
 import { FakeDriver } from "./providers/fake-driver.ts";
 import { SessionPool } from "./providers/session-pool.ts";
 import type { ProviderDriver } from "./providers/types.ts";
+
+function withReferenceRepoSupport(driver: ProviderDriver): ProviderDriver {
+  return {
+    capabilities: {
+      ...driver.capabilities,
+      supportsReferenceRepos: true,
+    },
+    probe: driver.probe.bind(driver),
+    startOrResumeSession: driver.startOrResumeSession.bind(driver),
+  };
+}
 import { ThreadStore } from "./store/thread-store.ts";
 import {
   SidecarRpcError,
@@ -136,7 +148,7 @@ describe("ThreadHost state machine & FakeDriver", () => {
       store,
       appDataDir,
       streamFlushMs: 160,
-      drivers: [new FakeDriver({ chunkDelayMs: 60 })],
+      drivers: [withReferenceRepoSupport(new FakeDriver({ chunkDelayMs: 60 }))],
       hooks: {
         onStreamDelta: (d) => deltas.push(d),
         onThreadEvent: (e) => events.push(e),
@@ -727,7 +739,7 @@ describe("ThreadHost security & lifecycle hardening", () => {
       capabilityProfile: string;
       remoteSessionId?: string | null;
     }> = [];
-    const baseDriver = new FakeDriver({ chunkDelayMs: 5 });
+    const baseDriver = new FakeDriver({ chunkDelayMs: 80 });
     const origStart = baseDriver.startOrResumeSession.bind(baseDriver);
     baseDriver.startOrResumeSession = async (p, emit) => {
       startedParams.push({
@@ -945,7 +957,7 @@ describe("ThreadHost security & lifecycle hardening", () => {
     const dbPath = path.join(appDataDir, "threads.db");
     const store = await ThreadStore.open({ dbPath });
     const capturedPrompts: string[] = [];
-    const baseDriver = new FakeDriver({ chunkDelayMs: 5 });
+    const baseDriver = new FakeDriver({ chunkDelayMs: 80 });
     const origStart = baseDriver.startOrResumeSession.bind(baseDriver);
     let rejectResume = true;
     baseDriver.startOrResumeSession = async (p, emit) => {
@@ -1045,7 +1057,7 @@ describe("ThreadHost security & lifecycle hardening", () => {
       remoteSessionId?: string | null;
       fallbackHistorySummary?: string | null;
     }> = [];
-    const baseDriver = new FakeDriver({ chunkDelayMs: 5 });
+    const baseDriver = new FakeDriver({ chunkDelayMs: 80 });
     const origStart = baseDriver.startOrResumeSession.bind(baseDriver);
     const capturedPrompts: string[] = [];
     baseDriver.startOrResumeSession = async (p, emit) => {
@@ -1154,7 +1166,7 @@ describe("ThreadHost security & lifecycle hardening", () => {
     const store = await ThreadStore.open({ dbPath });
     const resumeAttempts: Array<string | null | undefined> = [];
 
-    const baseDriver = new FakeDriver({ chunkDelayMs: 5 });
+    const baseDriver = new FakeDriver({ chunkDelayMs: 80 });
     const origStart = baseDriver.startOrResumeSession.bind(baseDriver);
     baseDriver.startOrResumeSession = async (p, emit) => {
       resumeAttempts.push(p.remoteSessionId);
@@ -3371,7 +3383,7 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
       });
       const lastSession = startedSessions[startedSessions.length - 1]!;
       assert.equal(lastSession.remoteSessionId, null);
-      assert.ok(lastSession.fallbackHistorySummary?.includes("turn A1"));
+      assert.equal(lastSession.fallbackHistorySummary ?? null, null);
 
       // 6. Granted subfolder of an ungranted parent git repo creates granted-folder thread with isGitRepo: false
       const ungrantedParentRoot = makeTempDir("th-ungranted-parent-");
@@ -3595,6 +3607,9 @@ describe("Stage 1 M1 ThreadHost reliability & contract invariants", () => {
         model: null,
         effort: null,
         configGeneration: 1,
+        connectionGeneration: 1,
+        grantEpoch: 0,
+        environmentRevisionId: retryThread.thread.activeEnvironmentRevisionId ?? null,
         capabilityProfile: "business",
         environmentKind: "workspace-only",
         cwd: path.join(appDataDir, "scratch", retryThread.thread.id),
@@ -5213,7 +5228,7 @@ rl.on("line", async (line) => {
     raw.exec("ALTER TABLE queued_inputs DROP COLUMN provider_specified;");
     raw.exec("ALTER TABLE queued_inputs DROP COLUMN model_specified;");
     raw.exec("ALTER TABLE queued_inputs DROP COLUMN effort_specified;");
-    raw.exec("DELETE FROM schema_migrations WHERE version = 11;");
+    raw.exec("DELETE FROM schema_migrations WHERE version IN (11, 15);");
     const now = new Date().toISOString();
     // Row 1: pre-v11 same provider ('codex') with NULL model_override/effort -> inherits ('o3', 'high')
     raw
@@ -5290,6 +5305,25 @@ rl.on("line", async (line) => {
       });
       assert.equal(triggerTurn.queued, false);
 
+      await waitUntil(() =>
+        events2.some(
+          (e) =>
+            e.threadId === legacyThreadId &&
+            e.turnId === triggerTurn.turnId &&
+            e.kind === "turn_completed",
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      // Pre-v15 queued inputs have NULL originating revision so they pause until explicitly retargeted
+      assert.equal((await store2.getThreadSnapshot(legacyThreadId)).turns.length, 2);
+
+      for (const qiId of ["qi-v10-same-provider", "qi-v10-model", "qi-v10-switch-claude"]) {
+        await host2.retargetQueuedInput({
+          threadId: legacyThreadId,
+          inputId: qiId,
+        });
+      }
+
       await waitUntil(
         () =>
           events2.filter(
@@ -5335,6 +5369,2532 @@ rl.on("line", async (line) => {
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
       await store2.close();
+    }
+  });
+
+  it("M1C: enforces workspace-scoped folder grants, revokes checkouts and active sessions on grant removal, and supports repo RPCs + environmentSelection", async () => {
+    const appDataDir = makeTempDir("oe-m1c-th-");
+    const ws1RepoParent = fs.realpathSync(makeTempDir("oe-m1c-ws1-"));
+    const ws2RepoParent = fs.realpathSync(makeTempDir("oe-m1c-ws2-"));
+
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+          GIT_TERMINAL_PROMPT: "0",
+        },
+      }).trim();
+
+    const repo1 = path.join(ws1RepoParent, "owneverything");
+    fs.mkdirSync(repo1, { recursive: true });
+    git(repo1, "init", "-b", "main");
+    fs.writeFileSync(path.join(repo1, "README.md"), "# repo1\n");
+    git(repo1, "add", "README.md");
+    git(repo1, "commit", "-m", "init");
+    git(repo1, "remote", "add", "origin", "https://github.com/OwnEverythingAI/owneverything.git");
+
+    const repo2 = path.join(ws2RepoParent, "other-repo");
+    fs.mkdirSync(repo2, { recursive: true });
+    git(repo2, "init", "-b", "main");
+    fs.writeFileSync(path.join(repo2, "README.md"), "# repo2\n");
+    git(repo2, "add", "README.md");
+    git(repo2, "commit", "-m", "init");
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const sockets = new Set<Socket>();
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/api/actions") {
+        const auth = req.headers.authorization ?? "";
+        const memberId = auth.includes("tok-ws1") ? "mem-1" : "mem-2";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              memberId,
+              role: "owner",
+              organizationId: "org-m1c",
+              tokenId: `tid-${memberId}`,
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    await registry.connectPaired({
+      id: "ws-1",
+      name: "Workspace 1",
+      baseUrl,
+      token: "oe_user_tok-ws1",
+      installationId: "inst-1",
+      memberId: "mem-1",
+    });
+    await registry.connectPaired({
+      id: "ws-2",
+      name: "Workspace 2",
+      baseUrl,
+      token: "oe_user_tok-ws2",
+      installationId: "inst-2",
+      memberId: "mem-2",
+    });
+
+    const events: ThreadEvent[] = [];
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [withReferenceRepoSupport(new FakeDriver({ chunkDelayMs: 60 }))],
+      connectionRegistry: registry,
+      grantedFolders: [ws1RepoParent, ws2RepoParent],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-1", memberId: "mem-1", path: ws1RepoParent },
+        { workspaceConnectionId: "ws-2", memberId: "mem-2", path: ws2RepoParent },
+      ],
+      ghExecFileFn: async (_file, args) => {
+        if (args[0] === "auth") {
+          return {
+            code: 0,
+            stdout: "Logged in to github.com account octocat (keyring)",
+            stderr: "",
+          };
+        }
+        if (args[0] === "repo" && args[1] === "list") {
+          return {
+            code: 0,
+            stdout: JSON.stringify([
+              {
+                nameWithOwner: "OwnEverythingAI/owneverything-cloud",
+                url: "https://github.com/OwnEverythingAI/owneverything-cloud",
+                isPrivate: true,
+                defaultBranchRef: { name: "main" },
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        if (args[0] === "repo" && args[1] === "clone") {
+          const dest = args[3]!;
+          fs.mkdirSync(dest, { recursive: true });
+          git(dest, "init", "-b", "main");
+          fs.writeFileSync(path.join(dest, "README.md"), "# cloud\n");
+          git(dest, "add", "README.md");
+          git(dest, "commit", "-m", "init");
+          git(dest, "remote", "add", "origin", "https://github.com/OwnEverythingAI/owneverything-cloud.git");
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 1, stdout: "", stderr: "unknown" };
+      },
+      hooks: {
+        onThreadEvent: (ev) => events.push(ev),
+      },
+    });
+
+    try {
+      // 1. Cross-workspace grant isolation: ws-1 cannot register ws-2's folder
+      await assert.rejects(
+        () =>
+          host.registerLocalRepository({
+            workspaceConnectionId: "ws-1",
+            folderPath: repo2,
+          }),
+        (err: unknown) =>
+          err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+      );
+
+      // 2. Register repo1 in ws-1, probe/list/clone via gh
+      const reg1 = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-1",
+        folderPath: repo1,
+      });
+      assert.ok(reg1.repository && reg1.checkout);
+      assert.equal(reg1.repository.shortTag, "oe");
+
+      const probe = await host.ghProbe();
+      assert.equal(probe.authenticated, true);
+      assert.equal(probe.username, "octocat");
+
+      const ghRepos = await host.ghList({ org: "OwnEverythingAI" });
+      assert.equal(ghRepos.repositories.length, 1);
+      assert.equal(ghRepos.repositories[0]!.nameWithOwner, "OwnEverythingAI/owneverything-cloud");
+
+      const cloned = await host.ghClone({
+        workspaceConnectionId: "ws-1",
+        ownerWithName: "OwnEverythingAI/owneverything-cloud",
+        targetParentDir: ws1RepoParent,
+      });
+      assert.equal(cloned.repository.shortTag, "cloud");
+
+      const listed = await host.listRepositories({ workspaceConnectionId: "ws-1" });
+      assert.equal(listed.repositories.length, 2);
+
+      const updatedRepo = await host.updateRepository({
+        workspaceConnectionId: "ws-1",
+        repositoryId: reg1.repository.id,
+        shortTag: "oe-main",
+      });
+      assert.equal(updatedRepo.repository.shortTag, "oe-main");
+
+      // 3. environmentSelection in draft.set/get, defaults.set/get, createAndSend (resolving primaryRepositoryId -> canonical path)
+      const selection = {
+        mode: "repos" as const,
+        primaryRepositoryId: reg1.repository.id,
+        worktree: true,
+        branchName: "oe/sel-branch",
+        referenceRepositoryIds: [cloned.repository.id],
+      };
+      const draftRes = await host.setComposeDraft({
+        workspaceConnectionId: "ws-1",
+        draftId: "draft-m1c",
+        text: "hello",
+        environmentSelection: selection,
+      });
+      assert.equal(draftRes.draft.folderPath, repo1);
+      assert.equal(draftRes.draft.environmentKind, "git-worktree");
+      assert.deepEqual(draftRes.draft.environmentSelection, selection);
+
+      const defaultsRes = await host.setComposerDefaults({
+        workspaceConnectionId: "ws-1",
+        environmentSelection: selection,
+      });
+      assert.equal(defaultsRes.defaults.folderPath, repo1);
+      assert.deepEqual(defaultsRes.defaults.environmentSelection, selection);
+
+      // Cross-workspace createAndSend using ws-1's repositoryId in ws-2 MUST fail closed!
+      await assert.rejects(
+        () =>
+          host.createAndSend({
+            clientRequestId: "req-cross-ws",
+            workspaceConnectionId: "ws-2",
+            text: "Should fail",
+            capabilityProfile: "code-execution",
+            environmentSelection: selection,
+            confirmEscalation: true,
+          }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "NOT_FOUND",
+      );
+
+      // Valid createAndSend with environmentSelection (no explicit folderPath) resolves repo1 & creates repo-scoped worktree
+      const created = await host.createAndSend({
+        clientRequestId: "req-m1c-1",
+        workspaceConnectionId: "ws-1",
+        draftId: "draft-m1c",
+        text: "[chunks:Working on repo1][delay:250]",
+        capabilityProfile: "code-execution",
+        environmentSelection: selection,
+        confirmEscalation: true,
+      });
+      assert.equal(created.thread.environmentKind, "git-worktree");
+      assert.equal(created.thread.environmentConfig["repoDir"], repo1);
+      assert.equal(created.thread.environmentConfig["repositoryId"], reg1.repository.id);
+      assert.ok(
+        String(created.thread.environmentConfig["cwd"]).endsWith(
+          path.join("worktrees", created.thread.id, reg1.repository.id),
+        ),
+      );
+
+      // 4. Revoking ws-1's grant aborts active turn and marks ws-1's checkouts as grant_revoked (while ws-2 remains untouched)
+      await waitUntil(() => host.activeTurnsCount === 1);
+      await host.setGrantedFolders([], [
+        { workspaceConnectionId: "ws-2", memberId: "mem-2", path: ws2RepoParent },
+      ]);
+
+      await waitUntil(
+        () =>
+          events.some(
+            (e) => e.threadId === created.thread.id && e.kind === "turn_failed",
+          ) && host.activeTurnsCount === 0,
+      );
+
+      const postRevokeRepos = await store.listWorkspaceRepositories("ws-1", "mem-1");
+      assert.equal(postRevokeRepos.length, 2);
+      for (const r of postRevokeRepos) {
+        assert.equal(r.activeCheckout, null);
+        assert.equal(r.checkouts[0]?.validationState, "grant_revoked");
+      }
+
+      // defaults.get falls back to workspace-only when remembered repository grant was revoked
+      const postRevokeDefaults = await host.getComposerDefaults("ws-1");
+      assert.equal(postRevokeDefaults.defaults.environmentKind, "workspace-only");
+      assert.equal(postRevokeDefaults.defaults.folderPath, null);
+      assert.equal(postRevokeDefaults.defaults.environmentSelection, null);
+      assert.ok(postRevokeDefaults.defaults.folderStaleReason);
+
+      // Restore grant -> checkout becomes valid again & removeCheckout works
+      await host.setGrantedFolders([], [
+        { workspaceConnectionId: "ws-1", memberId: "mem-1", path: ws1RepoParent },
+        { workspaceConnectionId: "ws-2", memberId: "mem-2", path: ws2RepoParent },
+      ]);
+      const restoredRepos = await host.listRepositories({ workspaceConnectionId: "ws-1" });
+      assert.equal(
+        restoredRepos.repositories.every((r) => r.activeCheckout?.validationState === "valid"),
+        true,
+      );
+
+      await host.removeRepositoryCheckout({
+        workspaceConnectionId: "ws-1",
+        checkoutId: cloned.checkout.id,
+      });
+      const afterRemove = await host.listRepositories({ workspaceConnectionId: "ws-1" });
+      const cloudEntry = afterRemove.repositories.find((r) => r.repository.id === cloned.repository.id);
+      assert.equal(cloudEntry?.checkouts.length, 0);
+
+      // 5. Failed createAndSend before DB commit cleans up newly created worktree and branch
+      const origCreateAndAccept = store.createThreadAndAcceptTurn.bind(store);
+      store.createThreadAndAcceptTurn = async () => {
+        throw new Error("simulated DB failure before commit");
+      };
+      try {
+        await assert.rejects(
+          () =>
+            host.createAndSend({
+              clientRequestId: "req-m1c-fail-cleanup",
+              workspaceConnectionId: "ws-1",
+              text: "Should clean up worktree + branch",
+              capabilityProfile: "code-execution",
+              environmentKind: "git-worktree",
+              environmentConfig: {
+                repoDir: repo1,
+                branchName: "oe/should-be-cleaned-up",
+                repositoryId: reg1.repository!.id,
+              },
+              confirmEscalation: true,
+            }),
+          /simulated DB failure/,
+        );
+      } finally {
+        store.createThreadAndAcceptTurn = origCreateAndAccept;
+      }
+      const branchesAfterFail = git(repo1, "branch", "--list", "oe/should-be-cleaned-up");
+      assert.equal(branchesAfterFail, "");
+    } finally {
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("M3A: enforces Traps 1-3 (spawnChild draft isolation, immutable environment revisions & A->B->A non-reuse, 0-primary + fail-closed multi-root, all-root eviction, resume redaction, child git/worktree/archive isolation & aggregatedWaitingCount)", async () => {
+    const appDataDir = makeTempDir("oe-m3a-app-");
+    const ws1Root = fs.realpathSync(makeTempDir("oe-m3a-ws1-"));
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+          GIT_TERMINAL_PROMPT: "0",
+        },
+      }).trim();
+    const repoA = path.join(ws1Root, "repo-a");
+    const repoB = path.join(ws1Root, "repo-b");
+    const repoRef = path.join(ws1Root, "repo-ref");
+    for (const [dir, tag] of [
+      [repoA, "repo-a"],
+      [repoB, "repo-b"],
+      [repoRef, "repo-ref"],
+    ] as const) {
+      fs.mkdirSync(dir, { recursive: true });
+      git(dir, "init", "-b", "main");
+      fs.writeFileSync(path.join(dir, "README.md"), `# ${tag}\n`);
+      git(dir, "add", "README.md");
+      git(dir, "commit", "-m", "init");
+    }
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const sockets = new Set<Socket>();
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              memberId: "mem-m3a",
+              role: "owner",
+              organizationId: "org-m3a",
+              tokenId: "tid-m3a",
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    await registry.connectPaired({
+      id: "ws-m3a",
+      name: "M3A Workspace",
+      baseUrl,
+      token: "oe_user_tok-m3a",
+      installationId: "inst-m3a",
+      memberId: "mem-m3a",
+    });
+
+    const startCalls: Array<{
+      remoteSessionId?: string | null | undefined;
+      fallbackHistorySummary?: string | null | undefined;
+      cwd: string;
+    }> = [];
+    const baseDriver = new FakeDriver({ chunkDelayMs: 10 });
+    const origStart = baseDriver.startOrResumeSession.bind(baseDriver);
+    baseDriver.startOrResumeSession = async (p, emit) => {
+      startCalls.push({
+        remoteSessionId: p.remoteSessionId,
+        fallbackHistorySummary: p.fallbackHistorySummary,
+        cwd: p.cwd,
+      });
+      return origStart(p, emit);
+    };
+
+    const noRefDriver = new FakeDriver({ chunkDelayMs: 5 });
+    const noRefCapsDriver = {
+      id: "byok",
+      capabilities: {
+        ...noRefDriver.capabilities,
+        id: "byok",
+        displayName: "BYOK No-Ref",
+        supportsReferenceRepos: false,
+      },
+      probe: noRefDriver.probe.bind(noRefDriver),
+      startOrResumeSession: noRefDriver.startOrResumeSession.bind(noRefDriver),
+    };
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [withReferenceRepoSupport(baseDriver), noRefCapsDriver],
+      defaultProviderId: "fake",
+      connectionRegistry: registry,
+      grantedFolders: [ws1Root],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-m3a", memberId: "mem-m3a", path: ws1Root },
+      ],
+    });
+
+    try {
+      const regA = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-m3a",
+        folderPath: repoA,
+      });
+      const regB = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-m3a",
+        folderPath: repoB,
+      });
+      const regRef = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-m3a",
+        folderPath: repoRef,
+      });
+      assert.ok(regA.repository && regB.repository && regRef.repository);
+
+      // Seed compose draft and composer defaults BEFORE spawnChildThread
+      await host.setComposeDraft({
+        workspaceConnectionId: "ws-m3a",
+        draftId: "draft-m3a",
+        text: "Draft text that MUST survive child spawn",
+        attachments: [],
+      });
+      await host.setComposerDefaults({
+        workspaceConnectionId: "ws-m3a",
+        providerId: "fake",
+        environmentKind: "workspace-only",
+      });
+
+      // Trap 1: Parent + spawnChildThread preserves drafts/defaults, rejects 2-level nesting & full-access, exposes listChildren/attachRecord
+      const parentRes = await host.createThread({
+        title: "Parent Business Thread",
+        workspaceConnectionId: "ws-m3a",
+      });
+      const childRes = await host.spawnChildThread({
+        parentThreadId: parentRes.thread.id,
+        spec: {
+          clientRequestId: "req-spawn-child-1",
+          title: "Child Coding Subthread",
+          prompt: "[script:permission]",
+          providerId: "fake",
+          repositoryId: regA.repository.id,
+          useWorktree: true,
+          referenceRepositoryIds: [regRef.repository.id],
+          localApprovalMode: "standard",
+          linkedRecords: [
+            {
+              module: "crm",
+              entity: "deal",
+              recordId: "deal-p1",
+              label: "Deal P1",
+              linkRole: "primary",
+            },
+          ],
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(childRes.thread.parentThreadId, parentRes.thread.id);
+
+      const draftAfterSpawn = await host.getComposeDraft("ws-m3a");
+      assert.equal(
+        draftAfterSpawn.draft?.text,
+        "Draft text that MUST survive child spawn",
+      );
+      const defaultsAfterSpawn = await host.getComposerDefaults("ws-m3a");
+      assert.equal(defaultsAfterSpawn.defaults.environmentKind, "workspace-only");
+
+      const childrenRes = await host.listChildren({
+        parentThreadId: parentRes.thread.id,
+      });
+      assert.equal(childrenRes.children.length, 1);
+      assert.equal(childrenRes.children[0]!.id, childRes.thread.id);
+
+      // Child waiting approval bubbles up to parent ThreadSummary.aggregatedWaitingCount & childCount
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(childRes.thread.id);
+        return s.turns[0]?.status === "waiting_interaction" && s.interactions.length === 1;
+      });
+      const parentDuringWait = (
+        await host.listThreads({ workspaceConnectionId: "ws-m3a" })
+      ).find((t) => t.id === parentRes.thread.id)!;
+      assert.equal(parentDuringWait.childCount, 1);
+      assert.equal(parentDuringWait.aggregatedWaitingCount, 1);
+
+      // 1-level max nesting check
+      await assert.rejects(
+        () =>
+          host.spawnChildThread({
+            parentThreadId: childRes.thread.id,
+            spec: {
+              clientRequestId: "req-spawn-grandchild",
+              title: "Grandchild",
+              prompt: "nope",
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      // Reject localApprovalMode === "full-access" on spawnChildThread
+      await assert.rejects(
+        () =>
+          host.spawnChildThread({
+            parentThreadId: parentRes.thread.id,
+            spec: {
+              clientRequestId: "req-spawn-full-access",
+              title: "Full Access Child",
+              prompt: "nope",
+              localApprovalMode: "full-access" as unknown as "standard",
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "POLICY_DENIED",
+      );
+
+      // attachRecord preserves pre-existing 'primary' and adds 'linked'
+      await host.attachRecord({
+        threadId: childRes.thread.id,
+        module: "crm",
+        entity: "deal",
+        recordId: "deal-l1",
+        label: "Deal L1",
+        linkRole: "linked",
+      });
+      await host.attachRecord({
+        threadId: childRes.thread.id,
+        module: "crm",
+        entity: "deal",
+        recordId: "deal-p1",
+        label: "Deal P1",
+        linkRole: "referenced",
+      });
+      const childSnapWithRecords = await host.getThreadSnapshot(childRes.thread.id);
+      const roleMap = new Map(
+        childSnapWithRecords.records.map((r) => [r.recordId, r.linkRole]),
+      );
+      assert.equal(roleMap.get("deal-p1"), "primary");
+      assert.equal(roleMap.get("deal-l1"), "linked");
+
+      // Resolve child permission & verify aggregatedWaitingCount drops back to 0
+      await host.resolveInteraction({
+        threadId: childRes.thread.id,
+        interactionId: childSnapWithRecords.interactions[0]!.id,
+        decision: "approve",
+      });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(childRes.thread.id);
+        return s.turns[0]?.status === "completed";
+      });
+      const parentAfterResolve = (
+        await host.listThreads({ workspaceConnectionId: "ws-m3a" })
+      ).find((t) => t.id === parentRes.thread.id)!;
+      assert.equal(parentAfterResolve.aggregatedWaitingCount, 0);
+
+      // Child git & worktree RPCs work directly with child threadId
+      const childWorktreeDir = String(
+        childSnapWithRecords.thread.environmentConfig["cwd"],
+      );
+      assert.ok(fs.existsSync(childWorktreeDir));
+      fs.writeFileSync(path.join(childWorktreeDir, "README.md"), "# modified\n");
+      const statusRes = await host.gitStatus({ threadId: childRes.thread.id });
+      assert.ok(statusRes.files.some((f) => f.path === "README.md"));
+      const diffRes = await host.gitDiff({
+        threadId: childRes.thread.id,
+        filePath: "README.md",
+      });
+      assert.ok(
+        diffRes.files.some((f) => f.path === "README.md" && f.additions >= 1),
+      );
+      await host.gitStage({
+        threadId: childRes.thread.id,
+        filePaths: ["README.md"],
+      });
+      await host.gitUnstage({
+        threadId: childRes.thread.id,
+        filePaths: ["README.md"],
+      });
+      await host.gitRevertFile({
+        threadId: childRes.thread.id,
+        filePath: "README.md",
+      });
+      const inspectRes = await host.inspectWorktree({
+        threadId: childRes.thread.id,
+      });
+      assert.equal(inspectRes.exists, true);
+
+      // Archiving parent leaves child unarchived and child worktree intact
+      await host.archiveThread(parentRes.thread.id, true, {
+        removeWorktree: true,
+      });
+      const childAfterParentArchive = await host.getThreadSnapshot(
+        childRes.thread.id,
+      );
+      assert.equal(childAfterParentArchive.thread.archivedAt, null);
+      assert.ok(fs.existsSync(childWorktreeDir));
+      await host.removeWorktree({ threadId: childRes.thread.id });
+      assert.equal(fs.existsSync(childWorktreeDir), false);
+
+      // Trap 2: Immutable revisions & A->B->A non-reuse + resume history redaction + all-root eviction
+      const revThread = await host.createThread({
+        title: "Trap 2 Revision Thread",
+        workspaceConnectionId: "ws-m3a",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoA },
+        confirmEscalation: true,
+      });
+      const rev1Id = revThread.thread.activeEnvironmentRevisionId!;
+      await host.sendTurn({
+        threadId: revThread.thread.id,
+        text: "[chunks:Secret code alpha]",
+      });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(revThread.thread.id);
+        return s.turns[0]?.status === "completed";
+      });
+      const s1Snap = await host.getThreadSnapshot(revThread.thread.id);
+      assert.equal(s1Snap.providerSessions[0]!.environmentRevisionId, rev1Id);
+
+      // A -> B -> A must allocate 3 distinct revisions & retire session 1 so next turn starts fresh (remoteSessionId === null)
+      const toB = await host.updateEnvironment({
+        threadId: revThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoB },
+        confirmEscalation: true,
+      });
+      const rev2Id = toB.thread.activeEnvironmentRevisionId!;
+      assert.notEqual(rev2Id, rev1Id);
+      const backToA = await host.updateEnvironment({
+        threadId: revThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoA },
+        confirmEscalation: true,
+      });
+      const rev3Id = backToA.thread.activeEnvironmentRevisionId!;
+      assert.notEqual(rev3Id, rev1Id);
+      assert.notEqual(rev3Id, rev2Id);
+
+      const callsBeforeTurn2 = startCalls.length;
+      await host.sendTurn({
+        threadId: revThread.thread.id,
+        text: "[chunks:Turn after A->B->A]",
+      });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(revThread.thread.id);
+        return s.turns.length === 2 && s.turns[1]?.status === "completed";
+      });
+      assert.equal(startCalls[callsBeforeTurn2]!.remoteSessionId ?? null, null);
+      // Dropping repoB across revision history omits fallbackHistorySummary
+      assert.equal(
+        startCalls[callsBeforeTurn2]!.fallbackHistorySummary ?? null,
+        null,
+      );
+      const s2Snap = await host.getThreadSnapshot(revThread.thread.id);
+      const newestSess = s2Snap.providerSessions[s2Snap.providerSessions.length - 1]!;
+      assert.equal(newestSess.environmentRevisionId, rev3Id);
+
+      // Trap 3: 0-primary + reference repos resolves deterministically + scratch cwd outside grantedFolders
+      // AND fail-closed checks (>1 primary, overlap, rw on reference, 0-primary w/ 0 refs, !supportsReferenceRepos)
+      const zeroPrim = await host.createThread({
+        title: "Zero Primary Reference Thread",
+        workspaceConnectionId: "ws-m3a",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: null,
+          worktree: false,
+          referenceRepositoryIds: [regRef.repository.id],
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(zeroPrim.thread.environmentKind, "granted-folder");
+      assert.equal(zeroPrim.thread.executionPolicy.capabilityProfile, "folder-read");
+      assert.equal(zeroPrim.thread.executionPolicy.localApprovalMode, "standard");
+      await host.sendTurn({
+        threadId: zeroPrim.thread.id,
+        text: "[chunks:Zero primary completed]",
+      });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(zeroPrim.thread.id);
+        return s.turns[0]?.status === "completed";
+      });
+
+      // Revoking reference repo folder grant evicts active session on zeroPrim!
+      await host.setGrantedFolders([repoA, repoB], [
+        { workspaceConnectionId: "ws-m3a", memberId: "mem-m3a", path: repoA },
+        { workspaceConnectionId: "ws-m3a", memberId: "mem-m3a", path: repoB },
+      ]);
+      const snapAfterRefRevoke = await host.getThreadSnapshot(zeroPrim.thread.id);
+      assert.ok(
+        snapAfterRefRevoke.providerSessions.every((ps) => ps.status === "closed"),
+        "Revoking reference root grant must evict active sessions",
+      );
+
+      // Restore ws1Root grant for fail-closed validation checks
+      await host.setGrantedFolders([ws1Root], [
+        { workspaceConnectionId: "ws-m3a", memberId: "mem-m3a", path: ws1Root },
+      ]);
+
+      // Fail-closed: >1 primary root in explicit roots
+      await assert.rejects(
+        () =>
+          host.createThread({
+            title: "Two Primaries",
+            workspaceConnectionId: "ws-m3a",
+            environmentConfig: {
+              roots: [
+                { role: "primary", rootPath: repoA },
+                { role: "primary", rootPath: repoB },
+              ],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      // Fail-closed: rw on reference root
+      await assert.rejects(
+        () =>
+          host.createThread({
+            title: "RW Reference",
+            workspaceConnectionId: "ws-m3a",
+            environmentConfig: {
+              roots: [{ role: "reference", access: "rw", rootPath: repoRef }],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      // Fail-closed: overlapping primary + reference repository
+      await assert.rejects(
+        () =>
+          host.createThread({
+            title: "Overlapping Primary & Ref",
+            workspaceConnectionId: "ws-m3a",
+            environmentSelection: {
+              mode: "repos",
+              primaryRepositoryId: regA.repository!.id,
+              worktree: false,
+              referenceRepositoryIds: [regA.repository!.id],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      // Fail-closed: 0-primary with 0 reference repos
+      await assert.rejects(
+        () =>
+          host.createThread({
+            title: "Zero Primary Zero Ref",
+            workspaceConnectionId: "ws-m3a",
+            environmentConfig: {
+              zeroPrimary: true,
+              referenceRepositoryIds: [],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      // Fail-closed: !driver.capabilities.supportsReferenceRepos (byok)
+      await assert.rejects(
+        () =>
+          host.createThread({
+            title: "BYOK with Reference Repo",
+            workspaceConnectionId: "ws-m3a",
+            providerId: "byok",
+            environmentSelection: {
+              mode: "repos",
+              primaryRepositoryId: null,
+              worktree: false,
+              referenceRepositoryIds: [regRef.repository!.id],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "UNSUPPORTED_PROFILE",
+      );
+    } finally {
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("M4A: enforces setLead, setResolution lifecycle with parent updates, and spawnBatch (ADR 0096 gate, full-access rejection, bounded concurrency, same-checkout serialization, idempotent replay, partial failure preservation, and draft/defaults isolation)", async () => {
+    const appDataDir = makeTempDir("oe-m4a-app-");
+    const ws1Root = fs.realpathSync(makeTempDir("oe-m4a-ws1-"));
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+          GIT_TERMINAL_PROMPT: "0",
+        },
+      }).trim();
+    const repoA = path.join(ws1Root, "repo-a");
+    const repoB = path.join(ws1Root, "repo-b");
+    for (const [dir, tag] of [
+      [repoA, "repo-a"],
+      [repoB, "repo-b"],
+    ] as const) {
+      fs.mkdirSync(dir, { recursive: true });
+      git(dir, "init", "-b", "main");
+      fs.writeFileSync(path.join(dir, "README.md"), `# ${tag}\n`);
+      git(dir, "add", "README.md");
+      git(dir, "commit", "-m", "init");
+    }
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const sockets = new Set<Socket>();
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              memberId: "mem-m4a",
+              role: "owner",
+              organizationId: "org-m4a",
+              tokenId: "tid-m4a",
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    await registry.connectPaired({
+      id: "ws-m4a",
+      name: "M4A Workspace",
+      baseUrl,
+      token: "oe_user_tok-m4a",
+      installationId: "inst-m4a",
+      memberId: "mem-m4a",
+    });
+
+    const emittedEvents: ThreadEvent[] = [];
+    const notifications: ThreadNotificationEvent[] = [];
+    const baseDriver = new FakeDriver({ chunkDelayMs: 80 });
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [withReferenceRepoSupport(baseDriver)],
+      defaultProviderId: "fake",
+      connectionRegistry: registry,
+      grantedFolders: [ws1Root],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-m4a", memberId: "mem-m4a", path: ws1Root },
+      ],
+      hooks: {
+        onThreadEvent: (ev) => emittedEvents.push(ev),
+        onThreadNotification: (n) => notifications.push(n),
+      },
+    });
+
+    try {
+      const regA = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-m4a",
+        folderPath: repoA,
+      });
+      const regB = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-m4a",
+        folderPath: repoB,
+      });
+      assert.ok(regA.repository && regB.repository);
+
+      // Seed compose draft and composer defaults BEFORE spawnBatch
+      await host.setComposeDraft({
+        workspaceConnectionId: "ws-m4a",
+        draftId: "draft-m4a",
+        text: "Unsent draft MUST stay untouched across spawnBatch",
+        attachments: [],
+      });
+      await host.setComposerDefaults({
+        workspaceConnectionId: "ws-m4a",
+        providerId: "fake",
+        environmentKind: "workspace-only",
+      });
+
+      const leadParent = await host.createThread({
+        title: "Lead Coordinator Thread",
+        workspaceConnectionId: "ws-m4a",
+      });
+      assert.equal(leadParent.thread.isLead, false);
+      assert.equal(leadParent.thread.resolutionState, "open");
+
+      // 1. thread.setLead toggles isLead and emits thread_updated
+      const ledOn = await host.setThreadLead({
+        threadId: leadParent.thread.id,
+        isLead: true,
+      });
+      assert.equal(ledOn.thread.isLead, true);
+      assert.ok(
+        emittedEvents.some(
+          (e) =>
+            e.threadId === leadParent.thread.id &&
+            e.kind === "thread_updated" &&
+            e.payload.thread.isLead === true,
+        ),
+      );
+
+      // 2. ADR 0096 gate: confirmEscalation !== true rejects spawnBatch without spawning children
+      await assert.rejects(
+        () =>
+          host.spawnBatch({
+            parentThreadId: leadParent.thread.id,
+            idempotencyKey: "batch-unconfirmed",
+            specs: [
+              {
+                clientRequestId: "unconfirmed-1",
+                title: "Should Not Spawn",
+                prompt: "nope",
+              },
+            ],
+            confirmEscalation: false,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError &&
+          err.code === "ESCALATION_CONFIRMATION_REQUIRED",
+      );
+
+      // 3. full-access rejection upfront across all specs
+      await assert.rejects(
+        () =>
+          host.spawnBatch({
+            parentThreadId: leadParent.thread.id,
+            idempotencyKey: "batch-full-access",
+            specs: [
+              {
+                clientRequestId: "fa-ok",
+                title: "Normal Child",
+                prompt: "ok",
+              },
+              {
+                clientRequestId: "fa-bad",
+                title: "Full Access Child",
+                prompt: "danger",
+                localApprovalMode: "full-access" as unknown as "standard",
+              },
+            ],
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "POLICY_DENIED",
+      );
+      assert.equal(
+        (await host.listChildren({ parentThreadId: leadParent.thread.id }))
+          .children.length,
+        0,
+      );
+
+      // 4. Bounded concurrency (clamped to maxConcurrency=2) + same-checkout serialization
+      const origCreateAndAccept = store.createThreadAndAcceptTurn.bind(store);
+      let activeCreateCalls = 0;
+      let maxActiveCreateCalls = 0;
+      const traceEvents: Array<{ title: string; phase: "enter" | "exit" }> = [];
+      let totalCreateCalls = 0;
+
+      store.createThreadAndAcceptTurn = async (params) => {
+        totalCreateCalls += 1;
+        activeCreateCalls += 1;
+        maxActiveCreateCalls = Math.max(maxActiveCreateCalls, activeCreateCalls);
+        const label = params.title ?? params.id;
+        traceEvents.push({ title: label, phase: "enter" });
+        await new Promise((r) => setTimeout(r, 150));
+        try {
+          return await origCreateAndAccept(params);
+        } finally {
+          traceEvents.push({ title: label, phase: "exit" });
+          activeCreateCalls -= 1;
+        }
+      };
+
+      let batch1Res: Awaited<ReturnType<ThreadHost["spawnBatch"]>>;
+      try {
+        batch1Res = await host.spawnBatch({
+          parentThreadId: leadParent.thread.id,
+          idempotencyKey: "batch-concurrency-1",
+          maxConcurrency: 2,
+          confirmEscalation: true,
+          specs: [
+            {
+              clientRequestId: "c-same-1",
+              title: "SameCheckout-1",
+              prompt: "[chunks:Same checkout 1 done]",
+              repositoryId: regA.repository.id,
+              useWorktree: false,
+            },
+            {
+              clientRequestId: "c-same-2",
+              title: "SameCheckout-2",
+              prompt: "[chunks:Same checkout 2 done]",
+              repositoryId: regA.repository.id,
+              useWorktree: false,
+            },
+            {
+              clientRequestId: "c-ws-1",
+              title: "WorkspaceOnly-1",
+              prompt: "[chunks:Workspace 1 done]",
+            },
+            {
+              clientRequestId: "c-wt-1",
+              title: "Worktree-B",
+              prompt: "[chunks:Worktree B done]",
+              repositoryId: regB.repository.id,
+              useWorktree: true,
+            },
+          ],
+        });
+      } finally {
+        store.createThreadAndAcceptTurn = origCreateAndAccept;
+      }
+
+      assert.equal(batch1Res.batch.status, "launching");
+      assert.equal(batch1Res.batch.maxConcurrency, 2);
+      assert.equal(batch1Res.children.length, 4);
+      assert.equal(batch1Res.batch.childThreadIds.length, 4);
+      assert.ok(
+        maxActiveCreateCalls <= 2,
+        `Expected maxConcurrency <= 2, saw ${maxActiveCreateCalls}`,
+      );
+      assert.equal(
+        maxActiveCreateCalls,
+        2,
+        `Expected parallel slots to reach 2, saw ${maxActiveCreateCalls}`,
+      );
+
+      // SameCheckout-1 must exit before SameCheckout-2 enters (no overlapping writes on same checkout)
+      const sc1ExitIdx = traceEvents.findIndex(
+        (e) => e.title === "SameCheckout-1" && e.phase === "exit",
+      );
+      const sc2EnterIdx = traceEvents.findIndex(
+        (e) => e.title === "SameCheckout-2" && e.phase === "enter",
+      );
+      assert.ok(
+        sc1ExitIdx !== -1 && sc2EnterIdx !== -1 && sc1ExitIdx < sc2EnterIdx,
+        "Same-checkout non-worktree specs must run strictly sequentially",
+      );
+
+      // Draft and composer defaults remain untouched
+      const draftAfterBatch = await host.getComposeDraft("ws-m4a");
+      assert.equal(
+        draftAfterBatch.draft?.text,
+        "Unsent draft MUST stay untouched across spawnBatch",
+      );
+      const defaultsAfterBatch = await host.getComposerDefaults("ws-m4a");
+      assert.equal(defaultsAfterBatch.defaults.environmentKind, "workspace-only");
+
+      // 5. Idempotent replay by idempotencyKey returns persisted batch + existing children without re-spawning
+      const callsBeforeReplay = totalCreateCalls;
+      store.createThreadAndAcceptTurn = async (params) => {
+        totalCreateCalls += 1;
+        return origCreateAndAccept(params);
+      };
+      let replayRes: Awaited<ReturnType<ThreadHost["spawnBatch"]>>;
+      try {
+        replayRes = await host.spawnBatch({
+          parentThreadId: leadParent.thread.id,
+          idempotencyKey: "batch-concurrency-1",
+          maxConcurrency: 4,
+          confirmEscalation: true,
+          specs: [
+            {
+              clientRequestId: "c-same-1",
+              title: "SameCheckout-1",
+              prompt: "[chunks:Same checkout 1 done]",
+              repositoryId: regA.repository.id,
+              useWorktree: false,
+            },
+            {
+              clientRequestId: "c-same-2",
+              title: "SameCheckout-2",
+              prompt: "[chunks:Same checkout 2 done]",
+              repositoryId: regA.repository.id,
+              useWorktree: false,
+            },
+            {
+              clientRequestId: "c-ws-1",
+              title: "WorkspaceOnly-1",
+              prompt: "[chunks:Workspace 1 done]",
+            },
+            {
+              clientRequestId: "c-wt-1",
+              title: "Worktree-B",
+              prompt: "[chunks:Worktree B done]",
+              repositoryId: regB.repository.id,
+              useWorktree: true,
+            },
+          ],
+        });
+        await assert.rejects(
+          () =>
+            host.spawnBatch({
+              parentThreadId: leadParent.thread.id,
+              idempotencyKey: "batch-concurrency-1",
+              confirmEscalation: true,
+              specs: [
+                {
+                  clientRequestId: "c-same-1",
+                  title: "Mutated Spec",
+                  prompt: "different",
+                },
+              ],
+            }),
+          (err: unknown) =>
+            err instanceof SidecarRpcError && err.code === "CONFLICT",
+        );
+      } finally {
+        store.createThreadAndAcceptTurn = origCreateAndAccept;
+      }
+      assert.equal(totalCreateCalls, callsBeforeReplay);
+      assert.equal(replayRes.batch.id, batch1Res.batch.id);
+      assert.equal(replayRes.children.length, 4);
+      assert.ok(replayRes.children.every((c) => c.idempotentHit === true));
+
+      // Wait for batch1 background worker to settle & children to finish turns
+      await host.waitForBatchSettled(batch1Res.batch.id);
+      const settledBatch1 = (
+        await store.listDelegationBatches(leadParent.thread.id)
+      ).find((b) => b.id === batch1Res.batch.id);
+      assert.equal(settledBatch1?.status, "completed");
+      for (const child of batch1Res.children) {
+        const s = await host.getThreadSnapshot(child.thread.id);
+        assert.equal(s.turns[0]?.status, "completed");
+      }
+
+      // 6. setLead rejects child subthread
+      const firstChildId = batch1Res.children[0]!.thread.id;
+      await assert.rejects(
+        () => host.setThreadLead({ threadId: firstChildId, isLead: true }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      // 7. 1-level nesting max: spawnBatch rejects child parentThreadId
+      await assert.rejects(
+        () =>
+          host.spawnBatch({
+            parentThreadId: firstChildId,
+            idempotencyKey: "batch-grandchild",
+            specs: [
+              {
+                clientRequestId: "gc-1",
+                title: "Grandchild",
+                prompt: "nope",
+              },
+            ],
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      // 8. thread.setResolution lifecycle: resolved -> reopened -> resolved + childOutcome + parent events/notifications
+      const notifBeforeResolution = notifications.length;
+      const evBeforeResolution = emittedEvents.length;
+      const resolvedChild = await host.setThreadResolution({
+        threadId: firstChildId,
+        resolutionState: "resolved",
+        outcome: {
+          summary: "Fixed migration and added tests",
+          artifacts: ["commit:deadbeef", "file:sqlite-worker.ts"],
+          decisions: ["Keep idempotent PRAGMA guard"],
+          blockers: [],
+          nextActions: ["Merge PR"],
+        },
+      });
+      assert.equal(resolvedChild.thread.resolutionState, "resolved");
+      assert.equal(
+        resolvedChild.thread.childOutcome?.summary,
+        "Fixed migration and added tests",
+      );
+      assert.ok(
+        emittedEvents
+          .slice(evBeforeResolution)
+          .some(
+            (e) =>
+              e.threadId === leadParent.thread.id &&
+              e.kind === "thread_updated",
+          ),
+        "Expected parent thread_updated event when child resolved",
+      );
+      assert.ok(
+        notifications
+          .slice(notifBeforeResolution)
+          .some(
+            (n) =>
+              n.threadId === leadParent.thread.id &&
+              n.kind === "completed" &&
+              n.body.includes("resolved"),
+          ),
+        "Expected parent notification when child resolved",
+      );
+
+      const reopenedChild = await host.setThreadResolution({
+        threadId: firstChildId,
+        resolutionState: "reopened",
+        outcome: {
+          blockers: ["Follow-up edge case reported"],
+        },
+      });
+      assert.equal(reopenedChild.thread.resolutionState, "reopened");
+      assert.equal(
+        reopenedChild.thread.childOutcome?.resolutionState,
+        "reopened",
+      );
+      assert.deepEqual(reopenedChild.thread.childOutcome?.blockers, [
+        "Follow-up edge case reported",
+      ]);
+      assert.ok(
+        notifications.some(
+          (n) =>
+            n.threadId === leadParent.thread.id &&
+            n.kind === "attention" &&
+            n.body.includes("reopened"),
+        ),
+      );
+
+      const reResolvedChild = await host.setThreadResolution({
+        threadId: firstChildId,
+        resolutionState: "resolved",
+        outcome: {
+          summary: "Resolved edge case",
+          blockers: [],
+        },
+      });
+      assert.equal(reResolvedChild.thread.resolutionState, "resolved");
+      assert.equal(
+        reResolvedChild.thread.childOutcome?.summary,
+        "Resolved edge case",
+      );
+
+      // 9. Partial failure preservation: 1 failing spec preserves completed children & persists status="partial"
+      const partialRes = await host.spawnBatch({
+        parentThreadId: leadParent.thread.id,
+        idempotencyKey: "batch-partial-1",
+        maxConcurrency: 99, // clamped to 4
+        confirmEscalation: true,
+        specs: [
+          {
+            clientRequestId: "partial-ok-1",
+            title: "Partial OK 1",
+            prompt: "[chunks:Partial 1 ok]",
+          },
+          {
+            clientRequestId: "partial-bad",
+            title: "Partial Bad Repo",
+            prompt: "Should fail because repo missing",
+            repositoryId: "wrep_does_not_exist",
+            useWorktree: false,
+          },
+          {
+            clientRequestId: "partial-ok-2",
+            title: "Partial OK 2",
+            prompt: "[chunks:Partial 2 ok]",
+          },
+        ],
+      });
+      assert.equal(partialRes.batch.maxConcurrency, 4);
+      assert.equal(partialRes.batch.status, "launching");
+      assert.equal(partialRes.children.length, 2);
+      assert.equal(partialRes.batch.childThreadIds.length, 2);
+
+      await host.waitForBatchSettled(partialRes.batch.id);
+      const settledPartial = (
+        await store.listDelegationBatches(leadParent.thread.id)
+      ).find((b) => b.id === partialRes.batch.id);
+      assert.equal(settledPartial?.status, "partial");
+
+      // Replay of partial batch returns the 2 preserved children without re-spawning
+      const partialReplay = await host.spawnBatch({
+        parentThreadId: leadParent.thread.id,
+        idempotencyKey: "batch-partial-1",
+        confirmEscalation: true,
+        specs: [
+          {
+            clientRequestId: "partial-ok-1",
+            title: "Partial OK 1",
+            prompt: "[chunks:Partial 1 ok]",
+          },
+          {
+            clientRequestId: "partial-bad",
+            title: "Partial Bad Repo",
+            prompt: "Should fail because repo missing",
+            repositoryId: "wrep_does_not_exist",
+            useWorktree: false,
+          },
+          {
+            clientRequestId: "partial-ok-2",
+            title: "Partial OK 2",
+            prompt: "[chunks:Partial 2 ok]",
+          },
+        ],
+      });
+      assert.equal(partialReplay.batch.id, partialRes.batch.id);
+      assert.equal(partialReplay.batch.status, "partial");
+      assert.equal(partialReplay.children.length, 2);
+      assert.ok(partialReplay.children.every((c) => c.idempotentHit === true));
+
+      for (const child of partialRes.children) {
+        await waitUntil(async () => {
+          const s = await host.getThreadSnapshot(child.thread.id);
+          return s.turns[0]?.status === "completed";
+        });
+      }
+    } finally {
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("Gate 2 Challenger regression: updateEnvironment cleans up created worktree and branch when worktreePath overlaps an attached reference repository", async () => {
+    const appDataDir = makeTempDir("oe-challenger-wt-leak-app-");
+    const grantedDir = fs.realpathSync(makeTempDir("oe-challenger-wt-leak-ws-"));
+    const repoA = path.join(grantedDir, "repo-a");
+    const repoB = path.join(grantedDir, "repo-b");
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+          GIT_TERMINAL_PROMPT: "0",
+        },
+      }).trim();
+
+    for (const [dir, remote] of [
+      [repoA, "https://github.com/acme/repo-a.git"],
+      [repoB, "https://github.com/acme/repo-b.git"],
+    ] as const) {
+      fs.mkdirSync(dir, { recursive: true });
+      git(dir, "init", "-b", "main");
+      fs.writeFileSync(path.join(dir, "README.md"), "# repo\n");
+      git(dir, "add", ".");
+      git(dir, "commit", "-m", "init");
+      git(dir, "remote", "add", "origin", remote);
+    }
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    await store.upsertConnection({
+      id: "local",
+      kind: "local",
+      name: "Local",
+      baseUrl: "http://127.0.0.1:1",
+      installationId: "local",
+      memberId: "m1",
+      memberRole: "owner",
+      generation: 1,
+      status: "connected",
+      updatedAt: new Date().toISOString(),
+    });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [withReferenceRepoSupport(new FakeDriver())],
+      grantedFolders: [grantedDir],
+    });
+
+    try {
+      const regA = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoA,
+      });
+      const regB = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoB,
+      });
+      assert.ok(regA.repository && regB.repository);
+      const th = await host.createThread({ workspaceConnectionId: "local" });
+      const overlappingWtPath = path.join(repoB, "leaked-worktree");
+
+      await assert.rejects(
+        () =>
+          host.updateEnvironment({
+            threadId: th.thread.id,
+            capabilityProfile: "code-execution",
+            environmentKind: "git-worktree",
+            environmentConfig: {
+              repoDir: repoA,
+              worktreePath: overlappingWtPath,
+              branchName: "oe/leaked-overlap-branch",
+            },
+            environmentSelection: {
+              mode: "repos",
+              primaryRepositoryId: regA.repository!.id,
+              worktree: true,
+              referenceRepositoryIds: [regB.repository!.id],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      assert.equal(
+        fs.existsSync(overlappingWtPath),
+        false,
+        "Rejected updateEnvironment must not leak worktree directory inside reference repo",
+      );
+      const branches = git(repoA, "branch", "--list", "oe/leaked-overlap-branch");
+      assert.equal(
+        branches,
+        "",
+        "Rejected updateEnvironment must not leak git branch for unpersisted worktree",
+      );
+    } finally {
+      await host.close();
+      await store.close();
+    }
+  });
+
+  it("Gate 2 / Astra 6.3 repairs: canonical env conflicts, folder-read access='ro', undeclared ref driver, inspectRepo scoping, checkout removal eviction, pre-v15/epoch resume fencing, fallback redaction, queued revision fence + retargeting, and boot batch recovery", async () => {
+    const appDataDir = makeTempDir("oe-astra-repairs-");
+    const ws1Dir = path.join(appDataDir, "ws1");
+    const ws2Dir = path.join(appDataDir, "ws2");
+    const repoA = path.join(ws1Dir, "repo-a");
+    const repoRef = path.join(ws1Dir, "repo-ref");
+    const repo2 = path.join(ws2Dir, "repo-2");
+    for (const r of [repoA, repoRef, repo2]) {
+      fs.mkdirSync(r, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: r });
+      execFileSync("git", ["config", "user.email", "t@e.com"], { cwd: r });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: r });
+      fs.writeFileSync(path.join(r, "README.md"), "# test\n");
+      execFileSync("git", ["add", "."], { cwd: r });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: r });
+    }
+
+    const store = await ThreadStore.open({ dbPath: path.join(appDataDir, "threads.db") });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ result: [{ id: "mem-r1", role: "owner" }] }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    await registry.connectPaired({
+      id: "ws-rep-1",
+      name: "WS Rep 1",
+      baseUrl,
+      token: "tok-1",
+      installationId: "inst-1",
+      memberId: "mem-r1",
+    });
+    await registry.connectPaired({
+      id: "ws-rep-2",
+      name: "WS Rep 2",
+      baseUrl,
+      token: "tok-2",
+      installationId: "inst-2",
+      memberId: "mem-r2",
+    });
+
+    const startCalls: Array<{
+      remoteSessionId?: string | null | undefined;
+      fallbackHistorySummary?: string | null | undefined;
+    }> = [];
+    const baseFake = new FakeDriver({ chunkDelayMs: 5 });
+    const refDriver = withReferenceRepoSupport(baseFake);
+    const origStart = refDriver.startOrResumeSession;
+    const trackedRefDriver: ProviderDriver = {
+      ...refDriver,
+      startOrResumeSession: async (p, emit) => {
+        startCalls.push({
+          remoteSessionId: p.remoteSessionId,
+          fallbackHistorySummary: p.fallbackHistorySummary,
+        });
+        return origStart(p, emit);
+      },
+    };
+    const undeclaredDriver = new FakeDriver({ id: "undeclared-ref", chunkDelayMs: 5 });
+
+    const events: ThreadEvent[] = [];
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [trackedRefDriver, undeclaredDriver],
+      defaultProviderId: "fake",
+      connectionRegistry: registry,
+      grantedFolders: [],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-rep-1", memberId: "mem-r1", path: ws1Dir },
+        { workspaceConnectionId: "ws-rep-2", memberId: "mem-r2", path: ws2Dir },
+      ],
+      hooks: { onThreadEvent: (e) => events.push(e) },
+    });
+
+    try {
+      const regA = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-rep-1",
+        folderPath: repoA,
+      });
+      const regRef = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-rep-1",
+        folderPath: repoRef,
+      });
+      assert.ok(regA.repository && regA.checkout && regRef.repository && regRef.checkout);
+
+      // 1. Astra #1 & P2: reject conflicting raw fields & workspace-only + referenceRepos, require explicit supportsReferenceRepos === true
+      await assert.rejects(
+        () =>
+          host.createThread({
+            workspaceConnectionId: "ws-rep-1",
+            capabilityProfile: "code-execution",
+            environmentKind: "granted-folder",
+            environmentConfig: { cwd: repoRef },
+            environmentSelection: {
+              mode: "repos",
+              primaryRepositoryId: regA.repository!.id,
+              worktree: false,
+              referenceRepositoryIds: [],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      await assert.rejects(
+        () =>
+          host.createThread({
+            workspaceConnectionId: "ws-rep-1",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            environmentConfig: { referenceRepositoryIds: [regRef.repository!.id] },
+          }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      await assert.rejects(
+        () =>
+          host.createThread({
+            workspaceConnectionId: "ws-rep-1",
+            providerId: "undeclared-ref",
+            environmentSelection: {
+              mode: "repos",
+              primaryRepositoryId: null,
+              worktree: false,
+              referenceRepositoryIds: [regRef.repository!.id],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "UNSUPPORTED_PROFILE",
+      );
+
+      // folder-read primary root persists access='ro'
+      const frThread = await host.createThread({
+        workspaceConnectionId: "ws-rep-1",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoA },
+        confirmEscalation: true,
+      });
+      assert.equal(frThread.thread.environmentRoots?.[0]?.access, "ro");
+
+      // 2. Astra #2: git.inspectRepo requires workspaceConnectionId when scoped grants are active
+      await assert.rejects(
+        () => host.inspectRepo(repoA),
+        (err: unknown) => err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+      );
+      await assert.rejects(
+        () => host.inspectRepo(repoA, { workspaceConnectionId: "ws-rep-2" }),
+        (err: unknown) => err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+      );
+      const inspectedOk = await host.inspectRepo(repoA, {
+        workspaceConnectionId: "ws-rep-1",
+      });
+      assert.equal(inspectedOk.isGitRepo, true);
+
+      // 3. Astra #5 & #6: localApprovalMode change omits fallback history; queued input pauses on ENVIRONMENT_CHANGED until retargetQueuedInput
+      const qThread = await host.createAndSend({
+        clientRequestId: "cr-astra-q1",
+        workspaceConnectionId: "ws-rep-1",
+        text: "[chunks:First slow][delay:120]",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoA },
+        confirmEscalation: true,
+      });
+      const qQueued = await host.enqueueFollowUp({
+        threadId: qThread.thread.id,
+        text: "[chunks:Queued follow-up]",
+      });
+      assert.equal(qQueued.queued, true);
+      await waitUntil(async () => {
+        const snap = await host.getThreadSnapshot(qThread.thread.id);
+        return (
+          host.activeTurnsCount === 0 &&
+          snap.turns.length === 2 &&
+          snap.turns.every((t) => t.status === "completed")
+        );
+      });
+
+      const updEnv = await host.updateEnvironment({
+        threadId: qThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoRef },
+        localApprovalMode: "accept-edits",
+        confirmEscalation: true,
+      });
+      // Enqueue under repoRef revision, then switch back to repoA with localApprovalMode='standard'
+      await store.enqueueInput({
+        id: "qi-old-rev",
+        threadId: qThread.thread.id,
+        text: "[chunks:Old rev prompt]",
+      });
+      await host.updateEnvironment({
+        threadId: qThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoA },
+        localApprovalMode: "standard",
+        confirmEscalation: true,
+      });
+      const turnsBeforeDrain = (await host.getThreadSnapshot(qThread.thread.id)).turns.length;
+      const postEnvTurn = await host.sendTurn({
+        threadId: qThread.thread.id,
+        text: "[chunks:Trigger check]",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.threadId === qThread.thread.id &&
+            e.turnId === postEnvTurn.turnId &&
+            e.kind === "turn_completed",
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      const snapWhilePaused = await host.getThreadSnapshot(qThread.thread.id);
+      assert.equal(
+        snapWhilePaused.turns.length,
+        turnsBeforeDrain + 1,
+        "Mismatched queued input must NOT execute under new environment without retargeting",
+      );
+      assert.ok(snapWhilePaused.queuedInputs.some((q) => q.id === "qi-old-rev"));
+      // localApprovalMode changed accept-edits -> standard -> fallbackHistorySummary omitted
+      assert.equal(startCalls[startCalls.length - 1]?.fallbackHistorySummary ?? null, null);
+      assert.equal(updEnv.thread.id, qThread.thread.id);
+
+      // Retarget qi-old-rev and watch it dispatch
+      const retargeted = await host.retargetQueuedInput({
+        threadId: qThread.thread.id,
+        inputId: "qi-old-rev",
+      });
+      assert.equal(
+        retargeted.queuedInput.originatingEnvironmentRevisionId,
+        snapWhilePaused.thread.activeEnvironmentRevisionId,
+      );
+      await waitUntil(
+        async () =>
+          (await host.getThreadSnapshot(qThread.thread.id)).turns.length ===
+          turnsBeforeDrain + 2,
+      );
+
+      // 4. Astra #3: removeRepositoryCheckout evicts active session + aborts turn + fails subsequent turn CHECKOUT_UNAVAILABLE
+      const repoTurn = await host.createAndSend({
+        clientRequestId: "cr-rm-chk",
+        workspaceConnectionId: "ws-rep-1",
+        text: "[chunks:Before removal][delay:250]",
+        capabilityProfile: "code-execution",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regA.repository!.id,
+          worktree: false,
+          referenceRepositoryIds: [],
+        },
+        confirmEscalation: true,
+      });
+      await waitUntil(() => host.activeTurnsCount === 1);
+      await host.removeRepositoryCheckout({
+        workspaceConnectionId: "ws-rep-1",
+        checkoutId: regA.checkout!.id,
+      });
+      await waitUntil(
+        () =>
+          events.some(
+            (e) => e.threadId === repoTurn.thread.id && e.kind === "turn_failed",
+          ) && host.activeTurnsCount === 0,
+      );
+      await assert.rejects(
+        () =>
+          host.sendTurn({
+            threadId: repoTurn.thread.id,
+            text: "Should fail after checkout removal",
+          }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "CHECKOUT_UNAVAILABLE",
+      );
+
+      // 5. Astra #5: Pre-v15 session with connectionGeneration=null is never resumed
+      const preV15Thread = await host.createThread({
+        workspaceConnectionId: "ws-rep-1",
+      });
+      await store.upsertProviderSession({
+        id: "ps-legacy-null-gen",
+        threadId: preV15Thread.thread.id,
+        providerId: "fake",
+        providerVersion: "1.0",
+        remoteSessionId: "legacy-remote-id",
+        model: null,
+        effort: null,
+        configGeneration: 1,
+        connectionGeneration: null,
+        grantEpoch: 0,
+        environmentRevisionId: preV15Thread.thread.activeEnvironmentRevisionId ?? null,
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: path.join(appDataDir, "scratch", preV15Thread.thread.id),
+        status: "idle",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const countBeforeLegacy = startCalls.length;
+      const legTurn = await host.sendTurn({
+        threadId: preV15Thread.thread.id,
+        text: "[chunks:Fresh session]",
+      });
+      await waitUntil(() =>
+        events.some(
+          (e) => e.threadId === preV15Thread.thread.id && e.turnId === legTurn.turnId && e.kind === "turn_completed",
+        ),
+      );
+      assert.equal(startCalls[countBeforeLegacy]?.remoteSessionId ?? null, null);
+
+      // 6. Astra #7: reconcileOnBoot finalizes stranded 'launching' delegation_batches
+      const strandedBatch = await store.createOrGetDelegationBatch({
+        parentThreadId: preV15Thread.thread.id,
+        workspaceConnectionId: "ws-rep-1",
+        memberId: "mem-r1",
+        idempotencyKey: "stranded-boot-batch",
+        childSpecs: [{ clientRequestId: "sb-1", title: "SB1", prompt: "go" }],
+      });
+      assert.equal(strandedBatch.batch.status, "launching");
+      await host.reconcileOnBoot();
+      const postBootBatches = await store.listDelegationBatches(preV15Thread.thread.id);
+      assert.equal(postBootBatches[0]?.status, "failed");
+    } finally {
+      await host.close();
+      await store.close();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("Gate 2 Challenger re-check regression: removeRepositoryCheckout clears remoteSessionId on evicted active session in SQLite", async () => {
+    const appDataDir = makeTempDir("oe-challenger-rmchk-app-");
+    const grantedDir = fs.realpathSync(makeTempDir("oe-challenger-rmchk-ws-"));
+    const repoA = path.join(grantedDir, "repo-a");
+    fs.mkdirSync(repoA, { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_TERMINAL_PROMPT: "0",
+    };
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoA, env: gitEnv });
+    fs.writeFileSync(path.join(repoA, "README.md"), "# repo\n");
+    execFileSync("git", ["add", "."], { cwd: repoA, env: gitEnv });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoA, env: gitEnv });
+    execFileSync(
+      "git",
+      ["remote", "add", "origin", "https://github.com/acme/repo-a.git"],
+      { cwd: repoA, env: gitEnv },
+    );
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    await store.upsertConnection({
+      id: "local",
+      kind: "local",
+      name: "Local",
+      baseUrl: "http://127.0.0.1:1",
+      installationId: "local",
+      memberId: "m1",
+      memberRole: "owner",
+      generation: 1,
+      status: "connected",
+      updatedAt: new Date().toISOString(),
+    });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      grantedFolders: [grantedDir],
+    });
+
+    try {
+      const regA = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoA,
+      });
+      const created = await host.createAndSend({
+        clientRequestId: "rmchk-sess-retire",
+        workspaceConnectionId: "local",
+        text: "[chunks:hello]",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regA.repository!.id,
+          worktree: false,
+          referenceRepositoryIds: [],
+        },
+        confirmEscalation: true,
+      });
+      await waitUntil(async () => {
+        const snap = await host.getThreadSnapshot(created.thread.id);
+        return snap.turns[0]?.status === "completed";
+      });
+
+      const beforeSessions = await store.listProviderSessions(created.thread.id);
+      assert.equal(beforeSessions.length, 1);
+      assert.ok(beforeSessions[0]!.remoteSessionId);
+
+      await host.removeRepositoryCheckout({
+        workspaceConnectionId: "local",
+        checkoutId: regA.checkout!.id,
+      });
+
+      const afterSessions = await store.listProviderSessions(created.thread.id);
+      assert.ok(
+        afterSessions.every(
+          (s) => s.status === "closed" && s.remoteSessionId === null,
+        ),
+        `Expected all sessions for removed checkout to have status='closed' and remoteSessionId=null, got ${JSON.stringify(afterSessions)}`,
+      );
+    } finally {
+      await host.close();
+      await store.close();
+    }
+  });
+
+  it("Astra Re-audit #1/#2/#6/#8: writer lock survives middle-waiter abort, spawnBatch returns promptly on approval & settles partial on turn failure, immutable checkoutId rejects re-registered path, default workspace-only rejects refRepos, A->B->A worktree recovers, and grantEpoch > 0 omits fallback", async () => {
+    const appDataDir = makeTempDir("oe-reaudit-");
+    const grantDir = path.join(appDataDir, "grants");
+    const repoA = path.join(grantDir, "repo-a");
+    const repoRef = path.join(grantDir, "repo-ref");
+    for (const r of [repoA, repoRef]) {
+      fs.mkdirSync(r, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: r });
+      execFileSync("git", ["config", "user.email", "t@e.com"], { cwd: r });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: r });
+      fs.writeFileSync(path.join(r, "README.md"), "# test\n");
+      execFileSync("git", ["add", "."], { cwd: r });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: r });
+    }
+
+    const store = await ThreadStore.open({ dbPath: path.join(appDataDir, "threads.db") });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ result: [{ id: "mem-ra", role: "owner" }] }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    await registry.connectPaired({
+      id: "ws-ra",
+      name: "WS Reaudit",
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "tok-ra",
+      installationId: "inst-ra",
+      memberId: "mem-ra",
+    });
+
+    const timeline: string[] = [];
+    const fallbackChecks: Array<string | null | undefined> = [];
+    const baseFake = new FakeDriver({ chunkDelayMs: 10 });
+    const refCap = withReferenceRepoSupport(baseFake);
+    const trackedDriver: ProviderDriver = {
+      ...refCap,
+      startOrResumeSession: async (p, emit) => {
+        fallbackChecks.push(p.fallbackHistorySummary);
+        const h = await refCap.startOrResumeSession(p, emit);
+        const origSend = h.sendTurn.bind(h);
+        return {
+          ...h,
+          sendTurn: async (inp) => {
+            if (inp.prompt.includes("WRITER_A")) timeline.push("A:start");
+            if (inp.prompt.includes("WRITER_B")) timeline.push("B:start");
+            if (inp.prompt.includes("WRITER_C")) timeline.push("C:start");
+            return origSend(inp);
+          },
+        };
+      },
+    };
+
+    const events: ThreadEvent[] = [];
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [trackedDriver],
+      defaultProviderId: "fake",
+      connectionRegistry: registry,
+      grantedFolders: [grantDir],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: grantDir },
+      ],
+      hooks: {
+        onThreadEvent: (e) => {
+          events.push(e);
+          if (e.kind === "turn_completed" || e.kind === "turn_interrupted") {
+            timeline.push(`${e.threadId}:${e.kind}`);
+          }
+        },
+      },
+    });
+
+    try {
+      const regA = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-ra",
+        folderPath: repoA,
+      });
+      const regRef = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-ra",
+        folderPath: repoRef,
+      });
+      assert.ok(regA.repository && regA.checkout && regRef.repository);
+
+      // 1. Default workspace-only rejects referenceRepositoryIds even when kind/profile omitted
+      await assert.rejects(
+        () =>
+          host.createThread({
+            workspaceConnectionId: "ws-ra",
+            environmentConfig: { referenceRepositoryIds: [regRef.repository!.id] },
+          }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      // 2. Astra Re-audit #1: 3-writer checkout lock chain on middle-waiter abort (A running, B queued then interrupted, C queued before A ends)
+      const thA = await host.createAndSend({
+        clientRequestId: "cr-wA",
+        workspaceConnectionId: "ws-ra",
+        text: "[chunks:WRITER_A][delay:250]",
+        capabilityProfile: "code-execution",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regA.repository!.id,
+          worktree: false,
+          referenceRepositoryIds: [],
+        },
+        confirmEscalation: true,
+      });
+      await waitUntil(() => timeline.includes("A:start"));
+
+      const thB = await host.createAndSend({
+        clientRequestId: "cr-wB",
+        workspaceConnectionId: "ws-ra",
+        text: "[chunks:WRITER_B][delay:50]",
+        capabilityProfile: "code-execution",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regA.repository!.id,
+          worktree: false,
+          referenceRepositoryIds: [],
+        },
+        confirmEscalation: true,
+      });
+      // Interrupt B while it is still queued behind A on the checkout writer lock
+      await host.interrupt(thB.thread.id);
+
+      const thC = await host.createAndSend({
+        clientRequestId: "cr-wC",
+        workspaceConnectionId: "ws-ra",
+        text: "[chunks:WRITER_C][delay:20]",
+        capabilityProfile: "code-execution",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regA.repository!.id,
+          worktree: false,
+          referenceRepositoryIds: [],
+        },
+        confirmEscalation: true,
+      });
+
+      await waitUntil(
+        () =>
+          timeline.includes(`${thA.thread.id}:turn_completed`) &&
+          timeline.includes(`${thC.thread.id}:turn_completed`),
+      );
+      const aDoneIdx = timeline.indexOf(`${thA.thread.id}:turn_completed`);
+      const cStartIdx = timeline.indexOf("C:start");
+      assert.ok(
+        aDoneIdx !== -1 && cStartIdx !== -1 && aDoneIdx < cStartIdx,
+        `Writer C started before Writer A completed! Timeline: ${JSON.stringify(timeline)}`,
+      );
+      assert.equal(timeline.includes("B:start"), false);
+      assert.ok(thA.thread.id && thC.thread.id);
+
+      // 3. Astra Re-audit #2: spawnBatch returns promptly even when child awaits human approval, and settles 'partial' on turn failure/interrupt
+      const lead = await host.createThread({
+        workspaceConnectionId: "ws-ra",
+        title: "Lead Reaudit",
+      });
+      await host.setThreadLead({ threadId: lead.thread.id, isLead: true });
+      const tStart = Date.now();
+      const asyncBatch = await host.spawnBatch({
+        parentThreadId: lead.thread.id,
+        idempotencyKey: "batch-async-perm",
+        confirmEscalation: true,
+        specs: [
+          {
+            clientRequestId: "b-perm",
+            title: "Approval Child",
+            prompt: "[script:permission]",
+          },
+          {
+            clientRequestId: "b-ok",
+            title: "Quick Child",
+            prompt: "[chunks:quick ok]",
+          },
+        ],
+      });
+      const elapsedMs = Date.now() - tStart;
+      assert.ok(elapsedMs < 1500, `spawnBatch blocked for ${elapsedMs}ms!`);
+      assert.equal(asyncBatch.batch.status, "launching");
+      assert.equal(asyncBatch.children.length, 2);
+
+      // Wait until b-perm hits waiting_interaction, then interrupt it so one child ends interrupted and one completes -> status='partial'
+      const permChildId = asyncBatch.children.find((c) => c.thread.title === "Approval Child")!.thread.id;
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(permChildId);
+        return s.turns[0]?.status === "waiting_interaction";
+      });
+      await host.interrupt(permChildId);
+      await host.waitForBatchSettled(asyncBatch.batch.id);
+      const settledAsync = (await store.listDelegationBatches(lead.thread.id)).find(
+        (b) => b.id === asyncBatch.batch.id,
+      );
+      assert.equal(settledAsync?.status, "partial");
+
+      // 4. Astra Re-audit #6: immutable checkoutId fails closed even after re-registering same repo path
+      await host.removeRepositoryCheckout({
+        workspaceConnectionId: "ws-ra",
+        checkoutId: regA.checkout!.id,
+      });
+      const reregA = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-ra",
+        folderPath: repoA,
+      });
+      assert.notEqual(reregA.checkout!.id, regA.checkout!.id);
+      await assert.rejects(
+        () => host.sendTurn({ threadId: thA.thread.id, text: "Old checkoutId must stay invalid" }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "CHECKOUT_UNAVAILABLE",
+      );
+
+      // 5. Astra Re-audit #8: managed worktree A -> B -> A recovers cleanly without CONFLICT
+      const wtThread = await host.createAndSend({
+        clientRequestId: "cr-wt-aba",
+        workspaceConnectionId: "ws-ra",
+        text: "[chunks:wt A1]",
+        capabilityProfile: "code-execution",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regRef.repository!.id,
+          worktree: true,
+          referenceRepositoryIds: [],
+        },
+        confirmEscalation: true,
+      });
+      await waitUntil(async () => (await host.getThreadSnapshot(wtThread.thread.id)).turns[0]?.status === "completed");
+      await host.updateEnvironment({
+        threadId: wtThread.thread.id,
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        confirmEscalation: true,
+      });
+      const restoredWt = await host.updateEnvironment({
+        threadId: wtThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regRef.repository!.id,
+          worktree: true,
+          referenceRepositoryIds: [],
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(restoredWt.thread.environmentKind, "git-worktree");
+
+      // 6. Astra Re-audit #8: grantEpoch > 0 after revocation omits fallbackHistorySummary
+      await host.setGrantedFolders([], []);
+      await host.setGrantedFolders([grantDir], [
+        { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: grantDir },
+      ]);
+      const countBeforeRevokedTurn = fallbackChecks.length;
+      await host.sendTurn({ threadId: wtThread.thread.id, text: "[chunks:post-grant-epoch]" });
+      await waitUntil(async () => (await host.getThreadSnapshot(wtThread.thread.id)).turns.length === 2 && host.activeTurnsCount === 0);
+      assert.equal(fallbackChecks[countBeforeRevokedTurn] ?? null, null);
+
+      // 7. Astra P1: granted parent replacement with symlink to unapproved sibling fails closed on folder-write turn
+      const p1Base = makeTempDir("oe-p1-grant-swap-");
+      const p1Parent = path.join(p1Base, "granted-parent");
+      const p1ApprovedChild = path.join(p1Parent, "approved-child");
+      const p1UnapprovedSibling = path.join(p1Base, "unapproved-sibling");
+      const p1SiblingChild = path.join(p1UnapprovedSibling, "approved-child");
+      fs.mkdirSync(p1ApprovedChild, { recursive: true });
+      fs.mkdirSync(p1SiblingChild, { recursive: true });
+
+      await host.setGrantedFolders([grantDir, p1Parent], [
+        { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: grantDir },
+        { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: p1Parent },
+      ]);
+      const p1Thread = await host.createAndSend({
+        clientRequestId: "cr-p1-swap",
+        workspaceConnectionId: "ws-ra",
+        text: "[chunks:p1 ok]",
+        capabilityProfile: "folder-write",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: p1ApprovedChild },
+        confirmEscalation: true,
+      });
+      await waitUntil(
+        async () =>
+          (await host.getThreadSnapshot(p1Thread.thread.id)).turns[0]?.status ===
+            "completed" && host.activeTurnsCount === 0,
+      );
+
+      // Replace granted parent directory with a symlink pointing to unapprovedSibling
+      fs.rmSync(p1Parent, { recursive: true, force: true });
+      fs.symlinkSync(p1UnapprovedSibling, p1Parent);
+
+      await assert.rejects(
+        () =>
+          host.sendTurn({
+            threadId: p1Thread.thread.id,
+            text: "Should never run inside symlink-replaced grant",
+          }),
+        (err: unknown) =>
+          err instanceof PolicyError &&
+          (err.code === "SYMLINK_ESCAPE" ||
+            err.code === "ROOT_CHANGED" ||
+            err.code === "WORKING_DIR_NOT_GRANTED"),
+      );
+
+      // Simulate syncWorkspaces refreshing identical grant path after replacement: pin MUST NOT re-pin to symlink
+      await host.setGrantedFolders([grantDir, p1Parent], [
+        { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: grantDir },
+        { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: p1Parent },
+      ]);
+      await assert.rejects(
+        () =>
+          host.sendTurn({
+            threadId: p1Thread.thread.id,
+            text: "Should fail even after syncWorkspaces grant refresh",
+          }),
+        (err: unknown) =>
+          err instanceof PolicyError &&
+          (err.code === "SYMLINK_ESCAPE" ||
+            err.code === "ROOT_CHANGED" ||
+            err.code === "WORKING_DIR_NOT_GRANTED"),
+      );
+
+      // Simulate full ThreadHost restart on the same SQLite DB + reconcileOnBoot
+      await host.close();
+      const hostRestarted = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [trackedDriver],
+        defaultProviderId: "fake",
+        connectionRegistry: registry,
+        grantedFolders: [grantDir, p1Parent],
+        scopedGrantedFolders: [
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: grantDir },
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: p1Parent },
+        ],
+      });
+      try {
+        await hostRestarted.reconcileOnBoot();
+        await assert.rejects(
+          () =>
+            hostRestarted.sendTurn({
+              threadId: p1Thread.thread.id,
+              text: "Should fail across full ThreadHost restart via durable SQLite grant pin",
+            }),
+          (err: unknown) =>
+            err instanceof PolicyError &&
+            (err.code === "SYMLINK_ESCAPE" ||
+              err.code === "ROOT_CHANGED" ||
+              err.code === "WORKING_DIR_NOT_GRANTED"),
+        );
+      } finally {
+        await hostRestarted.close();
+      }
+
+      // 8. Astra P1 edge case: if listPrincipalGrantPins fails during restart hydration, folder-write turn MUST fail closed
+      const origListPins = store.listPrincipalGrantPins.bind(store);
+      store.listPrincipalGrantPins = async () => {
+        throw new Error("Simulated SQLite pin hydration read failure");
+      };
+      const hostHydrateFail = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [trackedDriver],
+        defaultProviderId: "fake",
+        connectionRegistry: registry,
+        grantedFolders: [grantDir, p1Parent],
+        scopedGrantedFolders: [
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: grantDir },
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: p1Parent },
+        ],
+      });
+      try {
+        await assert.rejects(
+          () =>
+            hostHydrateFail.sendTurn({
+              threadId: p1Thread.thread.id,
+              text: "Must fail closed when grant pin hydration failed",
+            }),
+          /GRANT_PIN_HYDRATION_FAILED/,
+        );
+      } finally {
+        store.listPrincipalGrantPins = origListPins;
+        await hostHydrateFail.close();
+      }
+
+      // 9. Astra P1 (task-437 & task-475): initial upsertPrincipalGrantPin write failure poisons pins & fails closed across unchanged setGrantedFolders AND restart even when an ANCESTOR dir is replaced with a symlink
+      const wfBase = makeTempDir("oe-p1-write-fail-");
+      const wfParent = path.join(wfBase, "wf-parent");
+      const wfApproved = path.join(wfParent, "approved");
+      const wfChild = path.join(wfApproved, "sub");
+      const wfSibling = path.join(wfBase, "wf-decoy-parent");
+      fs.mkdirSync(wfChild, { recursive: true });
+      fs.mkdirSync(path.join(wfSibling, "approved", "sub"), { recursive: true });
+
+      const origUpsertPin = store.upsertPrincipalGrantPin.bind(store);
+      store.upsertPrincipalGrantPin = async () => {
+        throw new Error("Simulated SQLite pin write failure");
+      };
+      const hostWriteFail = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [trackedDriver],
+        defaultProviderId: "fake",
+        connectionRegistry: registry,
+        grantedFolders: [grantDir, p1Parent, wfApproved],
+        scopedGrantedFolders: [
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: grantDir },
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: p1Parent },
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: wfApproved },
+        ],
+      });
+      try {
+        await assert.rejects(
+          () => hostWriteFail.reconcileOnBoot(),
+          /GRANT_PIN_PERSISTENCE_FAILED/,
+        );
+        await assert.rejects(
+          () =>
+            hostWriteFail.createAndSend({
+              clientRequestId: "cr-wf-init",
+              workspaceConnectionId: "ws-ra",
+              title: "Write-fail initial turn",
+              text: "Should fail closed when initial pin write fails",
+              environmentKind: "granted-folder",
+              capabilityProfile: "folder-write",
+              localApprovalMode: "accept-edits",
+              confirmEscalation: true,
+              environmentConfig: { cwd: wfChild },
+            }),
+          /GRANT_PIN_PERSISTENCE_FAILED/,
+        );
+
+        // Replace ANCESTOR wfParent with symlink to decoy wfSibling (wfApproved leaf is not a symlink)
+        fs.rmSync(wfParent, { recursive: true, force: true });
+        fs.symlinkSync(wfSibling, wfParent, "dir");
+
+        // Unchanged setGrantedFolders on same host (even after SQLite recovers) MUST keep poisoned pin and fail closed!
+        store.upsertPrincipalGrantPin = origUpsertPin;
+        await hostWriteFail.setGrantedFolders([grantDir, p1Parent, wfApproved], [
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: grantDir },
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: p1Parent },
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: wfApproved },
+        ]);
+        await assert.rejects(
+          () =>
+            hostWriteFail.createAndSend({
+              clientRequestId: "cr-wf-refresh",
+              workspaceConnectionId: "ws-ra",
+              title: "Unchanged grant sync after write fail",
+              text: "Must keep poisoned pin across unchanged setGrantedFolders",
+              environmentKind: "granted-folder",
+              capabilityProfile: "folder-write",
+              localApprovalMode: "accept-edits",
+              confirmEscalation: true,
+              environmentConfig: { cwd: wfChild },
+            }),
+          (err: unknown) =>
+            err instanceof PolicyError &&
+            (/GRANT_PIN_PERSISTENCE_FAILED/.test(err.message) ||
+              err.code === "SYMLINK_ESCAPE" ||
+              err.code === "ROOT_CHANGED"),
+        );
+      } finally {
+        store.upsertPrincipalGrantPin = origUpsertPin;
+        await hostWriteFail.close();
+      }
+
+      // Restart ThreadHost on same DB after ancestor wfParent -> wfSibling symlink replacement
+      const hostWriteFailRestart = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [trackedDriver],
+        defaultProviderId: "fake",
+        connectionRegistry: registry,
+        grantedFolders: [grantDir, p1Parent, wfApproved],
+        scopedGrantedFolders: [
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: grantDir },
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: p1Parent },
+          { workspaceConnectionId: "ws-ra", memberId: "mem-ra", path: wfApproved },
+        ],
+      });
+      try {
+        await hostWriteFailRestart.reconcileOnBoot();
+        await assert.rejects(
+          () =>
+            hostWriteFailRestart.createAndSend({
+              clientRequestId: "cr-wf-restart",
+              workspaceConnectionId: "ws-ra",
+              title: "Restart after ancestor symlink replacement",
+              text: "Should fail closed after restart when ancestor dir was replaced",
+              environmentKind: "granted-folder",
+              capabilityProfile: "folder-write",
+              localApprovalMode: "accept-edits",
+              confirmEscalation: true,
+              environmentConfig: { cwd: wfChild },
+            }),
+          (err: unknown) =>
+            err instanceof PolicyError &&
+            (err.code === "SYMLINK_ESCAPE" ||
+              err.code === "ROOT_CHANGED" ||
+              err.code === "WORKING_DIR_NOT_GRANTED"),
+        );
+      } finally {
+        await hostWriteFailRestart.close();
+      }
+    } finally {
+      await host.close();
+      await store.close();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("injects Lead coordinator prompt contract on Lead turns without mutating stored user messages", async () => {
+    const tmpDir = makeTempDir("oe-lead-prompt-");
+    const appDataDir = path.join(tmpDir, "appdata");
+    const repoDir = path.join(tmpDir, "owneverything");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ result: [{ id: "mem-lead", role: "owner" }] }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    const store = await ThreadStore.open({
+      dbPath: path.join(tmpDir, "threads.sqlite"),
+      blobsDir: path.join(tmpDir, "blobs"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    await registry.connectPaired({
+      id: "ws-lead",
+      name: "OwnEverything HQ",
+      baseUrl: `http://127.0.0.1:${port}`,
+      installationId: "inst-lead",
+      memberId: "mem-lead",
+      memberRole: "owner",
+      token: "oe_user_lead_tok",
+    });
+
+    const seenPrompts: string[] = [];
+    const baseFake = new FakeDriver();
+    const capturingDriver: ProviderDriver = {
+      capabilities: baseFake.capabilities,
+      probe: baseFake.probe.bind(baseFake),
+      async startOrResumeSession(params, emit) {
+        const handle = await baseFake.startOrResumeSession(params, emit);
+        return {
+          ...handle,
+          async sendTurn(input) {
+            seenPrompts.push(input.prompt);
+            return handle.sendTurn(input);
+          },
+        };
+      },
+    };
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [capturingDriver],
+      defaultProviderId: "fake",
+      connectionRegistry: registry,
+      grantedFolders: [repoDir],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-lead", memberId: "mem-lead", path: repoDir },
+      ],
+    });
+
+    try {
+      await host.reconcileOnBoot();
+      const registered = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-lead",
+        folderPath: repoDir,
+        name: "owneverything",
+        shortTag: "oe",
+      });
+      assert.ok(registered.repository);
+
+      // 1. Ordinary (non-Lead) thread receives raw user text
+      const normal = await host.createAndSend({
+        clientRequestId: "cr-normal-1",
+        workspaceConnectionId: "ws-lead",
+        title: "Normal thread",
+        text: "Just say hi",
+      });
+      await waitUntil(async () => {
+        const snap = await host.getThreadSnapshot(normal.thread.id);
+        return snap.turns.every((t) => t.status === "completed");
+      });
+      assert.equal(seenPrompts[0], "Just say hi");
+
+      // 2. Toggle Lead on -> next turn receives [Lead coordinator mode] with repo + oe-subthreads schema
+      await host.setThreadLead({ threadId: normal.thread.id, isLead: true });
+      await host.sendTurn({
+        threadId: normal.thread.id,
+        text: "Investigate what needs work",
+      });
+      await waitUntil(async () => {
+        const snap = await host.getThreadSnapshot(normal.thread.id);
+        return (
+          snap.turns.length === 2 &&
+          snap.turns.every((t) => t.status === "completed")
+        );
+      });
+      assert.equal(seenPrompts.length, 2);
+      assert.match(seenPrompts[1]!, /\[Lead coordinator mode\]/);
+      assert.match(seenPrompts[1]!, new RegExp(`id=${registered.repository.id}`));
+      assert.match(seenPrompts[1]!, /```oe-brief/);
+      assert.match(seenPrompts[1]!, /```oe-subthreads/);
+      assert.match(seenPrompts[1]!, /Investigate what needs work/);
+
+      // Stored user message stays clean
+      const snapAfter = await host.getThreadSnapshot(normal.thread.id);
+      const userMsgs = snapAfter.messages.filter((m) => m.role === "user");
+      assert.equal(
+        userMsgs[userMsgs.length - 1]?.content.text,
+        "Investigate what needs work",
+      );
+    } finally {
+      await host.close();
+      await store.close();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
     }
   });
 });

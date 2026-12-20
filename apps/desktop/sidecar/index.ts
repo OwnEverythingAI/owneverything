@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import readline from "node:readline";
 import { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
+import { DesktopGitHubClient } from "./github-client.ts";
 import {
   LocalWorkspaceRuntime,
   installParentDisconnectGuards,
@@ -145,11 +146,13 @@ async function main(): Promise<void> {
   let sessionPool: SessionPool | null = null;
   let providerRegistry: ProviderRegistry | null = null;
   let threadHost: ThreadHost | null = null;
+  let githubClient: DesktopGitHubClient | null = null;
   let unsubscribeRevocation: (() => void) | null = null;
   let resolvedPath = process.env["PATH"] ?? "";
   let providerOverrides: Record<string, string> = {};
   const byokCredentials: Partial<Record<ByokProviderId, string | null>> = {};
   const knownWorkspaceIds = new Set<string>();
+  const enabledAppsByWorkspace = new Map<string, readonly string[]>();
   const pendingOfflineRefreshes = new Map<
     string,
     Promise<ReturnType<WorkspaceConnectionRegistry["getConnection"]>>
@@ -213,6 +216,13 @@ async function main(): Promise<void> {
       throw new Error("Sidecar is not initialized; call initialize first");
     }
     return threadHost;
+  };
+
+    const requireGitHubClient = (): DesktopGitHubClient => {
+    if (!githubClient) {
+      throw new Error("Sidecar is not initialized; call initialize first");
+    }
+    return githubClient;
   };
 
   const runner = new PairedRunner({
@@ -293,10 +303,12 @@ async function main(): Promise<void> {
     sessionPool = null;
     gateway = null;
     threadHost = null;
+    githubClient = null;
     store = null;
     connectionRegistry = null;
     providerRegistry = null;
     ledger = null;
+    enabledAppsByWorkspace.clear();
   };
 
   let shutdownPromise: Promise<void> | null = null;
@@ -385,6 +397,12 @@ async function main(): Promise<void> {
     }
     for (const ws of workspaces) {
       knownWorkspaceIds.add(ws.id);
+    }
+    for (const wsId of Array.from(enabledAppsByWorkspace.keys())) {
+      if (!knownWorkspaceIds.has(wsId)) {
+        enabledAppsByWorkspace.delete(wsId);
+        githubClient?.clearWorkspaceState(wsId);
+      }
     }
     if (connectionRegistry) {
       await connectionRegistry.syncPairedWorkspaces(
@@ -626,6 +644,9 @@ async function main(): Promise<void> {
             gateway,
             sessionPool,
             grantedFolders: p.grantedFolders ?? [],
+            ...(p.scopedGrantedFolders !== undefined
+              ? { scopedGrantedFolders: p.scopedGrantedFolders }
+              : {}),
             resolvedPath,
             providerOverrides,
             clampCallerPolicy: true,
@@ -701,6 +722,27 @@ async function main(): Promise<void> {
           });
           runner.setThreadHost(threadHost);
 
+          githubClient = new DesktopGitHubClient({
+            getConnection: (wsId) =>
+              connectionRegistry?.getConnection(wsId) ?? null,
+            getClient: (wsId) => connectionRegistry?.getClient(wsId) ?? null,
+            getEnabledApps: (wsId) => enabledAppsByWorkspace.get(wsId) ?? null,
+            listLocalRepositories: async (wsId) => {
+              if (!threadHost) return [];
+              const res = await threadHost.listRepositories({
+                workspaceConnectionId: wsId,
+              });
+              return res.repositories;
+            },
+            getThreadGitContext: async (threadId, workspaceConnectionId) => {
+              if (!threadHost) return null;
+              return threadHost.getThreadGitContext(
+                threadId,
+                workspaceConnectionId,
+              );
+            },
+          });
+
           const workspaces = p.workspaces ?? [];
           const grantedFolders = p.grantedFolders ?? [];
           if (p.workspaces) {
@@ -726,8 +768,16 @@ async function main(): Promise<void> {
 
           await threadHost.reconcileOnBoot();
 
-          if (p.workspaces || p.grantedFolders) {
-            await runner.syncWorkspaces(workspaces, grantedFolders);
+          if (
+            p.workspaces !== undefined ||
+            p.grantedFolders !== undefined ||
+            p.scopedGrantedFolders !== undefined
+          ) {
+            await runner.syncWorkspaces(
+              workspaces,
+              grantedFolders,
+              p.scopedGrantedFolders,
+            );
           }
           if (localStatus.running && localStatus.origin && connectionRegistry) {
             registerLocalWithRunner();
@@ -1271,6 +1321,21 @@ async function main(): Promise<void> {
           });
           break;
         }
+        case "thread.retargetQueuedInput": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.retargetQueuedInput" }
+          >;
+          const result = await host.retargetQueuedInput(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
         case "thread.resolveInteraction":
         case "thread.interaction.resolve": {
           const host = requireHost();
@@ -1596,6 +1661,357 @@ async function main(): Promise<void> {
           });
           break;
         }
+        case "repo.list": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "repo.list" }>;
+          const result = await host.listRepositories(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "repo.registerLocal": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "repo.registerLocal" }
+          >;
+          const confirmAmbiguousRemote = assertOptionalBoolean(
+            c.params.confirmAmbiguousRemote,
+            "confirmAmbiguousRemote",
+          );
+          const result = await host.registerLocalRepository({
+            ...c.params,
+            ...(confirmAmbiguousRemote !== undefined
+              ? { confirmAmbiguousRemote }
+              : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "repo.update": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "repo.update" }>;
+          const archive = assertOptionalBoolean(c.params.archive, "archive");
+          const result = await host.updateRepository({
+            ...c.params,
+            ...(archive !== undefined ? { archive } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "repo.removeCheckout": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "repo.removeCheckout" }
+          >;
+          const result = await host.removeRepositoryCheckout(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "repo.ghProbe": {
+          const host = requireHost();
+          const result = await host.ghProbe();
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "repo.ghList": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "repo.ghList" }>;
+          const result = await host.ghList(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "repo.ghClone": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "repo.ghClone" }>;
+          const result = await host.ghClone(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.spawnChild": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.spawnChild" }
+          >;
+          const confirmEscalation = assertOptionalBoolean(
+            c.params.confirmEscalation,
+            "confirmEscalation",
+          );
+          const result = await host.spawnChildThread({
+            parentThreadId: c.params.parentThreadId,
+            spec: c.params.spec,
+            confirmEscalation: confirmEscalation === true,
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.spawnBatch": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.spawnBatch" }
+          >;
+          const confirmEscalation = assertOptionalBoolean(
+            c.params.confirmEscalation,
+            "confirmEscalation",
+          );
+          const result = await host.spawnBatch({
+            parentThreadId: c.params.parentThreadId,
+            idempotencyKey: c.params.idempotencyKey,
+            specs: c.params.specs,
+            ...(c.params.maxConcurrency !== undefined
+              ? { maxConcurrency: c.params.maxConcurrency }
+              : {}),
+            confirmEscalation: confirmEscalation === true,
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.setLead": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.setLead" }
+          >;
+          const isLead = assertOptionalBoolean(c.params.isLead, "isLead");
+          if (isLead === undefined) {
+            throw new SidecarRpcError(
+              "INVALID_ARGUMENT",
+              "isLead must be a boolean",
+            );
+          }
+          const result = await host.setThreadLead({
+            threadId: c.params.threadId,
+            isLead,
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.setResolution": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.setResolution" }
+          >;
+          const result = await host.setThreadResolution(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.listChildren": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.listChildren" }
+          >;
+          const includeArchived = assertOptionalBoolean(
+            c.params.includeArchived,
+            "includeArchived",
+          );
+          const result = await host.listChildren({
+            parentThreadId: c.params.parentThreadId,
+            ...(includeArchived !== undefined ? { includeArchived } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.attachRecord": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.attachRecord" }
+          >;
+          const result = await host.attachRecord(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "github.status": {
+          const gh = requireGitHubClient();
+          const c = cmd as Extract<SidecarCommand, { method: "github.status" }>;
+          const result = await gh.getStatus(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "github.connectStart": {
+          const gh = requireGitHubClient();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "github.connectStart" }
+          >;
+          const result = await gh.connectStart(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "github.selectRepos": {
+          const gh = requireGitHubClient();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "github.selectRepos" }
+          >;
+          const autoLink = assertOptionalBoolean(
+            c.params.autoLink,
+            "autoLink",
+          );
+          const result = await gh.selectRepos({
+            ...c.params,
+            ...(autoLink !== undefined ? { autoLink } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "github.setSync": {
+          const gh = requireGitHubClient();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "github.setSync" }
+          >;
+          const syncEnabled = assertOptionalBoolean(
+            c.params.syncEnabled,
+            "syncEnabled",
+          );
+          if (syncEnabled === undefined) {
+            throw new SidecarRpcError(
+              "INVALID_ARGUMENT",
+              "syncEnabled must be a boolean",
+            );
+          }
+          const result = await gh.setSync({
+            workspaceConnectionId: c.params.workspaceConnectionId,
+            syncEnabled,
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "github.disconnect": {
+          const gh = requireGitHubClient();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "github.disconnect" }
+          >;
+          const result = await gh.disconnect(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "github.syncThreadPr": {
+          const gh = requireGitHubClient();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "github.syncThreadPr" }
+          >;
+          const result = await gh.syncThreadPr(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "github.discover": {
+          const gh = requireGitHubClient();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "github.discover" }
+          >;
+          const result = await gh.discover(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
         case "git.inspectRepo": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "git.inspectRepo" }>;
@@ -1603,10 +2019,12 @@ async function main(): Promise<void> {
             c.params.includeStatus,
             "includeStatus",
           );
-          const result = await host.inspectRepo(
-            c.params.folderPath,
-            includeStatus !== undefined ? { includeStatus } : undefined,
-          );
+          const result = await host.inspectRepo(c.params.folderPath, {
+            ...(includeStatus !== undefined ? { includeStatus } : {}),
+            ...(c.params.workspaceConnectionId !== undefined
+              ? { workspaceConnectionId: c.params.workspaceConnectionId }
+              : {}),
+          });
           emit({
             type: "response",
             id: cmdId,
@@ -1756,10 +2174,14 @@ async function main(): Promise<void> {
         case "sync_workspaces": {
           const c = cmd as Extract<SidecarCommand, { method: "sync_workspaces" }>;
           await syncConnections(c.params.workspaces);
-          threadHost?.setGrantedFolders(c.params.grantedFolders);
+          await threadHost?.setGrantedFolders(
+            c.params.grantedFolders,
+            c.params.scopedGrantedFolders,
+          );
           await runner.syncWorkspaces(
             c.params.workspaces,
             c.params.grantedFolders,
+            c.params.scopedGrantedFolders,
           );
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
@@ -1769,8 +2191,14 @@ async function main(): Promise<void> {
             SidecarCommand,
             { method: "set_granted_folders" }
           >;
-          threadHost?.setGrantedFolders(c.params.grantedFolders);
-          runner.setGrantedFolders(c.params.grantedFolders);
+          await threadHost?.setGrantedFolders(
+            c.params.grantedFolders,
+            c.params.scopedGrantedFolders,
+          );
+          runner.setGrantedFolders(
+            c.params.grantedFolders,
+            c.params.scopedGrantedFolders,
+          );
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
@@ -2298,6 +2726,9 @@ async function main(): Promise<void> {
               if (res.supported) {
                 enabledApps = res.enabledApps;
                 customModules = res.customModules;
+                if (Array.isArray(res.enabledApps)) {
+                  enabledAppsByWorkspace.set(wsId, res.enabledApps);
+                }
               }
             } catch {
               // Transient network/server failure; allow retry on next recovery.

@@ -513,4 +513,84 @@ describe("worktree & repository containment", () => {
       `Must never read files outside grantedFolders, saw: ${readPaths.join(", ")}`,
     );
   });
+
+  it("supports repo-scoped managed worktree paths while preserving legacy layout and reporting conflicts", async () => {
+    const root = makeTempDir("wt-repo-scoped-");
+    const appDataDir = fs.realpathSync(makeTempDir("wt-repo-scoped-app-"));
+    const repoDir = initRepo(path.join(root, "repo"));
+
+    assert.throws(
+      () =>
+        resolveManagedWorktreePath(
+          appDataDir,
+          "th-1",
+          undefined,
+          undefined,
+          "../escape",
+        ),
+      (err: unknown) => err instanceof PolicyError && err.code === "INVALID_PATH",
+    );
+
+    const legacyPath = resolveManagedWorktreePath(appDataDir, "th-1");
+    assert.equal(legacyPath, path.join(appDataDir, "worktrees", "th-1"));
+
+    const scopedPath = resolveManagedWorktreePath(
+      appDataDir,
+      "th-2",
+      undefined,
+      undefined,
+      "wrep_123",
+    );
+    assert.equal(
+      scopedPath,
+      path.join(appDataDir, "worktrees", "th-2", "wrep_123"),
+    );
+
+    const wt = await createGrantedWorktree({
+      repoDir,
+      branchName: "oe/th-2-repo",
+      appDataDir,
+      threadId: "th-2",
+      repositoryId: "wrep_123",
+      grantedFolders: [root],
+    });
+    assert.equal(wt.worktreePath, scopedPath);
+    assert.equal(fs.existsSync(wt.worktreePath), true);
+
+    // Duplicate worktree/branch creation fails with CONFLICT
+    await assert.rejects(
+      () =>
+        createGrantedWorktree({
+          repoDir,
+          branchName: "oe/th-2-repo",
+          appDataDir,
+          threadId: "th-2",
+          repositoryId: "wrep_123",
+          grantedFolders: [root],
+        }),
+      (err: unknown) => err instanceof PolicyError && err.code === "CONFLICT",
+    );
+
+    const inspection = await inspectGrantedWorktree({
+      repoDir,
+      worktreePath: wt.worktreePath,
+      appDataDir,
+      threadId: "th-2",
+      repositoryId: "wrep_123",
+      grantedFolders: [root],
+    });
+    assert.equal(inspection.owned, true);
+    assert.equal(inspection.safeToRemove, true);
+
+    await removeGrantedWorktree({
+      repoDir,
+      worktreePath: wt.worktreePath,
+      appDataDir,
+      threadId: "th-2",
+      repositoryId: "wrep_123",
+      grantedFolders: [root],
+    });
+    assert.equal(fs.existsSync(wt.worktreePath), false);
+    assert.equal(fs.existsSync(path.join(appDataDir, "worktrees", "th-2")), false);
+  });
 });

@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DESKTOP_CLI_PRESETS, type DesktopCliPreset } from "./types.ts";
+import {
+  DESKTOP_CLI_PRESETS,
+  type DesktopCliPreset,
+  type ScopedGrantedFolder,
+} from "./types.ts";
 
 export class PolicyError extends Error {
   readonly code: string;
@@ -86,9 +90,126 @@ function isContainedWithin(candidateReal: string, grantReal: string): boolean {
  * or NUL bytes, and after resolving all symlinks via `fs.realpathSync` resides
  * strictly within at least one directory in `grantedFolders`.
  */
+export interface AssertGrantedWorkingDirOptions {
+  readonly expectedGrantPins?: ReadonlyMap<string, PinnedDirectoryIdentity | Error>;
+}
+
+function isAllowedCanonicalRootSymlink(seg: string): boolean {
+  if (process.platform === "darwin") {
+    if (seg === "/tmp" || seg === "/var" || seg === "/etc") {
+      try {
+        return fs.realpathSync(seg) === `/private${seg}`;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+const MAX_ANCESTOR_TRAVERSAL_DEPTH = 4096;
+
+function assertNoDisallowedSymlinkAncestors(dirPath: string): void {
+  const resolved = path.resolve(dirPath);
+  const root = path.parse(resolved).root;
+  let cur = resolved;
+  for (let steps = 0; steps < MAX_ANCESTOR_TRAVERSAL_DEPTH; steps += 1) {
+    if (cur === root) {
+      return;
+    }
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      throw new PolicyError(
+        "WORKING_DIR_NOT_FOUND",
+        `Directory does not exist: ${dirPath}`,
+      );
+    }
+    if (st.isSymbolicLink()) {
+      if (cur === resolved || !isAllowedCanonicalRootSymlink(cur)) {
+        throw new PolicyError(
+          "SYMLINK_ESCAPE",
+          cur === resolved
+            ? `Directory "${dirPath}" must be a non-symlink directory`
+            : `Ancestor directory "${cur}" of "${dirPath}" must not be a symlink`,
+        );
+      }
+    } else if (cur === resolved && !st.isDirectory()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        `Directory "${dirPath}" must be a non-symlink directory`,
+      );
+    } else if (!st.isDirectory()) {
+      throw new PolicyError(
+        "INVALID_WORKING_DIR",
+        `Ancestor path "${cur}" of "${dirPath}" is not a directory`,
+      );
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return;
+    }
+    cur = parent;
+  }
+  throw new PolicyError(
+    "SYMLINK_ESCAPE",
+    "Path exceeded maximum ancestor traversal depth",
+  );
+}
+
+function assertNoSymlinkBetweenGrantAndTarget(
+  grantRoot: string,
+  targetPath: string,
+  realGrant: string,
+): void {
+  assertNoDisallowedSymlinkAncestors(grantRoot);
+  assertNoDisallowedSymlinkAncestors(targetPath);
+  const grantResolved = path.resolve(grantRoot);
+
+  let cur = path.resolve(targetPath);
+  for (let steps = 0; steps < MAX_ANCESTOR_TRAVERSAL_DEPTH; steps += 1) {
+    if (cur === grantResolved || cur === realGrant) {
+      return;
+    }
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        `Path segment "${cur}" inside granted folder must not be a symlink`,
+      );
+    }
+    let resolvedCur: string | null = null;
+    try {
+      resolvedCur = fs.realpathSync(cur);
+    } catch {
+      resolvedCur = null;
+    }
+    if (resolvedCur === realGrant) {
+      const realGrantStat = fs.lstatSync(realGrant);
+      if (
+        Number(st.dev) === Number(realGrantStat.dev) &&
+        Number(st.ino) === Number(realGrantStat.ino)
+      ) {
+        return;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      break;
+    }
+    cur = parent;
+  }
+  throw new PolicyError(
+    "SYMLINK_ESCAPE",
+    "Path exceeded maximum ancestor traversal depth",
+  );
+}
+
 export function assertGrantedWorkingDir(
   workingDir: string,
   grantedFolders: readonly string[],
+  options?: AssertGrantedWorkingDirOptions,
 ): string {
   if (!Array.isArray(grantedFolders) || grantedFolders.length === 0) {
     throw new PolicyError(
@@ -138,6 +259,9 @@ export function assertGrantedWorkingDir(
     );
   }
 
+  const expectedPins = options?.expectedGrantPins;
+  let capturedPolicyError: PolicyError | null = null;
+
   for (const grant of grantedFolders) {
     if (typeof grant !== "string" || !grant.trim() || grant.includes("\0")) {
       continue;
@@ -149,11 +273,28 @@ export function assertGrantedWorkingDir(
       const realGrant = fs.realpathSync(grant);
       if (!fs.statSync(realGrant).isDirectory()) continue;
       if (isContainedWithin(realTarget, realGrant)) {
+        const pin = expectedPins?.get(grant);
+        if (pin instanceof Error) {
+          throw pin instanceof PolicyError
+            ? pin
+            : new PolicyError("SYMLINK_ESCAPE", pin.message);
+        }
+        if (pin) {
+          verifyPinnedDirectoryIdentity(grant, pin);
+        }
+        assertNoSymlinkBetweenGrantAndTarget(grant, workingDir, realGrant);
         return realTarget;
       }
-    } catch {
-      // Ignore stale or missing granted folder entries.
+    } catch (err) {
+      if (err instanceof PolicyError && capturedPolicyError === null) {
+        capturedPolicyError = err;
+      }
+      // Ignore stale or missing unrelated grants; preserve policy violation if no valid grant matches.
     }
+  }
+
+  if (capturedPolicyError) {
+    throw capturedPolicyError;
   }
 
   throw new PolicyError(
@@ -392,4 +533,142 @@ export function assertAllowedScriptSpec(
     shell: false,
     timeoutMs,
   };
+}
+
+export function normalizeGrantMemberId(memberId?: string | null): string {
+  const trimmed = typeof memberId === "string" ? memberId.trim() : "";
+  if (!trimmed || trimmed === "paired-member") {
+    return "";
+  }
+  return trimmed;
+}
+
+export function scopedGrantMatches(
+  grant: ScopedGrantedFolder,
+  workspaceConnectionId: string,
+  memberId?: string | null,
+): boolean {
+  const ws =
+    typeof workspaceConnectionId === "string"
+      ? workspaceConnectionId.trim()
+      : "";
+  if (!ws || grant.workspaceConnectionId.trim() !== ws) {
+    return false;
+  }
+  const grantMember = normalizeGrantMemberId(grant.memberId);
+  const queryMember = normalizeGrantMemberId(memberId);
+  return grantMember === queryMember;
+}
+
+export interface PinnedDirectoryIdentity {
+  readonly realPath: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+export function pinDirectoryIdentity(dirPath: string): PinnedDirectoryIdentity {
+  if (typeof dirPath !== "string" || !dirPath.trim() || dirPath.includes("\0")) {
+    throw new PolicyError("INVALID_WORKING_DIR", "Directory path must be non-empty");
+  }
+  assertNoDisallowedSymlinkAncestors(dirPath);
+  const realPath = fs.realpathSync(dirPath);
+  const realStat = fs.lstatSync(realPath);
+  if (realStat.isSymbolicLink() || !realStat.isDirectory()) {
+    throw new PolicyError(
+      "SYMLINK_ESCAPE",
+      `Resolved directory "${realPath}" must be a non-symlink directory`,
+    );
+  }
+  return {
+    realPath,
+    dev: Number(realStat.dev),
+    ino: Number(realStat.ino),
+  };
+}
+
+export function verifyPinnedDirectoryIdentity(
+  dirPath: string,
+  pinned: PinnedDirectoryIdentity,
+): PinnedDirectoryIdentity {
+  const current = pinDirectoryIdentity(dirPath);
+  if (
+    current.realPath !== pinned.realPath ||
+    current.dev !== pinned.dev ||
+    current.ino !== pinned.ino
+  ) {
+    throw new PolicyError(
+      "ROOT_CHANGED",
+      `Directory identity changed for "${dirPath}"`,
+    );
+  }
+  return current;
+}
+
+export function resolveScopedGrantedFolderPaths(
+  grants: readonly ScopedGrantedFolder[],
+  workspaceConnectionId: string,
+  memberId?: string | null,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const grant of grants) {
+    if (!grant || typeof grant.path !== "string") continue;
+    const trimmedPath = grant.path.trim();
+    if (!trimmedPath) continue;
+    if (scopedGrantMatches(grant, workspaceConnectionId, memberId)) {
+      if (!seen.has(trimmedPath)) {
+        seen.add(trimmedPath);
+        out.push(trimmedPath);
+      }
+    }
+  }
+  return out;
+}
+
+export function findMatchingGrantRef(
+  targetPath: string,
+  grantedFolders: readonly string[],
+): string | null {
+  if (
+    !Array.isArray(grantedFolders) ||
+    grantedFolders.length === 0 ||
+    typeof targetPath !== "string" ||
+    !targetPath.trim() ||
+    targetPath.includes("\0") ||
+    !path.isAbsolute(targetPath) ||
+    hasParentTraversalSegment(targetPath)
+  ) {
+    return null;
+  }
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(targetPath);
+    if (!fs.statSync(realTarget).isDirectory()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  let bestMatch: string | null = null;
+  for (const grant of grantedFolders) {
+    if (typeof grant !== "string" || !grant.trim() || grant.includes("\0")) {
+      continue;
+    }
+    if (!path.isAbsolute(grant) || hasParentTraversalSegment(grant)) {
+      continue;
+    }
+    try {
+      const realGrant = fs.realpathSync(grant);
+      if (!fs.statSync(realGrant).isDirectory()) continue;
+      if (isContainedWithin(realTarget, realGrant)) {
+        if (bestMatch === null || realGrant.length > bestMatch.length) {
+          bestMatch = realGrant;
+        }
+      }
+    } catch {
+      // Ignore stale or missing granted folder entries.
+    }
+  }
+  return bestMatch;
 }
