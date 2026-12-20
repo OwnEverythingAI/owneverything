@@ -1309,15 +1309,19 @@ p:last-child {
   place-items: center;
 }
 
+.meta-wrap {
+  position: relative;
+}
+
 .meta {
   display: flex;
   align-items: center;
-  gap: 14px;
-  font-size: 11px;
-  color: var(--faint);
-  padding: 7px 6px 0;
-  min-height: 22px;
-  overflow: hidden;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 6px 2px 0;
+  min-height: 24px;
+  flex-wrap: wrap;
 }
 
 .meta span {
@@ -1325,6 +1329,109 @@ p:last-child {
   align-items: center;
   gap: 5px;
   white-space: nowrap;
+}
+
+.meta-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 280px;
+}
+
+.meta-trigger:hover:not(:disabled),
+.meta-trigger[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.meta-trigger:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.meta-env-name {
+  color: var(--text);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.meta-env-sub {
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.pop.env-picker {
+  left: 0;
+  bottom: 30px;
+  width: 304px;
+  max-width: min(320px, calc(100vw - 32px));
+  max-height: min(360px, calc(100vh - 160px));
+  overflow-y: auto;
+  border: 1px solid var(--border);
+}
+
+.pop.worktree-picker {
+  left: 110px;
+  bottom: 30px;
+  width: 276px;
+  max-width: min(300px, calc(100vw - 32px));
+  border: 1px solid var(--border);
+}
+
+.pi.env-item {
+  height: auto;
+  min-height: 36px;
+  padding: 6px 8px;
+  align-items: center;
+}
+
+.env-item-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 1;
+  min-width: 0;
+  gap: 1px;
+  text-align: left;
+}
+
+.env-item-copy .nm {
+  width: 100%;
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+
+.env-item-copy .sub {
+  width: 100%;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--faint);
+  white-space: normal;
+}
+
+.env-save-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--sidebar);
+}
+
+.env-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 /* ---------- inline app surfaces & settings ---------- */

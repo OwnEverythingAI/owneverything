@@ -11684,4 +11684,213 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
       store._disposeTimers();
     }
   });
+
+  it("ADR 0098: isolates workspaceEnvironments & projectDefaultEnvironments across workspace switches and CRUD reloads", async () => {
+    const envsByWs: Record<
+      string,
+      Array<{
+        id: string;
+        workspaceConnectionId: string;
+        memberId: string;
+        source: "builtin" | "custom" | "repo";
+        name: string;
+        description: string | null;
+        runtimeKind: "scratch" | "local-folder" | "git-worktree";
+        primaryRepositoryId: string | null;
+        referenceRepositoryIds: string[];
+        defaultLocalApprovalMode: "standard" | "accept-edits";
+        maxLocalApprovalMode: "standard" | "accept-edits" | "full-access";
+        workspaceAuthorityOverride: null;
+        archivedAt: string | null;
+        createdAt: string;
+        updatedAt: string;
+      }>
+    > = {
+      ws_alpha: [
+        {
+          id: "builtin:workspace-only",
+          workspaceConnectionId: "ws_alpha",
+          memberId: "mem_1",
+          source: "builtin",
+          name: "Business data only",
+          description: null,
+          runtimeKind: "scratch",
+          primaryRepositoryId: null,
+          referenceRepositoryIds: [],
+          defaultLocalApprovalMode: "standard",
+          maxLocalApprovalMode: "standard",
+          workspaceAuthorityOverride: null,
+          archivedAt: null,
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+      ws_beta: [
+        {
+          id: "builtin:workspace-only",
+          workspaceConnectionId: "ws_beta",
+          memberId: "mem_1",
+          source: "builtin",
+          name: "Business data only",
+          description: null,
+          runtimeKind: "scratch",
+          primaryRepositoryId: null,
+          referenceRepositoryIds: [],
+          defaultLocalApprovalMode: "standard",
+          maxLocalApprovalMode: "standard",
+          workspaceAuthorityOverride: null,
+          archivedAt: null,
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+        {
+          id: "env_beta_1",
+          workspaceConnectionId: "ws_beta",
+          memberId: "mem_1",
+          source: "custom",
+          name: "Beta Stack",
+          description: null,
+          runtimeKind: "git-worktree",
+          primaryRepositoryId: "repo_beta",
+          referenceRepositoryIds: [],
+          defaultLocalApprovalMode: "standard",
+          maxLocalApprovalMode: "accept-edits",
+          workspaceAuthorityOverride: null,
+          archivedAt: null,
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+    };
+    const defaultsByWs: Record<
+      string,
+      Array<{
+        workspaceConnectionId: string;
+        memberId: string;
+        projectRecordId: string;
+        environmentId: string;
+        updatedAt: string;
+      }>
+    > = { ws_alpha: [], ws_beta: [] };
+
+    const store = createCockpitStore(
+      makeMockTransport(async (method, params) => {
+        const wsId = String(params?.["workspaceConnectionId"] ?? "");
+        if (method === "env.list") {
+          return { environments: [...(envsByWs[wsId] ?? [])] };
+        }
+        if (method === "env.create") {
+          const created = {
+            id: "env_alpha_new",
+            workspaceConnectionId: wsId,
+            memberId: "mem_1",
+            source: "custom" as const,
+            name: String(params?.["name"] ?? ""),
+            description: null,
+            runtimeKind: "git-worktree" as const,
+            primaryRepositoryId: String(params?.["primaryRepositoryId"] ?? ""),
+            referenceRepositoryIds: (params?.["referenceRepositoryIds"] ??
+              []) as string[],
+            defaultLocalApprovalMode: "standard" as const,
+            maxLocalApprovalMode: "accept-edits" as const,
+            workspaceAuthorityOverride: null,
+            archivedAt: null,
+            createdAt: "2026-12-20T00:00:00.000Z",
+            updatedAt: "2026-12-20T00:00:00.000Z",
+          };
+          envsByWs[wsId] = [...(envsByWs[wsId] ?? []), created];
+          return { environment: created };
+        }
+        if (method === "env.archive") {
+          const envId = String(params?.["environmentId"] ?? "");
+          envsByWs[wsId] = (envsByWs[wsId] ?? []).filter((e) => e.id !== envId);
+          return {
+            environment: {
+              id: envId,
+              archivedAt: "2026-12-20T01:00:00.000Z",
+            },
+          };
+        }
+        if (method === "env.projectDefault.list") {
+          return { defaults: [...(defaultsByWs[wsId] ?? [])] };
+        }
+        if (method === "env.projectDefault.set") {
+          const projectRecordId = String(params?.["projectRecordId"] ?? "");
+          const environmentId = params?.["environmentId"] as string | null;
+          if (!environmentId) {
+            defaultsByWs[wsId] = (defaultsByWs[wsId] ?? []).filter(
+              (d) => d.projectRecordId !== projectRecordId,
+            );
+            return { default: null };
+          }
+          const entry = {
+            workspaceConnectionId: wsId,
+            memberId: "mem_1",
+            projectRecordId,
+            environmentId,
+            updatedAt: "2026-12-20T00:00:00.000Z",
+          };
+          defaultsByWs[wsId] = [entry];
+          return { default: entry };
+        }
+        return {};
+      }),
+      { flushIntervalMs: 10 },
+    );
+
+    try {
+      await store.selectWorkspace("ws_alpha");
+      await store.loadWorkspaceEnvironments("ws_alpha");
+      assert.deepEqual(
+        store.getSnapshot().workspaceEnvironments.map((e) => e.id),
+        ["builtin:workspace-only"],
+      );
+
+      const created = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws_alpha",
+        name: "Alpha Full-Stack",
+        runtimeKind: "git-worktree",
+        primaryRepositoryId: "repo_a",
+        referenceRepositoryIds: ["repo_b"],
+        maxLocalApprovalMode: "accept-edits",
+      });
+      assert.equal(created.id, "env_alpha_new");
+      assert.deepEqual(
+        store.getSnapshot().workspaceEnvironments.map((e) => e.id),
+        ["builtin:workspace-only", "env_alpha_new"],
+      );
+
+      await store.setProjectDefaultEnvironment({
+        workspaceConnectionId: "ws_alpha",
+        projectRecordId: "proj_alpha",
+        environmentId: "env_alpha_new",
+      });
+      assert.equal(
+        store.getSnapshot().projectDefaultEnvironments[0]?.environmentId,
+        "env_alpha_new",
+      );
+
+      // Switch to ws_beta — ws_alpha's environments & project defaults must NOT bleed over
+      await store.selectWorkspace("ws_beta");
+      await store.loadWorkspaceEnvironments("ws_beta");
+      assert.deepEqual(
+        store.getSnapshot().workspaceEnvironments.map((e) => e.id),
+        ["builtin:workspace-only", "env_beta_1"],
+      );
+      assert.equal(store.getSnapshot().projectDefaultEnvironments.length, 0);
+
+      // Archive ws_beta custom env and confirm reload drops it
+      await store.archiveWorkspaceEnvironment({
+        workspaceConnectionId: "ws_beta",
+        environmentId: "env_beta_1",
+        archived: true,
+      });
+      assert.deepEqual(
+        store.getSnapshot().workspaceEnvironments.map((e) => e.id),
+        ["builtin:workspace-only"],
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
 });

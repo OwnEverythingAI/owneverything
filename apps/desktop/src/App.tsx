@@ -949,6 +949,13 @@ export function App() {
               cockpitStore.setInlineView("settings");
             }}
             onAddLocalRepo={handleAddLocalRepo}
+            workspaceEnvironments={state.workspaceEnvironments}
+            onCreateEnvironment={(params) =>
+              cockpitStore.createWorkspaceEnvironment({
+                workspaceConnectionId: activeWorkspaceId,
+                ...params,
+              })
+            }
             draftComposer={
               state.draftComposerByWorkspace[activeWorkspaceId] ?? null
             }
@@ -1596,6 +1603,7 @@ export function App() {
             providerUsageById={state.providerUsageById}
             grantedFolders={state.grantedFolders}
             workspaceRepositories={state.workspaceRepositories}
+            workspaceEnvironments={state.workspaceEnvironments}
             rememberedDefaults={state.defaultsByWorkspace[activeWorkspaceId] ?? null}
             ghProbeResult={state.ghProbeResult}
             githubStatus={state.githubAppStatus}
@@ -1641,6 +1649,25 @@ export function App() {
               desktopIpc.pickDirectory("Choose Clone Destination Folder")
             }
             onAddLocalRepo={handleAddLocalRepo}
+            onCreateEnvironment={(params) =>
+              cockpitStore.createWorkspaceEnvironment({
+                workspaceConnectionId: activeWorkspaceId,
+                ...params,
+              })
+            }
+            onUpdateEnvironment={(params) =>
+              cockpitStore.updateWorkspaceEnvironment({
+                workspaceConnectionId: activeWorkspaceId,
+                ...params,
+              })
+            }
+            onArchiveEnvironment={(environmentId) =>
+              cockpitStore.archiveWorkspaceEnvironment({
+                workspaceConnectionId: activeWorkspaceId,
+                environmentId,
+                archived: true,
+              })
+            }
             onUpdateRepo={({ repositoryId, name, shortTag }) =>
               cockpitStore.updateWorkspaceRepo({
                 workspaceConnectionId: activeWorkspaceId,

@@ -9,6 +9,7 @@ import {
   type StreamingDeltaState,
 } from "../store/cockpitStore.ts";
 import {
+  BUILTIN_WORKSPACE_ONLY_ENV_ID,
   LOCAL_APPROVAL_MODE_RANK,
   clampLocalApprovalMode,
   formatVetoCountdown,
@@ -26,6 +27,7 @@ import {
   type DriverCapabilities,
   type DriverHealth,
   type EnvironmentKind,
+  type EnvironmentRuntimeKind,
   type GitRepoInspection,
   type LocalApprovalMode,
   type OperationState,
@@ -46,6 +48,7 @@ import {
   type ThreadToolCallRecord,
   type ThreadTurn,
   type ToolExecution,
+  type WorkspaceEnvironment,
   type WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
 import {
@@ -68,6 +71,16 @@ export interface ThreadCanvasProps {
   readonly parentThread?: ThreadSummary | null;
   readonly childThreads?: readonly ThreadSummary[];
   readonly workspaceRepositories?: readonly WorkspaceRepositoryWithCheckout[];
+  readonly workspaceEnvironments?: readonly WorkspaceEnvironment[];
+  readonly onCreateEnvironment?: (params: {
+    readonly name: string;
+    readonly description?: string | null;
+    readonly runtimeKind: EnvironmentRuntimeKind;
+    readonly primaryRepositoryId?: string | null;
+    readonly referenceRepositoryIds?: readonly string[];
+    readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+    readonly maxLocalApprovalMode?: LocalApprovalMode;
+  }) => Promise<WorkspaceEnvironment>;
   readonly panelHasChanges?: boolean;
   readonly panelRepoCount?: number;
   readonly requestEditEnvironmentNonce?: number;
@@ -2029,6 +2042,8 @@ export function ThreadCanvas({
   parentThread = null,
   childThreads = [],
   workspaceRepositories = [],
+  workspaceEnvironments = [],
+  onCreateEnvironment,
   panelHasChanges = false,
   panelRepoCount = 0,
   requestEditEnvironmentNonce = 0,
@@ -2140,7 +2155,7 @@ export function ThreadCanvas({
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [popMenu, setPopMenu] = useState<
-    "model" | "attach" | "permission" | null
+    "model" | "attach" | "permission" | "env" | "worktree" | null
   >(null);
   const [topbarMenuOpen, setTopbarMenuOpen] = useState(false);
   const topbarMenuRef = useRef<HTMLDivElement | null>(null);
@@ -2150,6 +2165,13 @@ export function ThreadCanvas({
   >("workspace-only");
   const [envPrimaryRepoId, setEnvPrimaryRepoId] = useState<string | null>(null);
   const [envRefRepoIds, setEnvRefRepoIds] = useState<readonly string[]>([]);
+  const [envSelectedEnvironmentId, setEnvSelectedEnvironmentId] = useState<
+    string | null
+  >(null);
+  const [envSaveAsNamed, setEnvSaveAsNamed] = useState(false);
+  const [envSaveName, setEnvSaveName] = useState("");
+  const [envSaveMaxMode, setEnvSaveMaxMode] =
+    useState<LocalApprovalMode>("full-access");
   const [envFolder, setEnvFolder] = useState<string>("");
   const [envUseWorktree, setEnvUseWorktree] = useState<boolean>(false);
   const [envTouchedWt, setEnvTouchedWt] = useState<boolean>(false);
@@ -2578,6 +2600,62 @@ export function ThreadCanvas({
   const activeWorkspaceRepos = workspaceRepositories.filter(
     (r) => !r.repository.archivedAt,
   );
+  const effectiveEnvironments = useMemo<readonly WorkspaceEnvironment[]>(() => {
+    const active = workspaceEnvironments.filter((e) => !e.archivedAt);
+    if (active.length > 0) return active;
+    const builtin: WorkspaceEnvironment = {
+      id: BUILTIN_WORKSPACE_ONLY_ENV_ID,
+      workspaceConnectionId: workspaceId,
+      memberId: "",
+      source: "builtin",
+      name: "Business data only",
+      description: "OwnEverything data only — no local files or commands",
+      runtimeKind: "scratch",
+      primaryRepositoryId: null,
+      referenceRepositoryIds: [],
+      defaultLocalApprovalMode: "standard",
+      maxLocalApprovalMode: "standard",
+      workspaceAuthorityOverride: null,
+      archivedAt: null,
+      createdAt: "1970-01-01T00:00:00.000Z",
+      updatedAt: "1970-01-01T00:00:00.000Z",
+    };
+    const repoEnvs: WorkspaceEnvironment[] = activeWorkspaceRepos.map(
+      (entry) => ({
+        id: `repo:${entry.repository.id}`,
+        workspaceConnectionId: workspaceId,
+        memberId: "",
+        source: "repo",
+        name: entry.repository.name,
+        description:
+          entry.repository.kind === "git"
+            ? "Isolated Git worktree for this repository"
+            : "Local folder checkout",
+        runtimeKind:
+          entry.repository.kind === "git" ? "git-worktree" : "local-folder",
+        primaryRepositoryId: entry.repository.id,
+        referenceRepositoryIds: [],
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "full-access",
+        workspaceAuthorityOverride: null,
+        archivedAt: null,
+        createdAt: entry.repository.createdAt,
+        updatedAt: entry.repository.updatedAt,
+      }),
+    );
+    return [builtin, ...repoEnvs];
+  }, [workspaceEnvironments, activeWorkspaceRepos, workspaceId]);
+  const customEnvironments = effectiveEnvironments.filter(
+    (e) => e.source === "custom",
+  );
+  const repoEnvironments = effectiveEnvironments.filter(
+    (e) => e.source === "repo",
+  );
+  const builtinEnvironment =
+    effectiveEnvironments.find((e) => e.id === BUILTIN_WORKSPACE_ONLY_ENV_ID) ??
+    effectiveEnvironments[0] ??
+    null;
+
   const effectiveDraftSelection: DraftEnvironmentSelection | null =
     draftComposer?.environmentSelection ?? null;
   const effectiveDraftEnvKind: EnvironmentKind =
@@ -2637,6 +2715,51 @@ export function ThreadCanvas({
             )
             .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r))
         : [];
+
+  const explicitEnvironmentId: string | null = thread
+    ? typeof thread.environmentConfig["environmentId"] === "string" &&
+      thread.environmentConfig["environmentId"].trim()
+      ? thread.environmentConfig["environmentId"].trim()
+      : null
+    : typeof effectiveDraftSelection?.environmentId === "string" &&
+        effectiveDraftSelection.environmentId.trim()
+      ? effectiveDraftSelection.environmentId.trim()
+      : null;
+
+  const activeNamedEnvironment: WorkspaceEnvironment | null = useMemo(() => {
+    if (explicitEnvironmentId) {
+      const exact = effectiveEnvironments.find(
+        (e) => e.id === explicitEnvironmentId,
+      );
+      if (exact) return exact;
+    }
+    if (effectiveEnvKind === "workspace-only") {
+      return (
+        effectiveEnvironments.find(
+          (e) => e.id === BUILTIN_WORKSPACE_ONLY_ENV_ID,
+        ) ?? null
+      );
+    }
+    if (effectivePrimaryRepo && effectiveReferenceRepos.length === 0) {
+      return (
+        effectiveEnvironments.find(
+          (e) => e.id === `repo:${effectivePrimaryRepo.repository.id}`,
+        ) ?? null
+      );
+    }
+    return null;
+  }, [
+    explicitEnvironmentId,
+    effectiveEnvironments,
+    effectiveEnvKind,
+    effectivePrimaryRepo,
+    effectiveReferenceRepos.length,
+  ]);
+
+  const effectiveMaxApprovalMode: LocalApprovalMode =
+    effectiveEnvKind === "workspace-only" || effectiveIsZeroPrimary
+      ? "standard"
+      : (activeNamedEnvironment?.maxLocalApprovalMode ?? "full-access");
 
   const supportedApprovalModes: readonly LocalApprovalMode[] =
     activeProvider.supportedApprovalModes &&
@@ -2757,6 +2880,11 @@ export function ThreadCanvas({
             localApprovalMode: "standard" as const,
           }
         : resolveEffectiveLocalApprovalMode(envKind, effectiveDraftMode);
+      const draftEnvId =
+        typeof effectiveDraftSelection?.environmentId === "string" &&
+        effectiveDraftSelection.environmentId.trim()
+          ? effectiveDraftSelection.environmentId.trim()
+          : undefined;
       const envConfig = isZeroPrimaryDraft
         ? {
             zeroPrimary: true,
@@ -2764,11 +2892,13 @@ export function ThreadCanvas({
             referenceRepositoryIds: [
               ...effectiveDraftSelection!.referenceRepositoryIds,
             ],
+            ...(draftEnvId ? { environmentId: draftEnvId } : {}),
           }
         : envKind !== "workspace-only" && effectiveDraftFolder
           ? {
               cwd: effectiveDraftFolder,
               folderPath: effectiveDraftFolder,
+              ...(draftEnvId ? { environmentId: draftEnvId } : {}),
               ...(effectivePrimaryRepo
                 ? { repositoryId: effectivePrimaryRepo.repository.id }
                 : {}),
@@ -2791,7 +2921,9 @@ export function ThreadCanvas({
                   }
                 : {}),
             }
-          : undefined;
+          : draftEnvId
+            ? { environmentId: draftEnvId }
+            : undefined;
       if (
         resolved.localApprovalMode === "full-access" &&
         !draftFullAccessConfirmed
@@ -3015,6 +3147,12 @@ export function ThreadCanvas({
     setEnvAttachKind(initialAttachKind);
     setEnvPrimaryRepoId(initialPrimaryRepoId);
     setEnvRefRepoIds(initialRefIds);
+    setEnvSelectedEnvironmentId(
+      opts?.folder ? null : (explicitEnvironmentId ?? null),
+    );
+    setEnvSaveAsNamed(false);
+    setEnvSaveName("");
+    setEnvSaveMaxMode("full-access");
     setEnvFolder(initialFolder);
     setEnvUseWorktree(initialUseWorktree);
     setEnvTouchedWt(false);
@@ -3082,6 +3220,251 @@ export function ThreadCanvas({
     }
   }
 
+  function formatEnvironmentSummaryBadge(env: WorkspaceEnvironment): string {
+    if (env.source === "builtin" || env.runtimeKind === "scratch") {
+      return "No local files";
+    }
+    const prim = env.primaryRepositoryId
+      ? activeWorkspaceRepos.find(
+          (r) => r.repository.id === env.primaryRepositoryId,
+        )
+      : null;
+    const refCount = env.referenceRepositoryIds.length;
+    if (!prim) {
+      return refCount === 1 ? "1 repo · ro" : `${refCount} repos · ro`;
+    }
+    const modeTag =
+      env.runtimeKind === "git-worktree" && prim.repository.kind === "git"
+        ? "wt"
+        : "local";
+    if (env.source === "repo") {
+      return env.runtimeKind === "git-worktree" ? "worktree" : "folder";
+    }
+    return `${prim.repository.shortTag} · ${modeTag}${refCount > 0 ? ` +${refCount} ro` : ""}`;
+  }
+
+  async function applyNamedEnvironmentSelection(
+    env: WorkspaceEnvironment,
+    overrides?: { readonly useWorktree?: boolean },
+  ) {
+    setPermError(null);
+    setPopMenu(null);
+    if (env.runtimeKind === "scratch" || env.id === BUILTIN_WORKSPACE_ONLY_ENV_ID) {
+      const wsSelection: DraftEnvironmentSelection = {
+        mode: "workspace",
+        environmentId: env.id,
+        primaryRepositoryId: null,
+        worktree: false,
+        referenceRepositoryIds: [],
+      };
+      if (!thread) {
+        onUpdateDraftComposer?.({
+          environmentKind: "workspace-only",
+          folderPath: null,
+          useWorktree: false,
+          localApprovalMode: "standard",
+          environmentSelection: wsSelection,
+        });
+        setDraftWorktreeConfig({});
+        setDraftFullAccessConfirmed(false);
+        return;
+      }
+      if (
+        thread.environmentKind === "workspace-only" &&
+        explicitEnvironmentId === env.id
+      ) {
+        return;
+      }
+      setEnvBusy(true);
+      try {
+        await onUpdateThreadEnvironment({
+          capabilityProfile: "business",
+          environmentKind: "workspace-only",
+          localApprovalMode: "standard",
+          environmentConfig: { environmentId: env.id },
+          environmentSelection: wsSelection,
+          confirmEscalation: false,
+        });
+      } catch (err) {
+        setPermError(formatIpcError(err, "Failed to switch environment"));
+      } finally {
+        setEnvBusy(false);
+      }
+      return;
+    }
+
+    const primEntry = env.primaryRepositoryId
+      ? activeWorkspaceRepos.find(
+          (r) => r.repository.id === env.primaryRepositoryId,
+        ) ?? null
+      : null;
+    if (env.primaryRepositoryId && !primEntry) {
+      setPermError(
+        `Repository for "${env.name}" is no longer registered in this workspace.`,
+      );
+      return;
+    }
+    const primaryCheckoutPath =
+      primEntry?.activeCheckout?.canonicalPath ??
+      primEntry?.checkouts[0]?.canonicalPath ??
+      null;
+    if (primEntry && !primaryCheckoutPath) {
+      setPermError(
+        `"${primEntry.repository.name}" has no valid local checkout on this device.`,
+      );
+      return;
+    }
+
+    const isGit = primEntry?.repository.kind === "git";
+    const useWt = Boolean(
+      isGit &&
+        (overrides?.useWorktree !== undefined
+          ? overrides.useWorktree
+          : env.runtimeKind === "git-worktree"),
+    );
+    const nextEnvKind: EnvironmentKind = useWt
+      ? "git-worktree"
+      : "granted-folder";
+    const isZeroPrimary = !primEntry && env.referenceRepositoryIds.length > 0;
+    const requestedMode: LocalApprovalMode = isZeroPrimary
+      ? "standard"
+      : LOCAL_APPROVAL_MODE_RANK[env.defaultLocalApprovalMode] <=
+          LOCAL_APPROVAL_MODE_RANK[env.maxLocalApprovalMode]
+        ? env.defaultLocalApprovalMode
+        : env.maxLocalApprovalMode;
+    const resolved = isZeroPrimary
+      ? {
+          capabilityProfile: "folder-read" as const,
+          localApprovalMode: "standard" as const,
+        }
+      : resolveEffectiveLocalApprovalMode(nextEnvKind, requestedMode);
+
+    const nextSelection: DraftEnvironmentSelection = {
+      mode: "repos",
+      environmentId: env.id,
+      primaryRepositoryId: primEntry?.repository.id ?? null,
+      worktree: useWt,
+      referenceRepositoryIds: [...env.referenceRepositoryIds],
+    };
+    const nextEnvConfig: Record<string, unknown> = isZeroPrimary
+      ? {
+          zeroPrimary: true,
+          cwd: "",
+          environmentId: env.id,
+          referenceRepositoryIds: [...env.referenceRepositoryIds],
+        }
+      : {
+          cwd: primaryCheckoutPath ?? "",
+          environmentId: env.id,
+          ...(useWt
+            ? { repoDir: primaryCheckoutPath ?? "" }
+            : { folderPath: primaryCheckoutPath ?? "" }),
+          ...(primEntry ? { repositoryId: primEntry.repository.id } : {}),
+          ...(env.referenceRepositoryIds.length > 0
+            ? { referenceRepositoryIds: [...env.referenceRepositoryIds] }
+            : {}),
+        };
+
+    if (!thread) {
+      const compatibleProvider = resolveProviderForProfile(
+        resolved.capabilityProfile,
+      );
+      onUpdateDraftComposer?.({
+        environmentKind: nextEnvKind,
+        folderPath: isZeroPrimary ? null : primaryCheckoutPath,
+        useWorktree: useWt,
+        localApprovalMode: resolved.localApprovalMode,
+        environmentSelection: nextSelection,
+        ...(compatibleProvider !== activeProvider.id
+          ? { providerId: compatibleProvider, model: null, effort: null }
+          : {}),
+      });
+      if (compatibleProvider !== activeProvider.id) {
+        setSelectedProviderId(compatibleProvider);
+        setSelectedModel(null);
+        setSelectedEffort(null);
+      }
+      setDraftWorktreeConfig({});
+      setDraftFullAccessConfirmed(false);
+      markDraftEscalationConfirmed();
+      void onUpdateRememberedDefaults?.({
+        environmentKind: nextEnvKind,
+        folderPath: isZeroPrimary ? null : primaryCheckoutPath,
+        preferWorktree: useWt,
+        localApprovalMode:
+          resolved.localApprovalMode === "accept-edits"
+            ? "accept-edits"
+            : "standard",
+        autoAcceptEditsOptIn: resolved.localApprovalMode === "accept-edits",
+        environmentSelection: nextSelection,
+        ...(compatibleProvider !== activeProvider.id
+          ? { providerId: compatibleProvider, model: null, effort: null }
+          : {}),
+      });
+      return;
+    }
+
+    const curFolder =
+      typeof thread.environmentConfig["repoDir"] === "string"
+        ? thread.environmentConfig["repoDir"]
+        : typeof thread.environmentConfig["folderPath"] === "string"
+          ? thread.environmentConfig["folderPath"]
+          : typeof thread.environmentConfig["cwd"] === "string"
+            ? thread.environmentConfig["cwd"]
+            : "";
+    const curRefSet = new Set(
+      effectiveReferenceRepos.map((r) => r.repository.id),
+    );
+    const refsAdded = env.referenceRepositoryIds.some(
+      (id) => !curRefSet.has(id),
+    );
+    const needsConfirm =
+      PROFILE_RANK[resolved.capabilityProfile] >
+        PROFILE_RANK[thread.executionPolicy.capabilityProfile] ||
+      LOCAL_APPROVAL_MODE_RANK[resolved.localApprovalMode] >
+        LOCAL_APPROVAL_MODE_RANK[
+          thread.executionPolicy.localApprovalMode ?? "standard"
+        ] ||
+      (!isZeroPrimary && Boolean(primaryCheckoutPath) && primaryCheckoutPath !== curFolder) ||
+      nextEnvKind !== thread.environmentKind ||
+      refsAdded;
+
+    if (needsConfirm) {
+      setEnvAttachKind("local-folder");
+      setEnvPrimaryRepoId(primEntry?.repository.id ?? null);
+      setEnvRefRepoIds([...env.referenceRepositoryIds]);
+      setEnvSelectedEnvironmentId(env.id);
+      setEnvSaveAsNamed(false);
+      setEnvSaveName("");
+      setEnvFolder(primaryCheckoutPath ?? "");
+      setEnvUseWorktree(useWt);
+      setEnvTouchedWt(true);
+      setEnvBranchName("");
+      setEnvBaseRef("HEAD");
+      setEnvApprovalMode(resolved.localApprovalMode);
+      setEnvError(null);
+      setPendingEscalationConfirm(true);
+      setEnvModalOpen(true);
+      return;
+    }
+
+    setEnvBusy(true);
+    try {
+      await onUpdateThreadEnvironment({
+        capabilityProfile: resolved.capabilityProfile,
+        environmentKind: nextEnvKind,
+        localApprovalMode: resolved.localApprovalMode,
+        environmentConfig: nextEnvConfig,
+        environmentSelection: nextSelection,
+        confirmEscalation: false,
+      });
+    } catch (err) {
+      setPermError(formatIpcError(err, "Failed to update environment"));
+    } finally {
+      setEnvBusy(false);
+    }
+  }
+
   function computeEnvironmentSelection(): {
     capabilityProfile: CapabilityProfile;
     environmentKind: EnvironmentKind;
@@ -3094,9 +3477,10 @@ export function ThreadCanvas({
         capabilityProfile: "business",
         environmentKind: "workspace-only",
         localApprovalMode: "standard",
-        environmentConfig: {},
+        environmentConfig: { environmentId: BUILTIN_WORKSPACE_ONLY_ENV_ID },
         environmentSelection: {
           mode: "workspace",
+          environmentId: BUILTIN_WORKSPACE_ONLY_ENV_ID,
           primaryRepositoryId: null,
           worktree: false,
           referenceRepositoryIds: [],
@@ -3113,6 +3497,13 @@ export function ThreadCanvas({
         id !== envPrimaryRepoId &&
         activeWorkspaceRepos.some((r) => r.repository.id === id),
     );
+    const matchingEnvId =
+      envSelectedEnvironmentId &&
+      envSelectedEnvironmentId !== BUILTIN_WORKSPACE_ONLY_ENV_ID
+        ? envSelectedEnvironmentId
+        : selectedPrimaryRepo && filteredRefIds.length === 0
+          ? `repo:${selectedPrimaryRepo.repository.id}`
+          : undefined;
 
     if (selectedPrimaryRepo) {
       const primaryPath =
@@ -3134,6 +3525,7 @@ export function ThreadCanvas({
         localApprovalMode: resolved.localApprovalMode,
         environmentConfig: {
           cwd: primaryPath,
+          ...(matchingEnvId ? { environmentId: matchingEnvId } : {}),
           ...(useWt
             ? {
                 repoDir: primaryPath,
@@ -3150,6 +3542,7 @@ export function ThreadCanvas({
         },
         environmentSelection: {
           mode: "repos",
+          ...(matchingEnvId ? { environmentId: matchingEnvId } : {}),
           primaryRepositoryId: selectedPrimaryRepo.repository.id,
           worktree: useWt,
           ...(useWt && envBranchName.trim()
@@ -3169,10 +3562,12 @@ export function ThreadCanvas({
         environmentConfig: {
           zeroPrimary: true,
           cwd: "",
+          ...(matchingEnvId ? { environmentId: matchingEnvId } : {}),
           referenceRepositoryIds: filteredRefIds,
         },
         environmentSelection: {
           mode: "repos",
+          ...(matchingEnvId ? { environmentId: matchingEnvId } : {}),
           primaryRepositoryId: null,
           worktree: false,
           referenceRepositoryIds: filteredRefIds,
@@ -3375,11 +3770,90 @@ export function ThreadCanvas({
       );
       return;
     }
-    const selection = computeEnvironmentSelection();
+    if (envAttachKind === "local-folder" && envSaveAsNamed) {
+      if (!envSaveName.trim()) {
+        setEnvError("Enter a name to save this environment.");
+        return;
+      }
+      if (
+        !envPrimaryRepoId &&
+        envRefRepoIds.length === 0
+      ) {
+        setEnvError(
+          "Register a local repository in Settings → Repos & folders before saving a named environment.",
+        );
+        return;
+      }
+    }
+    let selection = computeEnvironmentSelection();
     const needsConfirm = requiresEscalationConfirmation();
     if (needsConfirm && !confirmed) {
       setPendingEscalationConfirm(true);
       return;
+    }
+
+    if (
+      envAttachKind === "local-folder" &&
+      envSaveAsNamed &&
+      onCreateEnvironment
+    ) {
+      setEnvBusy(true);
+      try {
+        const isZeroPrimarySave = !envPrimaryRepoId;
+        const maxMode: LocalApprovalMode = isZeroPrimarySave
+          ? "standard"
+          : envSaveMaxMode;
+        const defaultMode: "standard" | "accept-edits" =
+          isZeroPrimarySave ||
+          selection.localApprovalMode === "standard" ||
+          maxMode === "standard"
+            ? "standard"
+            : "accept-edits";
+        const createdEnv = await onCreateEnvironment({
+          name: envSaveName.trim(),
+          runtimeKind:
+            selection.environmentKind === "git-worktree"
+              ? "git-worktree"
+              : "local-folder",
+          primaryRepositoryId: envPrimaryRepoId,
+          referenceRepositoryIds: selection.environmentSelection.referenceRepositoryIds,
+          defaultLocalApprovalMode: defaultMode,
+          maxLocalApprovalMode: maxMode,
+        });
+        const clampedMode =
+          LOCAL_APPROVAL_MODE_RANK[selection.localApprovalMode] <=
+          LOCAL_APPROVAL_MODE_RANK[createdEnv.maxLocalApprovalMode]
+            ? selection.localApprovalMode
+            : createdEnv.maxLocalApprovalMode;
+        const resolvedMode = isZeroPrimarySave
+          ? {
+              capabilityProfile: "folder-read" as const,
+              localApprovalMode: "standard" as const,
+            }
+          : resolveEffectiveLocalApprovalMode(
+              selection.environmentKind,
+              clampedMode,
+            );
+        selection = {
+          ...selection,
+          capabilityProfile: resolvedMode.capabilityProfile,
+          localApprovalMode: resolvedMode.localApprovalMode,
+          environmentConfig: {
+            ...selection.environmentConfig,
+            environmentId: createdEnv.id,
+          },
+          environmentSelection: {
+            ...selection.environmentSelection,
+            environmentId: createdEnv.id,
+          },
+        };
+      } catch (err) {
+        setEnvError(formatIpcError(err, "Failed to save named environment"));
+        setEnvBusy(false);
+        return;
+      } finally {
+        setEnvBusy(false);
+      }
     }
 
     const selectedPrimaryPath =
@@ -3833,10 +4307,10 @@ export function ThreadCanvas({
               />
               <div className="em-t">New thread in {workspaceName}</div>
               <div>
-                Starts as Workspace only: OwnEverything data, no local files.
+                Starts with Business data only — switch environments below
+                anytime.
               </div>
               <div className="em-c">
-                <span className="faint">Add code</span>
                 {rememberedLastUsed && (
                   <button
                     type="button"
@@ -3855,9 +4329,9 @@ export function ThreadCanvas({
                 <button
                   type="button"
                   className="meta-env-btn lg"
-                  onClick={() => openEnvironmentModal({ forceAttach: true })}
+                  onClick={() => setPopMenu("env")}
                 >
-                  Choose repos…
+                  Choose environment…
                 </button>
               </div>
               {effectiveDraftEnvKind !== "workspace-only" && (
@@ -4947,8 +5421,12 @@ export function ThreadCanvas({
               )
                 .filter((opt) => supportedApprovalModes.includes(opt.id))
                 .map((opt) => {
+                  const exceedsCeiling =
+                    LOCAL_APPROVAL_MODE_RANK[opt.id] >
+                    LOCAL_APPROVAL_MODE_RANK[effectiveMaxApprovalMode];
                   const disabledOpt =
-                    effectiveIsZeroPrimary && opt.id !== "standard";
+                    (effectiveIsZeroPrimary && opt.id !== "standard") ||
+                    exceedsCeiling;
                   return (
                   <button
                     key={opt.id}
@@ -4964,7 +5442,11 @@ export function ThreadCanvas({
                   >
                     <div className="perm-copy">
                       <span className="nm">{opt.label}</span>
-                      <span className="sub">{opt.desc}</span>
+                      <span className="sub">
+                        {exceedsCeiling
+                          ? `Capped by ${activeNamedEnvironment?.name ?? "environment"}`
+                          : opt.desc}
+                      </span>
                     </div>
                     {effectiveApprovalMode === opt.id && (
                       <span className="ck">
@@ -5190,74 +5672,383 @@ export function ThreadCanvas({
           )}
         </div>
 
-        <div className="meta">
-          <span>{workspaceName}</span>
-          <button
-            type="button"
-            className="meta-env-btn"
-            title="Configure thread environment & local folder access"
-            disabled={isRevoked}
-            onClick={() => openEnvironmentModal()}
-          >
-            {effectiveEnvKind === "workspace-only" ? (
-              <span>Workspace only</span>
-            ) : effectivePrimaryRepo ? (
-              <>
-                <CockpitIcon
-                  name={
-                    effectivePrimaryRepo.repository.kind === "git"
+        <div className="meta-wrap">
+          <div className="meta">
+            <button
+              type="button"
+              className="meta-trigger"
+              aria-haspopup="menu"
+              aria-expanded={popMenu === "env"}
+              aria-label="Thread environment"
+              title="Switch thread environment"
+              disabled={
+                isRevoked ||
+                envBusy ||
+                isRunning ||
+                thread?.status === "waiting_interaction"
+              }
+              onClick={() =>
+                setPopMenu((prev) => (prev === "env" ? null : "env"))
+              }
+            >
+              <CockpitIcon
+                name={
+                  effectiveEnvKind === "workspace-only"
+                    ? "home"
+                    : effectivePrimaryRepo?.repository.kind === "git"
                       ? "branch"
                       : "folder"
-                  }
-                  size={12}
-                />
-                <span>
-                  {effectivePrimaryRepo.repository.shortTag}
-                  {effectiveEnvKind === "git-worktree" &&
-                  effectivePrimaryRepo.repository.kind === "git"
-                    ? " (wt)"
-                    : ""}
-                </span>
-                {effectiveReferenceRepos.length > 0 && (
-                  <span className="x">
-                    +{effectiveReferenceRepos.length} ro
+                }
+                size={12}
+              />
+              {effectiveEnvKind === "workspace-only" ? (
+                <>
+                  <span className="meta-env-name">{workspaceName}</span>
+                  <span className="meta-env-sub">· Business data only</span>
+                </>
+              ) : activeNamedEnvironment?.source === "custom" ? (
+                <>
+                  <span className="meta-env-name">
+                    {activeNamedEnvironment.name}
                   </span>
-                )}
-              </>
-            ) : effectiveReferenceRepos.length > 0 ? (
-              <>
-                <CockpitIcon name="folder" size={12} />
-                <span>
-                  {effectiveReferenceRepos.length === 1
-                    ? effectiveReferenceRepos[0]!.repository.shortTag
-                    : `${effectiveReferenceRepos.length} repos`}
+                  {effectiveReferenceRepos.length > 0 && (
+                    <span className="meta-env-sub">
+                      +{effectiveReferenceRepos.length} ro
+                    </span>
+                  )}
+                </>
+              ) : effectivePrimaryRepo ? (
+                <>
+                  <span className="meta-env-name">
+                    {effectivePrimaryRepo.repository.name}
+                  </span>
+                  {effectiveReferenceRepos.length > 0 && (
+                    <span className="meta-env-sub">
+                      +{effectiveReferenceRepos.length} ro
+                    </span>
+                  )}
+                </>
+              ) : effectiveReferenceRepos.length > 0 ? (
+                <>
+                  <span className="meta-env-name">
+                    {effectiveReferenceRepos.length === 1
+                      ? effectiveReferenceRepos[0]!.repository.name
+                      : `${effectiveReferenceRepos.length} repos`}
+                  </span>
+                  <span className="meta-env-sub">ro</span>
+                </>
+              ) : folderName ? (
+                <>
+                  <span className="meta-env-name">{folderName}</span>
+                  {capabilityLabel && (
+                    <span className="meta-env-sub">· {capabilityLabel}</span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <span className="meta-env-name">{workspaceName}</span>
+                  <span className="meta-env-sub">· Business data only</span>
+                </>
+              )}
+              <CockpitIcon name="chev" size={11} />
+            </button>
+
+            {effectiveEnvKind !== "workspace-only" &&
+              effectivePrimaryRepo?.repository.kind === "git" && (
+                <button
+                  type="button"
+                  className="meta-trigger"
+                  aria-haspopup="menu"
+                  aria-expanded={popMenu === "worktree"}
+                  aria-label="Execution mode"
+                  title="Switch between isolated Git worktree and local checkout"
+                  disabled={
+                    isRevoked ||
+                    envBusy ||
+                    isRunning ||
+                    thread?.status === "waiting_interaction"
+                  }
+                  onClick={() =>
+                    setPopMenu((prev) =>
+                      prev === "worktree" ? null : "worktree",
+                    )
+                  }
+                >
+                  <CockpitIcon
+                    name={
+                      effectiveEnvKind === "git-worktree" ? "branch" : "folder"
+                    }
+                    size={12}
+                  />
+                  <span>
+                    {effectiveEnvKind === "git-worktree"
+                      ? "Worktree"
+                      : "Local checkout"}
+                  </span>
+                  <CockpitIcon name="chev" size={11} />
+                </button>
+              )}
+
+            {(branchName ||
+              (effectiveEnvKind !== "workspace-only" &&
+                effectivePrimaryRepo?.repository.kind === "git")) && (
+              <span className="meta-br">
+                <CockpitIcon name="branch" size={12} />
+                <span className="mono" style={{ fontSize: "11px" }}>
+                  {branchName ??
+                    effectivePrimaryRepo?.activeCheckout?.currentBranch ??
+                    (effectiveEnvKind === "git-worktree" ? "worktree" : "HEAD")}
                 </span>
-                <span className="x">ro</span>
-              </>
-            ) : folderName ? (
-              <>
-                <CockpitIcon name="folder" size={12} />
-                <span>
-                  {folderName}
-                  {capabilityLabel ? ` (${capabilityLabel})` : ""}
-                </span>
-              </>
-            ) : (
-              <span>Workspace only</span>
-            )}
-          </button>
-          {(branchName ||
-            (effectiveEnvKind !== "workspace-only" &&
-              effectivePrimaryRepo?.repository.kind === "git")) && (
-            <span className="meta-br">
-              <CockpitIcon name="branch" size={12} />
-              <span className="mono" style={{ fontSize: "11px" }}>
-                {branchName ??
-                  effectivePrimaryRepo?.activeCheckout?.currentBranch ??
-                  (effectiveEnvKind === "git-worktree" ? "worktree" : "HEAD")}
               </span>
-            </span>
+            )}
+          </div>
+
+          {popMenu === "env" && (
+            <div
+              className="pop env-picker"
+              role="menu"
+              aria-label="Choose environment"
+            >
+              <div className="pop-sec">Environment</div>
+              {builtinEnvironment && (
+                <button
+                  type="button"
+                  className="pi env-item"
+                  role="menuitemradio"
+                  aria-checked={effectiveEnvKind === "workspace-only"}
+                  onClick={() =>
+                    void applyNamedEnvironmentSelection(builtinEnvironment)
+                  }
+                >
+                  <span style={{ color: "var(--muted)", flex: "none" }}>
+                    <CockpitIcon name="home" size={13} />
+                  </span>
+                  <div className="env-item-copy">
+                    <span className="nm">Business data only</span>
+                    <span className="sub">
+                      {workspaceName} data · no local files
+                    </span>
+                  </div>
+                  {effectiveEnvKind === "workspace-only" && (
+                    <span className="ck">
+                      <CockpitIcon name="check" size={13} />
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {customEnvironments.length > 0 && (
+                <>
+                  <div className="pdiv" />
+                  <div className="pop-sec">Saved environments</div>
+                  {customEnvironments.map((env) => {
+                    const isSelected = activeNamedEnvironment?.id === env.id;
+                    return (
+                      <button
+                        key={env.id}
+                        type="button"
+                        className="pi env-item"
+                        role="menuitemradio"
+                        aria-checked={isSelected}
+                        onClick={() => void applyNamedEnvironmentSelection(env)}
+                      >
+                        <span style={{ color: "var(--muted)", flex: "none" }}>
+                          <CockpitIcon
+                            name={
+                              env.runtimeKind === "git-worktree"
+                                ? "branch"
+                                : "folder"
+                            }
+                            size={13}
+                          />
+                        </span>
+                        <div className="env-item-copy">
+                          <span className="nm">{env.name}</span>
+                          <span className="sub">
+                            {formatEnvironmentSummaryBadge(env)}
+                          </span>
+                        </div>
+                        {isSelected && (
+                          <span className="ck">
+                            <CockpitIcon name="check" size={13} />
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+
+              {repoEnvironments.length > 0 && (
+                <>
+                  <div className="pdiv" />
+                  <div className="pop-sec">Repositories</div>
+                  {repoEnvironments.map((env) => {
+                    const isSelected = activeNamedEnvironment?.id === env.id;
+                    const repoEntry = activeWorkspaceRepos.find(
+                      (r) => r.repository.id === env.primaryRepositoryId,
+                    );
+                    const hasValidCheckout = Boolean(
+                      repoEntry?.activeCheckout ?? repoEntry?.checkouts[0],
+                    );
+                    return (
+                      <button
+                        key={env.id}
+                        type="button"
+                        className="pi"
+                        role="menuitemradio"
+                        aria-checked={isSelected}
+                        disabled={!hasValidCheckout}
+                        onClick={() => void applyNamedEnvironmentSelection(env)}
+                      >
+                        <span style={{ color: "var(--muted)", flex: "none" }}>
+                          <CockpitIcon
+                            name={
+                              env.runtimeKind === "git-worktree"
+                                ? "branch"
+                                : "folder"
+                            }
+                            size={13}
+                          />
+                        </span>
+                        <span className="nm">{env.name}</span>
+                        <span className="sub">
+                          {hasValidCheckout
+                            ? formatEnvironmentSummaryBadge(env)
+                            : "no checkout"}
+                        </span>
+                        {isSelected && (
+                          <span className="ck">
+                            <CockpitIcon name="check" size={13} />
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+
+              <div className="pdiv" />
+              <button
+                type="button"
+                className="pi"
+                role="menuitem"
+                onClick={() => {
+                  setPopMenu(null);
+                  openEnvironmentModal({ forceAttach: true });
+                }}
+              >
+                <span style={{ color: "var(--muted)", flex: "none" }}>
+                  <CockpitIcon name="plus" size={13} />
+                </span>
+                <span className="nm">Customize / New environment…</span>
+              </button>
+              {onOpenReposSettings && (
+                <button
+                  type="button"
+                  className="pi"
+                  role="menuitem"
+                  onClick={() => {
+                    setPopMenu(null);
+                    onOpenReposSettings();
+                  }}
+                >
+                  <span style={{ color: "var(--muted)", flex: "none" }}>
+                    <CockpitIcon name="settings" size={13} />
+                  </span>
+                  <span className="nm">Manage repos &amp; environments…</span>
+                </button>
+              )}
+            </div>
           )}
+
+          {popMenu === "worktree" &&
+            effectivePrimaryRepo?.repository.kind === "git" && (
+              <div
+                className="pop worktree-picker"
+                role="menu"
+                aria-label="Execution mode"
+              >
+                <button
+                  type="button"
+                  className="pi env-item"
+                  role="menuitemradio"
+                  aria-checked={effectiveEnvKind === "git-worktree"}
+                  onClick={() => {
+                    const targetEnv =
+                      activeNamedEnvironment ??
+                      repoEnvironments.find(
+                        (e) =>
+                          e.primaryRepositoryId ===
+                          effectivePrimaryRepo.repository.id,
+                      );
+                    if (targetEnv) {
+                      void applyNamedEnvironmentSelection(targetEnv, {
+                        useWorktree: true,
+                      });
+                    }
+                  }}
+                >
+                  <div className="env-item-copy">
+                    <span className="nm">Isolated Git worktree</span>
+                    <span className="sub">
+                      Dedicated branch; keeps your main checkout clean
+                    </span>
+                  </div>
+                  {effectiveEnvKind === "git-worktree" && (
+                    <span className="ck">
+                      <CockpitIcon name="check" size={13} />
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="pi env-item"
+                  role="menuitemradio"
+                  aria-checked={effectiveEnvKind === "granted-folder"}
+                  onClick={() => {
+                    const targetEnv =
+                      activeNamedEnvironment ??
+                      repoEnvironments.find(
+                        (e) =>
+                          e.primaryRepositoryId ===
+                          effectivePrimaryRepo.repository.id,
+                      );
+                    if (targetEnv) {
+                      void applyNamedEnvironmentSelection(targetEnv, {
+                        useWorktree: false,
+                      });
+                    }
+                  }}
+                >
+                  <div className="env-item-copy">
+                    <span className="nm">Local checkout</span>
+                    <span className="sub">
+                      Works directly on{" "}
+                      {effectivePrimaryRepo.activeCheckout?.currentBranch ??
+                        "current branch"}
+                    </span>
+                  </div>
+                  {effectiveEnvKind === "granted-folder" && (
+                    <span className="ck">
+                      <CockpitIcon name="check" size={13} />
+                    </span>
+                  )}
+                </button>
+                <div className="pdiv" />
+                <button
+                  type="button"
+                  className="pi"
+                  role="menuitem"
+                  onClick={() => {
+                    setPopMenu(null);
+                    openEnvironmentModal({ forceAttach: true, useWorktree: true });
+                  }}
+                >
+                  <span className="nm">Branch &amp; base ref options…</span>
+                </button>
+              </div>
+            )}
         </div>
       </div>
 
@@ -5353,15 +6144,19 @@ export function ThreadCanvas({
                       className={`env-mode-card ${envAttachKind === "workspace-only" ? "on" : ""}`}
                       onClick={() => {
                         setEnvAttachKind("workspace-only");
+                        setEnvSelectedEnvironmentId(
+                          BUILTIN_WORKSPACE_ONLY_ENV_ID,
+                        );
+                        setEnvSaveAsNamed(false);
                         setEnvApprovalMode("standard");
                         setEnvError(null);
                         setRepoInspection(null);
                         setRepoInspectError(null);
                       }}
                     >
-                      <strong>Workspace only</strong>
+                      <strong>Business data only</strong>
                       <span className="muted">
-                        OwnEverything data only, isolated scratch folder.
+                        OwnEverything data only — no local files or commands.
                       </span>
                     </button>
                     <button
@@ -5371,15 +6166,16 @@ export function ThreadCanvas({
                       className={`env-mode-card ${envAttachKind === "local-folder" ? "on" : ""}`}
                       onClick={() => {
                         setEnvAttachKind("local-folder");
+                        setEnvSelectedEnvironmentId(null);
                         setEnvError(null);
                         if (envFolder) {
                           void probeFolderForModal(envFolder);
                         }
                       }}
                     >
-                      <strong>Workspace repos &amp; folders</strong>
+                      <strong>Local repos &amp; folders</strong>
                       <span className="muted">
-                        One primary to work in. Others read-only.
+                        One primary to work in, plus optional read-only repos.
                       </span>
                     </button>
                   </div>
@@ -5470,6 +6266,7 @@ export function ThreadCanvas({
                                           : "Set as primary"
                                       }
                                       onClick={() => {
+                                        setEnvSelectedEnvironmentId(null);
                                         if (isPrimary) {
                                           setEnvPrimaryRepoId(null);
                                           setEnvRefRepoIds((prev) =>
@@ -5540,11 +6337,12 @@ export function ThreadCanvas({
                                           type="button"
                                           className={!isRef ? "on" : ""}
                                           aria-pressed={!isRef}
-                                          onClick={() =>
+                                          onClick={() => {
+                                            setEnvSelectedEnvironmentId(null);
                                             setEnvRefRepoIds((prev) =>
                                               prev.filter((id) => id !== r.id),
-                                            )
-                                          }
+                                            );
+                                          }}
                                         >
                                           Off
                                         </button>
@@ -5552,13 +6350,14 @@ export function ThreadCanvas({
                                           type="button"
                                           className={isRef ? "on" : ""}
                                           aria-pressed={isRef}
-                                          onClick={() =>
+                                          onClick={() => {
+                                            setEnvSelectedEnvironmentId(null);
                                             setEnvRefRepoIds((prev) =>
                                               prev.includes(r.id)
                                                 ? prev
                                                 : [...prev, r.id],
-                                            )
-                                          }
+                                            );
+                                          }}
                                         >
                                           Read-only
                                         </button>
@@ -5865,6 +6664,71 @@ export function ThreadCanvas({
                         </div>
                       )}
 
+                      {onCreateEnvironment &&
+                        activeWorkspaceRepos.length > 0 &&
+                        (envPrimaryRepoId || envRefRepoIds.length > 0) && (
+                          <div className="env-save-box">
+                            <button
+                              type="button"
+                              className="ckl"
+                              aria-pressed={envSaveAsNamed}
+                              onClick={() =>
+                                setEnvSaveAsNamed((prev) => !prev)
+                              }
+                            >
+                              <span
+                                className={`ck ${envSaveAsNamed ? "on" : ""}`}
+                              >
+                                <CockpitIcon
+                                  name="check"
+                                  size={11}
+                                  strokeWidth={2}
+                                />
+                              </span>
+                              <span>Save as reusable environment</span>
+                            </button>
+                            {envSaveAsNamed && (
+                              <div className="onboarding-grid" style={{ marginTop: 8 }}>
+                                <label className="field-label">
+                                  Environment name
+                                  <input
+                                    type="text"
+                                    placeholder="e.g. Full-stack release"
+                                    value={envSaveName}
+                                    onChange={(e) =>
+                                      setEnvSaveName(e.target.value)
+                                    }
+                                  />
+                                </label>
+                                <label className="field-label">
+                                  Max permission ceiling
+                                  <select
+                                    value={
+                                      modalIsZeroPrimary
+                                        ? "standard"
+                                        : envSaveMaxMode
+                                    }
+                                    disabled={modalIsZeroPrimary}
+                                    onChange={(e) =>
+                                      setEnvSaveMaxMode(
+                                        e.target.value as LocalApprovalMode,
+                                      )
+                                    }
+                                  >
+                                    <option value="standard">Standard</option>
+                                    <option value="accept-edits">
+                                      Accept edits
+                                    </option>
+                                    <option value="full-access">
+                                      Full access
+                                    </option>
+                                  </select>
+                                </label>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                       {(activeWorkspaceRepos.length > 0 || onOpenReposSettings) && (
                         <div className="env-links">
                           {activeWorkspaceRepos.length > 0 && (
@@ -5902,15 +6766,17 @@ export function ThreadCanvas({
                   <div className="modal-f">
                     {modalSelection && (
                       <div className="res">
-                        Resolves to{" "}
-                        <code>{modalSelection.capabilityProfile}</code> ·{" "}
-                        <code>{modalSelection.environmentKind}</code>
                         {envAttachKind === "workspace-only"
-                          ? ""
-                          : ` · ${formatApprovalModeLabel(
-                              modalSelection.localApprovalMode,
-                            )}`}
-                        .
+                          ? "Business data only · no local files"
+                          : modalIsZeroPrimary
+                            ? "Read-only reference repos · Standard permissions"
+                            : `${
+                                modalSelection.environmentKind === "git-worktree"
+                                  ? "Isolated Git worktree"
+                                  : "Local folder"
+                              } · ${formatApprovalModeLabel(
+                                modalSelection.localApprovalMode,
+                              )}`}
                       </div>
                     )}
                     <button

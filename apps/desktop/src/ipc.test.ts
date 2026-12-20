@@ -964,6 +964,32 @@ describe("Cockpit IPC isolation boundary", () => {
         inputId: "qin_1",
       });
       await desktopIpc.inspectGitRepo("/repos/oe", "ws_1");
+      await desktopIpc.listEnvironments({ workspaceConnectionId: "ws_1" });
+      await desktopIpc.createEnvironment({
+        workspaceConnectionId: "ws_1",
+        name: "Full-stack",
+        runtimeKind: "git-worktree",
+        primaryRepositoryId: "repo_1",
+        referenceRepositoryIds: ["repo_2"],
+      });
+      await desktopIpc.updateEnvironment({
+        workspaceConnectionId: "ws_1",
+        environmentId: "env_1",
+        name: "Full-stack v2",
+      });
+      await desktopIpc.archiveEnvironment({
+        workspaceConnectionId: "ws_1",
+        environmentId: "env_1",
+        archived: true,
+      });
+      await desktopIpc.listProjectDefaultEnvironments({
+        workspaceConnectionId: "ws_1",
+      });
+      await desktopIpc.setProjectDefaultEnvironment({
+        workspaceConnectionId: "ws_1",
+        projectRecordId: "proj_1",
+        environmentId: "env_1",
+      });
 
       assert.deepEqual(recorded.slice(0, 6), [
         { cmd: "desktop_list_granted_folders" },
@@ -1019,6 +1045,12 @@ describe("Cockpit IPC isolation boundary", () => {
           { cmd: "desktop_thread_rpc", method: "github.discover" },
           { cmd: "desktop_thread_rpc", method: "thread.retargetQueuedInput" },
           { cmd: "desktop_thread_rpc", method: "git.inspectRepo" },
+          { cmd: "desktop_thread_rpc", method: "env.list" },
+          { cmd: "desktop_thread_rpc", method: "env.create" },
+          { cmd: "desktop_thread_rpc", method: "env.update" },
+          { cmd: "desktop_thread_rpc", method: "env.archive" },
+          { cmd: "desktop_thread_rpc", method: "env.projectDefault.list" },
+          { cmd: "desktop_thread_rpc", method: "env.projectDefault.set" },
         ],
       );
     } finally {

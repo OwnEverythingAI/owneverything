@@ -817,6 +817,58 @@ export const desktopIpc = {
     );
   },
 
+  listEnvironments(
+    params: ThreadRpcContractMap["env.list"]["params"],
+  ): Promise<ThreadRpcContractMap["env.list"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["env.list"]["result"]>(
+      "env.list",
+      params,
+    );
+  },
+
+  createEnvironment(
+    params: ThreadRpcContractMap["env.create"]["params"],
+  ): Promise<ThreadRpcContractMap["env.create"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["env.create"]["result"]>(
+      "env.create",
+      params,
+    );
+  },
+
+  updateEnvironment(
+    params: ThreadRpcContractMap["env.update"]["params"],
+  ): Promise<ThreadRpcContractMap["env.update"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["env.update"]["result"]>(
+      "env.update",
+      params,
+    );
+  },
+
+  archiveEnvironment(
+    params: ThreadRpcContractMap["env.archive"]["params"],
+  ): Promise<ThreadRpcContractMap["env.archive"]["result"]> {
+    return desktopThreadRpc<ThreadRpcContractMap["env.archive"]["result"]>(
+      "env.archive",
+      params,
+    );
+  },
+
+  listProjectDefaultEnvironments(
+    params: ThreadRpcContractMap["env.projectDefault.list"]["params"],
+  ): Promise<ThreadRpcContractMap["env.projectDefault.list"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["env.projectDefault.list"]["result"]
+    >("env.projectDefault.list", params);
+  },
+
+  setProjectDefaultEnvironment(
+    params: ThreadRpcContractMap["env.projectDefault.set"]["params"],
+  ): Promise<ThreadRpcContractMap["env.projectDefault.set"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["env.projectDefault.set"]["result"]
+    >("env.projectDefault.set", params);
+  },
+
   registerLocalRepository(
     params: ThreadRpcContractMap["repo.registerLocal"]["params"],
   ): Promise<ThreadRpcContractMap["repo.registerLocal"]["result"]> {

@@ -10,8 +10,10 @@ import type {
   DeviceExecutionGrant,
   DriverCapabilities,
   DriverHealth,
+  EnvironmentRuntimeKind,
   GhProbeResult,
   GhRepoEntry,
+  LocalApprovalMode,
   LocalModeStatus,
   NotificationPrefs,
   OperationState,
@@ -21,6 +23,7 @@ import type {
   RememberedComposerDefaults,
   SidecarStatusEvent,
   WorkspaceConnection,
+  WorkspaceEnvironment,
   WorkspaceRepositoryWithCheckout,
   WorkspaceSummary,
 } from "../types.ts";
@@ -73,6 +76,7 @@ export interface SettingsViewProps {
   readonly providerUsageById: Readonly<Record<string, ProviderUsageResult>>;
   readonly grantedFolders: readonly string[];
   readonly workspaceRepositories?: readonly WorkspaceRepositoryWithCheckout[];
+  readonly workspaceEnvironments?: readonly WorkspaceEnvironment[];
   readonly rememberedDefaults?: RememberedComposerDefaults | null;
   readonly ghProbeResult?: GhProbeResult | null;
   readonly githubStatus?: DesktopGitHubStatusResult | null;
@@ -96,6 +100,26 @@ export interface SettingsViewProps {
   readonly onAddGrantedFolder: () => Promise<void>;
   readonly onRemoveGrantedFolder: (path: string) => Promise<void>;
   readonly onAddLocalRepo?: () => Promise<unknown>;
+  readonly onCreateEnvironment?: (params: {
+    readonly name: string;
+    readonly description?: string | null;
+    readonly runtimeKind: EnvironmentRuntimeKind;
+    readonly primaryRepositoryId?: string | null;
+    readonly referenceRepositoryIds?: readonly string[];
+    readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+    readonly maxLocalApprovalMode?: LocalApprovalMode;
+  }) => Promise<unknown>;
+  readonly onUpdateEnvironment?: (params: {
+    readonly environmentId: string;
+    readonly name?: string;
+    readonly description?: string | null;
+    readonly runtimeKind?: EnvironmentRuntimeKind;
+    readonly primaryRepositoryId?: string | null;
+    readonly referenceRepositoryIds?: readonly string[];
+    readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+    readonly maxLocalApprovalMode?: LocalApprovalMode;
+  }) => Promise<unknown>;
+  readonly onArchiveEnvironment?: (environmentId: string) => Promise<unknown>;
   readonly onUpdateRepo?: (params: {
     readonly repositoryId: string;
     readonly name?: string;
@@ -192,6 +216,7 @@ export function SettingsView({
   providerUsageById,
   grantedFolders,
   workspaceRepositories = [],
+  workspaceEnvironments = [],
   rememberedDefaults = null,
   ghProbeResult = null,
   githubStatus,
@@ -215,6 +240,9 @@ export function SettingsView({
   onAddGrantedFolder,
   onRemoveGrantedFolder,
   onAddLocalRepo,
+  onCreateEnvironment,
+  onUpdateEnvironment,
+  onArchiveEnvironment,
   onUpdateRepo,
   onArchiveRepo,
   onRemoveCheckout,
@@ -265,6 +293,33 @@ export function SettingsView({
   const [confirmArchiveRepoId, setConfirmArchiveRepoId] = useState<string | null>(
     null,
   );
+  const [envFormOpen, setEnvFormOpen] = useState(false);
+  const [editingEnvId, setEditingEnvId] = useState<string | null>(null);
+  const [envFormName, setEnvFormName] = useState("");
+  const [envFormDescription, setEnvFormDescription] = useState("");
+  const [envFormPrimaryRepoId, setEnvFormPrimaryRepoId] = useState<string>("");
+  const [envFormRefRepoIds, setEnvFormRefRepoIds] = useState<readonly string[]>(
+    [],
+  );
+  const [envFormRuntimeKind, setEnvFormRuntimeKind] =
+    useState<EnvironmentRuntimeKind>("git-worktree");
+  const [envFormDefaultMode, setEnvFormDefaultMode] = useState<
+    "standard" | "accept-edits"
+  >("standard");
+  const [envFormMaxMode, setEnvFormMaxMode] =
+    useState<LocalApprovalMode>("full-access");
+  const [envFormBusy, setEnvFormBusy] = useState(false);
+  const [envActionError, setEnvActionError] = useState<string | null>(null);
+  const [confirmArchiveEnvId, setConfirmArchiveEnvId] = useState<string | null>(
+    null,
+  );
+
+  useEffect(() => {
+    setEnvFormOpen(false);
+    setEditingEnvId(null);
+    setConfirmArchiveEnvId(null);
+    setEnvActionError(null);
+  }, [activeWorkspaceId]);
   const [repoActionError, setRepoActionError] = useState<string | null>(null);
   const [ghCloneOpen, setGhCloneOpen] = useState(false);
   const [ghRepos, setGhRepos] = useState<readonly GhRepoEntry[]>([]);
@@ -1213,18 +1268,479 @@ export function SettingsView({
           )}
 
           <div className="note">
-            <b>New threads start as Workspace only.</b>{" "}
+            <b>New threads start with Business data only.</b>{" "}
             {rememberedLastUsedSummary ? (
               <>
-                When you add code, Desktop remembers your last-used set:{" "}
+                Switch environments directly under any thread composer, or use
+                your last-used set:{" "}
                 <span className="mono" style={{ fontSize: 11.5 }}>
                   {rememberedLastUsedSummary}
                 </span>
                 .
               </>
             ) : (
-              "Attach a repository or folder inside any thread's Environment modal when needed."
+              "Every registered repository above is automatically available as a 1-click environment under the thread composer."
             )}
+          </div>
+
+          <h3>
+            <span>Environments</span>
+            <span style={{ flex: 1 }} />
+            {onCreateEnvironment && activeRepos.length > 0 && (
+              <button
+                type="button"
+                className="btn small"
+                disabled={!inTauri || envFormBusy}
+                onClick={() => {
+                  const firstGit = activeRepos.find(
+                    (r) => r.repository.kind === "git",
+                  );
+                  const firstAny = firstGit ?? activeRepos[0] ?? null;
+                  setEditingEnvId(null);
+                  setEnvFormName("");
+                  setEnvFormDescription("");
+                  setEnvFormPrimaryRepoId(firstAny?.repository.id ?? "");
+                  setEnvFormRefRepoIds([]);
+                  setEnvFormRuntimeKind(
+                    firstAny?.repository.kind === "git"
+                      ? "git-worktree"
+                      : "local-folder",
+                  );
+                  setEnvFormDefaultMode("standard");
+                  setEnvFormMaxMode("full-access");
+                  setEnvActionError(null);
+                  setEnvFormOpen((prev) => !prev);
+                }}
+              >
+                {envFormOpen && !editingEnvId ? "Close form" : "+ New environment"}
+              </button>
+            )}
+          </h3>
+
+          {envActionError && (
+            <div className="muted" style={{ color: "var(--danger)", marginBottom: 8 }}>
+              {envActionError}
+            </div>
+          )}
+
+          {envFormOpen && (
+            <form
+              className="card"
+              style={{ marginBottom: 12 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmedName = envFormName.trim();
+                if (!trimmedName) {
+                  setEnvActionError("Environment name is required.");
+                  return;
+                }
+                const primaryId = envFormPrimaryRepoId.trim() || null;
+                const refIds = envFormRefRepoIds.filter((id) => id !== primaryId);
+                if (!primaryId && refIds.length === 0) {
+                  setEnvActionError(
+                    "Choose a primary repository or at least one read-only reference repository.",
+                  );
+                  return;
+                }
+                const primaryRepo = primaryId
+                  ? activeRepos.find((r) => r.repository.id === primaryId)
+                  : null;
+                const effectiveRuntime: EnvironmentRuntimeKind =
+                  !primaryId || primaryRepo?.repository.kind !== "git"
+                    ? "local-folder"
+                    : envFormRuntimeKind === "git-worktree"
+                      ? "git-worktree"
+                      : "local-folder";
+                const effectiveMax: LocalApprovalMode = !primaryId
+                  ? "standard"
+                  : envFormMaxMode;
+                const effectiveDefault: "standard" | "accept-edits" =
+                  !primaryId || effectiveMax === "standard"
+                    ? "standard"
+                    : envFormDefaultMode;
+
+                setEnvFormBusy(true);
+                setEnvActionError(null);
+                const run = editingEnvId
+                  ? onUpdateEnvironment?.({
+                      environmentId: editingEnvId,
+                      name: trimmedName,
+                      description: envFormDescription.trim() || null,
+                      runtimeKind: effectiveRuntime,
+                      primaryRepositoryId: primaryId,
+                      referenceRepositoryIds: refIds,
+                      defaultLocalApprovalMode: effectiveDefault,
+                      maxLocalApprovalMode: effectiveMax,
+                    })
+                  : onCreateEnvironment?.({
+                      name: trimmedName,
+                      description: envFormDescription.trim() || null,
+                      runtimeKind: effectiveRuntime,
+                      primaryRepositoryId: primaryId,
+                      referenceRepositoryIds: refIds,
+                      defaultLocalApprovalMode: effectiveDefault,
+                      maxLocalApprovalMode: effectiveMax,
+                    });
+                void Promise.resolve(run)
+                  .then(() => {
+                    setEnvFormOpen(false);
+                    setEditingEnvId(null);
+                    setEnvFormName("");
+                    setEnvFormDescription("");
+                  })
+                  .catch((err) => {
+                    setEnvActionError(
+                      formatIpcError(err, "Failed to save environment"),
+                    );
+                  })
+                  .finally(() => setEnvFormBusy(false));
+              }}
+            >
+              <div className="ct" style={{ marginBottom: 8 }}>
+                {editingEnvId ? "Edit environment" : "New reusable environment"}
+              </div>
+              <div className="onboarding-grid">
+                <label className="field-label">
+                  Name
+                  <input
+                    type="text"
+                    placeholder="e.g. Full-stack release"
+                    value={envFormName}
+                    onChange={(e) => setEnvFormName(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Description (optional)
+                  <input
+                    type="text"
+                    placeholder="Primary repo plus read-only context"
+                    value={envFormDescription}
+                    onChange={(e) => setEnvFormDescription(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="onboarding-grid" style={{ marginTop: 8 }}>
+                <label className="field-label">
+                  Primary repository
+                  <select
+                    value={envFormPrimaryRepoId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setEnvFormPrimaryRepoId(nextId);
+                      setEnvFormRefRepoIds((prev) =>
+                        prev.filter((id) => id !== nextId),
+                      );
+                      const picked = activeRepos.find(
+                        (r) => r.repository.id === nextId,
+                      );
+                      if (!picked || picked.repository.kind !== "git") {
+                        setEnvFormRuntimeKind("local-folder");
+                      } else {
+                        setEnvFormRuntimeKind("git-worktree");
+                      }
+                      if (!nextId) {
+                        setEnvFormDefaultMode("standard");
+                        setEnvFormMaxMode("standard");
+                      }
+                    }}
+                  >
+                    <option value="">None (read-only inspection)</option>
+                    {activeRepos.map((entry) => (
+                      <option
+                        key={entry.repository.id}
+                        value={entry.repository.id}
+                      >
+                        {entry.repository.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field-label">
+                  Runtime
+                  <select
+                    value={envFormRuntimeKind}
+                    disabled={
+                      !envFormPrimaryRepoId ||
+                      activeRepos.find(
+                        (r) => r.repository.id === envFormPrimaryRepoId,
+                      )?.repository.kind !== "git"
+                    }
+                    onChange={(e) =>
+                      setEnvFormRuntimeKind(
+                        e.target.value as EnvironmentRuntimeKind,
+                      )
+                    }
+                  >
+                    <option value="git-worktree">Isolated Git worktree</option>
+                    <option value="local-folder">Local folder checkout</option>
+                  </select>
+                </label>
+              </div>
+              {activeRepos.some(
+                (r) => r.repository.id !== envFormPrimaryRepoId,
+              ) && (
+                <div style={{ marginTop: 8 }}>
+                  <div className="field-label" style={{ marginBottom: 4 }}>
+                    Read-only reference repositories
+                  </div>
+                  <div className="env-badge-row">
+                    {activeRepos
+                      .filter((r) => r.repository.id !== envFormPrimaryRepoId)
+                      .map((entry) => {
+                        const checked = envFormRefRepoIds.includes(
+                          entry.repository.id,
+                        );
+                        return (
+                          <button
+                            key={entry.repository.id}
+                            type="button"
+                            className={`meta-env-btn ${checked ? "sel" : ""}`}
+                            aria-pressed={checked}
+                            onClick={() =>
+                              setEnvFormRefRepoIds((prev) =>
+                                prev.includes(entry.repository.id)
+                                  ? prev.filter(
+                                      (id) => id !== entry.repository.id,
+                                    )
+                                  : [...prev, entry.repository.id],
+                              )
+                            }
+                          >
+                            <span>{entry.repository.name}</span>
+                            {checked && <span className="x">ro</span>}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+              <div className="onboarding-grid" style={{ marginTop: 8 }}>
+                <label className="field-label">
+                  Default permission
+                  <select
+                    value={
+                      !envFormPrimaryRepoId || envFormMaxMode === "standard"
+                        ? "standard"
+                        : envFormDefaultMode
+                    }
+                    disabled={
+                      !envFormPrimaryRepoId || envFormMaxMode === "standard"
+                    }
+                    onChange={(e) =>
+                      setEnvFormDefaultMode(
+                        e.target.value as "standard" | "accept-edits",
+                      )
+                    }
+                  >
+                    <option value="standard">Standard</option>
+                    <option value="accept-edits">Accept edits</option>
+                  </select>
+                </label>
+                <label className="field-label">
+                  Max permission ceiling
+                  <select
+                    value={!envFormPrimaryRepoId ? "standard" : envFormMaxMode}
+                    disabled={!envFormPrimaryRepoId}
+                    onChange={(e) => {
+                      const nextMax = e.target.value as LocalApprovalMode;
+                      setEnvFormMaxMode(nextMax);
+                      if (nextMax === "standard") {
+                        setEnvFormDefaultMode("standard");
+                      }
+                    }}
+                  >
+                    <option value="standard">Standard</option>
+                    <option value="accept-edits">Accept edits</option>
+                    <option value="full-access">Full access</option>
+                  </select>
+                </label>
+              </div>
+              <div className="acts" style={{ marginTop: 10 }}>
+                <button
+                  type="submit"
+                  className="btn small p"
+                  disabled={envFormBusy || !envFormName.trim()}
+                >
+                  {envFormBusy
+                    ? "Saving…"
+                    : editingEnvId
+                      ? "Save changes"
+                      : "Create environment"}
+                </button>
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={envFormBusy}
+                  onClick={() => {
+                    setEnvFormOpen(false);
+                    setEditingEnvId(null);
+                    setEnvActionError(null);
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="rl">
+            <div className="rl-row">
+              <span className="rl-ic">
+                <CockpitIcon name="home" size={15} />
+              </span>
+              <div className="rl-b">
+                <div className="rl-n">
+                  <span className="nm">Business data only</span>
+                  <span className="rtag">Built-in</span>
+                </div>
+                <div className="rl-s">
+                  {resolvedWorkspaceName} data only — no local files or commands
+                </div>
+              </div>
+              <div className="rl-st">
+                <span className="faint">Default for new threads</span>
+              </div>
+            </div>
+
+            {workspaceEnvironments
+              .filter((env) => env.source === "custom" && !env.archivedAt)
+              .map((env) => {
+                const prim = env.primaryRepositoryId
+                  ? activeRepos.find(
+                      (r) => r.repository.id === env.primaryRepositoryId,
+                    )
+                  : null;
+                const refRepos = env.referenceRepositoryIds
+                  .map((id) => activeRepos.find((r) => r.repository.id === id))
+                  .filter(
+                    (r): r is WorkspaceRepositoryWithCheckout => Boolean(r),
+                  );
+                const archiveBusy =
+                  operationsByKey[`env:archive:${env.id}`]?.busy ?? false;
+                return (
+                  <div key={env.id} className="rl-row">
+                    <span className="rl-ic">
+                      <CockpitIcon
+                        name={
+                          env.runtimeKind === "git-worktree"
+                            ? "branch"
+                            : "folder"
+                        }
+                        size={15}
+                      />
+                    </span>
+                    <div className="rl-b">
+                      <div className="rl-n">
+                        <span className="nm">{env.name}</span>
+                        <span className="rtag">
+                          {env.runtimeKind === "git-worktree"
+                            ? "worktree"
+                            : "local"}
+                        </span>
+                        <span className="badge">
+                          max{" "}
+                          {env.maxLocalApprovalMode === "full-access"
+                            ? "Full access"
+                            : env.maxLocalApprovalMode === "accept-edits"
+                              ? "Accept edits"
+                              : "Standard"}
+                        </span>
+                      </div>
+                      {env.description && (
+                        <div className="rl-s">{env.description}</div>
+                      )}
+                      <div className="rl-s mono">
+                        {prim
+                          ? `${prim.repository.name}${
+                              refRepos.length > 0
+                                ? ` + ${refRepos
+                                    .map((r) => `${r.repository.shortTag} (ro)`)
+                                    .join(", ")}`
+                                : ""
+                            }`
+                          : refRepos.length > 0
+                            ? `Read-only: ${refRepos
+                                .map((r) => r.repository.name)
+                                .join(", ")}`
+                            : "No repositories bound"}
+                      </div>
+                    </div>
+                    <div className="rl-st">
+                      <div className="actions-inline">
+                        {onUpdateEnvironment && (
+                          <button
+                            type="button"
+                            className="btn small"
+                            disabled={envFormBusy || archiveBusy}
+                            onClick={() => {
+                              setEditingEnvId(env.id);
+                              setEnvFormName(env.name);
+                              setEnvFormDescription(env.description ?? "");
+                              setEnvFormPrimaryRepoId(
+                                env.primaryRepositoryId ?? "",
+                              );
+                              setEnvFormRefRepoIds([
+                                ...env.referenceRepositoryIds,
+                              ]);
+                              setEnvFormRuntimeKind(env.runtimeKind);
+                              setEnvFormDefaultMode(
+                                env.defaultLocalApprovalMode,
+                              );
+                              setEnvFormMaxMode(env.maxLocalApprovalMode);
+                              setEnvActionError(null);
+                              setEnvFormOpen(true);
+                            }}
+                          >
+                            Edit
+                          </button>
+                        )}
+                        {onArchiveEnvironment &&
+                          (confirmArchiveEnvId === env.id ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn small danger"
+                                disabled={archiveBusy}
+                                onClick={() => {
+                                  setEnvActionError(null);
+                                  void onArchiveEnvironment(env.id)
+                                    .then(() => setConfirmArchiveEnvId(null))
+                                    .catch((err) => {
+                                      setEnvActionError(
+                                        formatIpcError(
+                                          err,
+                                          "Failed to archive environment",
+                                        ),
+                                      );
+                                    });
+                                }}
+                              >
+                                {archiveBusy ? "Archiving…" : "Confirm"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn small"
+                                disabled={archiveBusy}
+                                onClick={() => setConfirmArchiveEnvId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn small danger"
+                              disabled={archiveBusy}
+                              onClick={() => setConfirmArchiveEnvId(env.id)}
+                            >
+                              Archive
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
           </div>
 
           {(() => {
