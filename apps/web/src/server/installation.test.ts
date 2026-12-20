@@ -89,6 +89,7 @@ test(
         "crm.deal.won",
         "crm.listEntry.changed",
         "documents.comment.changed",
+        "github.installation.changed",
         "github.item.changed",
         "github.pull_request.merged",
         "github.repository.changed",
