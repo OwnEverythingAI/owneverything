@@ -7897,4 +7897,252 @@ rl.on("line", async (line) => {
       await new Promise<void>((r) => server.close(() => r()));
     }
   });
+
+  it("ADR 0098: manages named workspace environments, enforces approval ceilings & authority tightening, preserves revision immutability, and manages project defaults", async () => {
+    const tmp = makeTempDir("oe-adr0098-");
+    const appDataDir = path.join(tmp, "appdata");
+    fs.mkdirSync(appDataDir, { recursive: true });
+    const primaryRepoDir = path.join(tmp, "repo-primary");
+    const refRepoDir = path.join(tmp, "repo-ref");
+    for (const r of [primaryRepoDir, refRepoDir]) {
+      fs.mkdirSync(r, { recursive: true });
+      fs.writeFileSync(path.join(r, "README.md"), "# Repo\n");
+      execFileSync("git", ["init", "-b", "main"], { cwd: r });
+      execFileSync("git", ["config", "user.email", "t@e.com"], { cwd: r });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: r });
+      execFileSync("git", ["add", "."], { cwd: r });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: r });
+    }
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ result: [{ id: "mem-env", role: "owner" }] }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    const store = await ThreadStore.open({
+      dbPath: path.join(tmp, "threads.sqlite"),
+      blobsDir: path.join(tmp, "blobs"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    await registry.connectPaired({
+      id: "ws-env",
+      name: "Env Workspace",
+      baseUrl: `http://127.0.0.1:${port}`,
+      installationId: "inst-env",
+      memberId: "mem-env",
+      memberRole: "owner",
+      token: "oe_user_env_tok",
+    });
+    const baseFake = new FakeDriver();
+    const fakeDriver: ProviderDriver = {
+      capabilities: {
+        ...baseFake.capabilities,
+        supportsReferenceRepos: true,
+        supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+      },
+      probe: baseFake.probe.bind(baseFake),
+      startOrResumeSession: baseFake.startOrResumeSession.bind(baseFake),
+    };
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [fakeDriver],
+      defaultProviderId: "fake",
+      connectionRegistry: registry,
+      grantedFolders: [tmp],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-env", memberId: "mem-env", path: tmp },
+      ],
+    });
+
+    try {
+      await host.reconcileOnBoot();
+      const primReg = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-env",
+        folderPath: primaryRepoDir,
+        name: "owneverything",
+        shortTag: "oe",
+      });
+      const refReg = await host.registerLocalRepository({
+        workspaceConnectionId: "ws-env",
+        folderPath: refRepoDir,
+        name: "owneverything-cloud",
+        shortTag: "cloud",
+      });
+      assert.ok(primReg.repository && refReg.repository);
+
+      // 1. env.list synthesizes built-in Business data only + auto-available repo environments
+      const initialList = await host.listWorkspaceEnvironments({
+        workspaceConnectionId: "ws-env",
+      });
+      assert.equal(initialList.environments[0]?.id, "builtin:workspace-only");
+      assert.equal(initialList.environments[0]?.source, "builtin");
+      assert.ok(
+        initialList.environments.some(
+          (e) =>
+            e.id === `repo:${primReg.repository!.id}` &&
+            e.source === "repo" &&
+            e.runtimeKind === "git-worktree",
+        ),
+      );
+
+      // 2. Rejects editing or archiving built-in and auto-repo environments
+      await assert.rejects(
+        () =>
+          host.archiveWorkspaceEnvironment({
+            workspaceConnectionId: "ws-env",
+            environmentId: "builtin:workspace-only",
+            archived: true,
+          }),
+        (err: unknown) => (err as { code?: string }).code === "FORBIDDEN",
+      );
+      await assert.rejects(
+        () =>
+          host.updateWorkspaceEnvironment({
+            workspaceConnectionId: "ws-env",
+            environmentId: `repo:${primReg.repository!.id}`,
+            name: "Renamed",
+          }),
+        (err: unknown) => (err as { code?: string }).code === "FORBIDDEN",
+      );
+
+      // 3. Create custom multi-repo environment with accept-edits ceiling & authority tightening
+      const created = await host.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-env",
+        name: "Release Stack",
+        description: "Primary core with cloud read-only",
+        runtimeKind: "git-worktree",
+        primaryRepositoryId: primReg.repository.id,
+        referenceRepositoryIds: [refReg.repository.id],
+        defaultLocalApprovalMode: "accept-edits",
+        maxLocalApprovalMode: "accept-edits",
+        workspaceAuthorityOverride: { external_effect: "deny" },
+      });
+      const customEnv = created.environment;
+      assert.equal(customEnv.source, "custom");
+      assert.equal(customEnv.maxLocalApprovalMode, "accept-edits");
+
+      // 4. Attempting full-access against an accept-edits-capped environment fails closed
+      await assert.rejects(
+        () =>
+          host.createThread({
+            workspaceConnectionId: "ws-env",
+            title: "Exceeds ceiling",
+            environmentKind: "git-worktree",
+            localApprovalMode: "full-access",
+            environmentSelection: {
+              mode: "repos",
+              environmentId: customEnv.id,
+              primaryRepositoryId: primReg.repository!.id,
+              worktree: true,
+              referenceRepositoryIds: [refReg.repository!.id],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) => (err as { code?: string }).code === "POLICY_DENIED",
+      );
+
+      // 5. Attempting mismatched repository against customEnv fails closed
+      await assert.rejects(
+        () =>
+          host.createThread({
+            workspaceConnectionId: "ws-env",
+            title: "Mismatched repo",
+            environmentKind: "git-worktree",
+            localApprovalMode: "standard",
+            environmentSelection: {
+              mode: "repos",
+              environmentId: customEnv.id,
+              primaryRepositoryId: refReg.repository!.id,
+              worktree: true,
+              referenceRepositoryIds: [],
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          (err as { code?: string }).code === "INVALID_ENVIRONMENT",
+      );
+
+      // 6. Creating thread with customEnv stamps revision.environmentId and tightens authority
+      const boundThread = await host.createThread({
+        workspaceConnectionId: "ws-env",
+        title: "Release work",
+        environmentKind: "git-worktree",
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          environmentId: customEnv.id,
+          primaryRepositoryId: primReg.repository.id,
+          worktree: true,
+          referenceRepositoryIds: [refReg.repository.id],
+        },
+        confirmEscalation: true,
+      });
+      const activeRev = await store.getActiveEnvironmentRevision(
+        boundThread.thread.id,
+      );
+      assert.equal(activeRev?.environmentId, customEnv.id);
+      assert.equal(
+        boundThread.thread.executionPolicy.workspaceAuthority.external_effect,
+        "deny",
+      );
+
+      // 7. Editing & archiving customEnv NEVER mutates the existing thread revision
+      const updatedEnv = await host.updateWorkspaceEnvironment({
+        workspaceConnectionId: "ws-env",
+        environmentId: customEnv.id,
+        name: "Release Stack v2",
+        maxLocalApprovalMode: "standard",
+        defaultLocalApprovalMode: "standard",
+      });
+      assert.equal(updatedEnv.environment.name, "Release Stack v2");
+      await host.archiveWorkspaceEnvironment({
+        workspaceConnectionId: "ws-env",
+        environmentId: customEnv.id,
+        archived: true,
+      });
+      const revAfterArchive = await store.getActiveEnvironmentRevision(
+        boundThread.thread.id,
+      );
+      assert.equal(revAfterArchive?.id, activeRev?.id);
+      assert.equal(revAfterArchive?.environmentId, customEnv.id);
+
+      // 8. Project default environments validate active environments & support clearing
+      const setDef = await host.setProjectDefaultEnvironment({
+        workspaceConnectionId: "ws-env",
+        projectRecordId: "proj-release",
+        environmentId: `repo:${primReg.repository.id}`,
+      });
+      assert.equal(setDef.default?.environmentId, `repo:${primReg.repository.id}`);
+      const listedDefs = await host.listProjectDefaultEnvironments({
+        workspaceConnectionId: "ws-env",
+      });
+      assert.equal(listedDefs.defaults.length, 1);
+
+      // Archived environment cannot be set as a project default
+      await assert.rejects(
+        () =>
+          host.setProjectDefaultEnvironment({
+            workspaceConnectionId: "ws-env",
+            projectRecordId: "proj-release",
+            environmentId: customEnv.id,
+          }),
+        (err: unknown) => (err as { code?: string }).code === "NOT_FOUND",
+      );
+
+      const clearedDef = await host.setProjectDefaultEnvironment({
+        workspaceConnectionId: "ws-env",
+        projectRecordId: "proj-release",
+        environmentId: null,
+      });
+      assert.equal(clearedDef.default, null);
+    } finally {
+      await host.close();
+      await store.close();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

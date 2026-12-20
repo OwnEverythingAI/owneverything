@@ -17,6 +17,7 @@ import type {
   DelegationBatchChildStatus,
   DeviceExecutionGrant,
   DraftEnvironmentSelection,
+  EnvironmentRuntimeKind,
   InteractionKind,
   InteractionStatus,
   LocalApprovalMode,
@@ -24,6 +25,7 @@ import type {
   LocalRepositoryCheckout,
   MessageRole,
   PausedCheckpointEntry,
+  ProjectDefaultEnvironment,
   ProviderSession,
   QueuedInput,
   RememberedComposerDefaults,
@@ -50,7 +52,9 @@ import type {
   ToolExecution,
   ToolExecutionStatus,
   TurnStatus,
+  WorkspaceAuthorityPolicy,
   WorkspaceConnection,
+  WorkspaceEnvironment,
   WorkspaceRepository,
   WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
@@ -1394,6 +1398,98 @@ export class ThreadStore {
 
   async revokeDeviceExecutionGrant(grantId: string): Promise<void> {
     await this.#call("revoke_device_execution_grant", { grantId });
+  }
+
+  listWorkspaceEnvironments(
+    workspaceConnectionId: string,
+    memberId = "",
+    options?: { readonly includeArchived?: boolean },
+  ): Promise<WorkspaceEnvironment[]> {
+    return this.#call("list_workspace_environments", {
+      workspaceConnectionId,
+      memberId,
+      ...(options?.includeArchived !== undefined
+        ? { includeArchived: options.includeArchived }
+        : {}),
+    });
+  }
+
+  getWorkspaceEnvironment(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly environmentId: string;
+  }): Promise<WorkspaceEnvironment | null> {
+    return this.#call("get_workspace_environment", params);
+  }
+
+  createWorkspaceEnvironment(params: {
+    readonly id?: string;
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly name: string;
+    readonly description?: string | null;
+    readonly runtimeKind: EnvironmentRuntimeKind;
+    readonly primaryRepositoryId?: string | null;
+    readonly referenceRepositoryIds?: readonly string[];
+    readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+    readonly maxLocalApprovalMode?: LocalApprovalMode;
+    readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+  }): Promise<WorkspaceEnvironment> {
+    return this.#call("create_workspace_environment", params);
+  }
+
+  updateWorkspaceEnvironment(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly environmentId: string;
+    readonly name?: string;
+    readonly description?: string | null;
+    readonly runtimeKind?: EnvironmentRuntimeKind;
+    readonly primaryRepositoryId?: string | null;
+    readonly referenceRepositoryIds?: readonly string[];
+    readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+    readonly maxLocalApprovalMode?: LocalApprovalMode;
+    readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+  }): Promise<WorkspaceEnvironment | null> {
+    return this.#call("update_workspace_environment", params);
+  }
+
+  archiveWorkspaceEnvironment(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly environmentId: string;
+    readonly archived: boolean;
+  }): Promise<WorkspaceEnvironment | null> {
+    return this.#call("archive_workspace_environment", params);
+  }
+
+  listProjectDefaultEnvironments(
+    workspaceConnectionId: string,
+    memberId = "",
+  ): Promise<ProjectDefaultEnvironment[]> {
+    return this.#call("list_project_default_environments", {
+      workspaceConnectionId,
+      memberId,
+    });
+  }
+
+  setProjectDefaultEnvironment(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly projectRecordId: string;
+    readonly environmentId: string | null;
+  }): Promise<ProjectDefaultEnvironment | null> {
+    return this.#call("set_project_default_environment", params);
+  }
+
+  async clearWorkspaceEnvironmentsForConnection(
+    workspaceConnectionId: string,
+    memberId?: string,
+  ): Promise<void> {
+    await this.#call("clear_workspace_environments_for_connection", {
+      workspaceConnectionId,
+      ...(memberId !== undefined ? { memberId } : {}),
+    });
   }
 
   upsertPausedCheckpoint(

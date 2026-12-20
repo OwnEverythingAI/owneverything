@@ -2,6 +2,11 @@ import type { WorkspaceApproval } from "@owneverything/contracts";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import readline from "node:readline";
+import {
+  extractRepoIdFromAutoEnvironmentId,
+  isAutoRepoEnvironmentId,
+  isBuiltinEnvironmentId,
+} from "./environments.ts";
 import { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import { DesktopGitHubClient } from "./github-client.ts";
 import {
@@ -32,6 +37,7 @@ import {
   normalizeWorkspaceApproval,
 } from "./workspace-client.ts";
 import {
+  BUILTIN_WORKSPACE_ONLY_ENV_ID,
   type ApprovalWithWorkspace,
   DESKTOP_CLI_PRESETS,
   type DesktopCliPreset,
@@ -1388,6 +1394,7 @@ async function main(): Promise<void> {
             readonly commandIdentity: string;
             readonly workingDir: string;
             readonly configVersion: string;
+            readonly environmentId?: string | null;
           };
           const conn = connectionRegistry?.getConnection(params.workspaceId);
           const resolvedMemberId =
@@ -1397,6 +1404,56 @@ async function main(): Promise<void> {
               `Cannot create device grant: memberId could not be resolved for workspace "${params.workspaceId}"`,
             );
           }
+          let validatedEnvironmentId: string | null = null;
+          if (
+            params.environmentId !== undefined &&
+            params.environmentId !== null
+          ) {
+            if (typeof params.environmentId !== "string") {
+              throw new SidecarRpcError(
+                "INVALID_ARGUMENT",
+                "environmentId must be a string or null",
+              );
+            }
+            const trimmedEnvId = params.environmentId.trim();
+            if (trimmedEnvId) {
+              if (trimmedEnvId === BUILTIN_WORKSPACE_ONLY_ENV_ID) {
+                validatedEnvironmentId = BUILTIN_WORKSPACE_ONLY_ENV_ID;
+              } else if (isBuiltinEnvironmentId(trimmedEnvId)) {
+                throw new SidecarRpcError(
+                  "NOT_FOUND",
+                  `Workspace environment '${trimmedEnvId}' was not found`,
+                );
+              } else if (isAutoRepoEnvironmentId(trimmedEnvId)) {
+                const repoId = extractRepoIdFromAutoEnvironmentId(trimmedEnvId);
+                const repos = await store.listWorkspaceRepositories(
+                  params.workspaceId,
+                  resolvedMemberId,
+                  { includeArchived: false },
+                );
+                if (!repoId || !repos.some((r) => r.repository.id === repoId)) {
+                  throw new SidecarRpcError(
+                    "NOT_FOUND",
+                    `Workspace environment '${trimmedEnvId}' was not found`,
+                  );
+                }
+                validatedEnvironmentId = trimmedEnvId;
+              } else {
+                const env = await store.getWorkspaceEnvironment({
+                  workspaceConnectionId: params.workspaceId,
+                  memberId: resolvedMemberId,
+                  environmentId: trimmedEnvId,
+                });
+                if (!env || env.archivedAt !== null) {
+                  throw new SidecarRpcError(
+                    "NOT_FOUND",
+                    `Workspace environment '${trimmedEnvId}' was not found or is archived`,
+                  );
+                }
+                validatedEnvironmentId = env.id;
+              }
+            }
+          }
           const grant = await store.upsertDeviceExecutionGrant({
             id: params.id?.trim() || `dg-${randomUUID()}`,
             workspaceId: params.workspaceId,
@@ -1405,6 +1462,7 @@ async function main(): Promise<void> {
             commandIdentity: params.commandIdentity,
             workingDir: params.workingDir,
             configVersion: params.configVersion,
+            environmentId: validatedEnvironmentId,
             status: "active",
             grantedAt: new Date().toISOString(),
             invalidatedAt: null,
@@ -1653,6 +1711,98 @@ async function main(): Promise<void> {
               ? { autoAcceptEditsOptIn }
               : {}),
           });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "env.list": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "env.list" }>;
+          const includeArchived = assertOptionalBoolean(
+            c.params.includeArchived,
+            "includeArchived",
+          );
+          const result = await host.listWorkspaceEnvironments({
+            ...c.params,
+            ...(includeArchived !== undefined ? { includeArchived } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "env.create": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "env.create" }>;
+          const result = await host.createWorkspaceEnvironment(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "env.update": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "env.update" }>;
+          const result = await host.updateWorkspaceEnvironment(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "env.archive": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "env.archive" }>;
+          const archived = assertOptionalBoolean(
+            c.params.archived,
+            "archived",
+          );
+          const result = await host.archiveWorkspaceEnvironment({
+            ...c.params,
+            ...(archived !== undefined ? { archived } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "env.projectDefault.list": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "env.projectDefault.list" }
+          >;
+          const result = await host.listProjectDefaultEnvironments(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "env.projectDefault.set": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "env.projectDefault.set" }
+          >;
+          const result = await host.setProjectDefaultEnvironment(c.params);
           emit({
             type: "response",
             id: cmdId,
