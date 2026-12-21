@@ -1602,7 +1602,9 @@ describe("True Single-Rail Desktop Shell", () => {
     );
     assert.equal(canvasSource.includes("Folder read"), false);
     assert.equal(canvasSource.includes("Folder write"), false);
-    assert.match(canvasSource, /Workspace repos &amp; folders|Workspace repos & folders/);
+    assert.match(canvasSource, /Local repos &amp; folders|Local repos & folders/);
+    assert.match(canvasSource, /Business data only/);
+    assert.doesNotMatch(canvasSource, /Resolves to/);
     assert.match(canvasSource, /Use isolated Git worktree/);
     assert.match(canvasSource, /Confirm Full access/);
     assert.match(canvasSource, /Confirm local folder access/);
@@ -2474,11 +2476,12 @@ describe("M2B + M3C Multi-Repo & Explicit Subthreads Shell", () => {
     assert.match(emptyDraftHtml, /New thread in Northstar Studio/);
     assert.match(
       emptyDraftHtml,
-      /Starts as Workspace only: OwnEverything data, no local files\./,
+      /Starts with Business data only — switch environments below anytime\./,
     );
-    assert.match(emptyDraftHtml, /Add code/);
     assert.match(emptyDraftHtml, /last used/);
-    assert.match(emptyDraftHtml, /Choose repos…/);
+    assert.match(emptyDraftHtml, /Choose environment…/);
+    assert.match(emptyDraftHtml, /class="meta-trigger"[^>]*aria-label="Thread environment"/);
+    assert.match(emptyDraftHtml, /Business data only/);
     assert.doesNotMatch(
       emptyDraftHtml,
       /should-never-preselect/,
@@ -3465,5 +3468,208 @@ describe("M2B + M3C Multi-Repo & Explicit Subthreads Shell", () => {
       }),
     );
     assert.match(regularContextHtml, /\+ New subthread/);
+
+    // ADR 0098: inline named Environment trigger + inline Worktree pill + Settings Environments manager
+    const customEnvThread = makeShellThread({
+      id: "th_named_env",
+      title: "Release cut",
+      environmentKind: "git-worktree",
+      executionPolicy: {
+        ...makeShellThread().executionPolicy,
+        capabilityProfile: "code-execution",
+        localApprovalMode: "accept-edits",
+      },
+      environmentConfig: {
+        repositoryId: "repo_oe",
+        referenceRepositoryIds: ["repo_cloud"],
+        environmentId: "env_release",
+        branchName: "oe/release-cut",
+      },
+    });
+    const namedEnvCanvasHtml = renderToStaticMarkup(
+      createElement(ThreadCanvas, {
+        workspaceName: "Northstar Studio",
+        workspaceId: "ws_north",
+        thread: customEnvThread,
+        workspaceRepositories: [repoOe, repoCloud],
+        workspaceEnvironments: [
+          {
+            id: "builtin:workspace-only",
+            workspaceConnectionId: "ws_north",
+            memberId: "mem_1",
+            source: "builtin",
+            name: "Business data only",
+            description: "OwnEverything data only — no local files or commands",
+            runtimeKind: "scratch",
+            primaryRepositoryId: null,
+            referenceRepositoryIds: [],
+            defaultLocalApprovalMode: "standard",
+            maxLocalApprovalMode: "standard",
+            workspaceAuthorityOverride: null,
+            archivedAt: null,
+            createdAt: "2026-12-20T00:00:00.000Z",
+            updatedAt: "2026-12-20T00:00:00.000Z",
+          },
+          {
+            id: "env_release",
+            workspaceConnectionId: "ws_north",
+            memberId: "mem_1",
+            source: "custom",
+            name: "Release Stack",
+            description: "Core + Cloud ref",
+            runtimeKind: "git-worktree",
+            primaryRepositoryId: "repo_oe",
+            referenceRepositoryIds: ["repo_cloud"],
+            defaultLocalApprovalMode: "standard",
+            maxLocalApprovalMode: "accept-edits",
+            workspaceAuthorityOverride: null,
+            archivedAt: null,
+            createdAt: "2026-12-20T00:00:00.000Z",
+            updatedAt: "2026-12-20T00:00:00.000Z",
+          },
+        ],
+        messages: [],
+        turns: [],
+        streamingDelta: null,
+        interactions: [],
+        queuedInputs: [],
+        records: [],
+        toolExecutions: [],
+        rateLimitState: null,
+        principalMismatchError: null,
+        draftText: "",
+        scrollOffset: 0,
+        snapshotLoaded: true,
+        unreadCutoffSeq: null,
+        stagedAttachments: [],
+        contextRailOpen: false,
+        providers: [
+          {
+            id: "codex",
+            displayName: "Codex",
+            supportedProfiles: [
+              "business",
+              "folder-read",
+              "folder-write",
+              "code-execution",
+            ],
+            supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+            streaming: true,
+            durableResume: true,
+            cooperativeInterrupt: true,
+            steerWhileRunning: false,
+            compaction: false,
+            supportsMcpHttp: true,
+          },
+        ],
+        providerHealthById: {},
+        grantedFolders: [],
+        operationsByKey: {},
+        onToggleContextRail: () => {},
+        onCreateThread: async () => {},
+        onSendTurn: async () => {},
+        onEnqueueFollowUp: async () => {},
+        onAddGrantedFolder: async () => null,
+        onInspectGitRepo: async () => ({
+          isGitRepo: true,
+          repoRoot: "/Users/dev/code/owneverything",
+          currentBranch: "main",
+          headSha: "1112223",
+          isDetached: false,
+          dirtyFileCount: 0,
+          branches: ["main"],
+        }),
+        onUpdateThreadEnvironment: async () => {},
+        onEditQueuedInput: async () => {},
+        onReorderQueuedInput: async () => {},
+        onCancelQueuedInput: async () => {},
+        onInterruptTurn: async () => {},
+        onResolveInteraction: async () => {},
+        onDraftChange: () => {},
+        onScrollOffsetChange: () => {},
+        onStageAttachment: async () => ({ threadId: customEnvThread.id }),
+        onRemoveStagedAttachment: async () => {},
+        onOpenExternalUrl: () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.match(namedEnvCanvasHtml, /Release Stack/);
+    assert.match(namedEnvCanvasHtml, /\+1 ro/);
+    assert.match(namedEnvCanvasHtml, /aria-label="Execution mode"[^>]*>.*Worktree/);
+    assert.match(namedEnvCanvasHtml, /oe\/release-cut/);
+
+    const settingsEnvHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        subNavIndex: 1,
+        localStatus: null,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        activeWorkspaceName: "Northstar Studio",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: [],
+        workspaceRepositories: [repoOe, repoCloud],
+        workspaceEnvironments: [
+          {
+            id: "env_release",
+            workspaceConnectionId: "ws_north",
+            memberId: "mem_1",
+            source: "custom",
+            name: "Release Stack",
+            description: "Core + Cloud ref",
+            runtimeKind: "git-worktree",
+            primaryRepositoryId: "repo_oe",
+            referenceRepositoryIds: ["repo_cloud"],
+            defaultLocalApprovalMode: "standard",
+            maxLocalApprovalMode: "accept-edits",
+            workspaceAuthorityOverride: null,
+            archivedAt: null,
+            createdAt: "2026-12-20T00:00:00.000Z",
+            updatedAt: "2026-12-20T00:00:00.000Z",
+          },
+        ],
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onCreateEnvironment: async () => ({}),
+        onUpdateEnvironment: async () => ({}),
+        onArchiveEnvironment: async () => ({}),
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshProviderModels: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+    assert.match(settingsEnvHtml, />Environments</);
+    assert.match(settingsEnvHtml, /\+ New environment/);
+    assert.match(settingsEnvHtml, /Business data only/);
+    assert.match(settingsEnvHtml, /Built-in/);
+    assert.match(settingsEnvHtml, /Release Stack/);
+    assert.match(settingsEnvHtml, /max Accept edits/);
   });
 });

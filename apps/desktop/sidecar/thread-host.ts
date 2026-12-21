@@ -2,6 +2,19 @@ import type { WorkspaceApproval } from "@owneverything/contracts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  EnvironmentValidationError,
+  applyEnvironmentAuthorityOverride,
+  assertLocalApprovalWithinEnvironmentCeiling,
+  assertThreadSelectionCompatibleWithEnvironment,
+  buildAutoRepoEnvironment,
+  buildBuiltinWorkspaceOnlyEnvironment,
+  extractRepoIdFromAutoEnvironmentId,
+  isAutoRepoEnvironmentId,
+  isBuiltinEnvironmentId,
+  synthesizeWorkspaceEnvironments,
+  validateWorkspaceEnvironmentInput,
+} from "./environments.ts";
 import type { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import {
   ghClone,
@@ -56,6 +69,7 @@ import type {
   ThreadStore,
 } from "./store/thread-store.ts";
 import {
+  BUILTIN_WORKSPACE_ONLY_ENV_ID,
   LOCAL_APPROVAL_MODE_RANK,
   clampLocalApprovalMode,
   resolveEffectiveLocalApprovalMode,
@@ -68,11 +82,13 @@ import type {
   DelegationBatch,
   DelegationBatchChildStatus,
   DraftEnvironmentSelection,
+  EnvironmentRuntimeKind,
   GhProbeResult,
   GhRepoEntry,
   InteractionDecision,
   LocalRepositoryCheckout,
   MessageContentBlock,
+  ProjectDefaultEnvironment,
   ProviderSession,
   QueuedInput,
   RememberedComposerDefaults,
@@ -99,7 +115,9 @@ import type {
   ToolExecution,
   TurnStatus,
   WorkspaceApprovalDecision,
+  WorkspaceAuthorityPolicy,
   WorkspaceConnection,
+  WorkspaceEnvironment,
   WorkspaceRepository,
   WorkspaceRepositoryWithCheckout,
   WorkspaceSubscribeResult,
@@ -2419,6 +2437,9 @@ export class ThreadHost {
     await this.#store
       .clearComposerDefaultsForConnection(workspaceConnectionId)
       .catch(() => {});
+    await this.#store
+      .clearWorkspaceEnvironmentsForConnection(workspaceConnectionId)
+      .catch(() => {});
     try {
       const safeWsId = assertSafePathSegment(
         workspaceConnectionId,
@@ -2958,6 +2979,53 @@ export class ThreadHost {
     return { repository: entry.repository, checkout, canonicalPath };
   }
 
+  async #resolveWorkspaceEnvironmentForPrincipal(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly environmentId: string;
+    readonly allowArchived?: boolean;
+  }): Promise<WorkspaceEnvironment | null> {
+    const envId = params.environmentId.trim();
+    if (!envId) return null;
+    if (envId === BUILTIN_WORKSPACE_ONLY_ENV_ID) {
+      return buildBuiltinWorkspaceOnlyEnvironment({
+        workspaceConnectionId: params.workspaceConnectionId,
+        memberId: params.memberId,
+      });
+    }
+    if (isBuiltinEnvironmentId(envId)) {
+      return null;
+    }
+    if (isAutoRepoEnvironmentId(envId)) {
+      const repoId = extractRepoIdFromAutoEnvironmentId(envId);
+      if (!repoId) return null;
+      const entries = await this.#store.listWorkspaceRepositories(
+        params.workspaceConnectionId,
+        params.memberId,
+        { includeArchived: Boolean(params.allowArchived) },
+      );
+      const entry = entries.find((e) => e.repository.id === repoId);
+      if (!entry) return null;
+      if (!params.allowArchived && entry.repository.archivedAt !== null) {
+        return null;
+      }
+      return buildAutoRepoEnvironment({
+        entry,
+        memberId: params.memberId,
+      });
+    }
+    const custom = await this.#store.getWorkspaceEnvironment({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: params.memberId,
+      environmentId: envId,
+    });
+    if (!custom) return null;
+    if (!params.allowArchived && custom.archivedAt !== null) {
+      return null;
+    }
+    return custom;
+  }
+
   async #resolveCanonicalEnvironment(params: {
     readonly workspaceConnectionId: string;
     readonly memberId: string;
@@ -2980,6 +3048,7 @@ export class ThreadHost {
       readonly canonicalPath: string;
     }[];
     readonly zeroPrimary: boolean;
+    readonly resolvedEnvironment: WorkspaceEnvironment | null;
   }> {
     this.#assertValidExplicitRootsOverride(params.environmentConfig);
     const baseConfig: Record<string, unknown> = {
@@ -2989,6 +3058,62 @@ export class ThreadHost {
 
     const strOpt = (key: string): string =>
       typeof baseConfig[key] === "string" ? String(baseConfig[key]).trim() : "";
+
+    const selEnvId =
+      typeof sel?.environmentId === "string" && sel.environmentId.trim()
+        ? sel.environmentId.trim()
+        : null;
+    const cfgEnvId = strOpt("environmentId") || null;
+    if (selEnvId && cfgEnvId && selEnvId !== cfgEnvId) {
+      throw new SidecarRpcError(
+        "INVALID_ENVIRONMENT",
+        "environmentConfig.environmentId conflicts with environmentSelection.environmentId",
+      );
+    }
+    const requestedEnvironmentId =
+      sel !== undefined && sel !== null ? selEnvId : cfgEnvId;
+    if (sel !== undefined && sel !== null && !selEnvId) {
+      delete baseConfig["environmentId"];
+    }
+
+    let resolvedEnvironment: WorkspaceEnvironment | null = null;
+    if (requestedEnvironmentId) {
+      resolvedEnvironment = await this.#resolveWorkspaceEnvironmentForPrincipal(
+        {
+          workspaceConnectionId: params.workspaceConnectionId,
+          memberId: params.memberId,
+          environmentId: requestedEnvironmentId,
+        },
+      );
+      if (!resolvedEnvironment) {
+        throw new SidecarRpcError(
+          "NOT_FOUND",
+          `Workspace environment '${requestedEnvironmentId}' was not found or is archived`,
+        );
+      }
+      baseConfig["environmentId"] = resolvedEnvironment.id;
+    }
+
+    const assertCompatWithResolvedEnvironment = (check: {
+      readonly environmentKind: EnvironmentKind;
+      readonly primaryRepositoryId: string | null;
+      readonly referenceRepositoryIds: readonly string[];
+    }): void => {
+      if (!resolvedEnvironment) return;
+      try {
+        assertThreadSelectionCompatibleWithEnvironment({
+          env: resolvedEnvironment,
+          environmentKind: check.environmentKind,
+          primaryRepositoryId: check.primaryRepositoryId,
+          referenceRepositoryIds: check.referenceRepositoryIds,
+        });
+      } catch (err) {
+        if (err instanceof EnvironmentValidationError) {
+          throw new SidecarRpcError(err.code, err.message);
+        }
+        throw err;
+      }
+    };
 
     const effectiveRequestedProfile =
       params.executionPolicy?.capabilityProfile ?? params.capabilityProfile;
@@ -3089,6 +3214,11 @@ export class ThreadHost {
           primaryPaths: [],
           referencePaths: referenceRoots.map((r) => r.canonicalPath),
         });
+        assertCompatWithResolvedEnvironment({
+          environmentKind: "granted-folder",
+          primaryRepositoryId: null,
+          referenceRepositoryIds: referenceRoots.map((r) => r.repository.id),
+        });
         baseConfig["zeroPrimary"] = true;
         baseConfig["cwd"] = "";
         baseConfig["referenceRepositoryIds"] = referenceRoots.map(
@@ -3103,6 +3233,7 @@ export class ThreadHost {
           primaryCheckoutId: null,
           referenceRoots,
           zeroPrimary: true,
+          resolvedEnvironment,
         };
       }
 
@@ -3125,6 +3256,11 @@ export class ThreadHost {
         primaryPaths,
         referencePaths: referenceRoots.map((r) => r.canonicalPath),
       });
+      assertCompatWithResolvedEnvironment({
+        environmentKind: defaultedKind,
+        primaryRepositoryId,
+        referenceRepositoryIds: referenceRoots.map((r) => r.repository.id),
+      });
 
       return {
         environmentKind: params.environmentKind,
@@ -3135,6 +3271,7 @@ export class ThreadHost {
         primaryCheckoutId,
         referenceRoots,
         zeroPrimary: false,
+        resolvedEnvironment,
       };
     }
 
@@ -3174,6 +3311,11 @@ export class ThreadHost {
           "Workspace mode selection conflicts with folder/repository fields in environmentConfig",
         );
       }
+      assertCompatWithResolvedEnvironment({
+        environmentKind: "workspace-only",
+        primaryRepositoryId: null,
+        referenceRepositoryIds: [],
+      });
       delete baseConfig["zeroPrimary"];
       delete baseConfig["referenceRepositoryIds"];
       delete baseConfig["repositoryId"];
@@ -3186,6 +3328,7 @@ export class ThreadHost {
         primaryCheckoutId: null,
         referenceRoots: [],
         zeroPrimary: false,
+        resolvedEnvironment,
       };
     }
 
@@ -3288,6 +3431,11 @@ export class ThreadHost {
           "0-primary reference repository threads must use granted-folder / folder-read / standard",
         );
       }
+      assertCompatWithResolvedEnvironment({
+        environmentKind: "granted-folder",
+        primaryRepositoryId: null,
+        referenceRepositoryIds: referenceRoots.map((r) => r.repository.id),
+      });
       baseConfig["zeroPrimary"] = true;
       baseConfig["cwd"] = "";
       baseConfig["isGitRepo"] = false;
@@ -3308,6 +3456,7 @@ export class ThreadHost {
         primaryCheckoutId: null,
         referenceRoots,
         zeroPrimary: true,
+        resolvedEnvironment,
       };
     }
 
@@ -3377,6 +3526,11 @@ export class ThreadHost {
       primaryPaths: primaryPathsToCheck,
       referencePaths: referenceRoots.map((r) => r.canonicalPath),
     });
+    assertCompatWithResolvedEnvironment({
+      environmentKind: resolvedKind,
+      primaryRepositoryId: resolved.repository.id,
+      referenceRepositoryIds: referenceRoots.map((r) => r.repository.id),
+    });
 
     delete baseConfig["zeroPrimary"];
     baseConfig["repositoryId"] = resolved.repository.id;
@@ -3419,6 +3573,7 @@ export class ThreadHost {
       primaryCheckoutId: resolved.checkout.id,
       referenceRoots,
       zeroPrimary: false,
+      resolvedEnvironment,
     };
   }
 
@@ -4189,6 +4344,7 @@ export class ThreadHost {
     readonly localApprovalMode?: LocalApprovalMode | undefined;
     readonly executionPolicy?: ExecutionPolicy | undefined;
     readonly hasReferenceRepos?: boolean | undefined;
+    readonly namedEnvironment?: WorkspaceEnvironment | null | undefined;
     readonly confirmEscalation?: boolean | undefined;
     readonly existing?: {
       readonly capabilityProfile: CapabilityProfile;
@@ -4309,9 +4465,32 @@ export class ThreadHost {
           capabilityProfile,
           localApprovalMode,
         };
+    if (params.namedEnvironment) {
+      try {
+        assertLocalApprovalWithinEnvironmentCeiling(
+          params.namedEnvironment,
+          localApprovalMode,
+        );
+      } catch (err) {
+        if (err instanceof EnvironmentValidationError) {
+          throw new SidecarRpcError(err.code, err.message);
+        }
+        throw err;
+      }
+    }
+    const authorityAdjustedBasePolicy: ExecutionPolicy =
+      params.namedEnvironment?.workspaceAuthorityOverride
+        ? {
+            ...basePolicy,
+            workspaceAuthority: applyEnvironmentAuthorityOverride(
+              basePolicy.workspaceAuthority,
+              params.namedEnvironment.workspaceAuthorityOverride,
+            ),
+          }
+        : basePolicy;
     const executionPolicy: ExecutionPolicy = this.#clampCallerPolicy
-      ? clampExecutionPolicy(basePolicy, capabilityProfile)
-      : basePolicy;
+      ? clampExecutionPolicy(authorityAdjustedBasePolicy, capabilityProfile)
+      : authorityAdjustedBasePolicy;
 
     if (params.mode === "create") {
       if (
@@ -4581,6 +4760,7 @@ export class ThreadHost {
       localApprovalMode: selectedEnv.localApprovalMode,
       executionPolicy: params.executionPolicy,
       hasReferenceRepos: selectedEnv.referenceRoots.length > 0,
+      namedEnvironment: selectedEnv.resolvedEnvironment,
       confirmEscalation: params.confirmEscalation,
     });
 
@@ -5674,6 +5854,7 @@ export class ThreadHost {
       localApprovalMode: selectedEnv.localApprovalMode,
       executionPolicy: params.executionPolicy,
       hasReferenceRepos: selectedEnv.referenceRoots.length > 0,
+      namedEnvironment: selectedEnv.resolvedEnvironment,
       confirmEscalation: params.confirmEscalation,
     });
     const driver = this.#getDriverOrThrow(providerId);
@@ -6134,6 +6315,21 @@ export class ThreadHost {
         }
         if (resolvedUseWorktree === undefined) {
           resolvedUseWorktree = sel.worktree;
+        }
+      } else if (
+        sel &&
+        sel.mode === "repos" &&
+        !sel.primaryRepositoryId &&
+        sel.referenceRepositoryIds.length > 0
+      ) {
+        if (resolvedEnvKind === undefined) {
+          resolvedEnvKind = "granted-folder";
+        }
+        if (resolvedFolderPath === undefined) {
+          resolvedFolderPath = null;
+        }
+        if (resolvedUseWorktree === undefined) {
+          resolvedUseWorktree = false;
         }
       } else if (sel && sel.mode === "workspace") {
         if (resolvedEnvKind === undefined) {
@@ -6867,6 +7063,7 @@ export class ThreadHost {
             selectedInput.capabilityProfile ?? params.capabilityProfile,
         },
         hasReferenceRepos: selectedInput.referenceRoots.length > 0,
+        namedEnvironment: selectedInput.resolvedEnvironment,
         confirmEscalation: params.confirmEscalation,
         existing: {
           capabilityProfile: thread.executionPolicy.capabilityProfile,
@@ -7231,6 +7428,15 @@ export class ThreadHost {
           });
         }
 
+        if (selectedInput.resolvedEnvironment) {
+          nextEnvConfig["environmentId"] = selectedInput.resolvedEnvironment.id;
+        } else if (
+          params.environmentSelection !== undefined ||
+          params.environmentConfig?.["environmentId"] === null
+        ) {
+          delete nextEnvConfig["environmentId"];
+        }
+
         const nextPolicy: ExecutionPolicy = resolvedEnv.executionPolicy;
         const environmentRoots = this.#buildEnvironmentRootsInput({
           environmentKind: params.environmentKind,
@@ -7300,6 +7506,341 @@ export class ThreadHost {
       this.#notifyWorkspaceThreadSummary(updatedSnap.thread);
       return { thread: updatedSnap.thread, snapshot: updatedSnap };
     });
+  }
+
+  async listWorkspaceEnvironments(params: {
+    readonly workspaceConnectionId: string;
+    readonly includeArchived?: boolean;
+  }): Promise<{ readonly environments: readonly WorkspaceEnvironment[] }> {
+    if (
+      params.includeArchived !== undefined &&
+      typeof params.includeArchived !== "boolean"
+    ) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "includeArchived must be a boolean",
+      );
+    }
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const [customEnvironments, repositories] = await Promise.all([
+      this.#store.listWorkspaceEnvironments(
+        params.workspaceConnectionId,
+        conn.memberId,
+        {
+          ...(params.includeArchived !== undefined
+            ? { includeArchived: params.includeArchived }
+            : {}),
+        },
+      ),
+      this.#store.listWorkspaceRepositories(
+        params.workspaceConnectionId,
+        conn.memberId,
+        {
+          ...(params.includeArchived !== undefined
+            ? { includeArchived: params.includeArchived }
+            : {}),
+        },
+      ),
+    ]);
+    return {
+      environments: synthesizeWorkspaceEnvironments({
+        workspaceConnectionId: params.workspaceConnectionId,
+        memberId: conn.memberId,
+        customEnvironments,
+        repositories,
+        ...(params.includeArchived !== undefined
+          ? { includeArchived: params.includeArchived }
+          : {}),
+      }),
+    };
+  }
+
+  async createWorkspaceEnvironment(params: {
+    readonly workspaceConnectionId: string;
+    readonly name: string;
+    readonly description?: string | null;
+    readonly runtimeKind: EnvironmentRuntimeKind;
+    readonly primaryRepositoryId?: string | null;
+    readonly referenceRepositoryIds?: readonly string[];
+    readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+    readonly maxLocalApprovalMode?: LocalApprovalMode;
+    readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+  }): Promise<{ readonly environment: WorkspaceEnvironment }> {
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const repoEntries = await this.#store.listWorkspaceRepositories(
+      params.workspaceConnectionId,
+      conn.memberId,
+      { includeArchived: false },
+    );
+    const activeRepositories = new Map(
+      repoEntries.map((e) => [e.repository.id, e.repository]),
+    );
+    let validated;
+    try {
+      validated = validateWorkspaceEnvironmentInput({
+        name: params.name,
+        description: params.description,
+        runtimeKind: params.runtimeKind,
+        primaryRepositoryId: params.primaryRepositoryId,
+        referenceRepositoryIds: params.referenceRepositoryIds,
+        defaultLocalApprovalMode: params.defaultLocalApprovalMode,
+        maxLocalApprovalMode: params.maxLocalApprovalMode,
+        workspaceAuthorityOverride: params.workspaceAuthorityOverride,
+        activeRepositories,
+      });
+    } catch (err) {
+      if (err instanceof EnvironmentValidationError) {
+        throw new SidecarRpcError(err.code, err.message);
+      }
+      throw err;
+    }
+    const environment = await this.#store.createWorkspaceEnvironment({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: conn.memberId,
+      name: validated.name,
+      description: validated.description,
+      runtimeKind: validated.runtimeKind,
+      primaryRepositoryId: validated.primaryRepositoryId,
+      referenceRepositoryIds: validated.referenceRepositoryIds,
+      defaultLocalApprovalMode: validated.defaultLocalApprovalMode,
+      maxLocalApprovalMode: validated.maxLocalApprovalMode,
+      workspaceAuthorityOverride: validated.workspaceAuthorityOverride,
+    });
+    return { environment };
+  }
+
+  async updateWorkspaceEnvironment(params: {
+    readonly workspaceConnectionId: string;
+    readonly environmentId: string;
+    readonly name?: string;
+    readonly description?: string | null;
+    readonly runtimeKind?: EnvironmentRuntimeKind;
+    readonly primaryRepositoryId?: string | null;
+    readonly referenceRepositoryIds?: readonly string[];
+    readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+    readonly maxLocalApprovalMode?: LocalApprovalMode;
+    readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+  }): Promise<{ readonly environment: WorkspaceEnvironment }> {
+    const envId =
+      typeof params.environmentId === "string"
+        ? params.environmentId.trim()
+        : "";
+    if (!envId) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "environmentId is required",
+      );
+    }
+    if (isBuiltinEnvironmentId(envId) || isAutoRepoEnvironmentId(envId)) {
+      throw new SidecarRpcError(
+        "FORBIDDEN",
+        "Built-in and repository-derived environments cannot be edited directly; create a custom environment instead",
+      );
+    }
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const existing = await this.#store.getWorkspaceEnvironment({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: conn.memberId,
+      environmentId: envId,
+    });
+    if (!existing) {
+      throw new SidecarRpcError(
+        "NOT_FOUND",
+        `Workspace environment '${envId}' was not found`,
+      );
+    }
+    const repoEntries = await this.#store.listWorkspaceRepositories(
+      params.workspaceConnectionId,
+      conn.memberId,
+      { includeArchived: false },
+    );
+    const activeRepositories = new Map(
+      repoEntries.map((e) => [e.repository.id, e.repository]),
+    );
+    const mergedRuntimeKind =
+      params.runtimeKind !== undefined
+        ? params.runtimeKind
+        : existing.runtimeKind;
+    const mergedPrimaryId =
+      params.primaryRepositoryId !== undefined
+        ? params.primaryRepositoryId
+        : existing.primaryRepositoryId;
+    const mergedRefIds =
+      params.referenceRepositoryIds !== undefined
+        ? params.referenceRepositoryIds
+        : existing.referenceRepositoryIds;
+    const mergedDefaultMode =
+      params.defaultLocalApprovalMode !== undefined
+        ? params.defaultLocalApprovalMode
+        : existing.defaultLocalApprovalMode;
+    const mergedMaxMode =
+      params.maxLocalApprovalMode !== undefined
+        ? params.maxLocalApprovalMode
+        : existing.maxLocalApprovalMode;
+    const mergedAuthorityOverride =
+      params.workspaceAuthorityOverride !== undefined
+        ? params.workspaceAuthorityOverride
+        : existing.workspaceAuthorityOverride;
+    let validated;
+    try {
+      validated = validateWorkspaceEnvironmentInput({
+        name: params.name !== undefined ? params.name : existing.name,
+        description:
+          params.description !== undefined
+            ? params.description
+            : existing.description,
+        runtimeKind: mergedRuntimeKind,
+        primaryRepositoryId: mergedPrimaryId,
+        referenceRepositoryIds: mergedRefIds,
+        defaultLocalApprovalMode: mergedDefaultMode,
+        maxLocalApprovalMode: mergedMaxMode,
+        workspaceAuthorityOverride: mergedAuthorityOverride,
+        activeRepositories,
+      });
+    } catch (err) {
+      if (err instanceof EnvironmentValidationError) {
+        throw new SidecarRpcError(err.code, err.message);
+      }
+      throw err;
+    }
+    const updated = await this.#store.updateWorkspaceEnvironment({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: conn.memberId,
+      environmentId: envId,
+      name: validated.name,
+      description: validated.description,
+      runtimeKind: validated.runtimeKind,
+      primaryRepositoryId: validated.primaryRepositoryId,
+      referenceRepositoryIds: validated.referenceRepositoryIds,
+      defaultLocalApprovalMode: validated.defaultLocalApprovalMode,
+      maxLocalApprovalMode: validated.maxLocalApprovalMode,
+      workspaceAuthorityOverride: validated.workspaceAuthorityOverride,
+    });
+    if (!updated) {
+      throw new SidecarRpcError(
+        "NOT_FOUND",
+        `Workspace environment '${envId}' was not found`,
+      );
+    }
+    return { environment: updated };
+  }
+
+  async archiveWorkspaceEnvironment(params: {
+    readonly workspaceConnectionId: string;
+    readonly environmentId: string;
+    readonly archived?: boolean;
+  }): Promise<{ readonly environment: WorkspaceEnvironment }> {
+    const envId =
+      typeof params.environmentId === "string"
+        ? params.environmentId.trim()
+        : "";
+    if (!envId) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "environmentId is required",
+      );
+    }
+    if (isBuiltinEnvironmentId(envId) || isAutoRepoEnvironmentId(envId)) {
+      throw new SidecarRpcError(
+        "FORBIDDEN",
+        "Built-in and repository-derived environments cannot be archived",
+      );
+    }
+    if (
+      params.archived !== undefined &&
+      typeof params.archived !== "boolean"
+    ) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "archived must be a boolean",
+      );
+    }
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const updated = await this.#store.archiveWorkspaceEnvironment({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: conn.memberId,
+      environmentId: envId,
+      archived: params.archived ?? true,
+    });
+    if (!updated) {
+      throw new SidecarRpcError(
+        "NOT_FOUND",
+        `Workspace environment '${envId}' was not found`,
+      );
+    }
+    return { environment: updated };
+  }
+
+  async listProjectDefaultEnvironments(params: {
+    readonly workspaceConnectionId: string;
+  }): Promise<{ readonly defaults: readonly ProjectDefaultEnvironment[] }> {
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const defaults = await this.#store.listProjectDefaultEnvironments(
+      params.workspaceConnectionId,
+      conn.memberId,
+    );
+    return { defaults };
+  }
+
+  async setProjectDefaultEnvironment(params: {
+    readonly workspaceConnectionId: string;
+    readonly projectRecordId: string;
+    readonly environmentId: string | null;
+  }): Promise<{ readonly default: ProjectDefaultEnvironment | null }> {
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const projectRecordId =
+      typeof params.projectRecordId === "string"
+        ? params.projectRecordId.trim()
+        : "";
+    if (!projectRecordId || projectRecordId.length > 200) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "projectRecordId must be a non-empty string up to 200 characters",
+      );
+    }
+    let normalizedEnvId: string | null = null;
+    if (params.environmentId !== null) {
+      if (typeof params.environmentId !== "string") {
+        throw new SidecarRpcError(
+          "INVALID_ARGUMENT",
+          "environmentId must be a string or null",
+        );
+      }
+      const trimmed = params.environmentId.trim();
+      if (trimmed) {
+        const resolved = await this.#resolveWorkspaceEnvironmentForPrincipal({
+          workspaceConnectionId: params.workspaceConnectionId,
+          memberId: conn.memberId,
+          environmentId: trimmed,
+        });
+        if (!resolved) {
+          throw new SidecarRpcError(
+            "NOT_FOUND",
+            `Workspace environment '${trimmed}' was not found or is archived`,
+          );
+        }
+        normalizedEnvId = resolved.id;
+      }
+    }
+    const defaultEnvironment = await this.#store.setProjectDefaultEnvironment({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: conn.memberId,
+      projectRecordId,
+      environmentId: normalizedEnvId,
+    });
+    return { default: defaultEnvironment };
   }
 
   async listRepositories(params: {

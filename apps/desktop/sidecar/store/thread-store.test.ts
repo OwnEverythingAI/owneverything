@@ -44,7 +44,7 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 17);
+      assert.equal(info.migrations.length, 18);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
@@ -62,6 +62,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
+      assert.equal(info.migrations[17]!.version, 18);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -1878,7 +1879,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 17);
+      assert.equal(info.migrations.length, 18);
       assert.equal(info.migrations[9]!.version, 10);
       assert.equal(info.migrations[10]!.version, 11);
       assert.equal(info.migrations[11]!.version, 12);
@@ -1887,6 +1888,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
+      assert.equal(info.migrations[17]!.version, 18);
     } finally {
       await store2.close();
     }
@@ -2305,7 +2307,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 17);
+      assert.equal(info.migrations.length, 18);
       assert.equal(info.migrations[10]!.version, 11);
       assert.equal(info.migrations[11]!.version, 12);
       assert.equal(info.migrations[12]!.version, 13);
@@ -2313,6 +2315,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
+      assert.equal(info.migrations[17]!.version, 18);
 
       const snap = await store2.getThreadSnapshot("th-v11");
       const qOmitted = snap.queuedInputs.find((q) => q.id === "qi-legacy-omitted")!;
@@ -2471,13 +2474,14 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 17);
+      assert.equal(info.migrations.length, 18);
       assert.equal(info.migrations[11]!.version, 12);
       assert.equal(info.migrations[12]!.version, 13);
       assert.equal(info.migrations[13]!.version, 14);
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
+      assert.equal(info.migrations[17]!.version, 18);
       assert.ok(info.tables.includes("workspace_repositories"));
       assert.ok(info.tables.includes("local_repository_checkouts"));
 
@@ -2744,7 +2748,7 @@ describe("ThreadStore + SQLite worker", () => {
       ALTER TABLE threads DROP COLUMN primary_repository_id;
       ALTER TABLE provider_sessions DROP COLUMN environment_revision_id;
       ALTER TABLE thread_records DROP COLUMN link_role;
-      DELETE FROM schema_migrations WHERE version = 13;
+      DELETE FROM schema_migrations WHERE version >= 13;
       PRAGMA foreign_keys = ON;
     `);
 
@@ -3073,11 +3077,12 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 17);
+      assert.equal(info.migrations.length, 18);
       assert.equal(info.migrations[13]!.version, 14);
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
+      assert.equal(info.migrations[17]!.version, 18);
       assert.ok(info.tables.includes("delegation_batches"));
 
       const preParent = await store.getThread("th-pre14-parent");
@@ -3325,10 +3330,11 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 17);
+      assert.equal(info.migrations.length, 18);
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
+      assert.equal(info.migrations[17]!.version, 18);
 
       const rev = await store2.getActiveEnvironmentRevision("th-m15-fr");
       assert.equal(rev?.roots[0]?.access, "ro");
@@ -3475,6 +3481,140 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(pins[0]?.ino, 200);
       await store2.deletePrincipalGrantPin("ws-m15::mem-1", "/tmp/repo-inv");
       assert.equal((await store2.listPrincipalGrantPins("ws-m15::mem-1")).length, 0);
+
+      // Migration 18: workspace_environments, project_default_environments, and environment_id bindings
+      const createdEnv = await store2.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-m15",
+        memberId: "mem-1",
+        name: "Full-stack dev",
+        description: "Primary + cloud ref",
+        runtimeKind: "git-worktree",
+        primaryRepositoryId: rereg.repository.id,
+        referenceRepositoryIds: ["repo-ref-1"],
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "accept-edits",
+        workspaceAuthorityOverride: { external_effect: "deny" },
+      });
+      assert.equal(createdEnv.source, "custom");
+      assert.equal(createdEnv.name, "Full-stack dev");
+      assert.equal(createdEnv.maxLocalApprovalMode, "accept-edits");
+      assert.deepEqual(createdEnv.workspaceAuthorityOverride, {
+        external_effect: "deny",
+      });
+
+      // Strict principal isolation across members
+      assert.equal(
+        (await store2.listWorkspaceEnvironments("ws-m15", "mem-other")).length,
+        0,
+      );
+      assert.equal(
+        await store2.getWorkspaceEnvironment({
+          workspaceConnectionId: "ws-m15",
+          memberId: "mem-other",
+          environmentId: createdEnv.id,
+        }),
+        null,
+      );
+
+      // Thread revision persists environment_id
+      const thEnv = await store2.createThread({
+        id: "th-m18-env",
+        title: "Named env thread",
+        workspaceConnectionId: "ws-m15",
+        originKind: "manual",
+        originRef: null,
+        executionPolicy: snap.thread.executionPolicy,
+        environmentKind: "granted-folder",
+        environmentConfig: {
+          cwd: "/tmp/repo-inv",
+          repositoryId: rereg.repository.id,
+          environmentId: createdEnv.id,
+        },
+        primaryRepositoryId: rereg.repository.id,
+      });
+      const revEnv = await store2.getActiveEnvironmentRevision(thEnv.thread.id);
+      assert.equal(revEnv?.environmentId, createdEnv.id);
+
+      // Project default environment CRUD
+      const projDef = await store2.setProjectDefaultEnvironment({
+        workspaceConnectionId: "ws-m15",
+        memberId: "mem-1",
+        projectRecordId: "proj-launch",
+        environmentId: createdEnv.id,
+      });
+      assert.equal(projDef?.environmentId, createdEnv.id);
+      assert.equal(
+        (await store2.listProjectDefaultEnvironments("ws-m15", "mem-1")).length,
+        1,
+      );
+      assert.equal(
+        await store2.setProjectDefaultEnvironment({
+          workspaceConnectionId: "ws-m15",
+          memberId: "mem-1",
+          projectRecordId: "proj-launch",
+          environmentId: null,
+        }),
+        null,
+      );
+      assert.equal(
+        (await store2.listProjectDefaultEnvironments("ws-m15", "mem-1")).length,
+        0,
+      );
+
+      // Device execution grant persists optional environment_id
+      const devGrant = await store2.upsertDeviceExecutionGrant({
+        id: "dg-m18-1",
+        workspaceId: "ws-m15",
+        memberId: "mem-1",
+        scheduleId: "sched-nightly",
+        commandIdentity: "codex-cli",
+        workingDir: "/tmp/repo-inv",
+        configVersion: "v1",
+        environmentId: createdEnv.id,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      assert.equal(devGrant.environmentId, createdEnv.id);
+      const activeGrant = await store2.getActiveDeviceExecutionGrant({
+        workspaceId: "ws-m15",
+        memberId: "mem-1",
+        scheduleId: "sched-nightly",
+        commandIdentity: "codex-cli",
+        workingDir: "/tmp/repo-inv",
+        configVersion: "v1",
+      });
+      assert.equal(activeGrant?.environmentId, createdEnv.id);
+
+      // Archive + clear on connection cleanup
+      const archivedEnv = await store2.archiveWorkspaceEnvironment({
+        workspaceConnectionId: "ws-m15",
+        memberId: "mem-1",
+        environmentId: createdEnv.id,
+        archived: true,
+      });
+      assert.ok(archivedEnv?.archivedAt);
+      assert.equal(
+        (await store2.listWorkspaceEnvironments("ws-m15", "mem-1")).length,
+        0,
+      );
+      assert.equal(
+        (
+          await store2.listWorkspaceEnvironments("ws-m15", "mem-1", {
+            includeArchived: true,
+          })
+        ).length,
+        1,
+      );
+      await store2.clearWorkspaceEnvironmentsForConnection("ws-m15");
+      assert.equal(
+        (
+          await store2.listWorkspaceEnvironments("ws-m15", "mem-1", {
+            includeArchived: true,
+          })
+        ).length,
+        0,
+      );
     } finally {
       await store2.close();
     }

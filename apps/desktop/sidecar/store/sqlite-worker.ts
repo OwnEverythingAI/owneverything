@@ -19,6 +19,7 @@ import {
   type DelegationBatchChildStatus,
   type DeviceExecutionGrant,
   type DraftEnvironmentSelection,
+  type EnvironmentRuntimeKind,
   type InteractionKind,
   type InteractionStatus,
   type LocalApprovalMode,
@@ -27,6 +28,7 @@ import {
   type MessageContentBlock,
   type MessageRole,
   type PausedCheckpointEntry,
+  type ProjectDefaultEnvironment,
   type ProviderSession,
   type ProviderSessionStatus,
   type QueuedInput,
@@ -57,7 +59,9 @@ import {
   type ToolExecution,
   type ToolExecutionStatus,
   type TurnStatus,
+  type WorkspaceAuthorityPolicy,
   type WorkspaceConnection,
+  type WorkspaceEnvironment,
   type WorkspaceRepository,
   type WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
@@ -734,6 +738,41 @@ const MIGRATIONS: ReadonlyArray<{
       );
     `,
   },
+  {
+    version: 18,
+    sql: `
+      CREATE TABLE IF NOT EXISTS workspace_environments (
+        id TEXT PRIMARY KEY,
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL,
+        description TEXT,
+        runtime_kind TEXT NOT NULL CHECK(runtime_kind IN ('scratch','local-folder','git-worktree')),
+        primary_repository_id TEXT REFERENCES workspace_repositories(id) ON DELETE SET NULL,
+        reference_repository_ids_json TEXT NOT NULL DEFAULT '[]',
+        default_local_approval_mode TEXT NOT NULL DEFAULT 'standard' CHECK(default_local_approval_mode IN ('standard','accept-edits')),
+        max_local_approval_mode TEXT NOT NULL DEFAULT 'accept-edits' CHECK(max_local_approval_mode IN ('standard','accept-edits','full-access')),
+        workspace_authority_json TEXT,
+        archived_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_envs_scope
+        ON workspace_environments(workspace_connection_id, member_id, archived_at);
+
+      CREATE TABLE IF NOT EXISTS project_default_environments (
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL DEFAULT '',
+        project_record_id TEXT NOT NULL,
+        environment_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_connection_id, member_id, project_record_id)
+      );
+
+      -- environment_id columns on thread_environment_revisions and device_execution_grants
+      -- are added idempotently in #applyMigrations via PRAGMA table_info checks.
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -1297,6 +1336,8 @@ function mapThreadEnvironmentRevision(
     id: String(revRow["id"]),
     threadId: String(revRow["thread_id"]),
     revisionNumber: Number(revRow["revision_number"]),
+    environmentId:
+      revRow["environment_id"] != null ? String(revRow["environment_id"]) : null,
     environmentKind: normalizeEnvironmentKind(revRow["environment_kind"]),
     capabilityProfile: String(
       revRow["capability_profile"],
@@ -1310,6 +1351,73 @@ function mapThreadEnvironmentRevision(
         : null,
     roots: rootRows.map(mapThreadEnvironmentRoot),
     createdAt: String(revRow["created_at"]),
+  };
+}
+
+function normalizeEnvironmentRuntimeKind(raw: unknown): EnvironmentRuntimeKind {
+  if (raw === "git-worktree" || raw === "local-folder" || raw === "scratch") {
+    return raw;
+  }
+  return "scratch";
+}
+
+function mapWorkspaceEnvironment(
+  row: Record<string, unknown>,
+): WorkspaceEnvironment {
+  const refRaw = safeJsonParse<unknown>(
+    row["reference_repository_ids_json"] != null
+      ? String(row["reference_repository_ids_json"])
+      : "[]",
+    [],
+  );
+  const referenceRepositoryIds = Array.isArray(refRaw)
+    ? refRaw.filter((v): v is string => typeof v === "string" && v.length > 0)
+    : [];
+  const rawDefault = row["default_local_approval_mode"];
+  const defaultLocalApprovalMode: "standard" | "accept-edits" =
+    rawDefault === "accept-edits" ? "accept-edits" : "standard";
+  const maxLocalApprovalMode = normalizeLocalApprovalMode(
+    row["max_local_approval_mode"],
+  );
+  const authorityRaw =
+    row["workspace_authority_json"] != null
+      ? safeJsonParse<WorkspaceAuthorityPolicy | null>(
+          String(row["workspace_authority_json"]),
+          null,
+        )
+      : null;
+  return {
+    id: String(row["id"]),
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    memberId: String(row["member_id"] ?? ""),
+    source: "custom",
+    name: String(row["name"]),
+    description:
+      row["description"] != null ? String(row["description"]) : null,
+    runtimeKind: normalizeEnvironmentRuntimeKind(row["runtime_kind"]),
+    primaryRepositoryId:
+      row["primary_repository_id"] != null
+        ? String(row["primary_repository_id"])
+        : null,
+    referenceRepositoryIds,
+    defaultLocalApprovalMode,
+    maxLocalApprovalMode,
+    ...(authorityRaw ? { workspaceAuthorityOverride: authorityRaw } : {}),
+    archivedAt: row["archived_at"] != null ? String(row["archived_at"]) : null,
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function mapProjectDefaultEnvironment(
+  row: Record<string, unknown>,
+): ProjectDefaultEnvironment {
+  return {
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    memberId: String(row["member_id"] ?? ""),
+    projectRecordId: String(row["project_record_id"]),
+    environmentId: String(row["environment_id"]),
+    updatedAt: String(row["updated_at"]),
   };
 }
 
@@ -1410,6 +1518,12 @@ function parseDraftEnvironmentSelection(
   if (!mode) {
     return null;
   }
+  const environmentId =
+    typeof obj["environmentId"] === "string" && obj["environmentId"].trim()
+      ? obj["environmentId"].trim()
+      : obj["environmentId"] === null
+        ? null
+        : undefined;
   const primaryRepositoryId =
     typeof obj["primaryRepositoryId"] === "string"
       ? obj["primaryRepositoryId"]
@@ -1435,6 +1549,7 @@ function parseDraftEnvironmentSelection(
   );
   return {
     mode,
+    ...(environmentId !== undefined ? { environmentId } : {}),
     primaryRepositoryId,
     worktree,
     ...(branchName !== undefined ? { branchName } : {}),
@@ -1449,6 +1564,9 @@ function serializeDraftEnvironmentSelection(
   if (!selection) return null;
   return JSON.stringify({
     mode: selection.mode,
+    ...(selection.environmentId !== undefined
+      ? { environmentId: selection.environmentId }
+      : {}),
     primaryRepositoryId: selection.primaryRepositoryId ?? null,
     worktree: Boolean(selection.worktree),
     ...(selection.branchName !== undefined
@@ -2007,6 +2125,28 @@ class SqliteWorkerEngine {
               ON local_repository_checkouts(workspace_connection_id, member_id, canonical_path)
               WHERE deleted_at IS NULL;
           `);
+        } else if (migration.version === 18) {
+          this.#db.exec(migration.sql);
+          const revCols = this.#db
+            .prepare("PRAGMA table_info('thread_environment_revisions')")
+            .all() as Array<{ name: string }>;
+          const existingRevCols = new Set(revCols.map((c) => String(c.name)));
+          if (!existingRevCols.has("environment_id")) {
+            this.#db.exec(
+              "ALTER TABLE thread_environment_revisions ADD COLUMN environment_id TEXT",
+            );
+          }
+          const grantCols = this.#db
+            .prepare("PRAGMA table_info('device_execution_grants')")
+            .all() as Array<{ name: string }>;
+          const existingGrantCols = new Set(
+            grantCols.map((c) => String(c.name)),
+          );
+          if (!existingGrantCols.has("environment_id")) {
+            this.#db.exec(
+              "ALTER TABLE device_execution_grants ADD COLUMN environment_id TEXT",
+            );
+          }
         } else {
           this.#db.exec(migration.sql);
         }
@@ -2138,6 +2278,7 @@ class SqliteWorkerEngine {
 
   #createEnvironmentRevisionInTx(params: {
     readonly threadId: string;
+    readonly environmentId?: string | null;
     readonly environmentKind: EnvironmentKind;
     readonly capabilityProfile: CapabilityProfile;
     readonly localApprovalMode: LocalApprovalMode;
@@ -2156,13 +2297,14 @@ class SqliteWorkerEngine {
     this.#db
       .prepare(
         `INSERT INTO thread_environment_revisions
-         (id, thread_id, revision_number, environment_kind, capability_profile, local_approval_mode, primary_repository_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, thread_id, revision_number, environment_id, environment_kind, capability_profile, local_approval_mode, primary_repository_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         revisionId,
         params.threadId,
         revisionNumber,
+        params.environmentId ?? null,
         params.environmentKind,
         params.capabilityProfile,
         params.localApprovalMode,
@@ -2576,8 +2718,14 @@ class SqliteWorkerEngine {
             p.environmentRoots !== undefined
               ? p.environmentRoots
               : this.#deriveDefaultEnvironmentRoots(envKind, envCfg);
+          const envIdForRev =
+            typeof envCfg["environmentId"] === "string" &&
+            envCfg["environmentId"].trim()
+              ? envCfg["environmentId"].trim()
+              : null;
           this.#createEnvironmentRevisionInTx({
             threadId: p.id,
+            environmentId: envIdForRev,
             environmentKind: envKind,
             capabilityProfile: p.executionPolicy.capabilityProfile,
             localApprovalMode: normalizeLocalApprovalMode(
@@ -3407,8 +3555,14 @@ class SqliteWorkerEngine {
             p.environmentRoots !== undefined
               ? p.environmentRoots
               : this.#deriveDefaultEnvironmentRoots(envKind, envCfg);
+          const envIdForRev =
+            typeof envCfg["environmentId"] === "string" &&
+            envCfg["environmentId"].trim()
+              ? envCfg["environmentId"].trim()
+              : null;
           this.#createEnvironmentRevisionInTx({
             threadId: p.threadId,
+            environmentId: envIdForRev,
             environmentKind: envKind,
             capabilityProfile: storedPolicy.capabilityProfile,
             localApprovalMode: normalizeLocalApprovalMode(
@@ -6115,11 +6269,12 @@ class SqliteWorkerEngine {
           this.#db
             .prepare(
               `INSERT INTO device_execution_grants
-               (id, workspace_id, member_id, schedule_id, command_identity, working_dir, config_version, status, granted_at, invalidated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (id, workspace_id, member_id, schedule_id, command_identity, working_dir, environment_id, config_version, status, granted_at, invalidated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  command_identity = excluded.command_identity,
                  working_dir = excluded.working_dir,
+                 environment_id = excluded.environment_id,
                  config_version = excluded.config_version,
                  status = excluded.status,
                  invalidated_at = excluded.invalidated_at`,
@@ -6131,6 +6286,7 @@ class SqliteWorkerEngine {
               g.scheduleId,
               g.commandIdentity,
               g.workingDir,
+              g.environmentId ?? null,
               g.configVersion,
               g.status,
               g.grantedAt,
@@ -6186,6 +6342,8 @@ class SqliteWorkerEngine {
           scheduleId: String(row["schedule_id"]),
           commandIdentity: String(row["command_identity"]),
           workingDir: String(row["working_dir"]),
+          environmentId:
+            row["environment_id"] != null ? String(row["environment_id"]) : null,
           configVersion: String(row["config_version"]),
           status: String(row["status"]) as DeviceExecutionGrant["status"],
           grantedAt: String(row["granted_at"]),
@@ -6216,6 +6374,8 @@ class SqliteWorkerEngine {
           scheduleId: String(row["schedule_id"]),
           commandIdentity: String(row["command_identity"]),
           workingDir: String(row["working_dir"]),
+          environmentId:
+            row["environment_id"] != null ? String(row["environment_id"]) : null,
           configVersion: String(row["config_version"]),
           status: String(row["status"]) as DeviceExecutionGrant["status"],
           grantedAt: String(row["granted_at"]),
@@ -6732,8 +6892,14 @@ class SqliteWorkerEngine {
             p.environmentRoots !== undefined
               ? p.environmentRoots
               : this.#deriveDefaultEnvironmentRoots(envKind, nextEnvConfig);
+          const envIdForRev =
+            typeof nextEnvConfig["environmentId"] === "string" &&
+            nextEnvConfig["environmentId"].trim()
+              ? nextEnvConfig["environmentId"].trim()
+              : null;
           this.#createEnvironmentRevisionInTx({
             threadId: p.id,
+            environmentId: envIdForRev,
             environmentKind: envKind,
             capabilityProfile: p.executionPolicy.capabilityProfile,
             localApprovalMode: normalizeLocalApprovalMode(
@@ -8039,6 +8205,335 @@ class SqliteWorkerEngine {
             .prepare("SELECT * FROM local_repository_checkouts WHERE id = ?")
             .get(p.checkoutId) as Record<string, unknown>;
           return mapLocalRepositoryCheckout(updated);
+        });
+      }
+
+      case "list_workspace_environments": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId = String(params["memberId"] ?? "");
+        const includeArchived = Boolean(params["includeArchived"]);
+        const rows = (
+          includeArchived
+            ? this.#db
+                .prepare(
+                  `SELECT * FROM workspace_environments
+                   WHERE workspace_connection_id = ? AND member_id = ?
+                   ORDER BY created_at ASC, name ASC`,
+                )
+                .all(workspaceConnectionId, memberId)
+            : this.#db
+                .prepare(
+                  `SELECT * FROM workspace_environments
+                   WHERE workspace_connection_id = ? AND member_id = ? AND archived_at IS NULL
+                   ORDER BY created_at ASC, name ASC`,
+                )
+                .all(workspaceConnectionId, memberId)
+        ) as Array<Record<string, unknown>>;
+        return rows.map(mapWorkspaceEnvironment);
+      }
+
+      case "get_workspace_environment": {
+        const environmentId = String(params["environmentId"]);
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId = String(params["memberId"] ?? "");
+        const row = this.#db
+          .prepare(
+            `SELECT * FROM workspace_environments
+             WHERE id = ? AND workspace_connection_id = ? AND member_id = ?`,
+          )
+          .get(environmentId, workspaceConnectionId, memberId) as
+          | Record<string, unknown>
+          | undefined;
+        return row ? mapWorkspaceEnvironment(row) : null;
+      }
+
+      case "create_workspace_environment": {
+        const p = params as {
+          readonly id?: string;
+          readonly workspaceConnectionId: string;
+          readonly memberId: string;
+          readonly name: string;
+          readonly description?: string | null;
+          readonly runtimeKind: EnvironmentRuntimeKind;
+          readonly primaryRepositoryId?: string | null;
+          readonly referenceRepositoryIds?: readonly string[];
+          readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+          readonly maxLocalApprovalMode?: LocalApprovalMode;
+          readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+        };
+        const ts = nowIso();
+        const id = p.id ?? `env_${randomUUID()}`;
+        const defaultMode: "standard" | "accept-edits" =
+          p.defaultLocalApprovalMode === "accept-edits"
+            ? "accept-edits"
+            : "standard";
+        const maxMode: LocalApprovalMode = normalizeLocalApprovalMode(
+          p.maxLocalApprovalMode ?? "accept-edits",
+        );
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO workspace_environments (
+                 id, workspace_connection_id, member_id, name, description,
+                 runtime_kind, primary_repository_id, reference_repository_ids_json,
+                 default_local_approval_mode, max_local_approval_mode,
+                 workspace_authority_json, archived_at, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+            )
+            .run(
+              id,
+              p.workspaceConnectionId,
+              p.memberId,
+              p.name,
+              p.description ?? null,
+              p.runtimeKind,
+              p.primaryRepositoryId ?? null,
+              JSON.stringify([...(p.referenceRepositoryIds ?? [])]),
+              defaultMode,
+              maxMode,
+              p.workspaceAuthorityOverride
+                ? JSON.stringify(p.workspaceAuthorityOverride)
+                : null,
+              ts,
+              ts,
+            );
+          const row = this.#db
+            .prepare("SELECT * FROM workspace_environments WHERE id = ?")
+            .get(id) as Record<string, unknown>;
+          return mapWorkspaceEnvironment(row);
+        });
+      }
+
+      case "update_workspace_environment": {
+        const p = params as {
+          readonly workspaceConnectionId: string;
+          readonly memberId: string;
+          readonly environmentId: string;
+          readonly name?: string;
+          readonly description?: string | null;
+          readonly runtimeKind?: EnvironmentRuntimeKind;
+          readonly primaryRepositoryId?: string | null;
+          readonly referenceRepositoryIds?: readonly string[];
+          readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+          readonly maxLocalApprovalMode?: LocalApprovalMode;
+          readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare(
+              `SELECT * FROM workspace_environments
+               WHERE id = ? AND workspace_connection_id = ? AND member_id = ?`,
+            )
+            .get(p.environmentId, p.workspaceConnectionId, p.memberId) as
+            | Record<string, unknown>
+            | undefined;
+          if (!existing) {
+            return null;
+          }
+          const current = mapWorkspaceEnvironment(existing);
+          const nextName = p.name !== undefined ? p.name : current.name;
+          const nextDesc =
+            p.description !== undefined ? p.description : current.description;
+          const nextRuntime =
+            p.runtimeKind !== undefined ? p.runtimeKind : current.runtimeKind;
+          const nextPrimary =
+            p.primaryRepositoryId !== undefined
+              ? p.primaryRepositoryId
+              : current.primaryRepositoryId;
+          const nextRefs =
+            p.referenceRepositoryIds !== undefined
+              ? [...p.referenceRepositoryIds]
+              : [...current.referenceRepositoryIds];
+          const nextDefault: "standard" | "accept-edits" =
+            p.defaultLocalApprovalMode !== undefined
+              ? p.defaultLocalApprovalMode === "accept-edits"
+                ? "accept-edits"
+                : "standard"
+              : current.defaultLocalApprovalMode;
+          const nextMax: LocalApprovalMode =
+            p.maxLocalApprovalMode !== undefined
+              ? normalizeLocalApprovalMode(p.maxLocalApprovalMode)
+              : current.maxLocalApprovalMode;
+          const nextAuth =
+            p.workspaceAuthorityOverride !== undefined
+              ? p.workspaceAuthorityOverride
+              : (current.workspaceAuthorityOverride ?? null);
+
+          this.#db
+            .prepare(
+              `UPDATE workspace_environments
+               SET name = ?,
+                   description = ?,
+                   runtime_kind = ?,
+                   primary_repository_id = ?,
+                   reference_repository_ids_json = ?,
+                   default_local_approval_mode = ?,
+                   max_local_approval_mode = ?,
+                   workspace_authority_json = ?,
+                   updated_at = ?
+               WHERE id = ? AND workspace_connection_id = ? AND member_id = ?`,
+            )
+            .run(
+              nextName,
+              nextDesc,
+              nextRuntime,
+              nextPrimary,
+              JSON.stringify(nextRefs),
+              nextDefault,
+              nextMax,
+              nextAuth ? JSON.stringify(nextAuth) : null,
+              ts,
+              p.environmentId,
+              p.workspaceConnectionId,
+              p.memberId,
+            );
+          const updated = this.#db
+            .prepare("SELECT * FROM workspace_environments WHERE id = ?")
+            .get(p.environmentId) as Record<string, unknown>;
+          return mapWorkspaceEnvironment(updated);
+        });
+      }
+
+      case "archive_workspace_environment": {
+        const p = params as {
+          readonly workspaceConnectionId: string;
+          readonly memberId: string;
+          readonly environmentId: string;
+          readonly archived: boolean;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare(
+              `SELECT * FROM workspace_environments
+               WHERE id = ? AND workspace_connection_id = ? AND member_id = ?`,
+            )
+            .get(p.environmentId, p.workspaceConnectionId, p.memberId) as
+            | Record<string, unknown>
+            | undefined;
+          if (!existing) {
+            return null;
+          }
+          this.#db
+            .prepare(
+              `UPDATE workspace_environments
+               SET archived_at = ?, updated_at = ?
+               WHERE id = ? AND workspace_connection_id = ? AND member_id = ?`,
+            )
+            .run(
+              p.archived ? ts : null,
+              ts,
+              p.environmentId,
+              p.workspaceConnectionId,
+              p.memberId,
+            );
+          if (p.archived) {
+            this.#db
+              .prepare(
+                `DELETE FROM project_default_environments
+                 WHERE workspace_connection_id = ? AND member_id = ? AND environment_id = ?`,
+              )
+              .run(p.workspaceConnectionId, p.memberId, p.environmentId);
+          }
+          const updated = this.#db
+            .prepare("SELECT * FROM workspace_environments WHERE id = ?")
+            .get(p.environmentId) as Record<string, unknown>;
+          return mapWorkspaceEnvironment(updated);
+        });
+      }
+
+      case "list_project_default_environments": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId = String(params["memberId"] ?? "");
+        const rows = this.#db
+          .prepare(
+            `SELECT * FROM project_default_environments
+             WHERE workspace_connection_id = ? AND member_id = ?
+             ORDER BY project_record_id ASC`,
+          )
+          .all(workspaceConnectionId, memberId) as Array<
+          Record<string, unknown>
+        >;
+        return rows.map(mapProjectDefaultEnvironment);
+      }
+
+      case "set_project_default_environment": {
+        const p = params as {
+          readonly workspaceConnectionId: string;
+          readonly memberId: string;
+          readonly projectRecordId: string;
+          readonly environmentId: string | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          if (p.environmentId === null) {
+            this.#db
+              .prepare(
+                `DELETE FROM project_default_environments
+                 WHERE workspace_connection_id = ? AND member_id = ? AND project_record_id = ?`,
+              )
+              .run(p.workspaceConnectionId, p.memberId, p.projectRecordId);
+            return null;
+          }
+          this.#db
+            .prepare(
+              `INSERT INTO project_default_environments
+               (workspace_connection_id, member_id, project_record_id, environment_id, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(workspace_connection_id, member_id, project_record_id)
+               DO UPDATE SET environment_id = excluded.environment_id, updated_at = excluded.updated_at`,
+            )
+            .run(
+              p.workspaceConnectionId,
+              p.memberId,
+              p.projectRecordId,
+              p.environmentId,
+              ts,
+            );
+          const row = this.#db
+            .prepare(
+              `SELECT * FROM project_default_environments
+               WHERE workspace_connection_id = ? AND member_id = ? AND project_record_id = ?`,
+            )
+            .get(p.workspaceConnectionId, p.memberId, p.projectRecordId) as
+            | Record<string, unknown>
+            | undefined;
+          return row ? mapProjectDefaultEnvironment(row) : null;
+        });
+      }
+
+      case "clear_workspace_environments_for_connection": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId =
+          typeof params["memberId"] === "string"
+            ? params["memberId"]
+            : undefined;
+        return this.#withTx(() => {
+          if (memberId !== undefined) {
+            this.#db
+              .prepare(
+                "DELETE FROM project_default_environments WHERE workspace_connection_id = ? AND member_id = ?",
+              )
+              .run(workspaceConnectionId, memberId);
+            this.#db
+              .prepare(
+                "DELETE FROM workspace_environments WHERE workspace_connection_id = ? AND member_id = ?",
+              )
+              .run(workspaceConnectionId, memberId);
+          } else {
+            this.#db
+              .prepare(
+                "DELETE FROM project_default_environments WHERE workspace_connection_id = ?",
+              )
+              .run(workspaceConnectionId);
+            this.#db
+              .prepare(
+                "DELETE FROM workspace_environments WHERE workspace_connection_id = ?",
+              )
+              .run(workspaceConnectionId);
+          }
+          return { ok: true };
         });
       }
 

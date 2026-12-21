@@ -26,6 +26,10 @@ import type {
   DesktopGitHubStatusResult,
   DesktopGitHubSyncThreadPrResult,
   DraftEnvironmentSelection,
+  EnvironmentRuntimeKind,
+  ProjectDefaultEnvironment,
+  WorkspaceEnvironment,
+  WorkspaceEnvironmentSource,
   DriverAuthStatus,
   DriverCapabilities,
   DriverDiscoveryStatus,
@@ -103,6 +107,7 @@ import type {
   ThreadTurn,
   ThreadUpdatedEvent,
   ThreadViewState,
+  TierDecision,
   ToolCallThreadEvent,
   ToolExecution,
   ToolExecutionStatus,
@@ -117,6 +122,8 @@ import type {
   TurnStatus,
   TurnUnknownOutcomeEvent,
   TurnWaitingEvent,
+  WorkspaceAuthority,
+  WorkspaceAuthorityPolicy,
   WorkspaceRepository,
   WorkspaceRepositoryWithCheckout,
   WorkspaceSubscribeResult,
@@ -126,6 +133,7 @@ import type { ProviderDriver as SidecarProviderDriver } from "./providers/types.
 
 export {
   ATTENTION_EVENT_KINDS,
+  BUILTIN_WORKSPACE_ONLY_ENV_ID,
   LOCAL_APPROVAL_MODE_RANK,
   clampLocalApprovalMode,
   deriveTitleFallback,
@@ -150,6 +158,10 @@ export type {
   DesktopGitHubStatusResult,
   DesktopGitHubSyncThreadPrResult,
   DraftEnvironmentSelection,
+  EnvironmentRuntimeKind,
+  ProjectDefaultEnvironment,
+  WorkspaceEnvironment,
+  WorkspaceEnvironmentSource,
   DriverAuthStatus,
   DriverCapabilities,
   DriverDiscoveryStatus,
@@ -227,6 +239,7 @@ export type {
   ThreadTurn,
   ThreadUpdatedEvent,
   ThreadViewState,
+  TierDecision,
   ToolCallThreadEvent,
   ToolExecution,
   ToolExecutionStatus,
@@ -241,6 +254,8 @@ export type {
   TurnStatus,
   TurnUnknownOutcomeEvent,
   TurnWaitingEvent,
+  WorkspaceAuthority,
+  WorkspaceAuthorityPolicy,
   WorkspaceRepository,
   WorkspaceRepositoryWithCheckout,
   WorkspaceStreamEvent,
@@ -418,6 +433,7 @@ export interface DeviceExecutionGrant {
   readonly scheduleId: string;
   readonly commandIdentity: string;
   readonly workingDir: string;
+  readonly environmentId?: string | null;
   readonly configVersion: string;
   readonly status: "active" | "invalidated" | "revoked";
   readonly grantedAt: string;
@@ -878,6 +894,36 @@ export type SidecarCommand =
       readonly id: string;
       readonly method: "repo.list";
       readonly params: ThreadRpcContractMap["repo.list"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "env.list";
+      readonly params: ThreadRpcContractMap["env.list"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "env.create";
+      readonly params: ThreadRpcContractMap["env.create"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "env.update";
+      readonly params: ThreadRpcContractMap["env.update"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "env.archive";
+      readonly params: ThreadRpcContractMap["env.archive"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "env.projectDefault.list";
+      readonly params: ThreadRpcContractMap["env.projectDefault.list"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "env.projectDefault.set";
+      readonly params: ThreadRpcContractMap["env.projectDefault.set"]["params"];
     }
   | {
       readonly id: string;

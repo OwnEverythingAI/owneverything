@@ -40,6 +40,11 @@ export {
   type DesktopGitHubRepositoryItem,
   type DesktopGitHubStatusResult,
   type DesktopGitHubSyncThreadPrResult,
+  BUILTIN_WORKSPACE_ONLY_ENV_ID,
+  type EnvironmentRuntimeKind,
+  type ProjectDefaultEnvironment,
+  type WorkspaceEnvironment,
+  type WorkspaceEnvironmentSource,
   type DraftEnvironmentSelection,
   type DriverAuthStatus,
   type DriverCapabilities,
@@ -470,6 +475,7 @@ export interface DeviceExecutionGrant {
   readonly scheduleId: string;
   readonly commandIdentity: string;
   readonly workingDir: string;
+  readonly environmentId?: string | null;
   readonly configVersion: string;
   readonly status: "active" | "invalidated" | "revoked";
   readonly grantedAt: string;

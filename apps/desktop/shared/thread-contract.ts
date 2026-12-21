@@ -290,8 +290,44 @@ export interface ScopedGrantedFolder {
   readonly path: string;
 }
 
+export type EnvironmentRuntimeKind =
+  | "scratch"
+  | "local-folder"
+  | "git-worktree";
+
+export type WorkspaceEnvironmentSource = "builtin" | "repo" | "custom";
+
+export const BUILTIN_WORKSPACE_ONLY_ENV_ID = "builtin:workspace-only";
+
+export interface WorkspaceEnvironment {
+  readonly id: string;
+  readonly workspaceConnectionId: string;
+  readonly memberId: string;
+  readonly source: WorkspaceEnvironmentSource;
+  readonly name: string;
+  readonly description: string | null;
+  readonly runtimeKind: EnvironmentRuntimeKind;
+  readonly primaryRepositoryId: string | null;
+  readonly referenceRepositoryIds: readonly string[];
+  readonly defaultLocalApprovalMode: "standard" | "accept-edits";
+  readonly maxLocalApprovalMode: LocalApprovalMode;
+  readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+  readonly archivedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ProjectDefaultEnvironment {
+  readonly workspaceConnectionId: string;
+  readonly memberId: string;
+  readonly projectRecordId: string;
+  readonly environmentId: string;
+  readonly updatedAt: string;
+}
+
 export interface DraftEnvironmentSelection {
   readonly mode: "workspace" | "repos";
+  readonly environmentId?: string | null;
   readonly primaryRepositoryId: string | null;
   readonly worktree: boolean;
   readonly branchName?: string | null;
@@ -320,6 +356,7 @@ export interface ThreadEnvironmentRevision {
   readonly id: string;
   readonly threadId: string;
   readonly revisionNumber: number;
+  readonly environmentId?: string | null;
   readonly environmentKind: EnvironmentKind;
   readonly capabilityProfile: CapabilityProfile;
   readonly localApprovalMode: LocalApprovalMode;
@@ -1409,6 +1446,76 @@ export interface ThreadRpcContractMap {
     };
     readonly result: {
       readonly repositories: readonly WorkspaceRepositoryWithCheckout[];
+    };
+  };
+  "env.list": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly includeArchived?: boolean;
+    };
+    readonly result: {
+      readonly environments: readonly WorkspaceEnvironment[];
+    };
+  };
+  "env.create": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly name: string;
+      readonly description?: string | null;
+      readonly runtimeKind: EnvironmentRuntimeKind;
+      readonly primaryRepositoryId?: string | null;
+      readonly referenceRepositoryIds?: readonly string[];
+      readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+      readonly maxLocalApprovalMode?: LocalApprovalMode;
+      readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+    };
+    readonly result: {
+      readonly environment: WorkspaceEnvironment;
+    };
+  };
+  "env.update": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly environmentId: string;
+      readonly name?: string;
+      readonly description?: string | null;
+      readonly runtimeKind?: EnvironmentRuntimeKind;
+      readonly primaryRepositoryId?: string | null;
+      readonly referenceRepositoryIds?: readonly string[];
+      readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
+      readonly maxLocalApprovalMode?: LocalApprovalMode;
+      readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+    };
+    readonly result: {
+      readonly environment: WorkspaceEnvironment;
+    };
+  };
+  "env.archive": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly environmentId: string;
+      readonly archived?: boolean;
+    };
+    readonly result: {
+      readonly environment: WorkspaceEnvironment;
+    };
+  };
+  "env.projectDefault.list": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+    };
+    readonly result: {
+      readonly defaults: readonly ProjectDefaultEnvironment[];
+    };
+  };
+  "env.projectDefault.set": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly projectRecordId: string;
+      readonly environmentId: string | null;
+    };
+    readonly result: {
+      readonly default: ProjectDefaultEnvironment | null;
     };
   };
   "repo.registerLocal": {
