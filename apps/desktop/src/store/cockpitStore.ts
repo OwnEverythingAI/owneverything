@@ -8,13 +8,18 @@ import {
 } from "../ipc.ts";
 import {
   ATTENTION_EVENT_KINDS,
+  BUILTIN_WORKSPACE_ONLY_ENV_ID,
+  LOCAL_APPROVAL_MODE_RANK,
   clampLocalApprovalMode,
+  deriveAutomationCommandSpecs as sharedDeriveAutomationCommandSpecs,
   hasCodePanelCapability,
   isHiddenLegacyEmptyThread,
   isPendingApprovalStatus,
   resolveEffectiveLocalApprovalMode,
   type ActiveTurnsPayload,
   type ApprovalWithWorkspace,
+  type AutomationCommandSpec,
+  type AutomationScheduleCommandSource,
   type ByokCredentialStatus,
   type ByokProviderId,
   type CapabilityProfile,
@@ -33,6 +38,7 @@ import {
   type DesktopPrefsResponse,
   type DeviceExecutionGrant,
   type DraftEnvironmentSelection,
+  type DraftLinkedRecord,
   type DriverCapabilities,
   type DriverHealth,
   type EnvironmentKind,
@@ -57,6 +63,7 @@ import {
   type PairWorkspaceInput,
   type PairedRunSummary,
   type PendingAppRoute,
+  type ProjectDefaultDismissal,
   type ProjectDefaultEnvironment,
   type ProviderModelDiscoveryEntry,
   type ProviderOverridesMap,
@@ -65,6 +72,7 @@ import {
   type ProviderUsageResult,
   type QueuedInput,
   type RememberedComposerDefaults,
+  type ScheduleDeviceAuthEvaluation,
   type ScheduledJobWithWorkspace,
   type ScopedGrantedFolder,
   type SendTurnResult,
@@ -257,6 +265,21 @@ export function getTotalAttentionCount(
   return pendingApprovalKeys.size + attentionThreads;
 }
 
+export {
+  type AutomationCommandSpec,
+  type AutomationScheduleCommandSource,
+};
+
+export function deriveAutomationCommandSpecs(
+  schedule: ScheduledJob | AutomationScheduleCommandSource,
+  providerOverrides: ProviderOverridesMap = {},
+): AutomationCommandSpec[] {
+  return sharedDeriveAutomationCommandSpecs(
+    schedule as unknown as AutomationScheduleCommandSource,
+    providerOverrides,
+  );
+}
+
 export interface StreamingDeltaState {
   readonly turnId: string;
   readonly messageId: string;
@@ -384,9 +407,17 @@ export interface CockpitState {
   readonly workspaceEnvironmentsByWorkspace: Readonly<
     Record<string, readonly WorkspaceEnvironment[]>
   >;
+  readonly allWorkspaceEnvironments: readonly WorkspaceEnvironment[];
+  readonly allWorkspaceEnvironmentsByWorkspace: Readonly<
+    Record<string, readonly WorkspaceEnvironment[]>
+  >;
   readonly projectDefaultEnvironments: readonly ProjectDefaultEnvironment[];
   readonly projectDefaultEnvironmentsByWorkspace: Readonly<
     Record<string, readonly ProjectDefaultEnvironment[]>
+  >;
+  readonly projectDefaultDismissals: readonly ProjectDefaultDismissal[];
+  readonly projectDefaultDismissalsByWorkspace: Readonly<
+    Record<string, readonly ProjectDefaultDismissal[]>
   >;
   readonly grantedFolders: readonly string[];
   readonly grantedFoldersByWorkspace: Readonly<
@@ -409,6 +440,9 @@ export interface CockpitState {
   readonly gitStatusByThread: Readonly<Record<string, GitStatusResult | null>>;
   readonly gitDiffByThread: Readonly<Record<string, GitDiffResult | null>>;
   readonly deviceGrants: readonly DeviceExecutionGrant[];
+  readonly automationAuthByScheduleId: Readonly<
+    Record<string, ScheduleDeviceAuthEvaluation>
+  >;
   readonly localStatus: LocalModeStatus | null;
   readonly sidecarStatus: SidecarStatusEvent | null;
   readonly notificationPrefs: NotificationPrefs | null;
@@ -598,8 +632,12 @@ function createInitialState(): CockpitState {
     workspaceRepositoriesByWorkspace: {},
     workspaceEnvironments: [],
     workspaceEnvironmentsByWorkspace: {},
+    allWorkspaceEnvironments: [],
+    allWorkspaceEnvironmentsByWorkspace: {},
     projectDefaultEnvironments: [],
     projectDefaultEnvironmentsByWorkspace: {},
+    projectDefaultDismissals: [],
+    projectDefaultDismissalsByWorkspace: {},
     grantedFolders: [],
     grantedFoldersByWorkspace: {},
     childThreadsByParent: {},
@@ -613,6 +651,7 @@ function createInitialState(): CockpitState {
     gitStatusByThread: {},
     gitDiffByThread: {},
     deviceGrants: [],
+    automationAuthByScheduleId: {},
     localStatus: null,
     sidecarStatus: null,
     notificationPrefs: null,
@@ -1094,6 +1133,8 @@ export function createCockpitStore(
       useWorktree: false,
       localApprovalMode: "standard",
       environmentSelection: null,
+      linkedRecords: null,
+      fromProjectDefault: false,
       updatedAt: new Date().toISOString(),
     };
   };
@@ -1533,6 +1574,17 @@ export function createCockpitStore(
         gitDiffByThread: clearAll
           ? {}
           : omitKeys(prev.gitDiffByThread, affectedThreadIds),
+        deviceGrants: clearAll
+          ? []
+          : opts.workspaceId
+            ? prev.deviceGrants.filter(
+                (g) => g.workspaceId !== opts.workspaceId,
+              )
+            : prev.deviceGrants,
+        ...(clearAll ||
+        (opts.workspaceId && prev.activeWorkspaceId === opts.workspaceId)
+          ? { automationAuthByScheduleId: {} }
+          : {}),
         channelSubByThread: clearAll
           ? {}
           : omitKeys(prev.channelSubByThread, affectedThreadIds),
@@ -1561,6 +1613,18 @@ export function createCockpitStore(
         (opts.workspaceId && prev.activeWorkspaceId === opts.workspaceId)
           ? { workspaceEnvironments: [] }
           : {}),
+        allWorkspaceEnvironmentsByWorkspace: clearAll
+          ? {}
+          : opts.workspaceId
+            ? omitKeys(
+                prev.allWorkspaceEnvironmentsByWorkspace,
+                new Set([opts.workspaceId]),
+              )
+            : prev.allWorkspaceEnvironmentsByWorkspace,
+        ...(clearAll ||
+        (opts.workspaceId && prev.activeWorkspaceId === opts.workspaceId)
+          ? { allWorkspaceEnvironments: [] }
+          : {}),
         projectDefaultEnvironmentsByWorkspace: clearAll
           ? {}
           : opts.workspaceId
@@ -1572,6 +1636,18 @@ export function createCockpitStore(
         ...(clearAll ||
         (opts.workspaceId && prev.activeWorkspaceId === opts.workspaceId)
           ? { projectDefaultEnvironments: [] }
+          : {}),
+        projectDefaultDismissalsByWorkspace: clearAll
+          ? {}
+          : opts.workspaceId
+            ? omitKeys(
+                prev.projectDefaultDismissalsByWorkspace,
+                new Set([opts.workspaceId]),
+              )
+            : prev.projectDefaultDismissalsByWorkspace,
+        ...(clearAll ||
+        (opts.workspaceId && prev.activeWorkspaceId === opts.workspaceId)
+          ? { projectDefaultDismissals: [] }
           : {}),
         grantedFoldersByWorkspace: clearAll
           ? {}
@@ -1644,9 +1720,12 @@ export function createCockpitStore(
     | "approvals"
     | "automations"
     | "runs"
+    | "automationAuthByScheduleId"
     | "workspaceRepositories"
     | "workspaceEnvironments"
+    | "allWorkspaceEnvironments"
     | "projectDefaultEnvironments"
+    | "projectDefaultDismissals"
     | "grantedFolders"
     | "githubAppStatus"
   > =>
@@ -1656,9 +1735,12 @@ export function createCockpitStore(
           approvals: prev.approvals,
           automations: prev.automations,
           runs: prev.runs,
+          automationAuthByScheduleId: prev.automationAuthByScheduleId,
           workspaceRepositories: prev.workspaceRepositories,
           workspaceEnvironments: prev.workspaceEnvironments,
+          allWorkspaceEnvironments: prev.allWorkspaceEnvironments,
           projectDefaultEnvironments: prev.projectDefaultEnvironments,
+          projectDefaultDismissals: prev.projectDefaultDismissals,
           grantedFolders: prev.grantedFolders,
           githubAppStatus: prev.githubAppStatus,
         }
@@ -1667,12 +1749,17 @@ export function createCockpitStore(
           approvals: prev.approvalsByWorkspaceId[targetWs] ?? [],
           automations: [],
           runs: [],
+          automationAuthByScheduleId: {},
           workspaceRepositories:
             prev.workspaceRepositoriesByWorkspace[targetWs] ?? [],
           workspaceEnvironments:
             prev.workspaceEnvironmentsByWorkspace[targetWs] ?? [],
+          allWorkspaceEnvironments:
+            prev.allWorkspaceEnvironmentsByWorkspace[targetWs] ?? [],
           projectDefaultEnvironments:
             prev.projectDefaultEnvironmentsByWorkspace[targetWs] ?? [],
+          projectDefaultDismissals:
+            prev.projectDefaultDismissalsByWorkspace[targetWs] ?? [],
           grantedFolders: prev.grantedFoldersByWorkspace[targetWs] ?? [],
           githubAppStatus: prev.githubAppStatusByWorkspace[targetWs] ?? null,
         };
@@ -3214,18 +3301,30 @@ export function createCockpitStore(
           }),
           actions.probeProviders().catch(() => {}),
           actions.refreshProviderUsage("agy").catch(() => null),
-          actions.refreshDeviceGrants().catch(() => {}),
           actions.refreshNotificationPrefs().catch(() => null),
           actions.refreshByokCredentials().catch(() => []),
         ]);
 
         const wsId = state.activeWorkspaceId;
+        const activeConn = wsId ? state.connectionsById[wsId] : undefined;
         if (wsId) {
           await Promise.allSettled([
             actions.refreshWorkspaceMetadata(wsId),
             actions.loadWorkspaceRepositories(wsId),
             actions.loadWorkspaceEnvironments(wsId),
             actions.loadProjectDefaultEnvironments(wsId),
+            actions.loadProjectDefaultDismissals(wsId),
+            ...(activeConn?.status === "connected" && activeConn.memberId
+              ? [actions.refreshDeviceGrants(wsId, activeConn.memberId)]
+              : [
+                  Promise.resolve().then(() => {
+                    setState((prev) => ({
+                      ...prev,
+                      deviceGrants: [],
+                      automationAuthByScheduleId: {},
+                    }));
+                  }),
+                ]),
           ]);
           await actions.refreshThreads(wsId);
           await actions.subscribeWorkspace(wsId).catch(() => null);
@@ -3254,6 +3353,11 @@ export function createCockpitStore(
           void actions.refreshWorkspaceEnabledApps(wsId);
           void actions.loadGitHubStatus(wsId).catch(() => null);
         } else {
+          setState((prev) => ({
+            ...prev,
+            deviceGrants: [],
+            automationAuthByScheduleId: {},
+          }));
           await actions.refreshWorkspaceMetadata().catch(() => {});
           await actions.refreshOperationalLists();
         }
@@ -3275,17 +3379,136 @@ export function createCockpitStore(
       await actions.initialize();
     },
 
-    async refreshDeviceGrants(workspaceId?: string): Promise<void> {
+    async refreshDeviceGrants(
+      workspaceId?: string,
+      memberId?: string,
+    ): Promise<void> {
       if (!transport.isTauri()) return;
+      const targetWorkspaceId =
+        workspaceId?.trim() || state.activeWorkspaceId?.trim() || "";
+      const conn = targetWorkspaceId
+        ? state.connectionsById[targetWorkspaceId]
+        : undefined;
+      const resolvedMemberId =
+        memberId?.trim() || conn?.memberId?.trim() || "";
+      if (
+        !targetWorkspaceId ||
+        !conn ||
+        conn.status !== "connected" ||
+        !resolvedMemberId
+      ) {
+        setState((prev) => ({
+          ...prev,
+          deviceGrants: targetWorkspaceId
+            ? prev.deviceGrants.filter(
+                (g) => g.workspaceId !== targetWorkspaceId,
+              )
+            : [],
+          automationAuthByScheduleId:
+            !targetWorkspaceId ||
+            prev.activeWorkspaceId === targetWorkspaceId
+              ? {}
+              : prev.automationAuthByScheduleId,
+        }));
+        return;
+      }
       await runOperation("deviceGrants:list", async () => {
         const res = await transport.threadRpc<{
           grants: DeviceExecutionGrant[];
-        }>("deviceGrant.list", workspaceId ? { workspaceId } : {});
+        }>("deviceGrant.list", {
+          workspaceId: targetWorkspaceId,
+          memberId: resolvedMemberId,
+        });
         setState((prev) => ({
           ...prev,
-          deviceGrants: res.grants ?? [],
+          deviceGrants: [
+            ...prev.deviceGrants.filter(
+              (g) => g.workspaceId !== targetWorkspaceId,
+            ),
+            ...(res.grants ?? []),
+          ],
         }));
       });
+      if (
+        state.automations.some((a) => a.workspaceId === targetWorkspaceId)
+      ) {
+        void actions
+          .evaluateAutomationGrants(
+            targetWorkspaceId,
+            undefined,
+            resolvedMemberId,
+          )
+          .catch(() => {});
+      }
+    },
+
+    async evaluateAutomationGrants(
+      workspaceId?: string,
+      schedules?: readonly ScheduledJob[],
+      memberId?: string,
+    ): Promise<Readonly<Record<string, ScheduleDeviceAuthEvaluation>>> {
+      if (!transport.isTauri()) return {};
+      const targetWorkspaceId =
+        workspaceId?.trim() || state.activeWorkspaceId?.trim() || "";
+      const conn = targetWorkspaceId
+        ? state.connectionsById[targetWorkspaceId]
+        : undefined;
+      const resolvedMemberId =
+        memberId?.trim() || conn?.memberId?.trim() || "";
+      const targetSchedules =
+        schedules ??
+        state.automations
+          .filter(
+            (a) => !targetWorkspaceId || a.workspaceId === targetWorkspaceId,
+          )
+          .map((a) => a.schedule);
+      if (
+        !targetWorkspaceId ||
+        !conn ||
+        conn.status !== "connected" ||
+        !resolvedMemberId ||
+        targetSchedules.length === 0
+      ) {
+        if (
+          !targetWorkspaceId ||
+          state.activeWorkspaceId === targetWorkspaceId
+        ) {
+          setState((prev) => ({
+            ...prev,
+            automationAuthByScheduleId: {},
+          }));
+        }
+        return {};
+      }
+      const res = await transport.threadRpc<{
+        readonly evaluations?: Readonly<
+          Record<string, ScheduleDeviceAuthEvaluation>
+        >;
+      }>("deviceGrant.evaluate", {
+        workspaceId: targetWorkspaceId,
+        memberId: resolvedMemberId,
+        schedules: targetSchedules.map((s) => ({
+          id: s.id,
+          version: s.version,
+          mode: s.mode,
+          scriptConfig: s.scriptConfig ?? null,
+        })),
+        providerOverrides: state.providerOverrides,
+      });
+      const evaluations = res?.evaluations ?? {};
+      setState((prev) => {
+        if (
+          prev.activeWorkspaceId !== null &&
+          prev.activeWorkspaceId !== targetWorkspaceId
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          automationAuthByScheduleId: evaluations,
+        };
+      });
+      return evaluations;
     },
 
     async grantDeviceExecution(params: {
@@ -3296,25 +3519,152 @@ export function createCockpitStore(
       readonly workingDir: string;
       readonly configVersion: string;
       readonly environmentId?: string | null;
+      readonly scriptPath?: string;
+      readonly replaceForSchedule?: boolean;
+      readonly batchSpecs?: readonly {
+        readonly id?: string;
+        readonly commandIdentity: string;
+        readonly workingDir: string;
+        readonly scriptPath?: string;
+      }[];
     }): Promise<DeviceExecutionGrant> {
       return runOperation("deviceGrants:grant", async () => {
-        const res = await transport.threadRpc<{ grant: DeviceExecutionGrant }>(
-          "deviceGrant.grant",
-          params,
-        );
-        setState((prev) => ({
-          ...prev,
-          deviceGrants: upsertById(prev.deviceGrants, res.grant),
-        }));
-        return res.grant;
+        const res = await transport.threadRpc<{
+          grant?: DeviceExecutionGrant;
+          grants?: readonly DeviceExecutionGrant[];
+        }>("deviceGrant.grant", params);
+        const grantedList =
+          res.grants && res.grants.length > 0
+            ? res.grants
+            : res.grant
+              ? [res.grant]
+              : [];
+        setState((prev) => {
+          let next = params.replaceForSchedule
+            ? prev.deviceGrants.map((g) =>
+                g.workspaceId === params.workspaceId &&
+                g.memberId === params.memberId &&
+                g.scheduleId === params.scheduleId &&
+                g.status === "active"
+                  ? {
+                      ...g,
+                      status: "invalidated" as const,
+                      invalidatedAt: new Date().toISOString(),
+                    }
+                  : g,
+              )
+            : prev.deviceGrants;
+          for (const g of grantedList) {
+            next = upsertById(next, g);
+          }
+          return {
+            ...prev,
+            deviceGrants: next,
+          };
+        });
+        return (res.grant ?? grantedList[0])!;
       });
     },
 
+    async authorizeAutomationEnvironment(params: {
+      readonly workspaceId: string;
+      readonly memberId?: string;
+      readonly schedule: ScheduledJob;
+      readonly providerOverrides?: ProviderOverridesMap;
+      readonly environmentId: string | null;
+      readonly workingDir?: string;
+    }): Promise<readonly DeviceExecutionGrant[]> {
+      const wsId = params.workspaceId;
+      const resolvedConn =
+        state.connectionsById[wsId] ??
+        Object.values(state.connectionsById).find((c) => c.id === wsId);
+      const memberId =
+        params.memberId?.trim() || resolvedConn?.memberId || "owner";
+      const overrides = params.providerOverrides ?? state.providerOverrides;
+      const specs = deriveAutomationCommandSpecs(params.schedule, overrides);
+      const configVersion = String(params.schedule.version ?? 1);
+      const baseWorkingDir =
+        params.workingDir ?? params.schedule.scriptConfig?.workingDir ?? "";
+      const primarySpec = specs[0] ?? { commandIdentity: "script" };
+      const primaryWorkingDir = primarySpec.workingDir ?? baseWorkingDir;
+      const batchSpecs = specs.map((spec) => ({
+        commandIdentity: spec.commandIdentity,
+        workingDir: spec.workingDir ?? baseWorkingDir,
+        ...(spec.scriptPath ? { scriptPath: spec.scriptPath } : {}),
+      }));
+
+      const granted = await runOperation("deviceGrants:grant", async () => {
+        const res = await transport.threadRpc<{
+          grant?: DeviceExecutionGrant;
+          grants?: readonly DeviceExecutionGrant[];
+        }>("deviceGrant.grant", {
+          workspaceId: wsId,
+          memberId,
+          scheduleId: params.schedule.id,
+          commandIdentity: primarySpec.commandIdentity,
+          workingDir: primaryWorkingDir,
+          configVersion,
+          environmentId: params.environmentId,
+          ...(primarySpec.scriptPath
+            ? { scriptPath: primarySpec.scriptPath }
+            : {}),
+          replaceForSchedule: true,
+          batchSpecs,
+        });
+        const grantedList =
+          res.grants && res.grants.length > 0
+            ? res.grants
+            : res.grant
+              ? [res.grant]
+              : [];
+        setState((prev) => {
+          let next = prev.deviceGrants.map((g) =>
+            g.workspaceId === wsId &&
+            g.memberId === memberId &&
+            g.scheduleId === params.schedule.id &&
+            g.status === "active"
+              ? {
+                  ...g,
+                  status: "invalidated" as const,
+                  invalidatedAt: new Date().toISOString(),
+                }
+              : g,
+          );
+          for (const g of grantedList) {
+            next = upsertById(next, g);
+          }
+          return {
+            ...prev,
+            deviceGrants: next,
+          };
+        });
+        return grantedList;
+      });
+
+      const postAuthTasks: Promise<unknown>[] = [
+        actions.loadWorkspaceEnvironments(wsId, { includeArchived: true }),
+      ];
+      if (resolvedConn?.status === "connected" && resolvedConn.memberId) {
+        postAuthTasks.push(actions.refreshDeviceGrants(wsId, memberId));
+        postAuthTasks.push(
+          actions.evaluateAutomationGrants(wsId, undefined, memberId),
+        );
+      }
+      await Promise.allSettled(postAuthTasks);
+      return granted;
+    },
+
     async revokeDeviceExecution(grantId: string): Promise<void> {
+      let revokedWorkspaceId: string | undefined;
       await runOperation(`deviceGrants:revoke:${grantId}`, async () => {
         const res = await transport.threadRpc<{
           grant?: DeviceExecutionGrant;
         }>("deviceGrant.revoke", { grantId });
+        revokedWorkspaceId =
+          res.grant?.workspaceId ??
+          state.deviceGrants.find((g) => g.id === grantId)?.workspaceId ??
+          state.activeWorkspaceId ??
+          undefined;
         setState((prev) => ({
           ...prev,
           deviceGrants: res.grant
@@ -3330,6 +3680,11 @@ export function createCockpitStore(
               ),
         }));
       });
+      if (revokedWorkspaceId && state.automations.length > 0) {
+        void actions
+          .evaluateAutomationGrants(revokedWorkspaceId)
+          .catch(() => {});
+      }
     },
 
     async refreshConnections(connectionId?: string): Promise<void> {
@@ -3409,6 +3764,9 @@ export function createCockpitStore(
           void actions.loadWorkspaceEnvironments(workspaceChangedTo).catch(() => {});
           void actions
             .loadProjectDefaultEnvironments(workspaceChangedTo)
+            .catch(() => {});
+          void actions
+            .loadProjectDefaultDismissals(workspaceChangedTo)
             .catch(() => {});
           void actions.loadGitHubStatus(workspaceChangedTo).catch(() => null);
         }
@@ -3492,6 +3850,9 @@ export function createCockpitStore(
           void actions.loadWorkspaceEnvironments(workspaceChangedTo).catch(() => {});
           void actions
             .loadProjectDefaultEnvironments(workspaceChangedTo)
+            .catch(() => {});
+          void actions
+            .loadProjectDefaultDismissals(workspaceChangedTo)
             .catch(() => {});
           void actions.loadGitHubStatus(workspaceChangedTo).catch(() => null);
         }
@@ -3822,6 +4183,11 @@ export function createCockpitStore(
           transport.listAutomations(filterId).catch(() => []),
           transport.listRuns(filterId).catch(() => []),
         ]);
+        if (filterId) {
+          void actions
+            .loadWorkspaceEnvironments(filterId, { includeArchived: true })
+            .catch(() => {});
+        }
 
         const approvals = filterId
           ? rawApprovals.filter((a) => a.workspaceId === filterId)
@@ -3869,6 +4235,23 @@ export function createCockpitStore(
             runs,
           };
         });
+        const evalWorkspaceId = filterId ?? state.activeWorkspaceId ?? undefined;
+        if (evalWorkspaceId && automations.length > 0) {
+          const wsSchedules = automations
+            .filter((a) => a.workspaceId === evalWorkspaceId)
+            .map((a) => a.schedule);
+          if (wsSchedules.length > 0) {
+            void actions
+              .evaluateAutomationGrants(evalWorkspaceId, wsSchedules)
+              .catch(() => {});
+          }
+        } else if (evalWorkspaceId) {
+          setState((prev) =>
+            prev.activeWorkspaceId === evalWorkspaceId
+              ? { ...prev, automationAuthByScheduleId: {} }
+              : prev,
+          );
+        }
       });
     },
 
@@ -4123,6 +4506,9 @@ export function createCockpitStore(
         void actions.loadWorkspaceEnvironments(workspaceId).catch(() => {});
         void actions
           .loadProjectDefaultEnvironments(workspaceId)
+          .catch(() => {});
+        void actions
+          .loadProjectDefaultDismissals(workspaceId)
           .catch(() => {});
         void actions.loadGitHubStatus(workspaceId).catch(() => null);
         await Promise.all([
@@ -5190,7 +5576,24 @@ export function createCockpitStore(
       const wsId =
         workspaceId || state.activeWorkspaceId || state.workspaceOrder[0] || "local";
       const existingDraft = state.draftComposerByWorkspace[wsId];
+      const shouldClearProjectLink = Boolean(
+        existingDraft?.linkedRecords?.length &&
+          !existingDraft.text.trim() &&
+          existingDraft.attachments.length === 0,
+      );
       const nextDraft = buildDefaultComposeDraft(wsId, state);
+      const activeDraft: ComposeDraftState = shouldClearProjectLink
+        ? {
+            ...nextDraft,
+            environmentKind: "workspace-only",
+            folderPath: null,
+            useWorktree: false,
+            localApprovalMode: "standard",
+            environmentSelection: null,
+            linkedRecords: null,
+            fromProjectDefault: false,
+          }
+        : (existingDraft ?? nextDraft);
       setState((prev) => ({
         ...prev,
         ...applyWorkspaceSwitchSlice(prev, wsId),
@@ -5205,13 +5608,230 @@ export function createCockpitStore(
         },
         draftComposerByWorkspace: {
           ...prev.draftComposerByWorkspace,
-          [wsId]: existingDraft ?? nextDraft,
+          [wsId]: activeDraft,
         },
       }));
       if (transport.isTauri()) {
-        await loadWorkspaceDraftAndDefaults(wsId).catch(() => null);
+        if (shouldClearProjectLink) {
+          await transport
+            .threadRpc("draft.set", {
+              workspaceConnectionId: wsId,
+              draftId: activeDraft.draftId,
+              environmentKind: "workspace-only",
+              folderPath: null,
+              useWorktree: false,
+              localApprovalMode: "standard",
+              environmentSelection: null,
+              linkedRecords: null,
+              fromProjectDefault: false,
+            })
+            .catch(() => null);
+        } else {
+          await loadWorkspaceDraftAndDefaults(wsId).catch(() => null);
+        }
       }
-      return state.draftComposerByWorkspace[wsId] ?? nextDraft;
+      return state.draftComposerByWorkspace[wsId] ?? activeDraft;
+    },
+
+    async startProjectThreadDraft(params: {
+      readonly workspaceConnectionId: string;
+      readonly projectRecordId: string;
+      readonly projectLabel: string;
+    }): Promise<ComposeDraftState> {
+      const wsId =
+        params.workspaceConnectionId ||
+        state.activeWorkspaceId ||
+        state.workspaceOrder[0] ||
+        "local";
+      const defaultsList =
+        state.projectDefaultEnvironmentsByWorkspace[wsId] ??
+        (state.activeWorkspaceId === wsId
+          ? state.projectDefaultEnvironments
+          : []);
+      const envsList =
+        state.workspaceEnvironmentsByWorkspace[wsId] ??
+        (state.activeWorkspaceId === wsId ? state.workspaceEnvironments : []);
+      const reposList = (
+        state.workspaceRepositoriesByWorkspace[wsId] ??
+        (state.activeWorkspaceId === wsId ? state.workspaceRepositories : [])
+      ).filter((r) => !r.repository.archivedAt);
+
+      const defaultEntry = defaultsList.find(
+        (d) => d.projectRecordId === params.projectRecordId,
+      );
+      let resolvedEnv: WorkspaceEnvironment | null = null;
+      if (
+        defaultEntry &&
+        defaultEntry.environmentId !== BUILTIN_WORKSPACE_ONLY_ENV_ID
+      ) {
+        resolvedEnv =
+          envsList.find(
+            (e) => e.id === defaultEntry.environmentId && !e.archivedAt,
+          ) ?? null;
+        if (!resolvedEnv && defaultEntry.environmentId.startsWith("repo:")) {
+          const repoId = defaultEntry.environmentId.slice("repo:".length);
+          const repoEntry = reposList.find((r) => r.repository.id === repoId);
+          if (repoEntry) {
+            const isGit = repoEntry.repository.kind === "git";
+            resolvedEnv = {
+              id: defaultEntry.environmentId,
+              workspaceConnectionId: wsId,
+              memberId:
+                defaultEntry.memberId ||
+                state.connectionsById[wsId]?.memberId ||
+                "",
+              source: "repo",
+              name: repoEntry.repository.name,
+              description: isGit
+                ? "Isolated Git worktree for this repository"
+                : "Local folder checkout",
+              runtimeKind: isGit ? "git-worktree" : "local-folder",
+              primaryRepositoryId: repoEntry.repository.id,
+              referenceRepositoryIds: [],
+              defaultLocalApprovalMode: "standard",
+              maxLocalApprovalMode: "full-access",
+              workspaceAuthorityOverride: null,
+              archivedAt: null,
+              createdAt: repoEntry.repository.createdAt,
+              updatedAt: repoEntry.repository.updatedAt,
+            };
+          }
+        }
+      }
+
+      const baseDraft = buildDefaultComposeDraft(wsId, state);
+      const existingDefaults = state.defaultsByWorkspace[wsId];
+      const nextDraftId = `draft-${makeClientRequestId()}`;
+      const linkedRecords: readonly DraftLinkedRecord[] = [
+        {
+          module: "projects",
+          entity: "project",
+          recordId: params.projectRecordId,
+          label: params.projectLabel,
+          linkRole: "primary",
+        },
+      ];
+
+      let environmentKind: EnvironmentKind = "workspace-only";
+      let folderPath: string | null = null;
+      let useWorktree = false;
+      let localApprovalMode: LocalApprovalMode = "standard";
+      let environmentSelection: DraftEnvironmentSelection | null = null;
+      let fromProjectDefault = false;
+
+      if (resolvedEnv && resolvedEnv.runtimeKind !== "scratch") {
+        const primEntry = resolvedEnv.primaryRepositoryId
+          ? (reposList.find(
+              (r) => r.repository.id === resolvedEnv.primaryRepositoryId,
+            ) ?? null)
+          : null;
+        const primaryCheckoutPath =
+          primEntry?.activeCheckout?.canonicalPath ??
+          primEntry?.checkouts[0]?.canonicalPath ??
+          null;
+        const isZeroPrimary =
+          !primEntry && resolvedEnv.referenceRepositoryIds.length > 0;
+        const canActivate =
+          isZeroPrimary || Boolean(primEntry && primaryCheckoutPath);
+        if (canActivate) {
+          const isGit = primEntry?.repository.kind === "git";
+          const useWt = Boolean(
+            isGit && resolvedEnv.runtimeKind === "git-worktree",
+          );
+          environmentKind = useWt ? "git-worktree" : "granted-folder";
+          folderPath = isZeroPrimary ? null : primaryCheckoutPath;
+          useWorktree = useWt;
+          const clampedDefault: "standard" | "accept-edits" = isZeroPrimary
+            ? "standard"
+            : LOCAL_APPROVAL_MODE_RANK[resolvedEnv.defaultLocalApprovalMode] <=
+                LOCAL_APPROVAL_MODE_RANK[resolvedEnv.maxLocalApprovalMode]
+              ? resolvedEnv.defaultLocalApprovalMode
+              : resolvedEnv.maxLocalApprovalMode === "standard"
+                ? "standard"
+                : "accept-edits";
+          localApprovalMode = clampedDefault;
+          environmentSelection = {
+            mode: "repos",
+            environmentId: resolvedEnv.id,
+            primaryRepositoryId: primEntry?.repository.id ?? null,
+            worktree: useWt,
+            referenceRepositoryIds: [...resolvedEnv.referenceRepositoryIds],
+          };
+          fromProjectDefault = true;
+        }
+      }
+
+      const nextDraft: ComposeDraftState = {
+        workspaceConnectionId: wsId,
+        draftId: nextDraftId,
+        text: "",
+        attachments: [],
+        providerId:
+          baseDraft.providerId ??
+          existingDefaults?.providerId ??
+          getFirstHealthyProviderId(state),
+        model: baseDraft.model ?? existingDefaults?.model ?? null,
+        effort: baseDraft.effort ?? existingDefaults?.effort ?? null,
+        environmentKind,
+        folderPath,
+        useWorktree,
+        localApprovalMode,
+        environmentSelection,
+        linkedRecords,
+        fromProjectDefault,
+        updatedAt: new Date().toISOString(),
+      };
+
+      const draftKey = draftOptimisticKey(wsId);
+      setState((prev) => ({
+        ...prev,
+        ...applyWorkspaceSwitchSlice(prev, wsId),
+        activeInlineView: "threads",
+        composeModeByWorkspace: {
+          ...prev.composeModeByWorkspace,
+          [wsId]: "draft",
+        },
+        activeThreadIdByWorkspace: {
+          ...prev.activeThreadIdByWorkspace,
+          [wsId]: null,
+        },
+        draftRevisionByKey: {
+          ...prev.draftRevisionByKey,
+          [draftKey]: (prev.draftRevisionByKey[draftKey] ?? 0) + 1,
+        },
+        draftComposerByWorkspace: {
+          ...prev.draftComposerByWorkspace,
+          [wsId]: nextDraft,
+        },
+      }));
+
+      if (transport.isTauri()) {
+        const pendingTimer = pendingDraftComposerTimers.get(wsId);
+        if (pendingTimer !== undefined) {
+          clearTimeout(pendingTimer);
+          pendingDraftComposerTimers.delete(wsId);
+        }
+        await transport
+          .threadRpc("draft.set", {
+            workspaceConnectionId: wsId,
+            draftId: nextDraft.draftId,
+            text: nextDraft.text,
+            attachments: nextDraft.attachments,
+            providerId: nextDraft.providerId,
+            model: nextDraft.model,
+            effort: nextDraft.effort,
+            environmentKind: nextDraft.environmentKind,
+            folderPath: nextDraft.folderPath,
+            useWorktree: nextDraft.useWorktree,
+            localApprovalMode: nextDraft.localApprovalMode,
+            environmentSelection: nextDraft.environmentSelection,
+            linkedRecords: nextDraft.linkedRecords,
+            fromProjectDefault: nextDraft.fromProjectDefault,
+          })
+          .catch(() => {});
+      }
+
+      return nextDraft;
     },
 
     confirmDraftEscalation(draftId: string, confirmed = true): void {
@@ -5305,6 +5925,8 @@ export function createCockpitStore(
           | "useWorktree"
           | "localApprovalMode"
           | "environmentSelection"
+          | "linkedRecords"
+          | "fromProjectDefault"
         >
       >,
     ): void {
@@ -5341,6 +5963,13 @@ export function createCockpitStore(
         const providerChanged =
           patch.providerId !== undefined &&
           patch.providerId !== current.providerId;
+        const envChanged =
+          nextEnvKind !== current.environmentKind ||
+          nextFolderPath !== current.folderPath ||
+          (nextEnvironmentSelection?.environmentId ?? null) !==
+            (current.environmentSelection?.environmentId ?? null) ||
+          (patch.fromProjectDefault === false &&
+            current.fromProjectDefault === true);
         const nextDraft: ComposeDraftState = {
           ...current,
           ...patch,
@@ -5357,8 +5986,17 @@ export function createCockpitStore(
           environmentSelection: nextEnvironmentSelection,
           updatedAt: new Date().toISOString(),
         };
+        let nextConfirmedById = prev.draftEscalationConfirmedById;
+        if (envChanged && current.draftId in prev.draftEscalationConfirmedById) {
+          const mutableConfirmed: Record<string, boolean> = {
+            ...prev.draftEscalationConfirmedById,
+          };
+          delete mutableConfirmed[current.draftId];
+          nextConfirmedById = mutableConfirmed;
+        }
         return {
           ...prev,
+          draftEscalationConfirmedById: nextConfirmedById,
           draftRevisionByKey: {
             ...prev.draftRevisionByKey,
             [draftKey]: (prev.draftRevisionByKey[draftKey] ?? 0) + 1,
@@ -5400,6 +6038,12 @@ export function createCockpitStore(
             ),
             ...(latest.environmentSelection !== undefined
               ? { environmentSelection: latest.environmentSelection }
+              : {}),
+            ...(latest.linkedRecords !== undefined
+              ? { linkedRecords: latest.linkedRecords }
+              : {}),
+            ...(latest.fromProjectDefault !== undefined
+              ? { fromProjectDefault: latest.fromProjectDefault }
               : {}),
           })
           .catch(() => {});
@@ -5597,6 +6241,10 @@ export function createCockpitStore(
         params.environmentSelection !== undefined
           ? params.environmentSelection
           : (prevDraft.environmentSelection ?? null);
+      const linkedRecords =
+        params.linkedRecords !== undefined
+          ? params.linkedRecords
+          : (prevDraft.linkedRecords ?? undefined);
       const resolvedEnvironmentConfig =
         params.environmentConfig ??
         (prevDraft.folderPath && environmentKind !== "workspace-only"
@@ -5641,6 +6289,9 @@ export function createCockpitStore(
             : {}),
           ...(environmentSelection !== null
             ? { environmentSelection }
+            : {}),
+          ...(linkedRecords && linkedRecords.length > 0
+            ? { linkedRecords }
             : {}),
           ...(params.confirmEscalation !== undefined
             ? { confirmEscalation: params.confirmEscalation }
@@ -5706,6 +6357,9 @@ export function createCockpitStore(
                 : {}),
               ...(environmentSelection !== null
                 ? { environmentSelection }
+                : {}),
+              ...(linkedRecords && linkedRecords.length > 0
+                ? { linkedRecords }
                 : {}),
               ...(params.confirmEscalation !== undefined
                 ? { confirmEscalation: params.confirmEscalation }
@@ -6707,6 +7361,9 @@ export function createCockpitStore(
           ...(ctx?.environmentSelection !== undefined
             ? { environmentSelection: ctx.environmentSelection }
             : {}),
+          ...(ctx?.linkedRecords && ctx.linkedRecords.length > 0
+            ? { linkedRecords: ctx.linkedRecords }
+            : {}),
           ...(ctx?.confirmEscalation !== undefined
             ? { confirmEscalation: ctx.confirmEscalation }
             : {}),
@@ -7586,6 +8243,7 @@ export function createCockpitStore(
           actions.loadWorkspaceRepositories(summary.id),
           actions.loadWorkspaceEnvironments(summary.id),
           actions.loadProjectDefaultEnvironments(summary.id),
+          actions.loadProjectDefaultDismissals(summary.id),
           actions.loadGitHubStatus(summary.id),
           actions.refreshThreads(summary.id),
           actions.refreshOperationalLists(summary.id),
@@ -8185,23 +8843,41 @@ export function createCockpitStore(
               ? { includeArchived: options.includeArchived }
               : {}),
           });
-          const environments = Array.isArray(res?.environments)
+          const rawEnvironments = Array.isArray(res?.environments)
             ? res.environments
             : [];
+          const activeEnvironments = rawEnvironments.filter(
+            (e) => e.archivedAt === null || e.archivedAt === undefined,
+          );
           if (isWorkspaceRevokedSince(wsId, wsRevToken)) {
-            return environments;
+            return options?.includeArchived
+              ? rawEnvironments
+              : activeEnvironments;
           }
           setState((prev) => ({
             ...prev,
             workspaceEnvironmentsByWorkspace: {
               ...prev.workspaceEnvironmentsByWorkspace,
-              [wsId]: environments,
+              [wsId]: activeEnvironments,
             },
             ...(prev.activeWorkspaceId === wsId
-              ? { workspaceEnvironments: environments }
+              ? { workspaceEnvironments: activeEnvironments }
+              : {}),
+            ...(options?.includeArchived
+              ? {
+                  allWorkspaceEnvironmentsByWorkspace: {
+                    ...prev.allWorkspaceEnvironmentsByWorkspace,
+                    [wsId]: rawEnvironments,
+                  },
+                  ...(prev.activeWorkspaceId === wsId
+                    ? { allWorkspaceEnvironments: rawEnvironments }
+                    : {}),
+                }
               : {}),
           }));
-          return environments;
+          return options?.includeArchived
+            ? rawEnvironments
+            : activeEnvironments;
         },
         { workspaceId: wsId },
       );
@@ -8251,6 +8927,10 @@ export function createCockpitStore(
               : {}),
           });
           await actions.loadWorkspaceEnvironments(wsId).catch(() => []);
+          await actions
+            .loadWorkspaceEnvironments(wsId, { includeArchived: true })
+            .catch(() => []);
+          await actions.loadProjectDefaultEnvironments(wsId).catch(() => []);
           return res.environment;
         },
         ...(wsId ? [{ workspaceId: wsId }] : []),
@@ -8305,6 +8985,10 @@ export function createCockpitStore(
               : {}),
           });
           await actions.loadWorkspaceEnvironments(wsId).catch(() => []);
+          await actions
+            .loadWorkspaceEnvironments(wsId, { includeArchived: true })
+            .catch(() => []);
+          await actions.loadProjectDefaultEnvironments(wsId).catch(() => []);
           return res.environment;
         },
         ...(wsId ? [{ workspaceId: wsId }] : []),
@@ -8331,6 +9015,10 @@ export function createCockpitStore(
               : {}),
           });
           await actions.loadWorkspaceEnvironments(wsId).catch(() => []);
+          await actions
+            .loadWorkspaceEnvironments(wsId, { includeArchived: true })
+            .catch(() => []);
+          await actions.loadProjectDefaultEnvironments(wsId).catch(() => []);
           return res.environment;
         },
         ...(wsId ? [{ workspaceId: wsId }] : []),
@@ -8390,6 +9078,68 @@ export function createCockpitStore(
           });
           await actions.loadProjectDefaultEnvironments(wsId).catch(() => []);
           return res.default;
+        },
+        ...(wsId ? [{ workspaceId: wsId }] : []),
+      );
+    },
+
+    async loadProjectDefaultDismissals(
+      workspaceConnectionId?: string,
+    ): Promise<readonly ProjectDefaultDismissal[]> {
+      if (!transport.isTauri()) return [];
+      const wsId =
+        workspaceConnectionId ?? state.activeWorkspaceId ?? undefined;
+      if (!wsId) return [];
+      const wsRevToken = getWorkspaceRevocationToken(wsId);
+      return runOperation(
+        `env:projectDefaultDismissal:list:${wsId}`,
+        async () => {
+          const res = await transport.threadRpc<{
+            dismissals?: readonly ProjectDefaultDismissal[];
+          }>("env.projectDefaultDismissal.list", {
+            workspaceConnectionId: wsId,
+          });
+          const dismissals = Array.isArray(res?.dismissals)
+            ? res.dismissals
+            : [];
+          if (isWorkspaceRevokedSince(wsId, wsRevToken)) {
+            return dismissals;
+          }
+          setState((prev) => ({
+            ...prev,
+            projectDefaultDismissalsByWorkspace: {
+              ...prev.projectDefaultDismissalsByWorkspace,
+              [wsId]: dismissals,
+            },
+            ...(prev.activeWorkspaceId === wsId
+              ? { projectDefaultDismissals: dismissals }
+              : {}),
+          }));
+          return dismissals;
+        },
+        { workspaceId: wsId },
+      );
+    },
+
+    async setProjectDefaultDismissal(params: {
+      readonly workspaceConnectionId?: string;
+      readonly projectRecordId: string;
+      readonly dismissed: boolean;
+    }): Promise<ProjectDefaultDismissal | null> {
+      const wsId =
+        params.workspaceConnectionId ?? state.activeWorkspaceId ?? "";
+      return runOperation(
+        `env:projectDefaultDismissal:set:${params.projectRecordId}`,
+        async () => {
+          const res = await transport.threadRpc<
+            ThreadRpcContractMap["env.projectDefaultDismissal.set"]["result"]
+          >("env.projectDefaultDismissal.set", {
+            workspaceConnectionId: wsId,
+            projectRecordId: params.projectRecordId,
+            dismissed: params.dismissed,
+          });
+          await actions.loadProjectDefaultDismissals(wsId).catch(() => []);
+          return res.dismissal;
         },
         ...(wsId ? [{ workspaceId: wsId }] : []),
       );
@@ -8499,6 +9249,12 @@ export function createCockpitStore(
           });
           await actions.loadWorkspaceRepositories(wsId).catch(() => []);
           await actions.loadWorkspaceEnvironments(wsId).catch(() => []);
+          if (params.archive) {
+            await actions
+              .loadWorkspaceEnvironments(wsId, { includeArchived: true })
+              .catch(() => []);
+            await actions.loadProjectDefaultEnvironments(wsId).catch(() => []);
+          }
           return res.repository;
         },
         ...(wsId ? [{ workspaceId: wsId }] : []),

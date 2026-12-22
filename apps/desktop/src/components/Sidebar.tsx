@@ -1,15 +1,18 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { isAttentionThread } from "../store/cockpitStore.ts";
 import {
+  BUILTIN_WORKSPACE_ONLY_ENV_ID,
   isHiddenLegacyEmptyThread,
   type InlineView,
   type LocalModeStatus,
+  type ProjectDefaultEnvironment,
   type SidebarGroupMode,
   type ThreadAttachment,
   type ThreadRecord,
   type ThreadSummary,
   type ThreadViewState,
   type WorkspaceConnection,
+  type WorkspaceEnvironment,
   type WorkspaceRepositoryWithCheckout,
   type WorkspaceSummary,
 } from "../types.ts";
@@ -38,6 +41,21 @@ export interface SidebarProps {
   readonly viewStateByThread?: Readonly<Record<string, ThreadViewState>>;
   readonly recordsByThread?: Readonly<Record<string, readonly ThreadRecord[]>>;
   readonly workspaceRepositories?: readonly WorkspaceRepositoryWithCheckout[];
+  readonly workspaceEnvironments?: readonly WorkspaceEnvironment[];
+  readonly projectDefaultEnvironments?: readonly ProjectDefaultEnvironment[];
+  readonly activeDraftProject?: {
+    readonly recordId: string;
+    readonly label: string;
+  } | null;
+  readonly onCreateProjectThread?: (
+    projectRecordId: string,
+    projectLabel: string,
+  ) => void;
+  readonly onSetProjectDefault?: (
+    projectRecordId: string,
+    environmentId: string | null,
+  ) => Promise<unknown>;
+  readonly onOpenProjectRecord?: (projectRecordId: string) => void;
   readonly groupMode?: SidebarGroupMode;
   readonly onChangeGroupMode?: (mode: SidebarGroupMode) => void;
   readonly onOpenReposSettings?: () => void;
@@ -279,6 +297,10 @@ export function buildSidebarSections(params: {
   readonly threads: readonly ThreadSummary[];
   readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
   readonly recordsByThread: Readonly<Record<string, readonly ThreadRecord[]>>;
+  readonly activeDraftProject?: {
+    readonly recordId: string;
+    readonly label: string;
+  } | null;
   readonly nowMs?: number;
 }): {
   readonly sections: readonly SidebarSection[];
@@ -290,6 +312,7 @@ export function buildSidebarSections(params: {
     threads,
     workspaceRepositories,
     recordsByThread,
+    activeDraftProject = null,
     nowMs = Date.now(),
   } = params;
 
@@ -401,6 +424,16 @@ export function buildSidebarSections(params: {
       }
     } else {
       noProject.push(t);
+    }
+  }
+
+  if (activeDraftProject) {
+    const draftProjKey = `projects:project:${activeDraftProject.recordId}`;
+    if (!byProjectKey.has(draftProjKey)) {
+      byProjectKey.set(draftProjKey, {
+        label: activeDraftProject.label,
+        items: [],
+      });
     }
   }
 
@@ -522,6 +555,12 @@ export function Sidebar({
   viewStateByThread = {},
   recordsByThread = {},
   workspaceRepositories = [],
+  workspaceEnvironments = [],
+  projectDefaultEnvironments = [],
+  activeDraftProject = null,
+  onCreateProjectThread,
+  onSetProjectDefault,
+  onOpenProjectRecord,
   groupMode: controlledGroupMode,
   onChangeGroupMode,
   onOpenReposSettings,
@@ -538,6 +577,17 @@ export function Sidebar({
   const [filterMode, setFilterMode] = useState<"all" | "needs_you">("all");
   const [wsMenuOpen, setWsMenuOpen] = useState(false);
   const wsMenuRef = useRef<HTMLDivElement | null>(null);
+  const [openProjectMenuId, setOpenProjectMenuId] = useState<string | null>(
+    null,
+  );
+  const [openProjectFlyoutId, setOpenProjectFlyoutId] = useState<string | null>(
+    null,
+  );
+  const [projMenuCoords, setProjMenuCoords] = useState<{
+    readonly left: number;
+    readonly top: number;
+  } | null>(null);
+  const projMenuRef = useRef<HTMLDivElement | null>(null);
   const [uncontrolledGroupMode, setUncontrolledGroupMode] =
     useState<SidebarGroupMode>("recent");
   const [expandedParents, setExpandedParents] = useState<
@@ -546,6 +596,9 @@ export function Sidebar({
 
   useEffect(() => {
     setWsMenuOpen(false);
+    setOpenProjectMenuId(null);
+    setOpenProjectFlyoutId(null);
+    setProjMenuCoords(null);
   }, [activeWorkspaceId, activeInlineView]);
 
   useEffect(() => {
@@ -565,6 +618,31 @@ export function Sidebar({
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [wsMenuOpen]);
+
+  useEffect(() => {
+    if (!openProjectMenuId) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (
+        projMenuRef.current &&
+        !projMenuRef.current.contains(ev.target as Node)
+      ) {
+        setOpenProjectMenuId(null);
+        setOpenProjectFlyoutId(null);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setOpenProjectMenuId(null);
+        setOpenProjectFlyoutId(null);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openProjectMenuId]);
 
   const groupMode = controlledGroupMode ?? uncontrolledGroupMode;
   const setGroupMode = (mode: SidebarGroupMode) => {
@@ -593,6 +671,66 @@ export function Sidebar({
     [nonEmptyThreads],
   );
 
+  const activeWorkspaceRepos = useMemo(
+    () => workspaceRepositories.filter((r) => !r.repository.archivedAt),
+    [workspaceRepositories],
+  );
+
+  const effectiveProjectMenuEnvironments = useMemo<
+    readonly WorkspaceEnvironment[]
+  >(() => {
+    const byId = new Map<string, WorkspaceEnvironment>();
+    for (const env of workspaceEnvironments) {
+      if (!env.archivedAt) {
+        byId.set(env.id, env);
+      }
+    }
+    const wsId = activeWorkspaceId ?? "local";
+    const missingRepos = activeWorkspaceRepos
+      .filter((entry) => !byId.has(`repo:${entry.repository.id}`))
+      .map(
+        (entry): WorkspaceEnvironment => ({
+          id: `repo:${entry.repository.id}`,
+          workspaceConnectionId: wsId,
+          memberId: "",
+          source: "repo",
+          name: entry.repository.name,
+          description: null,
+          runtimeKind:
+            entry.repository.kind === "git" ? "git-worktree" : "local-folder",
+          primaryRepositoryId: entry.repository.id,
+          referenceRepositoryIds: [],
+          defaultLocalApprovalMode: "standard",
+          maxLocalApprovalMode: "full-access",
+          workspaceAuthorityOverride: null,
+          archivedAt: null,
+          createdAt: entry.repository.createdAt,
+          updatedAt: entry.repository.updatedAt,
+        }),
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const repoEnv of missingRepos) {
+      byId.set(repoEnv.id, repoEnv);
+    }
+    return Array.from(byId.values());
+  }, [workspaceEnvironments, activeWorkspaceRepos, activeWorkspaceId]);
+
+  const customProjectMenuEnvs = useMemo(
+    () =>
+      effectiveProjectMenuEnvironments.filter(
+        (e) => e.source === "custom" && !e.archivedAt,
+      ),
+    [effectiveProjectMenuEnvironments],
+  );
+
+  const repoProjectMenuEnvs = useMemo(
+    () =>
+      effectiveProjectMenuEnvironments.filter(
+        (e) => e.source === "repo" && !e.archivedAt,
+      ),
+    [effectiveProjectMenuEnvironments],
+  );
+
   const { sections, childrenByParent } = useMemo(
     () =>
       buildSidebarSections({
@@ -601,6 +739,9 @@ export function Sidebar({
         threads: nonEmptyThreads,
         workspaceRepositories,
         recordsByThread,
+        ...(groupMode === "project" && filterMode === "all"
+          ? { activeDraftProject }
+          : {}),
       }),
     [
       filterMode,
@@ -608,6 +749,7 @@ export function Sidebar({
       nonEmptyThreads,
       workspaceRepositories,
       recordsByThread,
+      activeDraftProject,
     ],
   );
 
@@ -1047,30 +1189,379 @@ export function Sidebar({
                 {filterMode === "needs_you" ? "All caught up" : "No threads yet"}
               </div>
             ) : (
-              sections.map((section) => (
-                <Fragment key={section.key}>
-                  {section.heading && (
-                    <div className="shead">
-                      <span
-                        className={section.mono ? "mono" : undefined}
-                        style={section.mono ? { fontSize: 11.5 } : undefined}
+              sections.map((section) => {
+                const isRealProjectSection =
+                  groupMode === "project" &&
+                  filterMode === "all" &&
+                  section.key.startsWith("project:projects:project:") &&
+                  Boolean(section.heading);
+                const projectRecordId = isRealProjectSection
+                  ? section.key.slice("project:projects:project:".length)
+                  : null;
+                const projectDefaultEntry = projectRecordId
+                  ? (projectDefaultEnvironments.find(
+                      (d) => d.projectRecordId === projectRecordId,
+                    ) ?? null)
+                  : null;
+                const projectDefaultEnv =
+                  projectDefaultEntry &&
+                  projectDefaultEntry.environmentId !==
+                    BUILTIN_WORKSPACE_ONLY_ENV_ID
+                    ? (effectiveProjectMenuEnvironments.find(
+                        (e) => e.id === projectDefaultEntry.environmentId,
+                      ) ?? null)
+                    : null;
+                const menuOpen =
+                  projectRecordId !== null &&
+                  openProjectMenuId === projectRecordId;
+                const flyoutOpen =
+                  projectRecordId !== null &&
+                  openProjectFlyoutId === projectRecordId;
+                const isDraftForThisProject = Boolean(
+                  projectRecordId &&
+                    !activeThreadId &&
+                    activeDraftProject?.recordId === projectRecordId,
+                );
+
+                return (
+                  <Fragment key={section.key}>
+                    {isRealProjectSection && projectRecordId && section.heading ? (
+                      <div
+                        className={menuOpen ? "phead menu-open" : "phead"}
+                        ref={menuOpen ? projMenuRef : undefined}
                       >
-                        {section.heading}
-                      </span>
-                    </div>
-                  )}
-                  {section.items.map((thread) =>
-                    renderThreadRow(thread, {
-                      ...(section.flat !== undefined
-                        ? { flat: section.flat }
-                        : {}),
-                      ...(section.hideTag !== undefined
-                        ? { hideTag: section.hideTag }
-                        : {}),
-                    }),
-                  )}
-                </Fragment>
-              ))
+                        <span className="pn">{section.heading}</span>
+                        {projectDefaultEnv && (
+                          <span
+                            className="pdef"
+                            title={`Default environment: ${projectDefaultEnv.name}`}
+                          >
+                            <CockpitIcon
+                              name={
+                                projectDefaultEnv.runtimeKind === "git-worktree"
+                                  ? "branch"
+                                  : "folder"
+                              }
+                              size={10}
+                            />
+                            <span>{projectDefaultEnv.name}</span>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="pa"
+                          title={`New thread in ${section.heading}`}
+                          aria-label={`New thread in ${section.heading}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpenProjectMenuId(null);
+                            setOpenProjectFlyoutId(null);
+                            onCreateProjectThread?.(
+                              projectRecordId,
+                              section.heading!,
+                            );
+                          }}
+                        >
+                          <CockpitIcon name="plus" size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`pa ${menuOpen ? "on" : ""}`}
+                          title="Project options"
+                          aria-label={`${section.heading} options`}
+                          aria-haspopup="menu"
+                          aria-expanded={menuOpen}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (menuOpen) {
+                              setOpenProjectMenuId(null);
+                              setOpenProjectFlyoutId(null);
+                              setProjMenuCoords(null);
+                            } else {
+                              const pheadEl = (
+                                e.currentTarget as HTMLElement
+                              ).closest(".phead");
+                              const rect = pheadEl?.getBoundingClientRect();
+                              setProjMenuCoords(
+                                rect && (rect.width > 0 || rect.height > 0)
+                                  ? { left: rect.left + 4, top: rect.bottom + 2 }
+                                  : null,
+                              );
+                              setOpenProjectMenuId(projectRecordId);
+                              setOpenProjectFlyoutId(null);
+                            }
+                          }}
+                        >
+                          <CockpitIcon name="more" size={13} />
+                        </button>
+
+                        {menuOpen && (
+                          <div
+                            className="pop proj-menu"
+                            role="menu"
+                            aria-label={`${section.heading} options`}
+                            style={
+                              projMenuCoords
+                                ? {
+                                    position: "fixed",
+                                    left: projMenuCoords.left,
+                                    top: projMenuCoords.top,
+                                    right: "auto",
+                                  }
+                                : undefined
+                            }
+                          >
+                            <button
+                              type="button"
+                              className="pi"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenProjectMenuId(null);
+                                setOpenProjectFlyoutId(null);
+                                onCreateProjectThread?.(
+                                  projectRecordId,
+                                  section.heading!,
+                                );
+                              }}
+                            >
+                              <span style={{ color: "var(--muted)" }}>
+                                <CockpitIcon name="plus" size={13} />
+                              </span>
+                              <span className="nm">New thread</span>
+                            </button>
+                            <div className="pdiv" />
+                            <button
+                              type="button"
+                              className={`pi env-item ${flyoutOpen ? "hl" : ""}`}
+                              role="menuitem"
+                              aria-haspopup="menu"
+                              aria-expanded={flyoutOpen}
+                              onClick={() =>
+                                setOpenProjectFlyoutId((prev) =>
+                                  prev === projectRecordId
+                                    ? null
+                                    : projectRecordId,
+                                )
+                              }
+                            >
+                              <span style={{ color: "var(--muted)" }}>
+                                <CockpitIcon
+                                  name={
+                                    projectDefaultEnv
+                                      ? projectDefaultEnv.runtimeKind ===
+                                        "git-worktree"
+                                        ? "branch"
+                                        : "folder"
+                                      : "home"
+                                  }
+                                  size={13}
+                                />
+                              </span>
+                              <div className="env-item-copy">
+                                <span className="nm">Default environment</span>
+                                <span className="sub">
+                                  {projectDefaultEnv
+                                    ? projectDefaultEnv.name
+                                    : "None · threads start in Business data only"}
+                                </span>
+                              </div>
+                              <span style={{ color: "var(--muted)" }}>
+                                <CockpitIcon name="cr" size={12} />
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="pi"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenProjectMenuId(null);
+                                setOpenProjectFlyoutId(null);
+                                onOpenProjectRecord?.(projectRecordId);
+                              }}
+                            >
+                              <span className="nm">Open project</span>
+                            </button>
+
+                            {flyoutOpen && (
+                              <div
+                                className="pop flyout"
+                                role="menu"
+                                aria-label="Default environment"
+                              >
+                                <div className="pop-sec">
+                                  New threads in {section.heading} start in
+                                </div>
+                                <button
+                                  type="button"
+                                  className="pi"
+                                  role="menuitemradio"
+                                  aria-checked={!projectDefaultEnv}
+                                  onClick={() => {
+                                    setOpenProjectMenuId(null);
+                                    setOpenProjectFlyoutId(null);
+                                    void onSetProjectDefault?.(
+                                      projectRecordId,
+                                      null,
+                                    );
+                                  }}
+                                >
+                                  <span style={{ color: "var(--muted)" }}>
+                                    <CockpitIcon name="home" size={13} />
+                                  </span>
+                                  <span className="nm">Business data only</span>
+                                  {!projectDefaultEnv && (
+                                    <span className="ck">
+                                      <CockpitIcon name="check" size={13} />
+                                    </span>
+                                  )}
+                                </button>
+                                {(customProjectMenuEnvs.length > 0 ||
+                                  repoProjectMenuEnvs.length > 0) && (
+                                  <div className="pdiv" />
+                                )}
+                                {customProjectMenuEnvs.map((env) => {
+                                  const checked =
+                                    projectDefaultEnv?.id === env.id;
+                                  return (
+                                    <button
+                                      key={env.id}
+                                      type="button"
+                                      className="pi"
+                                      role="menuitemradio"
+                                      aria-checked={checked}
+                                      onClick={() => {
+                                        setOpenProjectMenuId(null);
+                                        setOpenProjectFlyoutId(null);
+                                        void onSetProjectDefault?.(
+                                          projectRecordId,
+                                          env.id,
+                                        );
+                                      }}
+                                    >
+                                      <span style={{ color: "var(--muted)" }}>
+                                        <CockpitIcon
+                                          name={
+                                            env.runtimeKind === "git-worktree"
+                                              ? "branch"
+                                              : "folder"
+                                          }
+                                          size={13}
+                                        />
+                                      </span>
+                                      <span className="nm">{env.name}</span>
+                                      {checked && (
+                                        <span className="ck">
+                                          <CockpitIcon name="check" size={13} />
+                                        </span>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                                {repoProjectMenuEnvs.map((env) => {
+                                  const checked =
+                                    projectDefaultEnv?.id === env.id;
+                                  return (
+                                    <button
+                                      key={env.id}
+                                      type="button"
+                                      className="pi"
+                                      role="menuitemradio"
+                                      aria-checked={checked}
+                                      onClick={() => {
+                                        setOpenProjectMenuId(null);
+                                        setOpenProjectFlyoutId(null);
+                                        void onSetProjectDefault?.(
+                                          projectRecordId,
+                                          env.id,
+                                        );
+                                      }}
+                                    >
+                                      <span style={{ color: "var(--muted)" }}>
+                                        <CockpitIcon
+                                          name={
+                                            env.runtimeKind === "git-worktree"
+                                              ? "branch"
+                                              : "folder"
+                                          }
+                                          size={13}
+                                        />
+                                      </span>
+                                      <span className="nm">{env.name}</span>
+                                      {checked && (
+                                        <span className="ck">
+                                          <CockpitIcon name="check" size={13} />
+                                        </span>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                                {projectDefaultEnv && (
+                                  <>
+                                    <div className="pdiv" />
+                                    <button
+                                      type="button"
+                                      className="pi"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        setOpenProjectMenuId(null);
+                                        setOpenProjectFlyoutId(null);
+                                        void onSetProjectDefault?.(
+                                          projectRecordId,
+                                          null,
+                                        );
+                                      }}
+                                    >
+                                      <span className="nm">Clear default</span>
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      section.heading && (
+                        <div className="shead">
+                          <span
+                            className={section.mono ? "mono" : undefined}
+                            style={
+                              section.mono ? { fontSize: 11.5 } : undefined
+                            }
+                          >
+                            {section.heading}
+                          </span>
+                        </div>
+                      )
+                    )}
+                    {section.items.map((thread) =>
+                      renderThreadRow(thread, {
+                        ...(section.flat !== undefined
+                          ? { flat: section.flat }
+                          : {}),
+                        ...(section.hideTag !== undefined
+                          ? { hideTag: section.hideTag }
+                          : {}),
+                      }),
+                    )}
+                    {isDraftForThisProject && (
+                      <button
+                        type="button"
+                        className="srow sub on"
+                        onClick={() =>
+                          onCreateProjectThread?.(
+                            projectRecordId!,
+                            section.heading!,
+                          )
+                        }
+                      >
+                        <span className="ind w" />
+                        <span className="tt">New thread</span>
+                      </button>
+                    )}
+                  </Fragment>
+                );
+              })
             )}
           </div>
         </>

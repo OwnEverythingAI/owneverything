@@ -550,7 +550,7 @@ const DEFAULT_NEW_SUB_FORM: NewSubthreadFormState = {
       if (e.key !== "Escape") return;
       if (
         typeof document !== "undefined" &&
-        document.querySelector(".modal-backdrop, .search-backdrop")
+        document.querySelector(".modal-backdrop, .search-backdrop, .pop")
       ) {
         return;
       }

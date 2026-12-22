@@ -3037,4 +3037,194 @@ describe("SemanticMcpGateway", () => {
       await store.close();
     }
   });
+
+  it("referenceOnly: true exposes ONLY oe_ref_* tools, rejects upstream tools with DENIED, and never touches registryClient", async () => {
+    const appDataDir = makeTempDir("oe-gw-ref-only-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const upstream = await startMockWorkspaceServer();
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+    const grantedDir = makeTempDir("oe-gw-ref-only-grant-");
+    const refDir = path.join(grantedDir, "ref-repo");
+    fs.mkdirSync(refDir, { recursive: true });
+    fs.writeFileSync(path.join(refDir, "README.md"), "reference only readme\n");
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        upstream.baseUrl,
+        { threadId: "th-gw-ref-only", turnId: "turn-gw-ref-only" },
+      );
+
+      // Spy on registry.getClient to ensure referenceOnly sessions NEVER fall back to oe_user_
+      let getClientCalls = 0;
+      const origGetClient = registry.getClient.bind(registry);
+      registry.getClient = (...args) => {
+        getClientCalls += 1;
+        return origGetClient(...args);
+      };
+
+      const refOnlySession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "folder-read",
+        },
+        principalKind: "automation",
+        triggerKind: "scheduled",
+        referenceOnly: true,
+        referenceRoots: [
+          {
+            repositoryId: "repo-ref-only",
+            shortTag: "ro",
+            name: "Ref Only Repo",
+            rootPath: refDir,
+          },
+        ],
+        getGrantedFolders: () => [grantedDir],
+      });
+
+      const upstreamCallsBefore = upstream.upstreamToolCalls.length;
+
+      // 1. tools/list exposes ONLY oe_ref_* tools
+      const listRes = await fetch(refOnlySession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${refOnlySession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "ro-list", method: "tools/list" }),
+      });
+      assert.equal(listRes.status, 200);
+      const listJson = (await listRes.json()) as {
+        result: { tools: Array<{ name: string }> };
+      };
+      assert.deepEqual(
+        listJson.result.tools.map((t) => t.name),
+        ["oe_ref_list_files", "oe_ref_read_file", "oe_ref_search"],
+      );
+
+      // 2. oe_ref_* tool call succeeds locally
+      const readRes = await fetch(refOnlySession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${refOnlySession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "ro-read",
+          method: "tools/call",
+          params: {
+            name: "oe_ref_read_file",
+            arguments: { repoTagOrId: "ro", relativePath: "README.md" },
+          },
+        }),
+      });
+      const readJson = (await readRes.json()) as {
+        result: { isError?: boolean; structuredContent: { content: string } };
+      };
+      assert.notEqual(readJson.result.isError, true);
+      assert.match(readJson.result.structuredContent.content, /reference only readme/);
+
+      // 3. Upstream workspace & meta tools are all DENIED before touching registryClient or upstream
+      for (const blockedTool of [
+        { name: "actions_search", arguments: {} },
+        { name: "actions_read", arguments: { action: "crm.deal.search", input: {} } },
+        { name: "actions_run", arguments: { action: "crm.deal.update", retryKey: "rk-1", input: {} } },
+        { name: "crm_deal_search", arguments: {} },
+        { name: "ext_slack_post_message", arguments: {} },
+      ]) {
+        const callRes = await fetch(refOnlySession.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${refOnlySession.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `ro-deny-${blockedTool.name}`,
+            method: "tools/call",
+            params: blockedTool,
+          }),
+        });
+        assert.equal(callRes.status, 200);
+        const callJson = (await callRes.json()) as {
+          result: { isError?: boolean; content: Array<{ text: string }> };
+        };
+        assert.equal(callJson.result.isError, true);
+        assert.match(callJson.result.content[0]!.text, /DENIED/);
+      }
+
+      assert.equal(getClientCalls, 0);
+      assert.equal(upstream.upstreamToolCalls.length, upstreamCallsBefore);
+
+      // 4. referenceOnly with no referenceRoots or read !== "allow" returns empty tool list
+      const emptyRootsSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "scheduled",
+        referenceOnly: true,
+        referenceRoots: [],
+      });
+      const emptyListRes = await fetch(emptyRootsSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${emptyRootsSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "ro-empty", method: "tools/list" }),
+      });
+      const emptyListJson = (await emptyListRes.json()) as {
+        result: { tools: Array<{ name: string }> };
+      };
+      assert.deepEqual(emptyListJson.result.tools, []);
+
+      // 5. Works even when WorkspaceConnection is offline
+      await registry.markOffline(conn.id);
+      const offlineCallRes = await fetch(refOnlySession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${refOnlySession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "ro-offline",
+          method: "tools/call",
+          params: { name: "oe_ref_list_files", arguments: { repoTagOrId: "ro" } },
+        }),
+      });
+      const offlineCallJson = (await offlineCallRes.json()) as {
+        result: { isError?: boolean; structuredContent: { entries: Array<{ path: string }> } };
+      };
+      assert.notEqual(offlineCallJson.result.isError, true);
+      assert.ok(
+        offlineCallJson.result.structuredContent.entries.some(
+          (e) => e.path === "README.md",
+        ),
+      );
+      assert.equal(getClientCalls, 0);
+    } finally {
+      await gateway.close();
+      await upstream.close();
+      await store.close();
+    }
+  });
 });

@@ -8137,6 +8137,176 @@ rl.on("line", async (line) => {
         environmentId: null,
       });
       assert.equal(clearedDef.default, null);
+
+      // 9. Project default dismissals RPCs & validation
+      const initialDismissals = await host.listProjectDefaultDismissals({
+        workspaceConnectionId: "ws-env",
+      });
+      assert.deepEqual(initialDismissals.dismissals, []);
+
+      const dismissedRes = await host.setProjectDefaultDismissal({
+        workspaceConnectionId: "ws-env",
+        projectRecordId: "proj-release",
+        dismissed: true,
+      });
+      assert.equal(dismissedRes.dismissal?.projectRecordId, "proj-release");
+      assert.equal(
+        (
+          await host.listProjectDefaultDismissals({
+            workspaceConnectionId: "ws-env",
+          })
+        ).dismissals.length,
+        1,
+      );
+
+      const undismissedRes = await host.setProjectDefaultDismissal({
+        workspaceConnectionId: "ws-env",
+        projectRecordId: "proj-release",
+        dismissed: false,
+      });
+      assert.equal(undismissedRes.dismissal, null);
+      assert.equal(
+        (
+          await host.listProjectDefaultDismissals({
+            workspaceConnectionId: "ws-env",
+          })
+        ).dismissals.length,
+        0,
+      );
+
+      await assert.rejects(
+        () =>
+          host.setProjectDefaultDismissal({
+            workspaceConnectionId: "ws-env",
+            projectRecordId: "   ",
+            dismissed: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ARGUMENT",
+      );
+      await assert.rejects(
+        () =>
+          host.setProjectDefaultDismissal({
+            workspaceConnectionId: "ws-env",
+            projectRecordId: "x".repeat(201),
+            dismissed: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ARGUMENT",
+      );
+      await assert.rejects(
+        () =>
+          host.setProjectDefaultDismissal({
+            workspaceConnectionId: "ws-env",
+            projectRecordId: "proj-release",
+            dismissed: "yes" as unknown as boolean,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ARGUMENT",
+      );
+
+      // 10. setComposeDraft / getComposeDraft persist linkedRecords & fromProjectDefault
+      const draftRes = await host.setComposeDraft({
+        workspaceConnectionId: "ws-env",
+        draftId: "draft-proj-env",
+        text: "Investigate release bug",
+        environmentKind: "git-worktree",
+        folderPath: primaryRepoDir,
+        useWorktree: true,
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          environmentId: `repo:${primReg.repository.id}`,
+          primaryRepositoryId: primReg.repository.id,
+          worktree: true,
+          referenceRepositoryIds: [],
+        },
+        linkedRecords: [
+          {
+            module: "projects",
+            entity: "project",
+            recordId: "proj-release",
+            label: "Release Q4",
+            linkRole: "primary",
+          },
+        ],
+        fromProjectDefault: true,
+      });
+      assert.equal(draftRes.draft.fromProjectDefault, true);
+      assert.equal(draftRes.draft.linkedRecords?.[0]?.recordId, "proj-release");
+
+      const fetchedDraft = await host.getComposeDraft("ws-env");
+      assert.equal(fetchedDraft.draft?.fromProjectDefault, true);
+      assert.deepEqual(fetchedDraft.draft?.linkedRecords, [
+        {
+          module: "projects",
+          entity: "project",
+          recordId: "proj-release",
+          label: "Release Q4",
+          linkRole: "primary",
+        },
+      ]);
+
+      await assert.rejects(
+        () =>
+          host.setComposeDraft({
+            workspaceConnectionId: "ws-env",
+            draftId: "draft-proj-env",
+            linkedRecords: [
+              {
+                module: "projects",
+                entity: "project",
+                recordId: "proj-1",
+                label: "Bad Role",
+                linkRole: "referenced" as unknown as "primary",
+              },
+            ],
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ARGUMENT",
+      );
+
+      // 11. createAndSend with linkedRecords records thread_records atomically
+      const linkedSend = await host.createAndSend({
+        clientRequestId: "cr-linked-proj",
+        workspaceConnectionId: "ws-env",
+        text: "[chunks:Linked project thread]",
+        environmentKind: "workspace-only",
+        linkedRecords: [
+          {
+            module: "projects",
+            entity: "project",
+            recordId: "proj-release",
+            label: "Release Q4",
+            linkRole: "primary",
+          },
+          {
+            module: "projects",
+            entity: "task",
+            recordId: "task-123",
+            label: "Verify rollout",
+            linkRole: "linked",
+          },
+        ],
+      });
+      const linkedSnap = await host.getThreadSnapshot(linkedSend.thread.id);
+      assert.deepEqual(
+        linkedSnap.records.map((r) => ({
+          recordId: r.recordId,
+          linkRole: r.linkRole,
+          label: r.label,
+        })),
+        [
+          { recordId: "proj-release", linkRole: "primary", label: "Release Q4" },
+          { recordId: "task-123", linkRole: "linked", label: "Verify rollout" },
+        ],
+      );
+      assert.equal(linkedSnap.thread.explicitRecords?.length, 2);
+      await waitUntil(
+        async () =>
+          (await host.getThreadSnapshot(linkedSend.thread.id)).turns[0]
+            ?.status === "completed",
+      );
     } finally {
       await host.close();
       await store.close();

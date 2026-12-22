@@ -463,6 +463,12 @@ export function validateWorkspaceEnvironmentInput(params: {
   };
 }
 
+export function clampUnattendedApprovalMode(
+  maxMode: LocalApprovalMode,
+): "standard" | "accept-edits" {
+  return maxMode === "standard" ? "standard" : "accept-edits";
+}
+
 export function assertLocalApprovalWithinEnvironmentCeiling(
   env: WorkspaceEnvironment,
   requestedMode: LocalApprovalMode | undefined,

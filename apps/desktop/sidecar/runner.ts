@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import fs from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -16,26 +17,55 @@ import {
   type ScheduledScriptStep,
   type WorkspaceApproval,
 } from "@owneverything/contracts";
+import {
+  EnvironmentValidationError,
+  applyEnvironmentAuthorityOverride,
+  assertLocalApprovalWithinEnvironmentCeiling,
+  buildAutoRepoEnvironment,
+  buildBuiltinWorkspaceOnlyEnvironment,
+  clampUnattendedApprovalMode,
+  extractRepoIdFromAutoEnvironmentId,
+  isAutoRepoEnvironmentId,
+  isBuiltinEnvironmentId,
+} from "./environments.ts";
 import type { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import {
+  type PinnedDirectoryIdentity,
   PolicyError,
   type ValidatedScriptExecutionSpec,
   assertAllowedCliPreset,
   assertAllowedScriptSpec,
   assertGrantedWorkingDir,
+  isPathContainedWithin,
   normalizeGrantMemberId,
+  pinDirectoryIdentity,
   resolveScopedGrantedFolderPaths,
+  scopedGrantMatches,
 } from "./policy.ts";
 import { OE_LEDGER_MARKER, type ProcessLedger } from "./process-ledger.ts";
-import type { ExecutionPolicy } from "./providers/types.ts";
+import {
+  CLAUDE_BUSINESS_DISALLOWED_TOOLS,
+  CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS,
+} from "./providers/claude-driver.ts";
+import type { ReferenceRepoRoot } from "./reference-tools.ts";
+import type {
+  CapabilityProfile,
+  EnvironmentKind,
+  ExecutionPolicy,
+  RiskTier,
+  WorkspaceAuthority,
+} from "./providers/types.ts";
 import type { ThreadStore } from "./store/thread-store.ts";
 import type { ThreadHost } from "./thread-host.ts";
 import {
+  BUILTIN_WORKSPACE_ONLY_ENV_ID,
   DESKTOP_CLI_PRESETS,
+  resolveEffectiveLocalApprovalMode,
   type ApprovalNotificationEvent,
   type ApprovalWithWorkspace,
   type CliProbeResult,
   type DesktopCliPreset,
+  type DeviceExecutionGrant,
   type InvalidationHint,
   type PairedRunSummary,
   type PairedWorkspaceConfig,
@@ -44,8 +74,10 @@ import {
   type ScheduledJobWithWorkspace,
   type ScopedGrantedFolder,
   type WorkspaceApprovalDecision,
+  type WorkspaceEnvironment,
   type WorkspaceSyncState,
 } from "./types.ts";
+import { listRepositoryWorktrees } from "./worktree.ts";
 import {
   WorkspaceActionError,
   WorkspaceClient,
@@ -91,6 +123,26 @@ export type DeviceGrantVerifier = (
   req: DeviceExecutionGrantRequest,
 ) => Promise<boolean> | boolean;
 
+export type DeviceGrantResolver = (
+  req: DeviceExecutionGrantRequest,
+) => Promise<DeviceExecutionGrant | boolean | null> | DeviceExecutionGrant | boolean | null;
+
+interface ResolvedBoundExecutionEnvironment {
+  readonly environment: WorkspaceEnvironment;
+  readonly environmentId: string;
+  readonly environmentKind: EnvironmentKind;
+  readonly executionPolicy: ExecutionPolicy;
+  readonly capabilityProfile: CapabilityProfile;
+  readonly localApprovalMode: "standard" | "accept-edits";
+  readonly workingDir: string;
+  readonly primaryRootRealPaths?: readonly string[] | undefined;
+  readonly scratchCwdRequired: boolean;
+  readonly primaryRepositoryId: string | null;
+  readonly referenceRepositoryIds: readonly string[];
+  readonly referenceRoots: readonly ReferenceRepoRoot[];
+  readonly zeroPrimary: boolean;
+}
+
 export interface PairedRunnerOptions {
   readonly fetchFn?: typeof fetch | undefined;
   readonly cliCommands?: CliCommandOverrideMap | undefined;
@@ -106,6 +158,7 @@ export interface PairedRunnerOptions {
   readonly gateway?: SemanticMcpGateway | undefined;
   readonly connectionRegistry?: WorkspaceConnectionRegistry | undefined;
   readonly verifyDeviceGrant?: DeviceGrantVerifier | undefined;
+  readonly resolveDeviceGrant?: DeviceGrantResolver | undefined;
 }
 
 const UNATTENDED_AUTHORITY = {
@@ -317,24 +370,128 @@ function buildCliArgs(params: {
   readonly preset: DesktopCliPreset;
   readonly spec: CliCommandOverride;
   readonly prompt: string;
+  readonly capabilityProfile: CapabilityProfile;
+  readonly localApprovalMode: "standard" | "accept-edits";
+  readonly hasBoundEnvironment?: boolean | undefined;
   readonly mcpConfigPath?: string | undefined;
   readonly mcpUrl?: string | undefined;
   readonly model?: string | undefined;
 }): string[] {
-  const { preset, spec, prompt, mcpConfigPath, mcpUrl, model } = params;
-  if (spec.args?.length) {
-    return mcpConfigPath
-      ? [...spec.args, "--mcp-config", mcpConfigPath, prompt]
-      : [...spec.args, prompt];
+  const {
+    preset,
+    spec,
+    prompt,
+    capabilityProfile,
+    localApprovalMode,
+    hasBoundEnvironment,
+    mcpConfigPath,
+    mcpUrl,
+    model,
+  } = params;
+  const isConfined =
+    Boolean(hasBoundEnvironment) ||
+    capabilityProfile !== "code-execution" ||
+    localApprovalMode === "standard";
+  if ((preset === "ollama" || preset === "openclaw") && isConfined) {
+    throw new PolicyError(
+      "ENVIRONMENT_SCOPE_VIOLATION",
+      `CLI preset "${preset}" cannot enforce unattended environment confinement (${capabilityProfile}/${localApprovalMode})`,
+    );
   }
   switch (preset) {
-    case "claude":
-      return mcpConfigPath
-        ? ["--print", "--mcp-config", mcpConfigPath, "--strict-mcp-config", prompt]
-        : ["--print", prompt];
-    case "codex":
+    case "claude": {
+      const confinementArgs: string[] = ["--setting-sources", ""];
+      if (capabilityProfile === "business") {
+        confinementArgs.push(
+          "--permission-mode",
+          "default",
+          "--tools",
+          "",
+          "--disallowedTools",
+          CLAUDE_BUSINESS_DISALLOWED_TOOLS.join(","),
+        );
+      } else if (capabilityProfile === "folder-read") {
+        confinementArgs.push(
+          "--permission-mode",
+          "default",
+          "--tools",
+          "Read,Glob,Grep",
+          "--disallowedTools",
+          [
+            ...CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS,
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+          ].join(","),
+        );
+      } else if (capabilityProfile === "folder-write") {
+        confinementArgs.push(
+          "--permission-mode",
+          localApprovalMode === "accept-edits" ? "acceptEdits" : "default",
+          "--tools",
+          "Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit",
+          "--disallowedTools",
+          CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS.join(","),
+        );
+      } else {
+        confinementArgs.push(
+          "--permission-mode",
+          localApprovalMode === "accept-edits" ? "acceptEdits" : "default",
+        );
+        if (localApprovalMode === "standard") {
+          confinementArgs.push("--disallowedTools", "Bash,PowerShell");
+        }
+      }
+      if (spec.args?.length) {
+        if (isConfined) {
+          return [
+            ...spec.args,
+            ...confinementArgs,
+            ...(mcpConfigPath
+              ? ["--mcp-config", mcpConfigPath, "--strict-mcp-config"]
+              : []),
+            prompt,
+          ];
+        }
+        return mcpConfigPath
+          ? [...spec.args, "--mcp-config", mcpConfigPath, prompt]
+          : [...spec.args, prompt];
+      }
+      return [
+        "--print",
+        ...confinementArgs,
+        ...(mcpConfigPath
+          ? ["--mcp-config", mcpConfigPath, "--strict-mcp-config"]
+          : []),
+        prompt,
+      ];
+    }
+    case "codex": {
+      const sandboxMode =
+        capabilityProfile === "business" ||
+        capabilityProfile === "folder-read" ||
+        localApprovalMode === "standard"
+          ? "read-only"
+          : "workspace-write";
+      if (spec.args?.length) {
+        if (isConfined) {
+          return [
+            ...spec.args,
+            "--sandbox",
+            sandboxMode,
+            ...(mcpConfigPath ? ["--mcp-config", mcpConfigPath] : []),
+            prompt,
+          ];
+        }
+        return mcpConfigPath
+          ? [...spec.args, "--mcp-config", mcpConfigPath, prompt]
+          : [...spec.args, prompt];
+      }
       return mcpUrl
         ? [
+            "--sandbox",
+            sandboxMode,
             "-c",
             `mcp_servers.owneverything.url=${JSON.stringify(mcpUrl)}`,
             "-c",
@@ -343,21 +500,53 @@ function buildCliArgs(params: {
             "--skip-git-repo-check",
             prompt,
           ]
-        : ["exec", "--skip-git-repo-check", prompt];
-    case "gemini":
-      return ["-p", prompt, "--output-format", "json"];
-    case "ollama":
+        : [
+            "--sandbox",
+            sandboxMode,
+            "exec",
+            "--skip-git-repo-check",
+            prompt,
+          ];
+    }
+    case "gemini": {
+      // Unattended Gemini executions always require --sandbox regardless of profile/mode.
+      if (spec.args?.length) {
+        return [
+          ...spec.args,
+          "--sandbox",
+          ...(mcpConfigPath ? ["--mcp-config", mcpConfigPath] : []),
+          prompt,
+        ];
+      }
+      return ["-p", prompt, "--output-format", "json", "--sandbox"];
+    }
+    case "ollama": {
+      if (spec.args?.length) {
+        return mcpConfigPath
+          ? [...spec.args, "--mcp-config", mcpConfigPath, prompt]
+          : [...spec.args, prompt];
+      }
       return ["run", model?.trim() || "llama3.2", prompt];
-    case "openclaw":
+    }
+    case "openclaw": {
+      if (spec.args?.length) {
+        return mcpConfigPath
+          ? [...spec.args, "--mcp-config", mcpConfigPath, prompt]
+          : [...spec.args, prompt];
+      }
       return mcpConfigPath
         ? ["run", "--mcp-config", mcpConfigPath, prompt]
         : ["run", prompt];
+    }
   }
 }
 
 function buildScrubbedEnv(params: {
   readonly tempDir: string;
+  readonly isolatedHome?: string | undefined;
   readonly preset?: DesktopCliPreset | undefined;
+  readonly capabilityProfile?: CapabilityProfile | undefined;
+  readonly localApprovalMode?: "standard" | "accept-edits" | undefined;
   readonly mcpConfigPath?: string | undefined;
   readonly agentId?: string | undefined;
   readonly runId?: string | undefined;
@@ -365,7 +554,7 @@ function buildScrubbedEnv(params: {
 }): NodeJS.ProcessEnv {
   return {
     PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
-    HOME: process.env["HOME"] ?? params.tempDir,
+    HOME: params.isolatedHome ?? process.env["HOME"] ?? params.tempDir,
     LANG: process.env["LANG"] ?? "en_US.UTF-8",
     TERM: "dumb",
     TMPDIR: params.tempDir,
@@ -375,6 +564,12 @@ function buildScrubbedEnv(params: {
     ...(params.agentId ? { OWNEVERYTHING_AGENT_ID: params.agentId } : {}),
     ...(params.runId ? { OWNEVERYTHING_RUN_ID: params.runId } : {}),
     ...(params.preset ? { OWNEVERYTHING_CLI_PRESET: params.preset } : {}),
+    ...(params.capabilityProfile
+      ? { OWNEVERYTHING_CAPABILITY_PROFILE: params.capabilityProfile }
+      : {}),
+    ...(params.localApprovalMode
+      ? { OWNEVERYTHING_LOCAL_APPROVAL_MODE: params.localApprovalMode }
+      : {}),
     ...(params.preset === "codex" && params.runToken
       ? { OWNEVERYTHING_RUN_TOKEN: params.runToken }
       : {}),
@@ -578,9 +773,112 @@ function buildCommandPreview(step: ScheduledScriptStep): string {
   return `${cmd} ${args}`.trim().slice(0, 2000) || "script";
 }
 
+function toMcpToolName(actionName: string): string {
+  return actionName.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+function isValidPipelineRiskTier(value: unknown): value is RiskTier {
+  return (
+    value === "read" ||
+    value === "internal_write" ||
+    value === "external_effect" ||
+    value === "destructive" ||
+    value === "admin"
+  );
+}
+
+function extractActionsDescribeRiskTier(
+  rawResult: unknown,
+  actionName: string,
+): RiskTier | null {
+  if (!rawResult || typeof rawResult !== "object" || Array.isArray(rawResult)) {
+    return null;
+  }
+  const r = rawResult as Record<string, unknown>;
+  let payload: unknown = r["structuredContent"] ?? null;
+  if (!payload && Array.isArray(r["content"])) {
+    for (const part of r["content"]) {
+      if (
+        part &&
+        typeof part === "object" &&
+        (part as { type?: unknown }).type === "text" &&
+        typeof (part as { text?: unknown }).text === "string"
+      ) {
+        try {
+          payload = JSON.parse((part as { text: string }).text);
+          break;
+        } catch {
+          // ignore non-JSON content part
+        }
+      }
+    }
+  }
+  if (!payload) {
+    payload = r;
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return null;
+  }
+  const pObj = payload as Record<string, unknown>;
+  const candidates: Array<Record<string, unknown>> = [];
+  if (Array.isArray(pObj["actions"])) {
+    for (const item of pObj["actions"]) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        candidates.push(item as Record<string, unknown>);
+      }
+    }
+  } else if (
+    pObj["action"] &&
+    typeof pObj["action"] === "object" &&
+    !Array.isArray(pObj["action"])
+  ) {
+    candidates.push(pObj["action"] as Record<string, unknown>);
+  } else {
+    candidates.push(pObj);
+  }
+  const mcpAlias = toMcpToolName(actionName);
+  const matched =
+    candidates.find((c) => {
+      const n = c["canonicalName"] ?? c["name"] ?? c["action"];
+      return n === actionName || n === mcpAlias;
+    }) ?? (candidates.length === 1 ? candidates[0] : undefined);
+  if (!matched) {
+    return null;
+  }
+  if (isValidPipelineRiskTier(matched["riskTier"])) {
+    return matched["riskTier"];
+  }
+  if (matched["destructive"] === true) {
+    return "destructive";
+  }
+  if (matched["external"] === true) {
+    return "external_effect";
+  }
+  if (matched["kind"] === "read") {
+    return "read";
+  }
+  return null;
+}
+
+function assertPipelineActionAllowedByAuthority(params: {
+  readonly actionName: string;
+  readonly tier: RiskTier;
+  readonly authority: WorkspaceAuthority;
+  readonly environmentName: string;
+}): void {
+  const decision = params.authority[params.tier];
+  if (decision !== "allow") {
+    throw new PolicyError(
+      "POLICY_DENIED",
+      `Pipeline action "${params.actionName}" (${params.tier}) is blocked by environment '${params.environmentName}' authority policy (${decision})`,
+    );
+  }
+}
+
 function resolveRequestedWorkingDir(
   explicitWorkingDir: string | null | undefined,
   grantedFolders: readonly string[],
+  expectedGrantPins?: ReadonlyMap<string, PinnedDirectoryIdentity | Error>,
 ): string {
   if (!explicitWorkingDir || explicitWorkingDir.trim().length === 0) {
     throw new PolicyError(
@@ -588,7 +886,11 @@ function resolveRequestedWorkingDir(
       "Explicit workingDir is required for paired execution (implicit first-folder fallback is disabled)",
     );
   }
-  return assertGrantedWorkingDir(explicitWorkingDir.trim(), grantedFolders);
+  return assertGrantedWorkingDir(
+    explicitWorkingDir.trim(),
+    grantedFolders,
+    expectedGrantPins ? { expectedGrantPins } : undefined,
+  );
 }
 
 function isExplicitResumeAfterApprovalFieldError(err: unknown): boolean {
@@ -674,6 +976,7 @@ export class PairedRunner {
   #gateway?: SemanticMcpGateway | undefined;
   #connectionRegistry?: WorkspaceConnectionRegistry | undefined;
   #verifyDeviceGrant: DeviceGrantVerifier;
+  #resolveDeviceGrant?: DeviceGrantResolver | undefined;
   readonly #workspaces = new Map<string, WorkspaceRuntime>();
   readonly #pausedCheckpoints = new Map<string, PausedCheckpointEntry>();
   readonly #activeLeaseRenewers = new Set<() => Promise<void>>();
@@ -683,6 +986,20 @@ export class PairedRunner {
   #scopedGrantedFolders: ScopedGrantedFolder[] = [];
   #grantedFoldersByPrincipal = new Map<string, string[]>();
   #hasExplicitScopedGrants = false;
+  #pinnedGlobalGrants = new Map<string, PinnedDirectoryIdentity | Error>();
+  #pinnedGrantsByPrincipal = new Map<
+    string,
+    Map<string, PinnedDirectoryIdentity | Error>
+  >();
+  #pinHydrationPromise: Promise<void> = Promise.resolve();
+  readonly #authoritativeCatalogCache = new WeakMap<
+    WorkspaceClient,
+    Promise<ReadonlyMap<string, RiskTier>>
+  >();
+  readonly #authoritativeDescribeCache = new WeakMap<
+    WorkspaceClient,
+    Map<string, RiskTier>
+  >();
   #closed = false;
 
   constructor(options: PairedRunnerOptions = {}) {
@@ -702,6 +1019,7 @@ export class PairedRunner {
     this.#gateway = options.gateway;
     this.#connectionRegistry = options.connectionRegistry;
     this.#verifyDeviceGrant = options.verifyDeviceGrant ?? (() => false);
+    this.#resolveDeviceGrant = options.resolveDeviceGrant;
   }
 
   setProcessLedger(processLedger: ProcessLedger | undefined): void {
@@ -728,6 +1046,10 @@ export class PairedRunner {
 
   setVerifyDeviceGrant(verifier: DeviceGrantVerifier): void {
     this.#verifyDeviceGrant = verifier;
+  }
+
+  setResolveDeviceGrant(resolver: DeviceGrantResolver | undefined): void {
+    this.#resolveDeviceGrant = resolver;
   }
 
   setCliCommands(cliCommands: CliCommandOverrideMap | undefined): void {
@@ -875,6 +1197,142 @@ export class PairedRunner {
     }
   }
 
+  #getAuthoritativeCatalogRiskMap(
+    client: WorkspaceClient,
+    signal?: AbortSignal,
+  ): Promise<ReadonlyMap<string, RiskTier>> {
+    const existing = this.#authoritativeCatalogCache.get(client);
+    if (existing) {
+      return existing;
+    }
+    const promise = (async () => {
+      const rpcResp = await client.callMcp<{
+        result?: {
+          tools?: Array<{
+            name?: unknown;
+            _meta?: Record<string, unknown>;
+          }>;
+        };
+        error?: { message?: string };
+      }>(
+        {
+          jsonrpc: "2.0",
+          id: `catalog-${randomUUID()}`,
+          method: "tools/list",
+          params: {},
+        },
+        { tools: "all", meta: true, ...(signal ? { signal } : {}) },
+      );
+      if (rpcResp?.error) {
+        throw new Error(
+          rpcResp.error.message ?? "Upstream tools/list catalog fetch failed",
+        );
+      }
+      const tools = rpcResp?.result?.tools;
+      if (!Array.isArray(tools)) {
+        throw new Error(
+          "Upstream tools/list?tools=all&meta=1 returned invalid tools array",
+        );
+      }
+      const map = new Map<string, RiskTier>();
+      for (const tool of tools) {
+        if (!tool || typeof tool !== "object") continue;
+        const mcpName = typeof tool.name === "string" ? tool.name.trim() : "";
+        const rawMeta = tool._meta?.["owneverything/action"];
+        if (!rawMeta || typeof rawMeta !== "object" || Array.isArray(rawMeta)) {
+          continue;
+        }
+        const metaObj = rawMeta as Record<string, unknown>;
+        const canonicalName =
+          typeof metaObj["canonicalName"] === "string"
+            ? metaObj["canonicalName"].trim()
+            : "";
+        const riskTier = metaObj["riskTier"];
+        if (!isValidPipelineRiskTier(riskTier)) {
+          continue;
+        }
+        if (canonicalName) {
+          map.set(canonicalName, riskTier);
+          map.set(toMcpToolName(canonicalName), riskTier);
+        }
+        if (mcpName) {
+          map.set(mcpName, riskTier);
+        }
+      }
+      return map as ReadonlyMap<string, RiskTier>;
+    })().catch((err) => {
+      if (this.#authoritativeCatalogCache.get(client) === promise) {
+        this.#authoritativeCatalogCache.delete(client);
+      }
+      throw err;
+    });
+    this.#authoritativeCatalogCache.set(client, promise);
+    return promise;
+  }
+
+  async #resolveAuthoritativeActionRiskTier(
+    client: WorkspaceClient,
+    actionName: string,
+    environmentName: string,
+    signal?: AbortSignal,
+  ): Promise<RiskTier> {
+    try {
+      const catalog = await this.#getAuthoritativeCatalogRiskMap(client, signal);
+      const fromCatalog =
+        catalog.get(actionName) ?? catalog.get(toMcpToolName(actionName));
+      if (fromCatalog) {
+        return fromCatalog;
+      }
+    } catch {
+      // Fall through to actions_describe if tools/list?tools=all&meta=1 is unavailable or fails.
+    }
+
+    let descCache = this.#authoritativeDescribeCache.get(client);
+    if (!descCache) {
+      descCache = new Map<string, RiskTier>();
+      this.#authoritativeDescribeCache.set(client, descCache);
+    }
+    const cachedDesc = descCache.get(actionName);
+    if (cachedDesc) {
+      return cachedDesc;
+    }
+
+    try {
+      const descResp = await client.callMcp<{
+        result?: unknown;
+        error?: { message?: string };
+      }>(
+        {
+          jsonrpc: "2.0",
+          id: `describe-${randomUUID()}`,
+          method: "tools/call",
+          params: {
+            name: "actions_describe",
+            arguments: { actions: [actionName] },
+          },
+        },
+        signal ? { signal } : {},
+      );
+      if (!descResp?.error && descResp?.result !== undefined) {
+        const describedTier = extractActionsDescribeRiskTier(
+          descResp.result,
+          actionName,
+        );
+        if (describedTier) {
+          descCache.set(actionName, describedTier);
+          return describedTier;
+        }
+      }
+    } catch {
+      // Fail closed below.
+    }
+
+    throw new PolicyError(
+      "POLICY_DENIED",
+      `Pipeline action "${actionName}" lacks authoritative MCP risk classification under bound environment '${environmentName}'`,
+    );
+  }
+
   async #issueUnattendedGatewaySession(params: {
     readonly workspaceConnectionId: string;
     readonly threadId: string;
@@ -882,11 +1340,16 @@ export class PairedRunner {
     readonly triggerKind: "agent_run" | "scheduled";
     readonly prompt: string;
     readonly workingDir?: string | null | undefined;
-    readonly upstreamClient: WorkspaceClient;
+    readonly upstreamClient?: WorkspaceClient | undefined;
     readonly actorKind?: "user" | "agent" | undefined;
     readonly agentId?: string | null | undefined;
     readonly runId?: string | null | undefined;
     readonly skipThreadTurnCreation?: boolean | undefined;
+    readonly executionPolicy?: ExecutionPolicy | undefined;
+    readonly environmentKind?: EnvironmentKind | undefined;
+    readonly environmentConfig?: Record<string, unknown> | undefined;
+    readonly referenceRoots?: readonly ReferenceRepoRoot[] | undefined;
+    readonly referenceOnly?: boolean | undefined;
   }): Promise<{ readonly sessionId: string; readonly url: string; readonly token: string } | null> {
     if (!this.#gateway || !this.#connectionRegistry) {
       return null;
@@ -901,11 +1364,16 @@ export class PairedRunner {
       );
     }
     const trimmedDir = params.workingDir?.trim() || null;
-    const executionPolicy = trimmedDir
-      ? UNATTENDED_GRANTED_FOLDER_POLICY
-      : UNATTENDED_WORKSPACE_POLICY;
-    const environmentKind = trimmedDir ? "granted-folder" : "workspace-only";
-    const environmentConfig = trimmedDir ? { cwd: trimmedDir } : {};
+    const executionPolicy =
+      params.executionPolicy ??
+      (trimmedDir
+        ? UNATTENDED_GRANTED_FOLDER_POLICY
+        : UNATTENDED_WORKSPACE_POLICY);
+    const environmentKind: EnvironmentKind =
+      params.environmentKind ??
+      (trimmedDir ? "granted-folder" : "workspace-only");
+    const environmentConfig: Record<string, unknown> =
+      params.environmentConfig ?? (trimmedDir ? { cwd: trimmedDir } : {});
 
     if (!params.skipThreadTurnCreation && this.#store) {
       let existingThread = false;
@@ -974,7 +1442,14 @@ export class PairedRunner {
         (params.triggerKind === "agent_run" ? "agent" : "user"),
       agentId: params.agentId ?? null,
       runId: params.runId ?? null,
-      upstreamClient: params.upstreamClient,
+      ...(params.referenceOnly ? {} : { upstreamClient: params.upstreamClient }),
+      ...(params.referenceRoots && params.referenceRoots.length > 0
+        ? {
+            referenceRoots: params.referenceRoots,
+            getGrantedFolders: () => this.#getGrantedFoldersForWorkspace(conn.id),
+          }
+        : {}),
+      ...(params.referenceOnly ? { referenceOnly: true } : {}),
     });
   }
 
@@ -990,6 +1465,9 @@ export class PairedRunner {
     readonly turnId: string;
     readonly prompt: string;
     readonly resumeExistingTurn?: boolean | undefined;
+    readonly executionPolicy?: ExecutionPolicy | undefined;
+    readonly environmentKind?: EnvironmentKind | undefined;
+    readonly environmentConfig?: Record<string, unknown> | undefined;
     readonly onInterrupt?: (() => Promise<void> | void) | undefined;
   }): Promise<{
     readonly threadId: string;
@@ -1021,12 +1499,17 @@ export class PairedRunner {
         ? `schedule:${params.scheduleId}`
         : null);
     const trimmedDir = params.workingDir?.trim() || null;
-    const executionPolicy = trimmedDir
-      ? UNATTENDED_GRANTED_FOLDER_POLICY
-      : UNATTENDED_WORKSPACE_POLICY;
-    const environmentKind = trimmedDir ? "granted-folder" : "workspace-only";
+    const executionPolicy =
+      params.executionPolicy ??
+      (trimmedDir
+        ? UNATTENDED_GRANTED_FOLDER_POLICY
+        : UNATTENDED_WORKSPACE_POLICY);
+    const environmentKind: EnvironmentKind =
+      params.environmentKind ??
+      (trimmedDir ? "granted-folder" : "workspace-only");
     const environmentConfig: Record<string, unknown> = {
       ...(trimmedDir ? { cwd: trimmedDir } : {}),
+      ...(params.environmentConfig ?? {}),
       ...(params.preset ? { preset: params.preset, providerId: params.preset } : {}),
     };
     const title =
@@ -1140,7 +1623,28 @@ export class PairedRunner {
     return { threadId, abortController: new AbortController() };
   }
 
-  async #assertDeviceGrant(req: DeviceExecutionGrantRequest): Promise<void> {
+  async #assertDeviceGrant(
+    req: DeviceExecutionGrantRequest,
+  ): Promise<DeviceExecutionGrant | null> {
+    if (this.#resolveDeviceGrant) {
+      const resolved = await this.#resolveDeviceGrant(req);
+      if (!resolved) {
+        throw new PolicyError(
+          "DEVICE_EXECUTION_GRANT_REQUIRED",
+          `DEVICE_EXECUTION_GRANT_REQUIRED: On-device execution grant required for schedule "${req.scheduleId}" in "${req.workingDir}"`,
+        );
+      }
+      if (resolved === true) {
+        return null;
+      }
+      if (resolved.status !== "active") {
+        throw new PolicyError(
+          "DEVICE_EXECUTION_GRANT_REQUIRED",
+          `DEVICE_EXECUTION_GRANT_REQUIRED: On-device execution grant required for schedule "${req.scheduleId}" in "${req.workingDir}"`,
+        );
+      }
+      return resolved;
+    }
     const granted = await this.#verifyDeviceGrant(req);
     if (!granted) {
       throw new PolicyError(
@@ -1148,6 +1652,545 @@ export class PairedRunner {
         `DEVICE_EXECUTION_GRANT_REQUIRED: On-device execution grant required for schedule "${req.scheduleId}" in "${req.workingDir}"`,
       );
     }
+    return this.#findMatchingStoreGrant(req);
+  }
+
+  async #tryResolveDeviceGrantOptional(
+    req: DeviceExecutionGrantRequest,
+  ): Promise<DeviceExecutionGrant | null> {
+    if (this.#resolveDeviceGrant) {
+      const resolved = await this.#resolveDeviceGrant(req);
+      if (
+        resolved &&
+        typeof resolved === "object" &&
+        resolved.status === "active"
+      ) {
+        return resolved;
+      }
+      return null;
+    }
+    return this.#findMatchingStoreGrant(req);
+  }
+
+  async #findMatchingStoreGrant(
+    req: DeviceExecutionGrantRequest,
+  ): Promise<DeviceExecutionGrant | null> {
+    if (!this.#store || !this.#connectionRegistry) return null;
+    const conn = this.#connectionRegistry.getConnection(req.workspaceId);
+    if (!conn || conn.status !== "connected" || !conn.memberId) {
+      return null;
+    }
+    const primary = await this.#store.findActiveDeviceExecutionGrant({
+      workspaceId: conn.installationId || conn.id,
+      memberId: conn.memberId,
+      scheduleId: req.scheduleId,
+      commandIdentity: req.commandIdentity,
+      workingDir: req.workingDir,
+      configVersion: req.configVersion,
+    });
+    if (primary && primary.status === "active") {
+      return primary;
+    }
+    if (conn.installationId && conn.installationId !== conn.id) {
+      const byConnId = await this.#store.findActiveDeviceExecutionGrant({
+        workspaceId: conn.id,
+        memberId: conn.memberId,
+        scheduleId: req.scheduleId,
+        commandIdentity: req.commandIdentity,
+        workingDir: req.workingDir,
+        configVersion: req.configVersion,
+      });
+      if (byConnId && byConnId.status === "active") {
+        return byConnId;
+      }
+    }
+    return null;
+  }
+
+  async #resolveUnifiedScheduleEnvironmentState(
+    workspaceId: string,
+    scheduleId: string,
+    configVersion?: string,
+  ): Promise<{
+    readonly unifiedEnvironmentId: string | null;
+    readonly grants: readonly DeviceExecutionGrant[];
+  }> {
+    if (!this.#store || !this.#connectionRegistry) {
+      return { unifiedEnvironmentId: null, grants: [] };
+    }
+    const conn = this.#connectionRegistry.getConnection(workspaceId);
+    if (!conn || conn.status !== "connected" || !conn.memberId) {
+      return { unifiedEnvironmentId: null, grants: [] };
+    }
+    const primaryGrants =
+      await this.#store.findAllActiveScheduleGrantsForConfig({
+        workspaceId: conn.installationId || conn.id,
+        memberId: conn.memberId,
+        scheduleId,
+        ...(configVersion !== undefined ? { configVersion } : {}),
+      });
+    const extraGrants =
+      conn.installationId && conn.installationId !== conn.id
+        ? await this.#store.findAllActiveScheduleGrantsForConfig({
+            workspaceId: conn.id,
+            memberId: conn.memberId,
+            scheduleId,
+            ...(configVersion !== undefined ? { configVersion } : {}),
+          })
+        : [];
+    const byId = new Map<string, DeviceExecutionGrant>();
+    for (const g of [...primaryGrants, ...extraGrants]) {
+      if (g.status === "active" && !byId.has(g.id)) {
+        byId.set(g.id, g);
+      }
+    }
+    const grants = [...byId.values()];
+    if (grants.length === 0) {
+      return { unifiedEnvironmentId: null, grants };
+    }
+    const distinctEnvIds = new Set(grants.map((g) => g.environmentId ?? null));
+    if (distinctEnvIds.size > 1) {
+      throw new PolicyError(
+        "ENVIRONMENT_SCOPE_VIOLATION",
+        "Automation grants span multiple environments; re-authorize in a single environment.",
+      );
+    }
+    return {
+      unifiedEnvironmentId: grants[0]!.environmentId ?? null,
+      grants,
+    };
+  }
+
+  async #findActiveEnvironmentGrantForSchedule(
+    workspaceId: string,
+    scheduleId: string,
+    configVersion?: string,
+  ): Promise<DeviceExecutionGrant | null> {
+    const { unifiedEnvironmentId, grants } =
+      await this.#resolveUnifiedScheduleEnvironmentState(
+        workspaceId,
+        scheduleId,
+        configVersion,
+      );
+    if (!unifiedEnvironmentId) {
+      return null;
+    }
+    return (
+      grants.find((g) => g.environmentId === unifiedEnvironmentId) ?? null
+    );
+  }
+
+  #pinGrantPath(grantPath: string): PinnedDirectoryIdentity | Error {
+    try {
+      return pinDirectoryIdentity(grantPath);
+    } catch (err) {
+      return err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  async hydrateGrantPinsFromStore(): Promise<void> {
+    if (!this.#store) return;
+    const run = (async () => {
+      if (!this.#store || this.#closed) return;
+      let persistedRows: Awaited<
+        ReturnType<ThreadStore["listPrincipalGrantPins"]>
+      >;
+      try {
+        persistedRows = await this.#store.listPrincipalGrantPins();
+      } catch (err) {
+        if (
+          this.#closed ||
+          (err instanceof Error && /ThreadStore is closed/i.test(err.message))
+        ) {
+          return;
+        }
+        const poisoned =
+          err instanceof PolicyError
+            ? err
+            : new PolicyError(
+                "ROOT_CHANGED",
+                `GRANT_PIN_HYDRATION_FAILED: ${err instanceof Error ? err.message : String(err)}`,
+              );
+        for (const grantPath of this.#grantedFolders) {
+          this.#pinnedGlobalGrants.set(grantPath, poisoned);
+        }
+        for (const g of this.#scopedGrantedFolders) {
+          const key = `${g.workspaceConnectionId}::${normalizeGrantMemberId(g.memberId)}`;
+          let map = this.#pinnedGrantsByPrincipal.get(key);
+          if (!map) {
+            map = new Map<string, PinnedDirectoryIdentity | Error>();
+            this.#pinnedGrantsByPrincipal.set(key, map);
+          }
+          map.set(g.path, poisoned);
+        }
+        return;
+      }
+
+      const persistedByPrincipal = new Map<
+        string,
+        Map<string, PinnedDirectoryIdentity | Error>
+      >();
+      for (const row of persistedRows) {
+        let map = persistedByPrincipal.get(row.principalKey);
+        if (!map) {
+          map = new Map<string, PinnedDirectoryIdentity | Error>();
+          persistedByPrincipal.set(row.principalKey, map);
+        }
+        map.set(
+          row.grantPath,
+          row.pinError
+            ? new PolicyError("SYMLINK_ESCAPE", row.pinError)
+            : {
+                realPath: row.pinnedRealPath,
+                dev: row.dev,
+                ino: row.ino,
+              },
+        );
+      }
+
+      const globalPersisted = persistedByPrincipal.get("__global__");
+      for (const grantPath of this.#grantedFolders) {
+        const existingPin = globalPersisted?.get(grantPath);
+        if (existingPin !== undefined) {
+          this.#pinnedGlobalGrants.set(grantPath, existingPin);
+        } else if (!this.#pinnedGlobalGrants.has(grantPath)) {
+          this.#pinnedGlobalGrants.set(grantPath, this.#pinGrantPath(grantPath));
+        }
+      }
+
+      for (const g of this.#scopedGrantedFolders) {
+        const principalKey = `${g.workspaceConnectionId}::${normalizeGrantMemberId(g.memberId)}`;
+        let memMap = this.#pinnedGrantsByPrincipal.get(principalKey);
+        if (!memMap) {
+          memMap = new Map<string, PinnedDirectoryIdentity | Error>();
+          this.#pinnedGrantsByPrincipal.set(principalKey, memMap);
+        }
+        const existingPin = persistedByPrincipal.get(principalKey)?.get(g.path);
+        if (existingPin !== undefined) {
+          memMap.set(g.path, existingPin);
+        } else if (!memMap.has(g.path)) {
+          memMap.set(g.path, this.#pinGrantPath(g.path));
+        }
+      }
+    })();
+    this.#pinHydrationPromise = run;
+    await run;
+  }
+
+  #getExpectedGrantPins(
+    workspaceId?: string,
+    explicitMemberId?: string | null,
+  ): ReadonlyMap<string, PinnedDirectoryIdentity | Error> {
+    if (!this.#hasExplicitScopedGrants || !workspaceId) {
+      return this.#pinnedGlobalGrants;
+    }
+    const memberId =
+      explicitMemberId !== undefined
+        ? explicitMemberId
+        : (this.#connectionRegistry?.getConnection(workspaceId)?.memberId ?? "");
+    const normalizedMember = normalizeGrantMemberId(memberId);
+    const out = new Map<string, PinnedDirectoryIdentity | Error>();
+    for (const grant of this.#scopedGrantedFolders) {
+      if (!scopedGrantMatches(grant, workspaceId, normalizedMember)) {
+        continue;
+      }
+      const key = `${grant.workspaceConnectionId}::${grant.memberId}`;
+      const pinMap = this.#pinnedGrantsByPrincipal.get(key);
+      const pin = pinMap?.get(grant.path);
+      if (pin !== undefined && !out.has(grant.path)) {
+        out.set(grant.path, pin);
+      }
+    }
+    return out;
+  }
+
+  async #resolveBoundExecutionEnvironment(params: {
+    readonly workspaceId: string;
+    readonly environmentId: string;
+    readonly requestedWorkingDir?: string | null | undefined;
+    readonly isRawScript?: boolean | undefined;
+  }): Promise<ResolvedBoundExecutionEnvironment> {
+    await this.#pinHydrationPromise;
+    if (!this.#store || !this.#connectionRegistry) {
+      throw new PolicyError(
+        "ENVIRONMENT_ARCHIVED",
+        "Environment store and connection registry are required to resolve bound automation environment",
+      );
+    }
+    const conn = this.#connectionRegistry.getConnection(params.workspaceId);
+    if (!conn || conn.status !== "connected" || !conn.memberId) {
+      throw new PolicyError(
+        "CONNECTION_UNAVAILABLE",
+        `Workspace connection "${params.workspaceId}" is not active for environment resolution`,
+      );
+    }
+    const wsGrantedFolders = this.#getGrantedFoldersForWorkspace(params.workspaceId);
+    const expectedGrantPins = this.#getExpectedGrantPins(params.workspaceId);
+    const trimmedRequestedDir = params.requestedWorkingDir?.trim() || "";
+
+    if (params.environmentId === BUILTIN_WORKSPACE_ONLY_ENV_ID) {
+      if (params.isRawScript || trimmedRequestedDir.length > 0) {
+        throw new PolicyError(
+          "ENVIRONMENT_SCOPE_VIOLATION",
+          "Built-in 'Business data only' environment does not permit local script execution or workingDir access",
+        );
+      }
+      const env = buildBuiltinWorkspaceOnlyEnvironment({
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+      });
+      return {
+        environment: env,
+        environmentId: env.id,
+        environmentKind: "workspace-only",
+        executionPolicy: {
+          workspaceAuthority: UNATTENDED_AUTHORITY,
+          capabilityProfile: "business",
+          localApprovalMode: "standard",
+        },
+        capabilityProfile: "business",
+        localApprovalMode: "standard",
+        workingDir: "",
+        scratchCwdRequired: true,
+        primaryRepositoryId: null,
+        referenceRepositoryIds: [],
+        referenceRoots: [],
+        zeroPrimary: false,
+      };
+    }
+
+    if (isBuiltinEnvironmentId(params.environmentId)) {
+      throw new PolicyError(
+        "ENVIRONMENT_ARCHIVED",
+        `Bound environment '${params.environmentId}' is archived or unavailable. Choose an active environment to resume.`,
+      );
+    }
+
+    const activeRepos = await this.#store.listWorkspaceRepositories(
+      conn.id,
+      conn.memberId,
+      { includeArchived: false },
+    );
+
+    let env: WorkspaceEnvironment;
+    if (isAutoRepoEnvironmentId(params.environmentId)) {
+      const repoId = extractRepoIdFromAutoEnvironmentId(params.environmentId);
+      const entry = repoId
+        ? activeRepos.find((e) => e.repository.id === repoId)
+        : undefined;
+      if (!entry || entry.repository.archivedAt !== null) {
+        throw new PolicyError(
+          "ENVIRONMENT_ARCHIVED",
+          `Bound environment '${params.environmentId}' is archived or deleted. Choose an active environment to resume.`,
+        );
+      }
+      env = buildAutoRepoEnvironment({
+        entry,
+        memberId: conn.memberId,
+      });
+    } else {
+      const custom = await this.#store.getWorkspaceEnvironment({
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        environmentId: params.environmentId,
+      });
+      if (!custom || custom.archivedAt !== null) {
+        throw new PolicyError(
+          "ENVIRONMENT_ARCHIVED",
+          `Bound environment '${custom?.name ?? params.environmentId}' is archived or deleted. Choose an active environment to resume.`,
+        );
+      }
+      env = custom;
+    }
+
+    let resolvedWorkingDir = "";
+    let primaryRootRealPaths: string[] | undefined;
+    let zeroPrimary = false;
+    let scratchCwdRequired = false;
+
+    if (env.primaryRepositoryId !== null) {
+      const primaryEntry = activeRepos.find(
+        (e) => e.repository.id === env.primaryRepositoryId,
+      );
+      if (!primaryEntry || primaryEntry.repository.archivedAt !== null) {
+        throw new PolicyError(
+          "ENVIRONMENT_ARCHIVED",
+          `Primary repository for environment '${env.name}' is archived or deleted. Choose an active environment to resume.`,
+        );
+      }
+      const primaryCheckout = primaryEntry.activeCheckout;
+      if (
+        !primaryCheckout ||
+        primaryCheckout.validationState !== "valid" ||
+        primaryCheckout.workspaceConnectionId !== conn.id ||
+        primaryCheckout.memberId !== conn.memberId
+      ) {
+        throw new PolicyError(
+          "CHECKOUT_UNAVAILABLE",
+          `Primary repository '${primaryEntry.repository.name}' has no valid local checkout for environment '${env.name}'`,
+        );
+      }
+      const realPrimaryCheckout = assertGrantedWorkingDir(
+        primaryCheckout.canonicalPath,
+        wsGrantedFolders,
+        { expectedGrantPins },
+      );
+      pinDirectoryIdentity(realPrimaryCheckout);
+      primaryRootRealPaths = [realPrimaryCheckout];
+      if (
+        env.runtimeKind === "git-worktree" &&
+        primaryEntry.repository.kind === "git"
+      ) {
+        try {
+          const worktrees = await listRepositoryWorktrees(
+            realPrimaryCheckout,
+            wsGrantedFolders,
+          );
+          for (const wt of worktrees) {
+            try {
+              const realWt = fs.realpathSync(wt.path);
+              if (!primaryRootRealPaths.includes(realWt)) {
+                primaryRootRealPaths.push(realWt);
+              }
+            } catch {
+              // ignore unresolvable worktree entry
+            }
+          }
+        } catch {
+          // ignore worktree probe error
+        }
+      }
+
+      if (trimmedRequestedDir.length > 0) {
+        const realRequested = assertGrantedWorkingDir(
+          trimmedRequestedDir,
+          wsGrantedFolders,
+          { expectedGrantPins },
+        );
+        const contained = primaryRootRealPaths.some((root) =>
+          isPathContainedWithin(realRequested, root),
+        );
+        if (!contained) {
+          throw new PolicyError(
+            "ENVIRONMENT_SCOPE_VIOLATION",
+            `Requested workingDir "${trimmedRequestedDir}" is outside bound environment '${env.name}' primary checkout`,
+          );
+        }
+        resolvedWorkingDir = realRequested;
+      } else {
+        resolvedWorkingDir = realPrimaryCheckout;
+      }
+    } else if (env.runtimeKind === "scratch") {
+      if (params.isRawScript || trimmedRequestedDir.length > 0) {
+        throw new PolicyError(
+          "ENVIRONMENT_SCOPE_VIOLATION",
+          `Environment '${env.name}' does not permit local script execution or workingDir access`,
+        );
+      }
+      scratchCwdRequired = true;
+    } else {
+      // 0-primary read-only environment
+      if (env.referenceRepositoryIds.length === 0) {
+        throw new PolicyError(
+          "ENVIRONMENT_ARCHIVED",
+          `Read-only environment '${env.name}' has no reference repositories configured`,
+        );
+      }
+      if (params.isRawScript || trimmedRequestedDir.length > 0) {
+        throw new PolicyError(
+          "ENVIRONMENT_SCOPE_VIOLATION",
+          `Read-only environment '${env.name}' does not permit raw script execution or writable workingDir access`,
+        );
+      }
+      zeroPrimary = true;
+      scratchCwdRequired = true;
+    }
+
+    const referenceRoots: ReferenceRepoRoot[] = [];
+    for (const refRepoId of env.referenceRepositoryIds) {
+      const refEntry = activeRepos.find((e) => e.repository.id === refRepoId);
+      if (!refEntry || refEntry.repository.archivedAt !== null) {
+        throw new PolicyError(
+          "ENVIRONMENT_ARCHIVED",
+          `Reference repository '${refRepoId}' for environment '${env.name}' is archived or deleted. Choose an active environment to resume.`,
+        );
+      }
+      const refCheckout = refEntry.activeCheckout;
+      if (
+        !refCheckout ||
+        refCheckout.validationState !== "valid" ||
+        refCheckout.workspaceConnectionId !== conn.id ||
+        refCheckout.memberId !== conn.memberId
+      ) {
+        throw new PolicyError(
+          "CHECKOUT_UNAVAILABLE",
+          `Reference repository '${refEntry.repository.name}' has no valid local checkout for environment '${env.name}'`,
+        );
+      }
+      const realRefPath = assertGrantedWorkingDir(
+        refCheckout.canonicalPath,
+        wsGrantedFolders,
+        { expectedGrantPins },
+      );
+      const pinnedIdentity = pinDirectoryIdentity(realRefPath);
+      referenceRoots.push({
+        repositoryId: refEntry.repository.id,
+        shortTag: refEntry.repository.shortTag,
+        name: refEntry.repository.name,
+        rootPath: realRefPath,
+        pinnedIdentity,
+      });
+    }
+
+    const effectiveMaxMode =
+      env.runtimeKind === "scratch" || zeroPrimary
+        ? "standard"
+        : env.maxLocalApprovalMode;
+    const unattendedCeiling = clampUnattendedApprovalMode(effectiveMaxMode);
+    try {
+      assertLocalApprovalWithinEnvironmentCeiling(env, unattendedCeiling);
+    } catch (err) {
+      if (err instanceof EnvironmentValidationError) {
+        throw new PolicyError(err.code, err.message);
+      }
+      throw err;
+    }
+
+    const environmentKind: EnvironmentKind =
+      env.runtimeKind === "scratch"
+        ? "workspace-only"
+        : env.runtimeKind === "git-worktree"
+          ? "git-worktree"
+          : "granted-folder";
+    const resolvedEffective = resolveEffectiveLocalApprovalMode(
+      environmentKind,
+      unattendedCeiling,
+    );
+    const tightenedAuthority = applyEnvironmentAuthorityOverride(
+      UNATTENDED_AUTHORITY,
+      env.workspaceAuthorityOverride,
+    );
+    const executionPolicy: ExecutionPolicy = {
+      workspaceAuthority: tightenedAuthority,
+      capabilityProfile: resolvedEffective.capabilityProfile,
+      localApprovalMode: resolvedEffective.localApprovalMode,
+    };
+
+    return {
+      environment: env,
+      environmentId: env.id,
+      environmentKind,
+      executionPolicy,
+      capabilityProfile: resolvedEffective.capabilityProfile,
+      localApprovalMode: unattendedCeiling,
+      workingDir: resolvedWorkingDir,
+      ...(primaryRootRealPaths ? { primaryRootRealPaths } : {}),
+      scratchCwdRequired,
+      primaryRepositoryId: env.primaryRepositoryId,
+      referenceRepositoryIds: [...env.referenceRepositoryIds],
+      referenceRoots,
+      zeroPrimary,
+    };
   }
 
   get grantedFolders(): readonly string[] {
@@ -1156,6 +2199,30 @@ export class PairedRunner {
 
   get scopedGrantedFolders(): readonly ScopedGrantedFolder[] {
     return this.#scopedGrantedFolders;
+  }
+
+  getGrantedFoldersForPrincipal(
+    workspaceId: string,
+    memberId?: string | null,
+  ): readonly string[] {
+    if (!this.#hasExplicitScopedGrants) {
+      return this.#grantedFolders;
+    }
+    if (memberId !== undefined) {
+      return resolveScopedGrantedFolderPaths(
+        this.#scopedGrantedFolders,
+        workspaceId,
+        memberId,
+      );
+    }
+    return this.#getGrantedFoldersForWorkspace(workspaceId);
+  }
+
+  getExpectedGrantPinsForPrincipal(
+    workspaceId?: string,
+    memberId?: string | null,
+  ): ReadonlyMap<string, PinnedDirectoryIdentity | Error> {
+    return this.#getExpectedGrantPins(workspaceId, memberId);
   }
 
   #getGrantedFoldersForWorkspace(workspaceId: string): readonly string[] {
@@ -1184,9 +2251,28 @@ export class PairedRunner {
     folders: readonly string[],
     scopedFolders?: readonly ScopedGrantedFolder[],
   ): void {
+    const prevGlobalPins = new Map(this.#pinnedGlobalGrants);
+    const prevScopedPins = new Map<
+      string,
+      Map<string, PinnedDirectoryIdentity | Error>
+    >();
+    for (const [k, v] of this.#pinnedGrantsByPrincipal.entries()) {
+      prevScopedPins.set(k, new Map(v));
+    }
+
     this.#grantedFolders = folders
       .map((f) => f.trim())
       .filter((f) => f.length > 0);
+    const nextGlobal = new Map<string, PinnedDirectoryIdentity | Error>();
+    for (const grantPath of this.#grantedFolders) {
+      const prior = prevGlobalPins.get(grantPath);
+      nextGlobal.set(
+        grantPath,
+        prior !== undefined ? prior : this.#pinGrantPath(grantPath),
+      );
+    }
+    this.#pinnedGlobalGrants = nextGlobal;
+
     if (scopedFolders !== undefined) {
       this.#hasExplicitScopedGrants = true;
       this.#scopedGrantedFolders = scopedFolders
@@ -1204,6 +2290,10 @@ export class PairedRunner {
           path: g.path.trim(),
         }));
       this.#grantedFoldersByPrincipal.clear();
+      const nextScoped = new Map<
+        string,
+        Map<string, PinnedDirectoryIdentity | Error>
+      >();
       for (const grant of this.#scopedGrantedFolders) {
         const key = `${grant.workspaceConnectionId}::${grant.memberId}`;
         const list = this.#grantedFoldersByPrincipal.get(key);
@@ -1212,12 +2302,27 @@ export class PairedRunner {
         } else {
           this.#grantedFoldersByPrincipal.set(key, [grant.path]);
         }
+        let pinMap = nextScoped.get(key);
+        if (!pinMap) {
+          pinMap = new Map<string, PinnedDirectoryIdentity | Error>();
+          nextScoped.set(key, pinMap);
+        }
+        if (!pinMap.has(grant.path)) {
+          const prior = prevScopedPins.get(key)?.get(grant.path);
+          pinMap.set(
+            grant.path,
+            prior !== undefined ? prior : this.#pinGrantPath(grant.path),
+          );
+        }
       }
+      this.#pinnedGrantsByPrincipal = nextScoped;
     } else {
       this.#hasExplicitScopedGrants = false;
       this.#scopedGrantedFolders = [];
       this.#grantedFoldersByPrincipal.clear();
+      this.#pinnedGrantsByPrincipal.clear();
     }
+    void this.hydrateGrantPinsFromStore();
   }
 
   setLocalWorkspace(config: PairedWorkspaceConfig | null): void {
@@ -1336,6 +2441,7 @@ export class PairedRunner {
   ): Promise<void> {
     if (this.#closed) return;
     this.setGrantedFolders(grantedFolders, scopedGrantedFolders);
+    await this.hydrateGrantPinsFromStore();
 
     const incomingIds = new Set(workspaces.map((w) => w.id));
     for (const [id, existing] of this.#workspaces.entries()) {
@@ -1719,6 +2825,80 @@ export class PairedRunner {
     return all;
   }
 
+  async #resolveRunEnvironmentAttribution(
+    workspaceId: string,
+    threadId: string | null,
+    executionTarget?: string | null,
+  ): Promise<{
+    readonly environmentId?: string | null;
+    readonly environmentName?: string | null;
+  }> {
+    if (threadId && this.#store) {
+      const thread = await this.#store.getThread(threadId).catch(() => null);
+      const rev = await this.#store
+        .getActiveEnvironmentRevision(threadId)
+        .catch(() => null);
+      const cfg = thread?.environmentConfig ?? {};
+      const cfgEnvId =
+        typeof cfg["environmentId"] === "string" && cfg["environmentId"].trim()
+          ? cfg["environmentId"].trim()
+          : null;
+      const cfgEnvName =
+        typeof cfg["environmentName"] === "string" &&
+        cfg["environmentName"].trim()
+          ? cfg["environmentName"].trim()
+          : null;
+      const environmentId =
+        rev?.environmentId ??
+        cfgEnvId ??
+        (thread?.environmentKind === "workspace-only"
+          ? BUILTIN_WORKSPACE_ONLY_ENV_ID
+          : null);
+      if (environmentId) {
+        let environmentName = cfgEnvName;
+        if (!environmentName) {
+          if (environmentId === BUILTIN_WORKSPACE_ONLY_ENV_ID) {
+            environmentName = "Business data only";
+          } else {
+            const memberId =
+              this.#connectionRegistry?.getConnection(workspaceId)?.memberId ??
+              "";
+            if (isAutoRepoEnvironmentId(environmentId)) {
+              const repoId = extractRepoIdFromAutoEnvironmentId(environmentId);
+              const repos = await this.#store
+                .listWorkspaceRepositories(workspaceId, memberId, {
+                  includeArchived: true,
+                })
+                .catch(() => []);
+              const repo = repos.find((r) => r.repository.id === repoId);
+              environmentName = repo?.repository.name ?? null;
+            } else {
+              const custom = await this.#store
+                .getWorkspaceEnvironment({
+                  workspaceConnectionId: workspaceId,
+                  memberId,
+                  environmentId,
+                })
+                .catch(() => null);
+              environmentName = custom?.name ?? null;
+            }
+          }
+        }
+        return {
+          environmentId,
+          ...(environmentName ? { environmentName } : {}),
+        };
+      }
+    }
+    if (executionTarget === "cloud") {
+      return {
+        environmentId: BUILTIN_WORKSPACE_ONLY_ENV_ID,
+        environmentName: "Business data only",
+      };
+    }
+    return {};
+  }
+
   async listRuns(
     workspaceId?: string,
     options?: {
@@ -1751,6 +2931,11 @@ export class PairedRunner {
           const threadId = await this.#findProjectedThreadId(rt.config.id, {
             scheduleRunId: run.id,
           });
+          const envAttr = await this.#resolveRunEnvironmentAttribution(
+            rt.config.id,
+            threadId,
+            run.executionTarget,
+          );
           all.push({
             workspaceId: rt.config.id,
             workspaceName: rt.config.name,
@@ -1765,6 +2950,7 @@ export class PairedRunner {
             scheduledRun: run,
             scheduleId: run.scheduleId,
             threadId,
+            ...envAttr,
           });
         }
       }
@@ -1773,6 +2959,11 @@ export class PairedRunner {
           const threadId = await this.#findProjectedThreadId(rt.config.id, {
             agentRunId: run.id,
           });
+          const envAttr = await this.#resolveRunEnvironmentAttribution(
+            rt.config.id,
+            threadId,
+            run.runnerKind,
+          );
           all.push({
             workspaceId: rt.config.id,
             workspaceName: rt.config.name,
@@ -1787,6 +2978,7 @@ export class PairedRunner {
             agentRun: run,
             scheduleId: null,
             threadId,
+            ...envAttr,
           });
         }
       }
@@ -2235,6 +3427,107 @@ export class PairedRunner {
           continue;
         }
 
+        const preReactivateConfigVersion =
+          typeof resumeCtx["configVersion"] === "string" &&
+          resumeCtx["configVersion"].trim()
+            ? resumeCtx["configVersion"].trim()
+            : undefined;
+        const hasExplicitActionBoundEnv =
+          Object.hasOwn(resumeCtx, "boundEnvironmentId") &&
+          resumeCtx["boundEnvironmentId"] !== undefined;
+        const checkpointActionEnvId: string | null | undefined =
+          !hasExplicitActionBoundEnv
+            ? undefined
+            : typeof resumeCtx["boundEnvironmentId"] === "string" &&
+                resumeCtx["boundEnvironmentId"].trim()
+              ? resumeCtx["boundEnvironmentId"].trim()
+              : null;
+        let resolvedActionResumeEnvId: string | null | undefined =
+          checkpointActionEnvId;
+        try {
+          const unifiedActionState =
+            await this.#resolveUnifiedScheduleEnvironmentState(
+              rt.config.id,
+              entry.scheduleId,
+              preReactivateConfigVersion,
+            );
+          const currentEnvId = unifiedActionState.unifiedEnvironmentId;
+          if (hasExplicitActionBoundEnv) {
+            if (checkpointActionEnvId !== null) {
+              if (currentEnvId !== checkpointActionEnvId) {
+                throw new PolicyError(
+                  "DEVICE_EXECUTION_GRANT_REQUIRED",
+                  `Active device execution grant for bound environment '${checkpointActionEnvId}' is missing or revoked on checkpoint resume`,
+                );
+              }
+            } else if (
+              unifiedActionState.grants.length > 0 &&
+              currentEnvId !== null
+            ) {
+              throw new PolicyError(
+                "ENVIRONMENT_SCOPE_VIOLATION",
+                "Automation grants span multiple environments; re-authorize in a single environment.",
+              );
+            }
+          } else {
+            resolvedActionResumeEnvId = currentEnvId ?? undefined;
+          }
+          if (currentEnvId !== null) {
+            await this.#resolveBoundExecutionEnvironment({
+              workspaceId: rt.config.id,
+              environmentId: currentEnvId,
+              requestedWorkingDir: entry.checkpoint.workingDir,
+              isRawScript: entry.checkpoint.remainingSteps.some(
+                (s) => s.kind === "script",
+              ),
+            });
+          }
+        } catch (envErr) {
+          const envFailMsg =
+            envErr instanceof Error
+              ? envErr.message
+              : `Bound environment '${checkpointActionEnvId ?? ""}' is unavailable for checkpoint resume`;
+          this.#hooks.onDiagnostic?.(envFailMsg);
+          await rt.client
+            .callAction(
+              "automations.schedule.reportPaired",
+              {
+                runId: entry.scheduleRunId,
+                leaseToken: entry.leaseToken,
+                ...(pausedReportRejected
+                  ? {}
+                  : { approvalId: entry.approvalId }),
+                exitCode: 1,
+                error: truncateText(envFailMsg, MAX_REPORT_ERROR_CHARS),
+              },
+              `report-env-fail-action-resume:${entry.scheduleRunId}:${entry.approvalId}`,
+            )
+            .catch(() => {});
+          if (entry.threadId && this.#threadHost) {
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: entry.threadId,
+                turnId: `turn-${entry.scheduleRunId}-s${suspendedStepIndex}`,
+                status: "failed",
+                ...(envErr instanceof PolicyError
+                  ? { errorCode: envErr.code }
+                  : {}),
+                errorMessage: envFailMsg,
+              })
+              .catch(() => {});
+          }
+          this.#pausedCheckpoints.delete(entry.approvalId);
+          await this.#removePersistedPausedCheckpoint(entry.approvalId);
+          this.#hooks.onRunUpdate?.({
+            workspaceId: rt.config.id,
+            kind: "scheduled_run",
+            id: entry.scheduleRunId,
+            status: "failed",
+            error: envFailMsg,
+          });
+          continue;
+        }
+
         const reactivateResult = await this.#reactivatePausedScheduleLease({
           rt,
           entry,
@@ -2366,6 +3659,9 @@ export class PairedRunner {
           })),
           totalSteps: entry.checkpoint.totalSteps,
           defaultWorkingDir: entry.checkpoint.workingDir,
+          ...(resolvedActionResumeEnvId !== undefined
+            ? { boundEnvironmentId: resolvedActionResumeEnvId }
+            : {}),
           ...(pausedReportRejected ? {} : { approvalId: entry.approvalId }),
           alreadyApprovedFirstStep: false,
           priorOutputs: [...resumedPriorOutputs, approvalStepOutput],
@@ -2382,6 +3678,106 @@ export class PairedRunner {
       ) {
         let currentEntry = entry;
         let currentResumeCtx = resumeCtx;
+        const preClaimConfigVersion =
+          typeof currentResumeCtx["configVersion"] === "string" &&
+          currentResumeCtx["configVersion"].trim()
+            ? currentResumeCtx["configVersion"].trim()
+            : undefined;
+        const hasExplicitResumeBoundEnv =
+          Object.hasOwn(currentResumeCtx, "boundEnvironmentId") &&
+          currentResumeCtx["boundEnvironmentId"] !== undefined;
+        const checkpointResumeEnvId: string | null | undefined =
+          !hasExplicitResumeBoundEnv
+            ? undefined
+            : typeof currentResumeCtx["boundEnvironmentId"] === "string" &&
+                currentResumeCtx["boundEnvironmentId"].trim()
+              ? currentResumeCtx["boundEnvironmentId"].trim()
+              : null;
+        let resolvedResumeEnvId: string | null | undefined =
+          checkpointResumeEnvId;
+        try {
+          const unifiedResumeState =
+            await this.#resolveUnifiedScheduleEnvironmentState(
+              rt.config.id,
+              currentEntry.scheduleId,
+              preClaimConfigVersion,
+            );
+          const currentEnvId = unifiedResumeState.unifiedEnvironmentId;
+          if (hasExplicitResumeBoundEnv) {
+            if (checkpointResumeEnvId !== null) {
+              if (currentEnvId !== checkpointResumeEnvId) {
+                throw new PolicyError(
+                  "DEVICE_EXECUTION_GRANT_REQUIRED",
+                  `Active device execution grant for bound environment '${checkpointResumeEnvId}' is missing or revoked on checkpoint resume`,
+                );
+              }
+            } else if (
+              unifiedResumeState.grants.length > 0 &&
+              currentEnvId !== null
+            ) {
+              throw new PolicyError(
+                "ENVIRONMENT_SCOPE_VIOLATION",
+                "Automation grants span multiple environments; re-authorize in a single environment.",
+              );
+            }
+          } else {
+            resolvedResumeEnvId = currentEnvId ?? undefined;
+          }
+          if (currentEnvId !== null) {
+            await this.#resolveBoundExecutionEnvironment({
+              workspaceId: rt.config.id,
+              environmentId: currentEnvId,
+              requestedWorkingDir: currentEntry.checkpoint.workingDir,
+              isRawScript: currentEntry.checkpoint.remainingSteps.some(
+                (s) => s.kind === "script",
+              ),
+            });
+          }
+        } catch (envErr) {
+          const envFailMsg =
+            envErr instanceof Error
+              ? envErr.message
+              : `Bound environment '${checkpointResumeEnvId ?? ""}' is unavailable for checkpoint resume`;
+          this.#hooks.onDiagnostic?.(envFailMsg);
+          await rt.client
+            .callAction(
+              "automations.schedule.reportPaired",
+              {
+                runId: currentEntry.scheduleRunId,
+                leaseToken: currentEntry.leaseToken,
+                ...(pausedReportRejected
+                  ? {}
+                  : { approvalId: currentEntry.approvalId }),
+                exitCode: 1,
+                error: truncateText(envFailMsg, MAX_REPORT_ERROR_CHARS),
+              },
+              `report-env-fail-resume:${currentEntry.scheduleRunId}:${currentEntry.approvalId}`,
+            )
+            .catch(() => {});
+          if (currentEntry.threadId && this.#threadHost) {
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: currentEntry.threadId,
+                turnId: `turn-${currentEntry.scheduleRunId}-s${suspendedStepIndex}`,
+                status: "failed",
+                ...(envErr instanceof PolicyError
+                  ? { errorCode: envErr.code }
+                  : {}),
+                errorMessage: envFailMsg,
+              })
+              .catch(() => {});
+          }
+          this.#pausedCheckpoints.delete(currentEntry.approvalId);
+          await this.#removePersistedPausedCheckpoint(currentEntry.approvalId);
+          this.#hooks.onRunUpdate?.({
+            workspaceId: rt.config.id,
+            kind: "scheduled_run",
+            id: currentEntry.scheduleRunId,
+            status: "failed",
+            error: envFailMsg,
+          });
+          continue;
+        }
         let resumed: ClaimApprovalCheckpointResumeResult;
         if (currentResumeCtx["checkpointClaimed"] === true) {
           resumed = {
@@ -2585,6 +3981,9 @@ export class PairedRunner {
           })),
           totalSteps: resumed.checkpoint.totalSteps,
           defaultWorkingDir: resumed.checkpoint.workingDir,
+          ...(resolvedResumeEnvId !== undefined
+            ? { boundEnvironmentId: resolvedResumeEnvId }
+            : {}),
           approvalId: entry.approvalId,
           alreadyApprovedFirstStep: true,
           priorOutputs: resumedPriorOutputs,
@@ -2664,10 +4063,30 @@ export class PairedRunner {
       let projectedThreadId: string | null = null;
       const scriptAbort = new AbortController();
       try {
+        await this.#pinHydrationPromise;
         const wsGrantedFolders = this.#getGrantedFoldersForWorkspace(rt.config.id);
+        const expectedGrantPins = this.#getExpectedGrantPins(rt.config.id);
+        const rawWorkingDir = cfg?.workingDir?.trim() || "";
+        let boundEnv: ResolvedBoundExecutionEnvironment | null = null;
+        if (!rawWorkingDir) {
+          const envGrant = await this.#findActiveEnvironmentGrantForSchedule(
+            rt.config.id,
+            job.id,
+            jobVersion,
+          );
+          if (envGrant?.environmentId) {
+            boundEnv = await this.#resolveBoundExecutionEnvironment({
+              workspaceId: rt.config.id,
+              environmentId: envGrant.environmentId,
+              requestedWorkingDir: null,
+              isRawScript: true,
+            });
+          }
+        }
         const workingDir = resolveRequestedWorkingDir(
-          cfg?.workingDir,
+          rawWorkingDir || boundEnv?.workingDir,
           wsGrantedFolders,
+          expectedGrantPins,
         );
         const spec = assertAllowedScriptSpec(
           {
@@ -2680,7 +4099,16 @@ export class PairedRunner {
           },
           wsGrantedFolders,
         );
-        await this.#assertDeviceGrant({
+        if (cfg?.scriptPath) {
+          const resolvedScriptTarget =
+            spec.command === process.execPath ? spec.args[0]! : spec.command;
+          assertGrantedWorkingDir(
+            path.dirname(resolvedScriptTarget),
+            wsGrantedFolders,
+            { expectedGrantPins },
+          );
+        }
+        const grant = await this.#assertDeviceGrant({
           workspaceId: rt.config.id,
           scheduleId: job.id,
           workingDir,
@@ -2688,6 +4116,38 @@ export class PairedRunner {
           configVersion: jobVersion,
           spec,
         });
+        if (grant?.environmentId && !boundEnv) {
+          boundEnv = await this.#resolveBoundExecutionEnvironment({
+            workspaceId: rt.config.id,
+            environmentId: grant.environmentId,
+            requestedWorkingDir: workingDir,
+            isRawScript: true,
+          });
+        }
+        if (cfg?.scriptPath && boundEnv?.primaryRootRealPaths?.length) {
+          const resolvedScriptTarget =
+            spec.command === process.execPath ? spec.args[0]! : spec.command;
+          let realScriptTarget: string;
+          try {
+            realScriptTarget = fs.realpathSync(resolvedScriptTarget);
+          } catch (err) {
+            throw new PolicyError(
+              "ENVIRONMENT_SCOPE_VIOLATION",
+              `Failed to resolve scriptPath "${resolvedScriptTarget}": ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
+          const contained = boundEnv.primaryRootRealPaths.some((root) =>
+            isPathContainedWithin(realScriptTarget, root),
+          );
+          if (!contained) {
+            throw new PolicyError(
+              "ENVIRONMENT_SCOPE_VIOLATION",
+              `scriptPath "${resolvedScriptTarget}" resolves outside bound environment '${boundEnv.environment.name}' primary checkout`,
+            );
+          }
+        }
         const scriptPrompt =
           job.prompt ||
           `Run script: ${[spec.command, ...spec.args].join(" ").trim()}`;
@@ -2702,6 +4162,23 @@ export class PairedRunner {
           preset: "script",
           turnId,
           prompt: scriptPrompt,
+          ...(boundEnv
+            ? {
+                executionPolicy: boundEnv.executionPolicy,
+                environmentKind: boundEnv.environmentKind,
+                environmentConfig: {
+                  cwd: workingDir,
+                  environmentId: boundEnv.environmentId,
+                  environmentName: boundEnv.environment.name,
+                  ...(boundEnv.primaryRepositoryId
+                    ? { repositoryId: boundEnv.primaryRepositoryId }
+                    : {}),
+                  ...(boundEnv.referenceRepositoryIds.length > 0
+                    ? { referenceRepositoryIds: boundEnv.referenceRepositoryIds }
+                    : {}),
+                },
+              }
+            : {}),
           onInterrupt: () => {
             scriptAbort.abort();
           },
@@ -2882,19 +4359,75 @@ export class PairedRunner {
     readonly workingDir: string;
     readonly timeoutMs: number;
     readonly configVersion?: string | undefined;
-  }): Promise<void> {
+  }): Promise<{
+    readonly grant: DeviceExecutionGrant | null;
+    readonly boundEnv: ResolvedBoundExecutionEnvironment | null;
+    readonly workingDir: string;
+  }> {
     if (!params.configVersion) {
       throw new PolicyError(
         "MISSING_CONFIG_VERSION",
         `Missing configVersion for device execution grant on schedule "${params.scheduleId}"`,
       );
     }
+    await this.#pinHydrationPromise;
     const preset = assertAllowedCliPreset(params.preset);
-    const cwd = assertGrantedWorkingDir(
-      params.workingDir,
-      this.#getGrantedFoldersForWorkspace(params.workspaceId),
-    );
     const cliSpec = resolveCliCommand(preset, this.#cliCommands);
+    const wsGrantedFolders = this.#getGrantedFoldersForWorkspace(
+      params.workspaceId,
+    );
+    const expectedGrantPins = this.#getExpectedGrantPins(params.workspaceId);
+    const rawWorkingDir = params.workingDir.trim();
+
+    if (!rawWorkingDir) {
+      const probeSpec: AllowedScriptSpec = {
+        command: cliSpec.command,
+        args: cliSpec.args ?? [],
+        workingDir: "",
+        shell: false,
+        timeoutMs: params.timeoutMs,
+      };
+      const earlyGrant = await this.#tryResolveDeviceGrantOptional({
+        workspaceId: params.workspaceId,
+        scheduleId: params.scheduleId,
+        workingDir: "",
+        commandIdentity: cliSpec.command,
+        configVersion: params.configVersion,
+        spec: probeSpec,
+      });
+      if (earlyGrant?.environmentId) {
+        const boundEnv = await this.#resolveBoundExecutionEnvironment({
+          workspaceId: params.workspaceId,
+          environmentId: earlyGrant.environmentId,
+          requestedWorkingDir: null,
+          isRawScript: false,
+        });
+        const confirmedGrant = await this.#assertDeviceGrant({
+          workspaceId: params.workspaceId,
+          scheduleId: params.scheduleId,
+          workingDir: boundEnv.workingDir,
+          commandIdentity: cliSpec.command,
+          configVersion: params.configVersion,
+          spec: { ...probeSpec, workingDir: boundEnv.workingDir },
+        });
+        return {
+          grant: confirmedGrant ?? earlyGrant,
+          boundEnv,
+          workingDir: boundEnv.workingDir,
+        };
+      }
+      resolveRequestedWorkingDir(
+        params.workingDir,
+        wsGrantedFolders,
+        expectedGrantPins,
+      );
+    }
+
+    const cwd = resolveRequestedWorkingDir(
+      rawWorkingDir,
+      wsGrantedFolders,
+      expectedGrantPins,
+    );
     const spec: AllowedScriptSpec = {
       command: cliSpec.command,
       args: cliSpec.args ?? [],
@@ -2902,7 +4435,7 @@ export class PairedRunner {
       shell: false,
       timeoutMs: params.timeoutMs,
     };
-    await this.#assertDeviceGrant({
+    const grant = await this.#assertDeviceGrant({
       workspaceId: params.workspaceId,
       scheduleId: params.scheduleId,
       workingDir: cwd,
@@ -2910,6 +4443,20 @@ export class PairedRunner {
       configVersion: params.configVersion,
       spec,
     });
+    let boundEnv: ResolvedBoundExecutionEnvironment | null = null;
+    if (grant?.environmentId) {
+      boundEnv = await this.#resolveBoundExecutionEnvironment({
+        workspaceId: params.workspaceId,
+        environmentId: grant.environmentId,
+        requestedWorkingDir: cwd,
+        isRawScript: false,
+      });
+    }
+    return {
+      grant,
+      boundEnv,
+      workingDir: boundEnv ? boundEnv.workingDir : cwd,
+    };
   }
 
   async #executeScheduledAgentJob(
@@ -2924,26 +4471,44 @@ export class PairedRunner {
         : "1";
     const turnId = `turn-${runId}`;
     let projectedThreadId: string | null = null;
+    let gwSession: {
+      readonly sessionId: string;
+      readonly url: string;
+      readonly token: string;
+    } | null = null;
+    let scratchCwd: string | null = null;
     const jobAbort = new AbortController();
 
     try {
       const cfg = job.scriptConfig;
       const presetRaw = cfg?.commandId ?? "claude";
-      const workingDir = resolveRequestedWorkingDir(
-        cfg?.workingDir,
-        this.#getGrantedFoldersForWorkspace(rt.config.id),
-      );
       const timeoutMs = cfg?.timeoutMs ?? 120_000;
-      await this.#assertCliDeviceGrant({
+      const { boundEnv, workingDir } = await this.#assertCliDeviceGrant({
         workspaceId: rt.config.id,
         scheduleId: job.id,
         preset: presetRaw,
-        workingDir,
+        workingDir: cfg?.workingDir ?? "",
         timeoutMs,
         configVersion: jobVersion,
       });
       const prompt = job.prompt || `Scheduled run for ${job.name}`;
+      const envConfigForTurn: Record<string, unknown> | undefined = boundEnv
+        ? {
+            ...(boundEnv.scratchCwdRequired ? {} : { cwd: workingDir }),
+            environmentId: boundEnv.environmentId,
+            environmentName: boundEnv.environment.name,
+            ...(boundEnv.zeroPrimary ? { zeroPrimary: true } : {}),
+            ...(boundEnv.primaryRepositoryId
+              ? { repositoryId: boundEnv.primaryRepositoryId }
+              : {}),
+            ...(boundEnv.referenceRepositoryIds.length > 0
+              ? { referenceRepositoryIds: boundEnv.referenceRepositoryIds }
+              : {}),
+          }
+        : undefined;
+
       // Scheduled CLI/agent jobs without an oe_run_ token MUST NOT receive an oe_user_ gateway session.
+      // When bound to an environment with referenceRepos, issue a referenceOnly gateway session (oe_ref_* only).
       const projected = await this.#projectScheduledThreadTurn({
         workspaceConnectionId: rt.config.id,
         scheduleId: job.id,
@@ -2951,16 +4516,55 @@ export class PairedRunner {
         runId,
         threadMode: job.threadMode,
         threadKey: job.threadKey,
-        workingDir,
+        workingDir: boundEnv?.scratchCwdRequired ? null : workingDir,
         preset: presetRaw,
         turnId,
         prompt,
+        ...(boundEnv
+          ? {
+              executionPolicy: boundEnv.executionPolicy,
+              environmentKind: boundEnv.environmentKind,
+              environmentConfig: envConfigForTurn,
+            }
+          : {}),
         onInterrupt: () => {
           jobAbort.abort();
+          if (gwSession) {
+            this.#gateway?.revokeSession(gwSession.sessionId);
+          }
         },
       });
       projectedThreadId = projected?.threadId ?? null;
       const turnSignal = projected?.abortController.signal;
+
+      if (boundEnv && boundEnv.referenceRoots.length > 0 && this.#gateway && this.#connectionRegistry) {
+        const refThreadId = projectedThreadId ?? `paired-schedule-ref:${runId}`;
+        gwSession = await this.#issueUnattendedGatewaySession({
+          workspaceConnectionId: rt.config.id,
+          threadId: refThreadId,
+          turnId,
+          triggerKind: "scheduled",
+          prompt,
+          workingDir: boundEnv.scratchCwdRequired ? null : workingDir,
+          executionPolicy: boundEnv.executionPolicy,
+          environmentKind: boundEnv.environmentKind,
+          environmentConfig: envConfigForTurn,
+          referenceRoots: boundEnv.referenceRoots,
+          referenceOnly: true,
+          skipThreadTurnCreation: Boolean(projectedThreadId),
+        });
+      }
+
+      let effectiveCwd = workingDir;
+      let skipCwdGrantCheck = false;
+      if (boundEnv?.scratchCwdRequired) {
+        scratchCwd = await mkdtemp(
+          path.join(this.#tempRoot ?? tmpdir(), "oe-desktop-scratch-"),
+        );
+        await chmod(scratchCwd, 0o700);
+        effectiveCwd = scratchCwd;
+        skipCwdGrantCheck = true;
+      }
 
       const outcome = await this.#withLeaseRenewal(
         rt,
@@ -2972,7 +4576,13 @@ export class PairedRunner {
             workspaceId: rt.config.id,
             preset: presetRaw,
             prompt,
-            workingDir,
+            workingDir: effectiveCwd,
+            skipCwdGrantCheck,
+            capabilityProfile: boundEnv?.capabilityProfile ?? "code-execution",
+            localApprovalMode: boundEnv?.localApprovalMode ?? "accept-edits",
+            hasBoundEnvironment: Boolean(boundEnv),
+            mcpUrl: gwSession?.url,
+            runToken: gwSession?.token,
             timeoutMs,
             threadId: projectedThreadId,
             signal: turnSignal
@@ -2991,6 +4601,9 @@ export class PairedRunner {
         {
           abortController: jobAbort,
           onLeaseLost: async () => {
+            if (gwSession) {
+              this.#gateway?.revokeSession(gwSession.sessionId);
+            }
             if (projectedThreadId && this.#threadHost) {
               await this.#threadHost
                 .finishProjectedTurn({
@@ -3099,6 +4712,13 @@ export class PairedRunner {
         status: "failed",
         error: errorMsg,
       });
+    } finally {
+      if (gwSession) {
+        this.#gateway?.revokeSession(gwSession.sessionId);
+      }
+      if (scratchCwd) {
+        await rm(scratchCwd, { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
 
@@ -3116,6 +4736,7 @@ export class PairedRunner {
     readonly steps: readonly ScheduledScriptStep[];
     readonly totalSteps: number;
     readonly defaultWorkingDir?: string | null | undefined;
+    readonly boundEnvironmentId?: string | null | undefined;
     readonly approvalId?: string | undefined;
     readonly alreadyApprovedFirstStep: boolean;
     readonly priorOutputs?: readonly string[] | undefined;
@@ -3216,6 +4837,7 @@ export class PairedRunner {
     readonly steps: readonly ScheduledScriptStep[];
     readonly totalSteps: number;
     readonly defaultWorkingDir?: string | null | undefined;
+    readonly boundEnvironmentId?: string | null | undefined;
     readonly approvalId?: string | undefined;
     readonly alreadyApprovedFirstStep: boolean;
     readonly priorOutputs?: readonly string[] | undefined;
@@ -3265,12 +4887,66 @@ export class PairedRunner {
             params.steps[0].spec["workingDir"].trim()
           ? params.steps[0].spec["workingDir"].trim()
           : null;
-    let validatedPipelineCwd: string | null = null;
-    if (pipelineCwdCandidate) {
+    await this.#pinHydrationPromise;
+    const wsGrantedFoldersForPipeline = this.#getGrantedFoldersForWorkspace(
+      params.rt.config.id,
+    );
+    const expectedGrantPinsForPipeline = this.#getExpectedGrantPins(
+      params.rt.config.id,
+    );
+    const unifiedPipelineState =
+      await this.#resolveUnifiedScheduleEnvironmentState(
+        params.rt.config.id,
+        params.scheduleId,
+        params.configVersion,
+      );
+    const scheduleEnvGrant = unifiedPipelineState.unifiedEnvironmentId
+      ? (unifiedPipelineState.grants.find(
+          (g) => g.environmentId === unifiedPipelineState.unifiedEnvironmentId,
+        ) ?? null)
+      : null;
+    if (
+      params.boundEnvironmentId &&
+      (!scheduleEnvGrant ||
+        scheduleEnvGrant.environmentId !== params.boundEnvironmentId)
+    ) {
+      throw new PolicyError(
+        "DEVICE_EXECUTION_GRANT_REQUIRED",
+        `Active device execution grant for bound environment '${params.boundEnvironmentId}' is missing or revoked`,
+      );
+    }
+    if (
+      params.boundEnvironmentId !== undefined &&
+      unifiedPipelineState.grants.length > 0 &&
+      unifiedPipelineState.unifiedEnvironmentId !== params.boundEnvironmentId
+    ) {
+      throw new PolicyError(
+        "ENVIRONMENT_SCOPE_VIOLATION",
+        "Automation grants span multiple environments; re-authorize in a single environment.",
+      );
+    }
+    const pipelineBoundEnvironmentId: string | null =
+      params.boundEnvironmentId !== undefined
+        ? (params.boundEnvironmentId ?? null)
+        : unifiedPipelineState.unifiedEnvironmentId;
+    let pipelineBoundEnv: ResolvedBoundExecutionEnvironment | null = null;
+    if (scheduleEnvGrant?.environmentId) {
+      pipelineBoundEnv = await this.#resolveBoundExecutionEnvironment({
+        workspaceId: params.rt.config.id,
+        environmentId: scheduleEnvGrant.environmentId,
+        requestedWorkingDir: pipelineCwdCandidate,
+        isRawScript: params.steps.some((s) => s.kind === "script"),
+      });
+    }
+    let validatedPipelineCwd: string | null = pipelineBoundEnv
+      ? pipelineBoundEnv.workingDir || null
+      : null;
+    if (!pipelineBoundEnv && pipelineCwdCandidate) {
       try {
         validatedPipelineCwd = assertGrantedWorkingDir(
           pipelineCwdCandidate,
-          this.#getGrantedFoldersForWorkspace(params.rt.config.id),
+          wsGrantedFoldersForPipeline,
+          { expectedGrantPins: expectedGrantPinsForPipeline },
         );
       } catch {
         validatedPipelineCwd = null;
@@ -3284,14 +4960,34 @@ export class PairedRunner {
             params.scheduleName?.trim() ||
             `Pipeline ${effectivePipelineKey || params.scheduleRunId}`,
           workspaceConnectionId: params.rt.config.id,
-          executionPolicy: validatedPipelineCwd
-            ? UNATTENDED_GRANTED_FOLDER_POLICY
-            : UNATTENDED_WORKSPACE_POLICY,
-          environmentKind: validatedPipelineCwd
-            ? "granted-folder"
-            : "workspace-only",
+          executionPolicy:
+            pipelineBoundEnv?.executionPolicy ??
+            (validatedPipelineCwd
+              ? UNATTENDED_GRANTED_FOLDER_POLICY
+              : UNATTENDED_WORKSPACE_POLICY),
+          environmentKind:
+            pipelineBoundEnv?.environmentKind ??
+            (validatedPipelineCwd ? "granted-folder" : "workspace-only"),
           environmentConfig: {
             ...(validatedPipelineCwd ? { cwd: validatedPipelineCwd } : {}),
+            ...(pipelineBoundEnv
+              ? {
+                  environmentId: pipelineBoundEnv.environmentId,
+                  environmentName: pipelineBoundEnv.environment.name,
+                  ...(pipelineBoundEnv.zeroPrimary
+                    ? { zeroPrimary: true }
+                    : {}),
+                  ...(pipelineBoundEnv.primaryRepositoryId
+                    ? { repositoryId: pipelineBoundEnv.primaryRepositoryId }
+                    : {}),
+                  ...(pipelineBoundEnv.referenceRepositoryIds.length > 0
+                    ? {
+                        referenceRepositoryIds:
+                          pipelineBoundEnv.referenceRepositoryIds,
+                      }
+                    : {}),
+                }
+              : {}),
             preset: "script",
             providerId: "script",
           },
@@ -3491,6 +5187,7 @@ export class PairedRunner {
           validatedWd = assertGrantedWorkingDir(
             rawWd,
             this.#getGrantedFoldersForWorkspace(params.rt.config.id),
+            { expectedGrantPins: expectedGrantPinsForPipeline },
           );
         }
 
@@ -3517,6 +5214,7 @@ export class PairedRunner {
           })),
           resumeContext: {
             outputs,
+            boundEnvironmentId: pipelineBoundEnvironmentId,
             ...(params.configVersion
               ? { configVersion: params.configVersion }
               : {}),
@@ -3656,22 +5354,36 @@ export class PairedRunner {
           const wsGrantedFolders = this.#getGrantedFoldersForWorkspace(
             params.rt.config.id,
           );
-          const workingDir = resolveRequestedWorkingDir(
-            typeof step.spec["workingDir"] === "string"
+          const rawStepWorkingDir =
+            (typeof step.spec["workingDir"] === "string"
               ? step.spec["workingDir"]
-              : params.defaultWorkingDir,
+              : params.defaultWorkingDir
+            )?.trim() || "";
+          let stepBoundEnv = pipelineBoundEnv;
+          if (!rawStepWorkingDir && stepBoundEnv) {
+            stepBoundEnv = await this.#resolveBoundExecutionEnvironment({
+              workspaceId: params.rt.config.id,
+              environmentId: stepBoundEnv.environmentId,
+              requestedWorkingDir: null,
+              isRawScript: true,
+            });
+          }
+          const workingDir = resolveRequestedWorkingDir(
+            rawStepWorkingDir || stepBoundEnv?.workingDir,
             wsGrantedFolders,
+            expectedGrantPinsForPipeline,
           );
+          const rawScriptPath =
+            typeof step.spec["scriptPath"] === "string"
+              ? step.spec["scriptPath"]
+              : undefined;
           const spec = assertAllowedScriptSpec(
             {
               command:
                 typeof step.spec["command"] === "string"
                   ? step.spec["command"]
                   : undefined,
-              scriptPath:
-                typeof step.spec["scriptPath"] === "string"
-                  ? step.spec["scriptPath"]
-                  : undefined,
+              scriptPath: rawScriptPath,
               args: Array.isArray(step.spec["args"])
                 ? (step.spec["args"] as string[])
                 : undefined,
@@ -3687,13 +5399,22 @@ export class PairedRunner {
             },
             wsGrantedFolders,
           );
+          if (rawScriptPath) {
+            const resolvedScriptTarget =
+              spec.command === process.execPath ? spec.args[0]! : spec.command;
+            assertGrantedWorkingDir(
+              path.dirname(resolvedScriptTarget),
+              wsGrantedFolders,
+              { expectedGrantPins: expectedGrantPinsForPipeline },
+            );
+          }
           if (!params.configVersion) {
             throw new PolicyError(
               "MISSING_CONFIG_VERSION",
               `Missing configVersion for device execution grant on schedule "${params.scheduleId}"`,
             );
           }
-          await this.#assertDeviceGrant({
+          const stepGrant = await this.#assertDeviceGrant({
             workspaceId: params.rt.config.id,
             scheduleId: params.scheduleId,
             workingDir,
@@ -3701,6 +5422,54 @@ export class PairedRunner {
             configVersion: params.configVersion,
             spec,
           });
+          const stepUnifiedState =
+            await this.#resolveUnifiedScheduleEnvironmentState(
+              params.rt.config.id,
+              params.scheduleId,
+              params.configVersion,
+            );
+          if (
+            (stepUnifiedState.grants.length > 0 ||
+              pipelineBoundEnvironmentId !== null) &&
+            (stepGrant?.environmentId ?? null) !== pipelineBoundEnvironmentId
+          ) {
+            throw new PolicyError(
+              "ENVIRONMENT_SCOPE_VIOLATION",
+              "Automation grants span multiple environments; re-authorize in a single environment.",
+            );
+          }
+          if (stepGrant?.environmentId) {
+            stepBoundEnv = await this.#resolveBoundExecutionEnvironment({
+              workspaceId: params.rt.config.id,
+              environmentId: stepGrant.environmentId,
+              requestedWorkingDir: workingDir,
+              isRawScript: true,
+            });
+          }
+          if (rawScriptPath && stepBoundEnv?.primaryRootRealPaths?.length) {
+            const resolvedScriptTarget =
+              spec.command === process.execPath ? spec.args[0]! : spec.command;
+            let realScriptTarget: string;
+            try {
+              realScriptTarget = fs.realpathSync(resolvedScriptTarget);
+            } catch (err) {
+              throw new PolicyError(
+                "ENVIRONMENT_SCOPE_VIOLATION",
+                `Failed to resolve scriptPath "${resolvedScriptTarget}": ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            }
+            const contained = stepBoundEnv.primaryRootRealPaths.some((root) =>
+              isPathContainedWithin(realScriptTarget, root),
+            );
+            if (!contained) {
+              throw new PolicyError(
+                "ENVIRONMENT_SCOPE_VIOLATION",
+                `scriptPath "${resolvedScriptTarget}" resolves outside bound environment '${stepBoundEnv.environment.name}' primary checkout`,
+              );
+            }
+          }
           const res = await spawnScrubbedProcess({
             command: spec.command,
             args: spec.args,
@@ -3823,12 +5592,10 @@ export class PairedRunner {
               .catch(() => {});
           }
         } else if (step.kind === "cli") {
-          const workingDir = resolveRequestedWorkingDir(
+          const rawCliWorkingDir =
             typeof step.spec["workingDir"] === "string"
               ? step.spec["workingDir"]
-              : params.defaultWorkingDir,
-            this.#getGrantedFoldersForWorkspace(params.rt.config.id),
-          );
+              : (params.defaultWorkingDir ?? "");
           const preset =
             typeof step.spec["preset"] === "string"
               ? step.spec["preset"]
@@ -3837,19 +5604,56 @@ export class PairedRunner {
             typeof step.spec["timeoutMs"] === "number"
               ? step.spec["timeoutMs"]
               : 120_000;
-          await this.#assertCliDeviceGrant({
-            workspaceId: params.rt.config.id,
-            scheduleId: params.scheduleId,
-            preset,
-            workingDir,
-            timeoutMs,
-            configVersion: params.configVersion,
-          });
+          const { boundEnv: stepBoundEnv, workingDir } =
+            await this.#assertCliDeviceGrant({
+              workspaceId: params.rt.config.id,
+              scheduleId: params.scheduleId,
+              preset,
+              workingDir: rawCliWorkingDir,
+              timeoutMs,
+              configVersion: params.configVersion,
+            });
+          const stepCliUnifiedState =
+            await this.#resolveUnifiedScheduleEnvironmentState(
+              params.rt.config.id,
+              params.scheduleId,
+              params.configVersion,
+            );
+          if (
+            (stepCliUnifiedState.grants.length > 0 ||
+              pipelineBoundEnvironmentId !== null) &&
+            (stepBoundEnv?.environmentId ?? null) !== pipelineBoundEnvironmentId
+          ) {
+            throw new PolicyError(
+              "ENVIRONMENT_SCOPE_VIOLATION",
+              "Automation grants span multiple environments; re-authorize in a single environment.",
+            );
+          }
           const stepPrompt =
             typeof step.spec["prompt"] === "string"
               ? step.spec["prompt"]
               : step.title;
+          const stepEnvConfig: Record<string, unknown> | undefined = stepBoundEnv
+            ? {
+                ...(stepBoundEnv.scratchCwdRequired
+                  ? {}
+                  : { cwd: workingDir }),
+                environmentId: stepBoundEnv.environmentId,
+                environmentName: stepBoundEnv.environment.name,
+                ...(stepBoundEnv.zeroPrimary ? { zeroPrimary: true } : {}),
+                ...(stepBoundEnv.primaryRepositoryId
+                  ? { repositoryId: stepBoundEnv.primaryRepositoryId }
+                  : {}),
+                ...(stepBoundEnv.referenceRepositoryIds.length > 0
+                  ? {
+                      referenceRepositoryIds:
+                        stepBoundEnv.referenceRepositoryIds,
+                    }
+                  : {}),
+              }
+            : undefined;
           // Scheduled CLI steps without an oe_run_ token MUST NOT receive an oe_user_ gateway session.
+          // When bound to an environment with referenceRepos, issue a referenceOnly gateway session (oe_ref_* only).
           let fallbackCliThreadId: string | null = pipelineThreadId;
           if (!stepProjected) {
             const legacyProjected = await this.#projectScheduledThreadTurn({
@@ -3859,26 +5663,99 @@ export class PairedRunner {
               runId: params.scheduleRunId,
               threadMode: params.threadMode,
               threadKey: params.threadKey,
-              workingDir,
+              workingDir: stepBoundEnv?.scratchCwdRequired ? null : workingDir,
               preset,
               turnId: stepTurnId,
               prompt: stepPrompt,
+              ...(stepBoundEnv
+                ? {
+                    executionPolicy: stepBoundEnv.executionPolicy,
+                    environmentKind: stepBoundEnv.environmentKind,
+                    environmentConfig: stepEnvConfig,
+                  }
+                : {}),
             }).catch(() => null);
             fallbackCliThreadId = legacyProjected?.threadId ?? null;
           }
-          const outcome = await this.#runCliExecution({
-            workspaceId: params.rt.config.id,
-            preset,
-            prompt: stepPrompt,
-            workingDir,
-            model:
-              typeof step.spec["model"] === "string"
-                ? step.spec["model"]
-                : undefined,
-            timeoutMs,
-            signal: stepComposedSignal,
-            threadId: fallbackCliThreadId,
-          });
+          let stepGwSession: {
+            readonly sessionId: string;
+            readonly url: string;
+            readonly token: string;
+          } | null = null;
+          let stepScratchCwd: string | null = null;
+          let outcome: {
+            readonly exitCode: number;
+            readonly stdout: string;
+            readonly error?: string | undefined;
+          };
+          try {
+            if (
+              stepBoundEnv &&
+              stepBoundEnv.referenceRoots.length > 0 &&
+              this.#gateway &&
+              this.#connectionRegistry
+            ) {
+              const refThreadId =
+                fallbackCliThreadId ??
+                `paired-schedule-ref:${params.scheduleRunId}-s${stepIndex}`;
+              stepGwSession = await this.#issueUnattendedGatewaySession({
+                workspaceConnectionId: params.rt.config.id,
+                threadId: refThreadId,
+                turnId: stepTurnId,
+                triggerKind: "scheduled",
+                prompt: stepPrompt,
+                workingDir: stepBoundEnv.scratchCwdRequired
+                  ? null
+                  : workingDir,
+                executionPolicy: stepBoundEnv.executionPolicy,
+                environmentKind: stepBoundEnv.environmentKind,
+                environmentConfig: stepEnvConfig,
+                referenceRoots: stepBoundEnv.referenceRoots,
+                referenceOnly: true,
+                skipThreadTurnCreation: Boolean(fallbackCliThreadId),
+              });
+            }
+            let effectiveCliCwd = workingDir;
+            let skipCliGrantCheck = false;
+            if (stepBoundEnv?.scratchCwdRequired) {
+              stepScratchCwd = await mkdtemp(
+                path.join(this.#tempRoot ?? tmpdir(), "oe-desktop-scratch-"),
+              );
+              await chmod(stepScratchCwd, 0o700);
+              effectiveCliCwd = stepScratchCwd;
+              skipCliGrantCheck = true;
+            }
+            outcome = await this.#runCliExecution({
+              workspaceId: params.rt.config.id,
+              preset,
+              prompt: stepPrompt,
+              workingDir: effectiveCliCwd,
+              skipCwdGrantCheck: skipCliGrantCheck,
+              capabilityProfile:
+                stepBoundEnv?.capabilityProfile ?? "code-execution",
+              localApprovalMode:
+                stepBoundEnv?.localApprovalMode ?? "accept-edits",
+              hasBoundEnvironment: Boolean(stepBoundEnv),
+              mcpUrl: stepGwSession?.url,
+              runToken: stepGwSession?.token,
+              model:
+                typeof step.spec["model"] === "string"
+                  ? step.spec["model"]
+                  : undefined,
+              timeoutMs,
+              signal: stepComposedSignal,
+              threadId: fallbackCliThreadId,
+            });
+          } finally {
+            if (stepGwSession) {
+              this.#gateway?.revokeSession(stepGwSession.sessionId);
+            }
+            if (stepScratchCwd) {
+              await rm(stepScratchCwd, { recursive: true, force: true }).catch(
+                () => {},
+              );
+            }
+          }
           if (fallbackCliThreadId && this.#threadHost && stepProjected) {
             await this.#threadHost
               .appendProjectedOutput({
@@ -3984,6 +5861,65 @@ export class PairedRunner {
               `Pipeline action "${actionName}" is not permitted in automated script steps`,
             );
           }
+          const currentActionUnifiedState =
+            await this.#resolveUnifiedScheduleEnvironmentState(
+              params.rt.config.id,
+              params.scheduleId,
+              params.configVersion,
+            );
+          const currentEnvGrant = currentActionUnifiedState.unifiedEnvironmentId
+            ? (currentActionUnifiedState.grants.find(
+                (g) =>
+                  g.environmentId ===
+                  currentActionUnifiedState.unifiedEnvironmentId,
+              ) ?? null)
+            : null;
+          if (
+            (params.boundEnvironmentId || pipelineBoundEnv) &&
+            (!currentEnvGrant ||
+              (params.boundEnvironmentId &&
+                currentEnvGrant.environmentId !== params.boundEnvironmentId))
+          ) {
+            throw new PolicyError(
+              "DEVICE_EXECUTION_GRANT_REQUIRED",
+              `Active device execution grant for bound environment '${
+                params.boundEnvironmentId ?? pipelineBoundEnv?.environmentId ?? ""
+              }' is missing or revoked before action step`,
+            );
+          }
+          if (
+            (currentActionUnifiedState.grants.length > 0 ||
+              pipelineBoundEnvironmentId !== null) &&
+            (currentEnvGrant?.environmentId ?? null) !==
+              pipelineBoundEnvironmentId
+          ) {
+            throw new PolicyError(
+              "ENVIRONMENT_SCOPE_VIOLATION",
+              "Automation grants span multiple environments; re-authorize in a single environment.",
+            );
+          }
+          let actionBoundEnv: ResolvedBoundExecutionEnvironment | null = null;
+          if (currentEnvGrant?.environmentId) {
+            actionBoundEnv = await this.#resolveBoundExecutionEnvironment({
+              workspaceId: params.rt.config.id,
+              environmentId: currentEnvGrant.environmentId,
+              requestedWorkingDir: null,
+              isRawScript: false,
+            });
+            const actionRiskTier =
+              await this.#resolveAuthoritativeActionRiskTier(
+                params.rt.client,
+                actionName,
+                actionBoundEnv.environment.name,
+                stepComposedSignal,
+              );
+            assertPipelineActionAllowedByAuthority({
+              actionName,
+              tier: actionRiskTier,
+              authority: actionBoundEnv.executionPolicy.workspaceAuthority,
+              environmentName: actionBoundEnv.environment.name,
+            });
+          }
           const res = await params.rt.client.callAction(
             actionName,
             step.spec["input"] ?? {},
@@ -4068,6 +6004,9 @@ export class PairedRunner {
               suspendedStepIndex: stepIndex,
               suspendedStepTitle: step.title,
               suspendedAction: actionName,
+              boundEnvironmentId:
+                (actionBoundEnv ?? pipelineBoundEnv)?.environmentId ??
+                pipelineBoundEnvironmentId,
               ...(pendingOutcome.autoRunsAt
                 ? { autoRunsAt: pendingOutcome.autoRunsAt }
                 : {}),
@@ -4321,6 +6260,7 @@ export class PairedRunner {
       readonly url: string;
       readonly token: string;
     } | null = null;
+    let scratchCwd: string | null = null;
     const threadId = `paired-agent:${run.id}`;
     const turnId = `turn-${run.id}`;
     const runAbort = new AbortController();
@@ -4328,17 +6268,13 @@ export class PairedRunner {
     let threadProjected = false;
 
     try {
-      const workingDir = resolveRequestedWorkingDir(
-        request.cliWorkingDir,
-        this.#getGrantedFoldersForWorkspace(rt.config.id),
-      );
       const preset = request.cliPreset ?? "claude";
       const timeoutMs = request.cliTimeoutMs ?? 120_000;
-      await this.#assertCliDeviceGrant({
+      const { boundEnv, workingDir } = await this.#assertCliDeviceGrant({
         workspaceId: rt.config.id,
         scheduleId: `agent-run:${run.id}`,
         preset,
-        workingDir,
+        workingDir: request.cliWorkingDir ?? "",
         timeoutMs,
         configVersion: String((run as { version?: number }).version ?? "1"),
       });
@@ -4350,14 +6286,37 @@ export class PairedRunner {
         .filter(Boolean)
         .join("\n\n");
 
+      const effectiveExecutionPolicy =
+        boundEnv?.executionPolicy ?? UNATTENDED_GRANTED_FOLDER_POLICY;
+      const effectiveEnvKind: EnvironmentKind =
+        boundEnv?.environmentKind ?? "granted-folder";
+      const effectiveEnvConfig: Record<string, unknown> = {
+        ...(boundEnv?.scratchCwdRequired ? {} : { cwd: workingDir }),
+        ...(boundEnv
+          ? {
+              environmentId: boundEnv.environmentId,
+              environmentName: boundEnv.environment.name,
+              ...(boundEnv.zeroPrimary ? { zeroPrimary: true } : {}),
+              ...(boundEnv.primaryRepositoryId
+                ? { repositoryId: boundEnv.primaryRepositoryId }
+                : {}),
+              ...(boundEnv.referenceRepositoryIds.length > 0
+                ? { referenceRepositoryIds: boundEnv.referenceRepositoryIds }
+                : {}),
+            }
+          : {}),
+        preset,
+        providerId: preset,
+      };
+
       if (this.#threadHost) {
         await this.#threadHost.ensureAutomationThread({
           threadId,
           title: `Agent run · ${request.agentId}`,
           workspaceConnectionId: rt.config.id,
-          executionPolicy: UNATTENDED_GRANTED_FOLDER_POLICY,
-          environmentKind: "granted-folder",
-          environmentConfig: { cwd: workingDir, preset, providerId: preset },
+          executionPolicy: effectiveExecutionPolicy,
+          environmentKind: effectiveEnvKind,
+          environmentConfig: effectiveEnvConfig,
           originKind: "agent_run",
           originRef: request.agentId,
           agentRunId: run.id,
@@ -4394,12 +6353,18 @@ export class PairedRunner {
           turnId,
           triggerKind: "agent_run",
           prompt,
-          workingDir,
+          workingDir: boundEnv?.scratchCwdRequired ? null : workingDir,
           upstreamClient: scopedUpstreamClient,
           actorKind: "agent",
           agentId: request.agentId,
           runId: run.id,
           skipThreadTurnCreation: threadProjected,
+          executionPolicy: effectiveExecutionPolicy,
+          environmentKind: effectiveEnvKind,
+          environmentConfig: effectiveEnvConfig,
+          ...(boundEnv && boundEnv.referenceRoots.length > 0
+            ? { referenceRoots: boundEnv.referenceRoots }
+            : {}),
         });
       }
 
@@ -4423,6 +6388,17 @@ export class PairedRunner {
         effectiveRunToken = runToken;
       }
 
+      let effectiveCwd = workingDir;
+      let skipCwdGrantCheck = false;
+      if (boundEnv?.scratchCwdRequired) {
+        scratchCwd = await mkdtemp(
+          path.join(this.#tempRoot ?? tmpdir(), "oe-desktop-scratch-"),
+        );
+        await chmod(scratchCwd, 0o700);
+        effectiveCwd = scratchCwd;
+        skipCwdGrantCheck = true;
+      }
+
       const outcome = await this.#withLeaseRenewal(
         rt,
         "agent",
@@ -4433,7 +6409,11 @@ export class PairedRunner {
             workspaceId: rt.config.id,
             preset,
             prompt,
-            workingDir,
+            workingDir: effectiveCwd,
+            skipCwdGrantCheck,
+            capabilityProfile: boundEnv?.capabilityProfile ?? "code-execution",
+            localApprovalMode: boundEnv?.localApprovalMode ?? "accept-edits",
+            hasBoundEnvironment: Boolean(boundEnv),
             mcpUrl: effectiveMcpUrl,
             runToken: effectiveRunToken,
             model: request.model,
@@ -4589,6 +6569,9 @@ export class PairedRunner {
       if (gwSession) {
         this.#gateway?.revokeSession(gwSession.sessionId);
       }
+      if (scratchCwd) {
+        await rm(scratchCwd, { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
 
@@ -4597,6 +6580,10 @@ export class PairedRunner {
     readonly preset: string;
     readonly prompt: string;
     readonly workingDir: string;
+    readonly skipCwdGrantCheck?: boolean | undefined;
+    readonly capabilityProfile?: CapabilityProfile | undefined;
+    readonly localApprovalMode?: "standard" | "accept-edits" | undefined;
+    readonly hasBoundEnvironment?: boolean | undefined;
     readonly mcpUrl?: string | undefined;
     readonly runToken?: string | undefined;
     readonly model?: string | undefined;
@@ -4611,10 +6598,19 @@ export class PairedRunner {
     readonly error?: string | undefined;
   }> {
     const preset = assertAllowedCliPreset(params.preset);
+    const capabilityProfile = params.capabilityProfile ?? "code-execution";
+    const localApprovalMode = clampUnattendedApprovalMode(
+      params.localApprovalMode ?? "accept-edits",
+    );
     const grantedFolders = params.workspaceId
       ? this.#getGrantedFoldersForWorkspace(params.workspaceId)
       : this.#grantedFolders;
-    const cwd = assertGrantedWorkingDir(params.workingDir, grantedFolders);
+    const expectedGrantPins = this.#getExpectedGrantPins(params.workspaceId);
+    const cwd = params.skipCwdGrantCheck
+      ? params.workingDir
+      : assertGrantedWorkingDir(params.workingDir, grantedFolders, {
+          expectedGrantPins,
+        });
     const spec = resolveCliCommand(preset, this.#cliCommands);
     const tempDir = await mkdtemp(
       path.join(this.#tempRoot ?? tmpdir(), "oe-desktop-cli-"),
@@ -4622,6 +6618,12 @@ export class PairedRunner {
 
     try {
       await chmod(tempDir, 0o700);
+      let isolatedHome: string | undefined;
+      if (params.skipCwdGrantCheck) {
+        isolatedHome = path.join(tempDir, "home");
+        await mkdir(isolatedHome, { recursive: true });
+        await chmod(isolatedHome, 0o700);
+      }
       let mcpConfigPath: string | undefined;
       if (params.mcpUrl && params.runToken) {
         mcpConfigPath = path.join(tempDir, "mcp-config.json");
@@ -4648,13 +6650,19 @@ export class PairedRunner {
         preset,
         spec,
         prompt: params.prompt,
+        capabilityProfile,
+        localApprovalMode,
+        hasBoundEnvironment: params.hasBoundEnvironment,
         mcpConfigPath,
         mcpUrl: params.mcpUrl,
         model: params.model,
       });
       const env = buildScrubbedEnv({
         tempDir,
+        isolatedHome,
         preset,
+        capabilityProfile,
+        localApprovalMode,
         mcpConfigPath,
         agentId: params.agentId,
         runId: params.runId,

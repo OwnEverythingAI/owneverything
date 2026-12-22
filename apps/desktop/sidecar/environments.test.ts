@@ -8,11 +8,13 @@ import {
   buildAutoRepoEnvironment,
   buildBuiltinWorkspaceOnlyEnvironment,
   buildDraftSelectionForEnvironment,
+  clampUnattendedApprovalMode,
   extractRepoIdFromAutoEnvironmentId,
   isAutoRepoEnvironmentId,
   isBuiltinEnvironmentId,
   makeAutoRepoEnvironmentId,
   synthesizeWorkspaceEnvironments,
+  validateWorkspaceAuthorityOverride,
   validateWorkspaceEnvironmentInput,
 } from "./environments.ts";
 import {
@@ -318,6 +320,60 @@ describe("ADR 0098 named workspace environments helpers", () => {
       (err: unknown) =>
         err instanceof EnvironmentValidationError &&
         err.code === "INVALID_ENVIRONMENT",
+    );
+  });
+
+  it("caps unattended approval mode at accept-edits and enforces strict-only workspaceAuthorityOverride", () => {
+    assert.equal(clampUnattendedApprovalMode("full-access"), "accept-edits");
+    assert.equal(clampUnattendedApprovalMode("accept-edits"), "accept-edits");
+    assert.equal(clampUnattendedApprovalMode("standard"), "standard");
+
+    const strictBase: WorkspaceAuthority = {
+      read: "allow",
+      internal_write: "confirm",
+      external_effect: "deny",
+      destructive: "deny",
+      admin: "deny",
+    };
+
+    // Attempting to loosen any tier via workspaceAuthorityOverride must be ignored
+    const tightened = applyEnvironmentAuthorityOverride(strictBase, {
+      read: "confirm",
+      internal_write: "allow",
+      external_effect: "allow",
+      destructive: "confirm",
+      admin: "allow",
+    });
+    assert.deepEqual(tightened, {
+      read: "confirm",
+      internal_write: "confirm",
+      external_effect: "deny",
+      destructive: "deny",
+      admin: "deny",
+    });
+
+    // Null/empty override preserves base
+    assert.deepEqual(applyEnvironmentAuthorityOverride(strictBase, null), strictBase);
+    assert.equal(validateWorkspaceAuthorityOverride({}), null);
+    assert.deepEqual(
+      validateWorkspaceAuthorityOverride({
+        internal_write: "confirm",
+        external_effect: "deny",
+      }),
+      { internal_write: "confirm", external_effect: "deny" },
+    );
+
+    assert.throws(
+      () => validateWorkspaceAuthorityOverride({ unknown_tier: "deny" }),
+      (err: unknown) =>
+        err instanceof EnvironmentValidationError &&
+        err.code === "INVALID_ARGUMENT",
+    );
+    assert.throws(
+      () => validateWorkspaceAuthorityOverride({ read: "invalid_decision" }),
+      (err: unknown) =>
+        err instanceof EnvironmentValidationError &&
+        err.code === "INVALID_ARGUMENT",
     );
   });
 });

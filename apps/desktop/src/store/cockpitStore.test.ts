@@ -56,6 +56,7 @@ import {
   type CockpitState,
   type CockpitTransport,
   createCockpitStore,
+  deriveAutomationCommandSpecs,
   getTotalAttentionCount,
   isAttentionThread,
   isHumanOnlyApprovalError,
@@ -1163,6 +1164,29 @@ describe("cockpitStore", () => {
 
   it("supports sidecar.retry, deviceGrant.list/grant/revoke, overridePath hydration, and principal_revoked resets", async () => {
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let mockConnections: Array<{
+      id: string;
+      kind: "paired" | "local";
+      name: string;
+      baseUrl: string;
+      installationId: string;
+      memberId: string;
+      memberRole: "owner" | "editor" | "viewer";
+      generation: number;
+      status: "connected" | "offline" | "auth_required" | "revoked";
+    }> = [
+      {
+        id: "ws_north",
+        kind: "paired",
+        name: "North",
+        baseUrl: "https://north.test",
+        installationId: "inst_north",
+        memberId: "mem_1",
+        memberRole: "owner",
+        generation: 1,
+        status: "connected",
+      },
+    ];
     const store = createCockpitStore(
       makeMockTransport(async (method, params) => {
         rpcCalls.push({ method, params });
@@ -1233,14 +1257,28 @@ describe("cockpitStore", () => {
             },
           };
         }
-        if (method === "connection.list") return { connections: [] };
+        if (method === "connection.list") return { connections: [...mockConnections] };
         if (method === "provider.list") return { providers: [] };
         if (method === "thread.list") return { threads: [] };
+        if (method === "deviceGrant.evaluate") {
+          return {
+            evaluations: {
+              sched_1: {
+                scheduleId: "sched_1",
+                authorized: true,
+                failClosedReason: null,
+                boundEnvironmentId: "builtin:workspace-only",
+                matchedGrantIds: ["grant_1"],
+              },
+            },
+          };
+        }
         return {};
       }),
     );
 
     try {
+      await store.refreshConnections();
       store.setSidecarStatus({
         status: "degraded",
         generation: 1,
@@ -1253,6 +1291,10 @@ describe("cockpitStore", () => {
 
       await store.refreshDeviceGrants("ws_north");
       assert.equal(store.getSnapshot().deviceGrants.length, 1);
+      assert.deepEqual(
+        rpcCalls.find((c) => c.method === "deviceGrant.list")?.params,
+        { workspaceId: "ws_north", memberId: "mem_1" },
+      );
 
       await store.grantDeviceExecution({
         workspaceId: "ws_north",
@@ -1269,6 +1311,28 @@ describe("cockpitStore", () => {
         store.getSnapshot().deviceGrants.find((g) => g.id === "grant_1")?.status,
         "revoked",
       );
+
+      // Disconnected or missing memberId skips deviceGrant.list and clears grants + auth cache
+      await store.evaluateAutomationGrants("ws_north", [
+        { id: "sched_1", mode: "agent", version: 1, scriptConfig: { commandId: "claude" } } as never,
+      ]);
+      assert.equal(store.getSnapshot().automationAuthByScheduleId["sched_1"]?.authorized, true);
+      mockConnections = [
+        {
+          ...mockConnections[0]!,
+          status: "offline",
+          memberId: "",
+        },
+      ];
+      await store.refreshConnections();
+      const grantListCountBefore = rpcCalls.filter((c) => c.method === "deviceGrant.list").length;
+      await store.refreshDeviceGrants("ws_north");
+      assert.equal(
+        rpcCalls.filter((c) => c.method === "deviceGrant.list").length,
+        grantListCountBefore,
+      );
+      assert.equal(store.getSnapshot().deviceGrants.length, 0);
+      assert.deepEqual(store.getSnapshot().automationAuthByScheduleId, {});
 
       const subscribeCallsBefore = rpcCalls.filter(
         (c) => c.method === "thread.subscribe",
@@ -11889,6 +11953,600 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
         store.getSnapshot().workspaceEnvironments.map((e) => e.id),
         ["builtin:workspace-only"],
       );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("Workstream B: manages projectDefaultDismissals, allWorkspaceEnvironments, startProjectThreadDraft, and deriveAutomationCommandSpecs + authorizeAutomationEnvironment", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const dismissalsByWs: Record<
+      string,
+      Array<{
+        workspaceConnectionId: string;
+        memberId: string;
+        projectRecordId: string;
+        dismissedAt: string;
+      }>
+    > = {
+      ws_proj: [
+        {
+          workspaceConnectionId: "ws_proj",
+          memberId: "mem_1",
+          projectRecordId: "proj_dismissed_initial",
+          dismissedAt: "2026-12-22T00:00:00.000Z",
+        },
+      ],
+      ws_other: [
+        {
+          workspaceConnectionId: "ws_other",
+          memberId: "mem_1",
+          projectRecordId: "proj_other",
+          dismissedAt: "2026-12-22T00:00:00.000Z",
+        },
+      ],
+    };
+
+    const activeEnv = {
+      id: "env_proj_1",
+      workspaceConnectionId: "ws_proj",
+      memberId: "mem_1",
+      source: "custom" as const,
+      name: "Core + Cloud",
+      description: null,
+      runtimeKind: "git-worktree" as const,
+      primaryRepositoryId: "repo_core",
+      referenceRepositoryIds: ["repo_cloud"],
+      defaultLocalApprovalMode: "accept-edits" as const,
+      maxLocalApprovalMode: "accept-edits" as const,
+      workspaceAuthorityOverride: null,
+      archivedAt: null,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    };
+    const archivedEnv = {
+      ...activeEnv,
+      id: "env_archived_1",
+      name: "Archived Stack",
+      archivedAt: "2026-12-22T01:00:00.000Z",
+    };
+    const builtinEnv = {
+      id: "builtin:workspace-only",
+      workspaceConnectionId: "ws_proj",
+      memberId: "mem_1",
+      source: "builtin" as const,
+      name: "Business data only",
+      description: null,
+      runtimeKind: "scratch" as const,
+      primaryRepositoryId: null,
+      referenceRepositoryIds: [],
+      defaultLocalApprovalMode: "standard" as const,
+      maxLocalApprovalMode: "standard" as const,
+      workspaceAuthorityOverride: null,
+      archivedAt: null,
+      createdAt: "1970-01-01T00:00:00.000Z",
+      updatedAt: "1970-01-01T00:00:00.000Z",
+    };
+
+    const baseTransport = makeMockTransport(async (method, params) => {
+      rpcCalls.push({ method, params: params ?? {} });
+      const wsId = String(params?.["workspaceConnectionId"] ?? "");
+      if (method === "env.list") {
+        const includeArchived = params?.["includeArchived"] === true;
+        return {
+          environments: includeArchived
+            ? [builtinEnv, activeEnv, archivedEnv]
+            : [builtinEnv, activeEnv],
+        };
+      }
+      if (method === "repo.list") {
+        return {
+          repositories: [
+            {
+              repository: {
+                id: "repo_core",
+                workspaceConnectionId: "ws_proj",
+                kind: "git",
+                name: "owneverything",
+                shortTag: "oe",
+                normalizedRemoteUrl: null,
+                scmHost: null,
+                externalRepoFullName: null,
+                externalRepoId: null,
+                archivedAt: null,
+                createdAt: "2026-12-22T00:00:00.000Z",
+                updatedAt: "2026-12-22T00:00:00.000Z",
+              },
+              checkouts: [
+                {
+                  id: "chk_core",
+                  repositoryId: "repo_core",
+                  workspaceConnectionId: "ws_proj",
+                  memberId: "mem_1",
+                  canonicalPath: "/repos/owneverything",
+                  grantRef: "/repos",
+                  isPrimaryCheckout: true,
+                  validationState: "valid",
+                  detectedRemoteUrl: null,
+                  currentBranch: "main",
+                  headSha: "abc1234",
+                  dirtyFileCount: 0,
+                  activeWorktreeCount: 0,
+                  lastInspectedAt: null,
+                  createdAt: "2026-12-22T00:00:00.000Z",
+                  updatedAt: "2026-12-22T00:00:00.000Z",
+                },
+              ],
+              activeCheckout: {
+                id: "chk_core",
+                repositoryId: "repo_core",
+                workspaceConnectionId: "ws_proj",
+                memberId: "mem_1",
+                canonicalPath: "/repos/owneverything",
+                grantRef: "/repos",
+                isPrimaryCheckout: true,
+                validationState: "valid",
+                detectedRemoteUrl: null,
+                currentBranch: "main",
+                headSha: "abc1234",
+                dirtyFileCount: 0,
+                activeWorktreeCount: 0,
+                lastInspectedAt: null,
+                createdAt: "2026-12-22T00:00:00.000Z",
+                updatedAt: "2026-12-22T00:00:00.000Z",
+              },
+            },
+          ],
+        };
+      }
+      if (method === "env.projectDefault.list") {
+        return {
+          defaults:
+            wsId === "ws_proj"
+              ? [
+                  {
+                    workspaceConnectionId: "ws_proj",
+                    memberId: "mem_1",
+                    projectRecordId: "proj_active",
+                    environmentId: "env_proj_1",
+                    updatedAt: "2026-12-22T00:00:00.000Z",
+                  },
+                  {
+                    workspaceConnectionId: "ws_proj",
+                    memberId: "mem_1",
+                    projectRecordId: "proj_arch_default",
+                    environmentId: "env_archived_1",
+                    updatedAt: "2026-12-22T00:00:00.000Z",
+                  },
+                ]
+              : [],
+        };
+      }
+      if (method === "env.projectDefaultDismissal.list") {
+        return { dismissals: [...(dismissalsByWs[wsId] ?? [])] };
+      }
+      if (method === "env.projectDefaultDismissal.set") {
+        const projId = String(params?.["projectRecordId"] ?? "");
+        const dismissed = params?.["dismissed"] === true;
+        if (!dismissed) {
+          dismissalsByWs[wsId] = (dismissalsByWs[wsId] ?? []).filter(
+            (d) => d.projectRecordId !== projId,
+          );
+          return { dismissal: null };
+        }
+        const entry = {
+          workspaceConnectionId: wsId,
+          memberId: "mem_1",
+          projectRecordId: projId,
+          dismissedAt: "2026-12-22T01:00:00.000Z",
+        };
+        dismissalsByWs[wsId] = [
+          ...(dismissalsByWs[wsId] ?? []).filter(
+            (d) => d.projectRecordId !== projId,
+          ),
+          entry,
+        ];
+        return { dismissal: entry };
+      }
+      if (method === "defaults.get") {
+        return {
+          defaults: {
+            workspaceConnectionId: wsId,
+            memberId: "mem_1",
+            connectionGeneration: 1,
+            providerId: "claude",
+            model: "claude-sonnet-4-6",
+            effort: "medium",
+            environmentKind: "workspace-only",
+            folderPath: null,
+            preferWorktree: false,
+            localApprovalMode: "standard",
+            autoAcceptEditsOptIn: false,
+            environmentSelection: null,
+            updatedAt: "2026-12-22T00:00:00.000Z",
+          },
+        };
+      }
+      if (method === "draft.set") {
+        return {
+          draft: {
+            workspaceConnectionId: wsId,
+            draftId: String(params?.["draftId"] ?? "draft-1"),
+            text: String(params?.["text"] ?? ""),
+            attachments: [],
+            providerId: (params?.["providerId"] as string | null) ?? null,
+            model: (params?.["model"] as string | null) ?? null,
+            effort: (params?.["effort"] as string | null) ?? null,
+            environmentKind:
+              (params?.["environmentKind"] as "workspace-only") ??
+              "workspace-only",
+            folderPath: (params?.["folderPath"] as string | null) ?? null,
+            useWorktree: Boolean(params?.["useWorktree"]),
+            localApprovalMode:
+              (params?.["localApprovalMode"] as "standard") ?? "standard",
+            environmentSelection: params?.["environmentSelection"] ?? null,
+            linkedRecords: params?.["linkedRecords"] ?? null,
+            fromProjectDefault: Boolean(params?.["fromProjectDefault"]),
+            updatedAt: "2026-12-22T00:00:00.000Z",
+          },
+        };
+      }
+      if (method === "deviceGrant.grant") {
+        const batch = Array.isArray(params?.["batchSpecs"])
+          ? (params["batchSpecs"] as Array<Record<string, unknown>>)
+          : null;
+        if (batch && batch.length > 0) {
+          const grants = batch.map((item, idx) => ({
+            id: `dg_${rpcCalls.length}_${idx}`,
+            workspaceId: String(params?.["workspaceId"] ?? ""),
+            memberId: String(params?.["memberId"] ?? "mem_1"),
+            scheduleId: String(params?.["scheduleId"] ?? ""),
+            commandIdentity: String(item["commandIdentity"] ?? ""),
+            workingDir: String(item["workingDir"] ?? ""),
+            configVersion: String(params?.["configVersion"] ?? "1"),
+            environmentId: (params?.["environmentId"] as string | null) ?? null,
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          }));
+          return { grant: grants[0], grants };
+        }
+        return {
+          grant: {
+            id: `dg_${rpcCalls.length}`,
+            workspaceId: String(params?.["workspaceId"] ?? ""),
+            memberId: String(params?.["memberId"] ?? "mem_1"),
+            scheduleId: String(params?.["scheduleId"] ?? ""),
+            commandIdentity: String(params?.["commandIdentity"] ?? ""),
+            workingDir: String(params?.["workingDir"] ?? ""),
+            configVersion: String(params?.["configVersion"] ?? "1"),
+            environmentId: (params?.["environmentId"] as string | null) ?? null,
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+        };
+      }
+      if (method === "deviceGrant.list") {
+        return { grants: [] };
+      }
+      if (method === "deviceGrant.evaluate") {
+        const evalMap: Record<string, unknown> = {};
+        const scheds = Array.isArray(params?.["schedules"])
+          ? (params["schedules"] as Array<{ id: string }>)
+          : [];
+        for (const s of scheds) {
+          evalMap[s.id] = {
+            scheduleId: s.id,
+            authorized: true,
+            failClosedReason: null,
+            boundEnvironmentId: "env_proj_1",
+            matchedGrantIds: ["dg_eval_1"],
+          };
+        }
+        return { evaluations: evalMap };
+      }
+      if (method === "connection.list") {
+        return {
+          connections: [
+            {
+              id: "ws_proj",
+              kind: "paired",
+              name: "Projects WS",
+              baseUrl: "https://ws-proj.test",
+              installationId: "inst_proj",
+              memberId: "mem_1",
+              memberRole: "owner",
+              generation: 1,
+              status: "connected",
+            },
+            {
+              id: "ws_other",
+              kind: "paired",
+              name: "Other WS",
+              baseUrl: "https://ws-other.test",
+              installationId: "inst_other",
+              memberId: "mem_1",
+              memberRole: "owner",
+              generation: 1,
+              status: "connected",
+            },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const store = createCockpitStore(
+      {
+        ...baseTransport,
+        listWorkspaces: async () => [
+          {
+            id: "ws_proj",
+            name: "Projects WS",
+            baseUrl: "https://ws-proj.test",
+            connected: true,
+            hasToken: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+          {
+            id: "ws_other",
+            name: "Other WS",
+            baseUrl: "https://ws-other.test",
+            connected: true,
+            hasToken: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        ],
+      },
+      { flushIntervalMs: 10 },
+    );
+
+    try {
+      await store.selectWorkspace("ws_proj");
+      await Promise.all([
+        store.loadWorkspaceRepositories("ws_proj"),
+        store.loadWorkspaceEnvironments("ws_proj"),
+        store.loadWorkspaceEnvironments("ws_proj", { includeArchived: true }),
+        store.loadProjectDefaultEnvironments("ws_proj"),
+        store.loadProjectDefaultDismissals("ws_proj"),
+      ]);
+
+      // 1. workspaceEnvironments stays active-only while allWorkspaceEnvironments includes archived
+      assert.deepEqual(
+        store.getSnapshot().workspaceEnvironments.map((e) => e.id),
+        ["builtin:workspace-only", "env_proj_1"],
+      );
+      assert.deepEqual(
+        store.getSnapshot().allWorkspaceEnvironments.map((e) => e.id),
+        ["builtin:workspace-only", "env_proj_1", "env_archived_1"],
+      );
+
+      // 2. Dismissals CRUD & isolation across workspace switch and unpairWorkspace
+      assert.deepEqual(
+        store.getSnapshot().projectDefaultDismissals.map((d) => d.projectRecordId),
+        ["proj_dismissed_initial"],
+      );
+      await store.setProjectDefaultDismissal({
+        workspaceConnectionId: "ws_proj",
+        projectRecordId: "proj_new_dismiss",
+        dismissed: true,
+      });
+      assert.equal(store.getSnapshot().projectDefaultDismissals.length, 2);
+
+      await store.selectWorkspace("ws_other");
+      await store.loadProjectDefaultDismissals("ws_other");
+      assert.deepEqual(
+        store.getSnapshot().projectDefaultDismissals.map((d) => d.projectRecordId),
+        ["proj_other"],
+      );
+
+      // 3. startProjectThreadDraft resolves active default, skips defaultsByWorkspace mutation, confirms escalation
+      await store.selectWorkspace("ws_proj");
+      const defaultsSetCountBefore = rpcCalls.filter(
+        (c) => c.method === "defaults.set",
+      ).length;
+      const projDraft = await store.startProjectThreadDraft({
+        workspaceConnectionId: "ws_proj",
+        projectRecordId: "proj_active",
+        projectLabel: "Active Project",
+      });
+      assert.equal(projDraft.environmentKind, "git-worktree");
+      assert.equal(projDraft.folderPath, "/repos/owneverything");
+      assert.equal(projDraft.localApprovalMode, "accept-edits");
+      assert.equal(projDraft.fromProjectDefault, true);
+      assert.deepEqual(projDraft.linkedRecords, [
+        {
+          module: "projects",
+          entity: "project",
+          recordId: "proj_active",
+          label: "Active Project",
+          linkRole: "primary",
+        },
+      ]);
+      assert.equal(
+        store.getSnapshot().draftEscalationConfirmedById[projDraft.draftId],
+        undefined,
+      );
+      assert.equal(
+        rpcCalls.filter((c) => c.method === "defaults.set").length,
+        defaultsSetCountBefore,
+      );
+
+      // Switching environments on a draft clears any prior draftEscalationConfirmedById entry
+      store.confirmDraftEscalation(projDraft.draftId, true);
+      assert.equal(
+        store.getSnapshot().draftEscalationConfirmedById[projDraft.draftId],
+        true,
+      );
+      store.updateDraftComposer("ws_proj", {
+        environmentKind: "workspace-only",
+        folderPath: null,
+        useWorktree: false,
+        environmentSelection: {
+          mode: "workspace",
+          environmentId: "builtin:workspace-only",
+          primaryRepositoryId: null,
+          worktree: false,
+          referenceRepositoryIds: [],
+        },
+        fromProjectDefault: false,
+      });
+      assert.equal(
+        store.getSnapshot().draftEscalationConfirmedById[projDraft.draftId],
+        undefined,
+      );
+
+      // Archived or missing project default falls back cleanly to workspace-only
+      const archFallbackDraft = await store.startProjectThreadDraft({
+        workspaceConnectionId: "ws_proj",
+        projectRecordId: "proj_arch_default",
+        projectLabel: "Archived Default Project",
+      });
+      assert.equal(archFallbackDraft.environmentKind, "workspace-only");
+      assert.equal(archFallbackDraft.fromProjectDefault, false);
+      assert.equal(archFallbackDraft.environmentSelection, null);
+      assert.equal(archFallbackDraft.linkedRecords?.[0]?.recordId, "proj_arch_default");
+
+      // unpairWorkspace clears dismissals & allWorkspaceEnvironments for ws_proj
+      await store.unpairWorkspace("ws_proj");
+      assert.equal(
+        store.getSnapshot().projectDefaultDismissalsByWorkspace["ws_proj"],
+        undefined,
+      );
+      assert.equal(
+        store.getSnapshot().allWorkspaceEnvironmentsByWorkspace["ws_proj"],
+        undefined,
+      );
+
+      // 4. deriveAutomationCommandSpecs & authorizeAutomationEnvironment
+      const baseSchedule = {
+        id: "sched_pipe",
+        name: "Pipeline",
+        enabled: true,
+        pausedAt: null,
+        pausedReason: null,
+        scheduleKind: "cron" as const,
+        cronExpression: "0 * * * *",
+        timeZone: "UTC",
+        runAt: null,
+        mode: "script" as const,
+        executionTarget: "paired_desktop" as const,
+        ownerUserId: "user_1",
+        agentId: null,
+        threadMode: "fresh" as const,
+        threadKey: null,
+        prompt: "",
+        scriptConfig: {
+          workingDir: "/repos/owneverything",
+          timeoutMs: 60_000,
+          steps: [
+            { title: "Action", kind: "action" as const, spec: { action: "crm.deal.search" } },
+            { title: "CLI 1", kind: "cli" as const, spec: { preset: "claude" } },
+            { title: "CLI Dup", kind: "cli" as const, spec: { preset: "claude" } },
+            { title: "Script", kind: "script" as const, spec: { scriptPath: "/repos/owneverything/check.mjs" } },
+          ],
+        },
+        nextRunAt: null,
+        lastRunAt: null,
+        lastOutcome: null,
+        responsibleMemberId: "user_1",
+        version: 3,
+        createdAt: "2026-12-22T00:00:00.000Z",
+        updatedAt: "2026-12-22T00:00:00.000Z",
+      };
+      assert.deepEqual(
+        deriveAutomationCommandSpecs(baseSchedule, {
+          claude: "/opt/bin/claude-custom",
+        }),
+        [
+          {
+            commandIdentity: "/opt/bin/claude-custom",
+            workingDir: "/repos/owneverything",
+          },
+          {
+            commandIdentity: "/repos/owneverything/check.mjs",
+            scriptPath: "/repos/owneverything/check.mjs",
+            workingDir: "/repos/owneverything",
+          },
+        ],
+      );
+      assert.deepEqual(
+        deriveAutomationCommandSpecs({
+          ...baseSchedule,
+          scriptConfig: {
+            timeoutMs: 60_000,
+            steps: [
+              { title: "Only Action", kind: "action" as const, spec: { action: "crm.deal.search" } },
+            ],
+          },
+        }),
+        [{ commandIdentity: "pipeline:action" }],
+      );
+
+      rpcCalls.length = 0;
+      const authorizedGrants = await store.authorizeAutomationEnvironment({
+        workspaceId: "ws_other",
+        schedule: baseSchedule,
+        providerOverrides: { claude: "/opt/bin/claude-custom" },
+        environmentId: "env_proj_1",
+        workingDir: "/repos/owneverything",
+      });
+      assert.equal(authorizedGrants.length, 2);
+      const grantCalls = rpcCalls.filter((c) => c.method === "deviceGrant.grant");
+      assert.equal(grantCalls.length, 1);
+      assert.equal(grantCalls[0]?.params["replaceForSchedule"], true);
+      assert.deepEqual(grantCalls[0]?.params["batchSpecs"], [
+        {
+          commandIdentity: "/opt/bin/claude-custom",
+          workingDir: "/repos/owneverything",
+        },
+        {
+          commandIdentity: "/repos/owneverything/check.mjs",
+          workingDir: "/repos/owneverything",
+          scriptPath: "/repos/owneverything/check.mjs",
+        },
+      ]);
+      assert.ok(
+        rpcCalls.some(
+          (c) =>
+            c.method === "env.list" &&
+            c.params["workspaceConnectionId"] === "ws_other" &&
+            c.params["includeArchived"] === true,
+        ),
+      );
+
+      // evaluateAutomationGrants populates automationAuthByScheduleId & clears on workspace switch / disconnect / revocation
+      await store.refreshConnections();
+      await store.selectWorkspace("ws_other");
+      await store.evaluateAutomationGrants("ws_other", [baseSchedule], "mem_1");
+      assert.deepEqual(
+        store.getSnapshot().automationAuthByScheduleId[baseSchedule.id],
+        {
+          scheduleId: baseSchedule.id,
+          authorized: true,
+          failClosedReason: null,
+          boundEnvironmentId: "env_proj_1",
+          matchedGrantIds: ["dg_eval_1"],
+        },
+      );
+
+      await store.selectWorkspace("ws_proj");
+      assert.deepEqual(store.getSnapshot().automationAuthByScheduleId, {});
+
+      await store.evaluateAutomationGrants("ws_proj", [baseSchedule], "mem_1");
+      assert.equal(
+        store.getSnapshot().automationAuthByScheduleId[baseSchedule.id]?.authorized,
+        true,
+      );
+      await store.unpairWorkspace("ws_proj");
+      assert.deepEqual(store.getSnapshot().automationAuthByScheduleId, {});
+
+      // Disconnected evaluateAutomationGrants clears auth cache without throwing
+      await store.evaluateAutomationGrants("ws_missing_conn", [baseSchedule], "mem_1");
+      assert.deepEqual(store.getSnapshot().automationAuthByScheduleId, {});
     } finally {
       store._disposeTimers();
     }

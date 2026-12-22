@@ -1,31 +1,35 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { LocalOnboarding } from "../LocalOnboarding.tsx";
 import { formatIpcError } from "../ipc.ts";
 import { cockpitStore } from "../store/cockpitStore.ts";
-import type {
-  ByokCredentialStatus,
-  ByokProviderId,
-  CliProbeResult,
-  DesktopGitHubStatusResult,
-  DeviceExecutionGrant,
-  DriverCapabilities,
-  DriverHealth,
-  EnvironmentRuntimeKind,
-  GhProbeResult,
-  GhRepoEntry,
-  LocalApprovalMode,
-  LocalModeStatus,
-  NotificationPrefs,
-  OperationState,
-  ProviderOverridesMap,
-  ProviderModelDiscoveryEntry,
-  ProviderUsageResult,
-  RememberedComposerDefaults,
-  SidecarStatusEvent,
-  WorkspaceConnection,
-  WorkspaceEnvironment,
-  WorkspaceRepositoryWithCheckout,
-  WorkspaceSummary,
+import {
+  BUILTIN_WORKSPACE_ONLY_ENV_ID,
+  type ByokCredentialStatus,
+  type ByokProviderId,
+  type CliProbeResult,
+  type DesktopGitHubStatusResult,
+  type DeviceExecutionGrant,
+  type DriverCapabilities,
+  type DriverHealth,
+  type EnvironmentRuntimeKind,
+  type GhProbeResult,
+  type GhRepoEntry,
+  type LocalApprovalMode,
+  type LocalModeStatus,
+  type NotificationPrefs,
+  type OperationState,
+  type ProjectDefaultEnvironment,
+  type ProviderOverridesMap,
+  type ProviderModelDiscoveryEntry,
+  type ProviderUsageResult,
+  type RememberedComposerDefaults,
+  type SidecarStatusEvent,
+  type ThreadRecord,
+  type ThreadSummary,
+  type WorkspaceConnection,
+  type WorkspaceEnvironment,
+  type WorkspaceRepositoryWithCheckout,
+  type WorkspaceSummary,
 } from "../types.ts";
 import { CockpitIcon } from "./Rail.tsx";
 
@@ -66,6 +70,7 @@ export interface SettingsViewProps {
   readonly sidecarStatus: SidecarStatusEvent | null;
   readonly activeWorkspaceId: string;
   readonly activeWorkspaceName?: string;
+  readonly activeMemberId?: string | undefined;
   readonly workspaces: readonly WorkspaceSummary[];
   readonly connections: readonly WorkspaceConnection[];
   readonly providers: readonly DriverCapabilities[];
@@ -77,6 +82,13 @@ export interface SettingsViewProps {
   readonly grantedFolders: readonly string[];
   readonly workspaceRepositories?: readonly WorkspaceRepositoryWithCheckout[];
   readonly workspaceEnvironments?: readonly WorkspaceEnvironment[];
+  readonly projectDefaultEnvironments?: readonly ProjectDefaultEnvironment[];
+  readonly threads?: readonly ThreadSummary[];
+  readonly recordsByThread?: Readonly<Record<string, readonly ThreadRecord[]>>;
+  readonly onSetProjectDefault?: (
+    projectRecordId: string,
+    environmentId: string | null,
+  ) => Promise<unknown>;
   readonly rememberedDefaults?: RememberedComposerDefaults | null;
   readonly ghProbeResult?: GhProbeResult | null;
   readonly githubStatus?: DesktopGitHubStatusResult | null;
@@ -208,6 +220,7 @@ export function SettingsView({
   sidecarStatus,
   activeWorkspaceId,
   activeWorkspaceName,
+  activeMemberId,
   workspaces,
   connections,
   providers,
@@ -217,6 +230,10 @@ export function SettingsView({
   grantedFolders,
   workspaceRepositories = [],
   workspaceEnvironments = [],
+  projectDefaultEnvironments = [],
+  threads = [],
+  recordsByThread = {},
+  onSetProjectDefault,
   rememberedDefaults = null,
   ghProbeResult = null,
   githubStatus,
@@ -313,13 +330,39 @@ export function SettingsView({
   const [confirmArchiveEnvId, setConfirmArchiveEnvId] = useState<string | null>(
     null,
   );
+  const [openDefaultChangeProjId, setOpenDefaultChangeProjId] = useState<
+    string | null
+  >(null);
+  const changeDefaultMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setEnvFormOpen(false);
     setEditingEnvId(null);
     setConfirmArchiveEnvId(null);
     setEnvActionError(null);
+    setOpenDefaultChangeProjId(null);
   }, [activeWorkspaceId]);
+
+  useEffect(() => {
+    if (!openDefaultChangeProjId) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (
+        changeDefaultMenuRef.current &&
+        !changeDefaultMenuRef.current.contains(ev.target as Node)
+      ) {
+        setOpenDefaultChangeProjId(null);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setOpenDefaultChangeProjId(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openDefaultChangeProjId]);
   const [repoActionError, setRepoActionError] = useState<string | null>(null);
   const [ghCloneOpen, setGhCloneOpen] = useState(false);
   const [ghRepos, setGhRepos] = useState<readonly GhRepoEntry[]>([]);
@@ -488,6 +531,17 @@ export function SettingsView({
 
   const prefs = notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
   const activeConnection = connections.find((c) => c.id === activeWorkspaceId);
+  const resolvedMemberId =
+    activeMemberId?.trim() || activeConnection?.memberId?.trim() || undefined;
+  const scopedDeviceGrants = useMemo(
+    () =>
+      deviceGrants.filter(
+        (g) =>
+          g.workspaceId === activeWorkspaceId &&
+          (!resolvedMemberId || g.memberId === resolvedMemberId),
+      ),
+    [deviceGrants, activeWorkspaceId, resolvedMemberId],
+  );
   const resolvedWorkspaceName =
     activeWorkspaceName ??
     activeConnection?.name ??
@@ -495,6 +549,77 @@ export function SettingsView({
     (activeWorkspaceId === "local" ? "Local Mode" : activeWorkspaceId);
   const activeRepos = workspaceRepositories.filter(
     (r) => !r.repository.archivedAt,
+  );
+  const activeSelectableEnvironments = useMemo<readonly WorkspaceEnvironment[]>(
+    () => {
+      const activeCustom = workspaceEnvironments.filter(
+        (e) => e.source === "custom" && !e.archivedAt,
+      );
+      const activeRepoEnvsFromProp = workspaceEnvironments.filter(
+        (e) => e.source === "repo" && !e.archivedAt,
+      );
+      const activeRepoEnvs: WorkspaceEnvironment[] =
+        activeRepoEnvsFromProp.length > 0
+          ? activeRepoEnvsFromProp
+          : activeRepos.map((entry) => ({
+              id: `repo:${entry.repository.id}`,
+              workspaceConnectionId: activeWorkspaceId,
+              memberId: "",
+              source: "repo",
+              name: entry.repository.name,
+              description: null,
+              runtimeKind:
+                entry.repository.kind === "git"
+                  ? "git-worktree"
+                  : "local-folder",
+              primaryRepositoryId: entry.repository.id,
+              referenceRepositoryIds: [],
+              defaultLocalApprovalMode: "standard",
+              maxLocalApprovalMode: "full-access",
+              workspaceAuthorityOverride: null,
+              archivedAt: null,
+              createdAt: entry.repository.createdAt,
+              updatedAt: entry.repository.updatedAt,
+            }));
+      return [...activeCustom, ...activeRepoEnvs];
+    },
+    [workspaceEnvironments, activeRepos, activeWorkspaceId],
+  );
+  const projectLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const t of threads) {
+      const combined = [
+        ...(recordsByThread[t.id] ?? []),
+        ...(t.explicitRecords ?? []),
+      ];
+      for (const rec of combined) {
+        if (
+          rec.entity === "project" &&
+          (rec.linkRole === "primary" || rec.linkRole === "linked") &&
+          !map.has(rec.recordId)
+        ) {
+          map.set(rec.recordId, rec.label);
+        }
+      }
+      for (const rec of combined) {
+        if (rec.entity === "project" && !map.has(rec.recordId)) {
+          map.set(rec.recordId, rec.label);
+        }
+      }
+    }
+    for (const list of Object.values(recordsByThread)) {
+      for (const rec of list) {
+        if (rec.entity === "project" && !map.has(rec.recordId)) {
+          map.set(rec.recordId, rec.label);
+        }
+      }
+    }
+    return map;
+  }, [threads, recordsByThread]);
+  const visibleProjectDefaults = projectDefaultEnvironments.filter(
+    (d) =>
+      d.environmentId &&
+      d.environmentId !== BUILTIN_WORKSPACE_ONLY_ENV_ID,
   );
   const registeredPaths = new Set<string>();
   for (const entry of activeRepos) {
@@ -1743,6 +1868,147 @@ export function SettingsView({
               })}
           </div>
 
+          {visibleProjectDefaults.length > 0 && (
+            <>
+              <h3>
+                <span>Project defaults</span>
+              </h3>
+              <div className="list-card" ref={changeDefaultMenuRef}>
+                {visibleProjectDefaults.map((def) => {
+                  const env =
+                    activeSelectableEnvironments.find(
+                      (e) => e.id === def.environmentId,
+                    ) ??
+                    workspaceEnvironments.find(
+                      (e) => e.id === def.environmentId,
+                    );
+                  const envName = env?.name ?? "Removed environment";
+                  const projLabel =
+                    projectLabelById.get(def.projectRecordId) ??
+                    "Unknown project";
+                  const isOpen =
+                    openDefaultChangeProjId === def.projectRecordId;
+                  return (
+                    <div key={def.projectRecordId} className="lrow">
+                      <span className="ic">
+                        <CockpitIcon
+                          name={
+                            env?.runtimeKind === "git-worktree"
+                              ? "branch"
+                              : env?.runtimeKind === "scratch"
+                                ? "home"
+                                : "folder"
+                          }
+                          size={14}
+                        />
+                      </span>
+                      <div className="cp">
+                        <div className="nm">{projLabel}</div>
+                        <div className="sub">New threads start in {envName}</div>
+                      </div>
+                      <div style={{ position: "relative" }}>
+                        <button
+                          type="button"
+                          className="btn small"
+                          aria-haspopup="menu"
+                          aria-expanded={isOpen}
+                          onClick={() =>
+                            setOpenDefaultChangeProjId((prev) =>
+                              prev === def.projectRecordId
+                                ? null
+                                : def.projectRecordId,
+                            )
+                          }
+                        >
+                          Change <CockpitIcon name="chev" size={10} />
+                        </button>
+                        {isOpen && (
+                          <div
+                            className="pop change-pop"
+                            role="menu"
+                            aria-label={`Change default environment for ${projLabel}`}
+                          >
+                            <div className="pop-sec">Default environment</div>
+                            <button
+                              type="button"
+                              className="pi"
+                              role="menuitemradio"
+                              aria-checked={false}
+                              onClick={() => {
+                                setOpenDefaultChangeProjId(null);
+                                void onSetProjectDefault?.(
+                                  def.projectRecordId,
+                                  null,
+                                );
+                              }}
+                            >
+                              <span className="ic">
+                                <CockpitIcon name="home" size={13} />
+                              </span>
+                              <span className="nm">
+                                Business data only (clears default)
+                              </span>
+                            </button>
+                            {activeSelectableEnvironments.map((opt) => {
+                              const checked = def.environmentId === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  className="pi"
+                                  role="menuitemradio"
+                                  aria-checked={checked}
+                                  onClick={() => {
+                                    setOpenDefaultChangeProjId(null);
+                                    void onSetProjectDefault?.(
+                                      def.projectRecordId,
+                                      opt.id,
+                                    );
+                                  }}
+                                >
+                                  <span className="ic">
+                                    <CockpitIcon
+                                      name={
+                                        opt.runtimeKind === "git-worktree"
+                                          ? "branch"
+                                          : "folder"
+                                      }
+                                      size={13}
+                                    />
+                                  </span>
+                                  <span className="nm">{opt.name}</span>
+                                  {checked && (
+                                    <span className="ck">
+                                      <CockpitIcon name="check" size={13} />
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => {
+                          setOpenDefaultChangeProjId(null);
+                          void onSetProjectDefault?.(def.projectRecordId, null);
+                        }}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="note">
+                Only projects you’ve explicitly set appear here. Also editable
+                from a project’s <b>···</b> menu in the sidebar.
+              </div>
+            </>
+          )}
+
           {(() => {
             const unattachedGrantedFolders = grantedFolders.filter(
               (f) => !registeredPaths.has(f),
@@ -2414,13 +2680,13 @@ export function SettingsView({
           the workspace, member, schedule, command, working folder, and config version.
         </p>
 
-        {deviceGrants.length === 0 ? (
+        {scopedDeviceGrants.length === 0 ? (
           <p className="muted" style={{ marginBottom: 10 }}>
             No device execution grants recorded yet.
           </p>
         ) : (
           <div className="row-list" style={{ marginBottom: 12 }}>
-            {deviceGrants.map((grant) => {
+            {scopedDeviceGrants.map((grant) => {
               const revokeBusy =
                 operationsByKey[`deviceGrants:revoke:${grant.id}`]?.busy ?? false;
               return (

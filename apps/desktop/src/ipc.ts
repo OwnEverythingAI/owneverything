@@ -7,6 +7,7 @@ import type {
   ActiveTurnsPayload,
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
+  AutomationScheduleCommandSource,
   ByokCredentialStatus,
   ByokProviderId,
   CapabilityProfile,
@@ -16,6 +17,7 @@ import type {
   CreateAndSendResult,
   DesktopPrefsResponse,
   DraftEnvironmentSelection,
+  DraftLinkedRecord,
   DriverCapabilities,
   EnvironmentKind,
   ExecutionPolicy,
@@ -39,6 +41,7 @@ import type {
   ProviderUsageResult,
   RememberedComposerDefaults,
   RunUpdateEvent,
+  ScheduleDeviceAuthEvaluation,
   ScheduledJobWithWorkspace,
   ScopedGrantedFolder,
   SendTurnResult,
@@ -751,6 +754,8 @@ export const desktopIpc = {
     readonly useWorktree?: boolean;
     readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentSelection?: DraftEnvironmentSelection | null;
+    readonly linkedRecords?: readonly DraftLinkedRecord[] | null;
+    readonly fromProjectDefault?: boolean;
   }): Promise<{ readonly draft: ComposeDraftState }> {
     return desktopThreadRpc<{ readonly draft: ComposeDraftState }>(
       "draft.set",
@@ -867,6 +872,22 @@ export const desktopIpc = {
     return desktopThreadRpc<
       ThreadRpcContractMap["env.projectDefault.set"]["result"]
     >("env.projectDefault.set", params);
+  },
+
+  listProjectDefaultDismissals(
+    params: ThreadRpcContractMap["env.projectDefaultDismissal.list"]["params"],
+  ): Promise<ThreadRpcContractMap["env.projectDefaultDismissal.list"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["env.projectDefaultDismissal.list"]["result"]
+    >("env.projectDefaultDismissal.list", params);
+  },
+
+  setProjectDefaultDismissal(
+    params: ThreadRpcContractMap["env.projectDefaultDismissal.set"]["params"],
+  ): Promise<ThreadRpcContractMap["env.projectDefaultDismissal.set"]["result"]> {
+    return desktopThreadRpc<
+      ThreadRpcContractMap["env.projectDefaultDismissal.set"]["result"]
+    >("env.projectDefaultDismissal.set", params);
   },
 
   registerLocalRepository(
@@ -1252,6 +1273,24 @@ export const desktopIpc = {
     return invokeDesktop<PairedRunSummary[]>("desktop_list_runs", {
       ...(workspaceId ? { workspaceId } : {}),
     });
+  },
+
+  evaluateDeviceGrants(params: {
+    readonly workspaceId: string;
+    readonly memberId?: string;
+    readonly schedules: readonly (AutomationScheduleCommandSource & {
+      readonly id: string;
+      readonly version?: number | string | null;
+    })[];
+    readonly providerOverrides?: ProviderOverridesMap;
+  }): Promise<{
+    readonly evaluations: Readonly<Record<string, ScheduleDeviceAuthEvaluation>>;
+  }> {
+    return desktopThreadRpc<{
+      readonly evaluations: Readonly<
+        Record<string, ScheduleDeviceAuthEvaluation>
+      >;
+    }>("deviceGrant.evaluate", params);
   },
 
   getLocalModeStatus(): Promise<LocalModeStatus> {

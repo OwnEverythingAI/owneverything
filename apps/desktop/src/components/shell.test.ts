@@ -17,6 +17,7 @@ import type {
   WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
 import { AppViewport, formatOAuthHost } from "./AppViewport.tsx";
+import { AutomationsView } from "./AutomationsView.tsx";
 import { ContextRail } from "./ContextRail.tsx";
 import {
   PairWorkspaceModal,
@@ -28,6 +29,7 @@ import {
   Sidebar,
   buildSidebarSections,
   buildWorkspaceOptions,
+  getExplicitProjectGroupForThread,
   getExplicitProjectLabelForThread,
   isHiddenLegacyEmptyThread,
   type SidebarWorkspaceOption,
@@ -3671,5 +3673,1869 @@ describe("M2B + M3C Multi-Repo & Explicit Subthreads Shell", () => {
     assert.match(settingsEnvHtml, /Built-in/);
     assert.match(settingsEnvHtml, /Release Stack/);
     assert.match(settingsEnvHtml, /max Accept edits/);
+  });
+
+  it("Workstream B: Day 1 0-repo disclosure, learned project defaults, Sidebar project headers, conditional Settings card, AutomationsView cards, and ContextRail polish", () => {
+    const repoOe: WorkspaceRepositoryWithCheckout = {
+      repository: {
+        id: "repo_oe",
+        workspaceConnectionId: "ws_north",
+        kind: "git",
+        name: "owneverything",
+        shortTag: "oe",
+        normalizedRemoteUrl: "https://github.com/acme/owneverything.git",
+        scmHost: "github",
+        externalRepoFullName: "acme/owneverything",
+        externalRepoId: "1",
+        archivedAt: null,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+      checkouts: [
+        {
+          id: "chk_oe",
+          repositoryId: "repo_oe",
+          workspaceConnectionId: "ws_north",
+          memberId: "mem_1",
+          canonicalPath: "/Users/dev/code/owneverything",
+          grantRef: "/Users/dev/code/owneverything",
+          isPrimaryCheckout: true,
+          validationState: "valid",
+          detectedRemoteUrl: null,
+          currentBranch: "main",
+          headSha: "1112223",
+          dirtyFileCount: 0,
+          activeWorktreeCount: 0,
+          lastInspectedAt: null,
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+      activeCheckout: {
+        id: "chk_oe",
+        repositoryId: "repo_oe",
+        workspaceConnectionId: "ws_north",
+        memberId: "mem_1",
+        canonicalPath: "/Users/dev/code/owneverything",
+        grantRef: "/Users/dev/code/owneverything",
+        isPrimaryCheckout: true,
+        validationState: "valid",
+        detectedRemoteUrl: null,
+        currentBranch: "main",
+        headSha: "1112223",
+        dirtyFileCount: 0,
+        activeWorktreeCount: 0,
+        lastInspectedAt: null,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+    };
+    const repoCloud: WorkspaceRepositoryWithCheckout = {
+      repository: {
+        id: "repo_cloud",
+        workspaceConnectionId: "ws_north",
+        kind: "git",
+        name: "owneverything-cloud",
+        shortTag: "cloud",
+        normalizedRemoteUrl: "https://github.com/acme/owneverything-cloud.git",
+        scmHost: "github",
+        externalRepoFullName: "acme/owneverything-cloud",
+        externalRepoId: "2",
+        archivedAt: null,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+      checkouts: [
+        {
+          id: "chk_cloud",
+          repositoryId: "repo_cloud",
+          workspaceConnectionId: "ws_north",
+          memberId: "mem_1",
+          canonicalPath: "/Users/dev/code/owneverything-cloud",
+          grantRef: "/Users/dev/code/owneverything-cloud",
+          isPrimaryCheckout: true,
+          validationState: "valid",
+          detectedRemoteUrl: null,
+          currentBranch: "main",
+          headSha: "4445556",
+          dirtyFileCount: 0,
+          activeWorktreeCount: 0,
+          lastInspectedAt: null,
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+      activeCheckout: {
+        id: "chk_cloud",
+        repositoryId: "repo_cloud",
+        workspaceConnectionId: "ws_north",
+        memberId: "mem_1",
+        canonicalPath: "/Users/dev/code/owneverything-cloud",
+        grantRef: "/Users/dev/code/owneverything-cloud",
+        isPrimaryCheckout: true,
+        validationState: "valid",
+        detectedRemoteUrl: null,
+        currentBranch: "main",
+        headSha: "4445556",
+        dirtyFileCount: 0,
+        activeWorktreeCount: 0,
+        lastInspectedAt: null,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+    };
+    const builtinEnv = {
+      id: "builtin:workspace-only",
+      workspaceConnectionId: "ws_north",
+      memberId: "mem_1",
+      source: "builtin" as const,
+      name: "Business data only",
+      description: "OwnEverything data only — no local files or commands",
+      runtimeKind: "scratch" as const,
+      primaryRepositoryId: null,
+      referenceRepositoryIds: [],
+      defaultLocalApprovalMode: "standard" as const,
+      maxLocalApprovalMode: "standard" as const,
+      workspaceAuthorityOverride: null,
+      archivedAt: null,
+      createdAt: "1970-01-01T00:00:00.000Z",
+      updatedAt: "1970-01-01T00:00:00.000Z",
+    };
+    const activeCustomEnv = {
+      id: "env_release",
+      workspaceConnectionId: "ws_north",
+      memberId: "mem_1",
+      source: "custom" as const,
+      name: "Core + Cloud",
+      description: "Primary core with cloud ref",
+      runtimeKind: "git-worktree" as const,
+      primaryRepositoryId: "repo_oe",
+      referenceRepositoryIds: ["repo_cloud"],
+      defaultLocalApprovalMode: "accept-edits" as const,
+      maxLocalApprovalMode: "accept-edits" as const,
+      workspaceAuthorityOverride: null,
+      archivedAt: null,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    };
+    const archivedCustomEnv = {
+      ...activeCustomEnv,
+      id: "env_archived",
+      name: "Legacy Stack",
+      archivedAt: "2026-12-21T00:00:00.000Z",
+    };
+
+    const baseDraftProps = (
+      overrides: Partial<ThreadCanvasProps> = {},
+    ): ThreadCanvasProps => ({
+      workspaceName: "Northstar Studio",
+      workspaceId: "ws_north",
+      composeMode: "draft",
+      thread: null,
+      threads: [],
+      workspaceRepositories: [],
+      workspaceEnvironments: [builtinEnv],
+      projectDefaultEnvironments: [],
+      projectDefaultDismissals: [],
+      messages: [],
+      turns: [],
+      streamingDelta: null,
+      interactions: [],
+      queuedInputs: [],
+      records: [],
+      toolExecutions: [],
+      rateLimitState: null,
+      principalMismatchError: null,
+      draftText: "",
+      scrollOffset: 0,
+      snapshotLoaded: true,
+      unreadCutoffSeq: null,
+      stagedAttachments: [],
+      contextRailOpen: false,
+      providers: [
+        {
+          id: "claude",
+          displayName: "Claude Code",
+          supportedProfiles: ["business", "folder-read", "folder-write", "code-execution"],
+          supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+          streaming: true,
+          durableResume: true,
+          cooperativeInterrupt: true,
+          steerWhileRunning: false,
+          compaction: false,
+          supportsMcpHttp: true,
+        },
+      ],
+      providerHealthById: {},
+      grantedFolders: [],
+      operationsByKey: {},
+      onToggleContextRail: () => {},
+      onCreateThread: async () => {},
+      onSendTurn: async () => {},
+      onEnqueueFollowUp: async () => {},
+      onAddGrantedFolder: async () => null,
+      onInspectGitRepo: async () => ({
+        isGitRepo: true,
+        repoRoot: "/Users/dev/code/owneverything",
+        currentBranch: "main",
+        headSha: "1112223",
+        isDetached: false,
+        dirtyFileCount: 0,
+        branches: ["main"],
+      }),
+      onUpdateThreadEnvironment: async () => {},
+      onEditQueuedInput: async () => {},
+      onReorderQueuedInput: async () => {},
+      onCancelQueuedInput: async () => {},
+      onInterruptTurn: async () => {},
+      onResolveInteraction: async () => {},
+      onDraftChange: () => {},
+      onScrollOffsetChange: () => {},
+      onStageAttachment: async () => ({ threadId: "__draft__" }),
+      onRemoveStagedAttachment: async () => {},
+      onOpenExternalUrl: () => {},
+      onOpenRecord: () => {},
+      ...overrides,
+    });
+
+    // 1. Day 1 (0 repos) progressive disclosure in ThreadCanvas
+    const day1Html = renderToStaticMarkup(
+      createElement(ThreadCanvas, baseDraftProps()),
+    );
+    assert.match(day1Html, /New thread in Northstar Studio/);
+    assert.match(day1Html, /Business data only/);
+    const canvasSource = fs.readFileSync(
+      path.join(path.dirname(new URL(import.meta.url).pathname), "ThreadCanvas.tsx"),
+      "utf8",
+    );
+    assert.match(
+      canvasSource,
+      /customEnvironments\.length === 0 &&[\s\S]*?repoEnvironments\.length === 0[\s\S]*?Add local folder or repo…/,
+    );
+    assert.match(
+      canvasSource,
+      /handleDay1AddFolderOrRepo[\s\S]*?if \(added\) \{[\s\S]*?setPopMenu\("env"\)/,
+    );
+
+    // 2. Learned-in-1-click Project defaults in ThreadCanvas:
+    //    a) Pre-linked project draft with NO default -> Business data only + quiet .sugg-chip from existing project thread
+    const priorProjectThread = makeShellThread({
+      id: "th_proj_prior",
+      title: "Earlier Launch work",
+      environmentKind: "git-worktree",
+      environmentConfig: {
+        repositoryId: "repo_oe",
+        referenceRepositoryIds: ["repo_cloud"],
+        environmentId: "env_release",
+      },
+      explicitRecords: [
+        {
+          threadId: "th_proj_prior",
+          workspaceId: "ws_north",
+          module: "projects",
+          entity: "project",
+          recordId: "proj_launch",
+          label: "Launch Q4",
+          linkRole: "primary",
+          createdAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+    });
+    const projectDraftNoDefaultHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseDraftProps({
+          threads: [priorProjectThread],
+          workspaceRepositories: [repoOe, repoCloud],
+          workspaceEnvironments: [builtinEnv, activeCustomEnv],
+          draftComposer: {
+            workspaceConnectionId: "ws_north",
+            draftId: "draft-proj-nodef",
+            text: "",
+            attachments: [],
+            providerId: "claude",
+            model: null,
+            effort: null,
+            environmentKind: "workspace-only",
+            folderPath: null,
+            useWorktree: false,
+            localApprovalMode: "standard",
+            environmentSelection: null,
+            linkedRecords: [
+              {
+                module: "projects",
+                entity: "project",
+                recordId: "proj_launch",
+                label: "Launch Q4",
+                linkRole: "primary",
+              },
+            ],
+            fromProjectDefault: false,
+            updatedAt: "2026-12-22T00:00:00.000Z",
+          },
+        }),
+      ),
+    );
+    assert.match(projectDraftNoDefaultHtml, /Launch Q4 \//);
+    assert.match(projectDraftNoDefaultHtml, /New thread in Launch Q4/);
+    assert.match(
+      projectDraftNoDefaultHtml,
+      /Starts with business data only\. Pick a repo below when you need code\./,
+    );
+    assert.match(
+      projectDraftNoDefaultHtml,
+      /class="sugg-chip"[\s\S]*?Core \+ Cloud[\s\S]*?used in this project/,
+    );
+    assert.doesNotMatch(projectDraftNoDefaultHtml, /class="from-default"/);
+
+    //    b) Pre-linked project draft WITH active project default (fromProjectDefault: true) -> .from-default + Ready copy
+    const projectDraftWithDefaultHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseDraftProps({
+          workspaceRepositories: [repoOe, repoCloud],
+          workspaceEnvironments: [builtinEnv, activeCustomEnv],
+          projectDefaultEnvironments: [
+            {
+              workspaceConnectionId: "ws_north",
+              memberId: "mem_1",
+              projectRecordId: "proj_launch",
+              environmentId: "env_release",
+              updatedAt: "2026-12-22T00:00:00.000Z",
+            },
+          ],
+          draftComposer: {
+            workspaceConnectionId: "ws_north",
+            draftId: "draft-proj-def",
+            text: "",
+            attachments: [],
+            providerId: "claude",
+            model: null,
+            effort: null,
+            environmentKind: "git-worktree",
+            folderPath: "/Users/dev/code/owneverything",
+            useWorktree: true,
+            localApprovalMode: "accept-edits",
+            environmentSelection: {
+              mode: "repos",
+              environmentId: "env_release",
+              primaryRepositoryId: "repo_oe",
+              worktree: true,
+              referenceRepositoryIds: ["repo_cloud"],
+            },
+            linkedRecords: [
+              {
+                module: "projects",
+                entity: "project",
+                recordId: "proj_launch",
+                label: "Launch Q4",
+                linkRole: "primary",
+              },
+            ],
+            fromProjectDefault: true,
+            updatedAt: "2026-12-22T00:00:00.000Z",
+          },
+        }),
+      ),
+    );
+    assert.match(projectDraftWithDefaultHtml, /Ready in <b>Core \+ Cloud<\/b>\. Send when you’re ready, with no extra setup step\./);
+    assert.match(projectDraftWithDefaultHtml, /class="from-default"[\s\S]*?Project default/);
+
+    //    c) Verify .env-offer (Remember / Update / Undo / Dismiss), fromProjectDefault restart-resilient confirmation skip (while Full access still prompts), and no global defaults overwrite
+    assert.match(canvasSource, /Always use <b>\{offerEnv\.name\}<\/b> for/);
+    assert.match(canvasSource, /Use <b>\{offerEnv\.name\}<\/b> instead of \{priorDefaultEnv\.name\}[\s\S]*?for/);
+    assert.match(canvasSource, /priorDefaultEnv \? "Update" : "Remember"/);
+    assert.match(
+      canvasSource,
+      /className="env-offer saved"[\s\S]*?>[\s\S]*?Undo[\s\S]*?<\/button>/,
+    );
+    assert.match(canvasSource, /draftComposer\?\.fromProjectDefault === true/);
+    assert.match(canvasSource, /if \(activeProject === null\) \{[\s\S]*?onUpdateRememberedDefaults/);
+
+    // 3. Sidebar (groupMode === "project"): .phead, .pdef, +, ..., flyout restricted ONLY to entity === "project", task-only under "Linked tasks", activeDraftProject row
+    const taskOnlyThread = makeShellThread({
+      id: "th_task_only",
+      title: "Standalone task",
+      explicitRecords: [
+        {
+          threadId: "th_task_only",
+          workspaceId: "ws_north",
+          module: "projects",
+          entity: "task",
+          recordId: "task_99",
+          label: "Ship CLI patch",
+          linkRole: "primary",
+          createdAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+    });
+    const noProjectThread = makeShellThread({
+      id: "th_no_proj",
+      title: "General question",
+    });
+    assert.deepEqual(
+      getExplicitProjectGroupForThread(undefined, taskOnlyThread),
+      { key: "projects:__linked_tasks__", label: "Linked tasks" },
+    );
+    assert.deepEqual(
+      getExplicitProjectGroupForThread(undefined, priorProjectThread),
+      { key: "projects:project:proj_launch", label: "Launch Q4" },
+    );
+
+    const sectionsCheck = buildSidebarSections({
+      filterMode: "all",
+      groupMode: "project",
+      threads: [priorProjectThread, taskOnlyThread, noProjectThread],
+      workspaceRepositories: [repoOe, repoCloud],
+      recordsByThread: {},
+      activeDraftProject: { recordId: "proj_investor", label: "Investor Update" },
+    });
+    assert.deepEqual(
+      sectionsCheck.sections.map((s) => ({ key: s.key, heading: s.heading })),
+      [
+        { key: "project:projects:project:proj_launch", heading: "Launch Q4" },
+        { key: "project:projects:__linked_tasks__", heading: "Linked tasks" },
+        { key: "project:projects:project:proj_investor", heading: "Investor Update" },
+        { key: "project:none", heading: "No project" },
+      ],
+    );
+
+    const sidebarProjHtml = renderToStaticMarkup(
+      createElement(Sidebar, {
+        activeInlineView: "threads",
+        workspaces: SAMPLE_WORKSPACES,
+        activeWorkspaceId: "ws_north",
+        localStatus: STOPPED_LOCAL,
+        threads: [priorProjectThread, taskOnlyThread, noProjectThread],
+        activeThreadId: null,
+        groupMode: "project",
+        workspaceRepositories: [repoOe, repoCloud],
+        workspaceEnvironments: [builtinEnv, activeCustomEnv],
+        projectDefaultEnvironments: [
+          {
+            workspaceConnectionId: "ws_north",
+            memberId: "mem_1",
+            projectRecordId: "proj_launch",
+            environmentId: "env_release",
+            updatedAt: "2026-12-22T00:00:00.000Z",
+          },
+        ],
+        activeDraftProject: { recordId: "proj_investor", label: "Investor Update" },
+        onCreateThread: () => {},
+        onSelectThread: () => {},
+        onArchiveThread: () => {},
+      }),
+    );
+    assert.match(sidebarProjHtml, /class="phead"[\s\S]*?Launch Q4[\s\S]*?class="pdef"[\s\S]*?Core \+ Cloud/);
+    assert.match(sidebarProjHtml, /aria-label="New thread in Launch Q4"/);
+    assert.match(sidebarProjHtml, /aria-label="Launch Q4 options"/);
+    assert.match(sidebarProjHtml, /aria-label="New thread in Investor Update"/);
+    assert.match(sidebarProjHtml, /class="srow sub on"[\s\S]*?>New thread</);
+    assert.match(sidebarProjHtml, /class="shead"[^>]*><span[^>]*>Linked tasks<\/span>/);
+    assert.doesNotMatch(sidebarProjHtml, /aria-label="New thread in Linked tasks"/);
+    assert.doesNotMatch(sidebarProjHtml, /aria-label="No project options"/);
+    const sidebarSource = fs.readFileSync(
+      path.join(path.dirname(new URL(import.meta.url).pathname), "Sidebar.tsx"),
+      "utf8",
+    );
+    assert.match(sidebarSource, /className="pop flyout"[\s\S]*?Business data only[\s\S]*?Clear default/);
+
+    // 4. SettingsView: conditional Project defaults card hidden when 0 defaults, rendered when >= 1
+    const settingsNoDefaultsHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        subNavIndex: 1,
+        localStatus: STOPPED_LOCAL,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        activeWorkspaceName: "Northstar Studio",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: [],
+        workspaceRepositories: [repoOe, repoCloud],
+        workspaceEnvironments: [builtinEnv, activeCustomEnv],
+        projectDefaultEnvironments: [],
+        threads: [priorProjectThread],
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+    assert.doesNotMatch(settingsNoDefaultsHtml, />Project defaults</);
+
+    const settingsWithDefaultsHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        subNavIndex: 1,
+        localStatus: STOPPED_LOCAL,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        activeWorkspaceName: "Northstar Studio",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: [],
+        workspaceRepositories: [repoOe, repoCloud],
+        workspaceEnvironments: [builtinEnv, activeCustomEnv],
+        projectDefaultEnvironments: [
+          {
+            workspaceConnectionId: "ws_north",
+            memberId: "mem_1",
+            projectRecordId: "proj_launch",
+            environmentId: "env_release",
+            updatedAt: "2026-12-22T00:00:00.000Z",
+          },
+        ],
+        threads: [priorProjectThread],
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onSetProjectDefault: async () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+    assert.match(settingsWithDefaultsHtml, />Project defaults</);
+    assert.match(settingsWithDefaultsHtml, /Launch Q4/);
+    assert.match(settingsWithDefaultsHtml, /New threads start in Core \+ Cloud/);
+    assert.match(settingsWithDefaultsHtml, />Change\s*<svg/);
+    assert.match(settingsWithDefaultsHtml, />Clear</);
+
+    // 5. AutomationsView: business-only card, local/code .auth card, fail-closed archived banner, and Recent runs Environment column
+    const baseSched = {
+      enabled: true,
+      pausedAt: null,
+      pausedReason: null,
+      scheduleKind: "cron" as const,
+      cronExpression: "0 9 * * *",
+      timeZone: "UTC",
+      runAt: null,
+      ownerUserId: "user_1",
+      agentId: null,
+      threadMode: "fresh" as const,
+      threadKey: null,
+      nextRunAt: "Tomorrow 09:00",
+      lastRunAt: null,
+      lastOutcome: null,
+      responsibleMemberId: "user_1",
+      version: 1,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    };
+    const businessSched = {
+      ...baseSched,
+      id: "sched_biz",
+      name: "Weekly Deal Digest",
+      mode: "agent" as const,
+      executionTarget: "cloud" as const,
+      prompt: "Summarize open deals",
+      scriptConfig: null,
+    };
+    const localAuthSched = {
+      ...baseSched,
+      id: "sched_local_ok",
+      name: "Nightly PR Review",
+      mode: "agent" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "Review PRs",
+      scriptConfig: {
+        commandId: "claude" as const,
+        workingDir: "/Users/dev/code/owneverything",
+        timeoutMs: 60_000,
+      },
+    };
+    const archivedFailClosedSched = {
+      ...baseSched,
+      id: "sched_fail_closed",
+      name: "Release Smoke Script",
+      mode: "script" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "",
+      scriptConfig: {
+        scriptPath: "/Users/dev/code/owneverything/smoke.mjs",
+        workingDir: "/Users/dev/code/owneverything",
+        timeoutMs: 60_000,
+      },
+    };
+
+    const automationsHtml = renderToStaticMarkup(
+      createElement(AutomationsView, {
+        workspaceName: "Northstar Studio",
+        subNavIndex: 0,
+        automations: [
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            schedule: businessSched,
+            threadId: null,
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            schedule: localAuthSched,
+            threadId: "th_nightly",
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            schedule: archivedFailClosedSched,
+            threadId: null,
+          },
+        ],
+        runs: [],
+        operationsByKey: {},
+        workspaceEnvironments: [builtinEnv, activeCustomEnv, archivedCustomEnv],
+        workspaceRepositories: [repoOe, repoCloud],
+        deviceGrants: [
+          {
+            id: "dg_ok",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_local_ok",
+            commandIdentity: "claude",
+            workingDir: "/Users/dev/code/owneverything",
+            configVersion: "1",
+            environmentId: "env_release",
+            status: "active",
+            grantedAt: "2026-12-20T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          {
+            id: "dg_arch",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_fail_closed",
+            commandIdentity: "node",
+            workingDir: "/Users/dev/code/owneverything",
+            configVersion: "1",
+            environmentId: "env_archived",
+            status: "active",
+            grantedAt: "2026-12-20T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+        ],
+        onRefresh: () => {},
+        onTrigger: async () => {},
+        onPause: async () => {},
+        onResume: async () => {},
+        onOpenThread: () => {},
+      }),
+    );
+    assert.match(automationsHtml, /Business data only · zero setup/);
+    assert.match(
+      automationsHtml,
+      /chosen automatically, no local filesystem access/,
+    );
+    assert.match(automationsHtml, /Authorized on this Mac/);
+    assert.match(automationsHtml, /<dt>Writes<\/dt>[\s\S]*?owneverything[\s\S]*?worktree/);
+    assert.match(automationsHtml, /<dt>Reads<\/dt>[\s\S]*?owneverything-cloud[\s\S]*?read-only/);
+    assert.match(automationsHtml, /<dt>Approval ceiling<\/dt>[\s\S]*?Accept edits/);
+    assert.match(automationsHtml, /Paused · fail closed/);
+    assert.match(
+      automationsHtml,
+      /role="alert"[\s\S]*?Environment archived — choose an active environment to resume\./,
+    );
+    assert.match(
+      automationsHtml,
+      /disabled=""[^>]*>[\s\S]*?Re-authorize &amp; resume/,
+    );
+
+    const automationsSource = fs.readFileSync(
+      path.join(path.dirname(new URL(import.meta.url).pathname), "AutomationsView.tsx"),
+      "utf8",
+    );
+    assert.match(
+      automationsSource,
+      /disabled=\{auth\.requiresLocalFiles\}[\s\S]*?This automation needs local files/,
+    );
+
+    const recentRunsHtml = renderToStaticMarkup(
+      createElement(AutomationsView, {
+        workspaceName: "Northstar Studio",
+        subNavIndex: 1,
+        automations: [
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            schedule: businessSched,
+            threadId: null,
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            schedule: archivedFailClosedSched,
+            threadId: null,
+          },
+        ],
+        runs: [
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            kind: "scheduled",
+            id: "run_biz_1",
+            title: "Weekly Deal Digest",
+            status: "succeeded",
+            target: "cloud",
+            updatedAt: "2026-12-22T00:00:00.000Z",
+            summary: "Done",
+            error: null,
+            scheduleId: "sched_biz",
+            threadId: null,
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            kind: "scheduled",
+            id: "run_fail_1",
+            title: "Release Smoke Script",
+            status: "failed",
+            target: "paired_desktop",
+            updatedAt: "2026-12-22T01:00:00.000Z",
+            summary: null,
+            error: "ENVIRONMENT_ARCHIVED: Bound environment 'Legacy Stack' is archived",
+            scheduleId: "sched_fail_closed",
+            threadId: "th_fail",
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            kind: "scheduled",
+            id: "run_named_1",
+            title: "Nightly PR Review",
+            status: "succeeded",
+            target: "paired_desktop",
+            updatedAt: "2026-12-22T02:00:00.000Z",
+            summary: "All clean",
+            error: null,
+            scheduleId: "sched_local_ok",
+            environmentId: "env_release",
+            environmentName: "Release Stack",
+            threadId: "th_ok",
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            kind: "scheduled",
+            id: "run_arch_id",
+            title: "Archived Env Run",
+            status: "failed",
+            target: "paired_desktop",
+            updatedAt: "2026-12-22T03:00:00.000Z",
+            summary: null,
+            error: "ENVIRONMENT_ARCHIVED",
+            scheduleId: "sched_fail_closed",
+            environmentId: "env_archived",
+            threadId: null,
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            kind: "scheduled",
+            id: "run_removed_id",
+            title: "Removed Env Run",
+            status: "failed",
+            target: "paired_desktop",
+            updatedAt: "2026-12-22T04:00:00.000Z",
+            summary: null,
+            error: "ENVIRONMENT_ARCHIVED",
+            scheduleId: "sched_fail_closed",
+            environmentId: "env_deleted_99",
+            threadId: null,
+          },
+        ],
+        operationsByKey: {},
+        workspaceEnvironments: [builtinEnv, activeCustomEnv, archivedCustomEnv],
+        workspaceRepositories: [repoOe, repoCloud],
+        deviceGrants: [
+          {
+            id: "dg_arch",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_fail_closed",
+            commandIdentity: "node",
+            workingDir: "/Users/dev/code/owneverything",
+            configVersion: "1",
+            environmentId: "env_archived",
+            status: "active",
+            grantedAt: "2026-12-20T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+        ],
+        onRefresh: () => {},
+        onTrigger: async () => {},
+        onPause: async () => {},
+        onResume: async () => {},
+        onOpenThread: () => {},
+      }),
+    );
+    assert.match(recentRunsHtml, /<th>Environment<\/th>/);
+    assert.match(recentRunsHtml, /<td>Business data only<\/td>/);
+    // Run lacking environmentId/environmentName MUST render "—" (never backfilling from current deviceGrants)
+    assert.match(recentRunsHtml, /Release Smoke Script[\s\S]*?<td[^>]*><span[^>]*>—<\/span><\/td>/);
+    assert.match(recentRunsHtml, /<td>Release Stack<\/td>/);
+    assert.match(recentRunsHtml, /Legacy Stack\s*<span class="arch">archived<\/span>/);
+    assert.match(recentRunsHtml, /Removed environment\s*<span class="arch">archived<\/span>/);
+    assert.match(recentRunsHtml, /Skipped · fail closed/);
+
+    // 6. ContextRail: per-thread newSubFormByThread isolation & Escape blocked when modal/search/popover open
+    const contextRailSource = fs.readFileSync(
+      path.join(path.dirname(new URL(import.meta.url).pathname), "ContextRail.tsx"),
+      "utf8",
+    );
+    assert.match(
+      contextRailSource,
+      /const \[newSubFormByThread, setNewSubFormByThread\] = useState[\s\S]*?newSubFormByThread\[curThreadId\]/,
+    );
+    assert.match(
+      contextRailSource,
+      /document\.querySelector\("\.modal-backdrop, \.search-backdrop, \.pop"\)[\s\S]*?return;/,
+    );
+  });
+
+  it("Astra/Fable/Challenger frontend regressions: ThreadCanvas offer/consent/workspace-scoping, Sidebar repo+custom menu, SettingsView fallbacks + recordsByThread, and AutomationsView member/checkout/agent cards", () => {
+    const repoOe: WorkspaceRepositoryWithCheckout = {
+      repository: {
+        id: "repo_oe",
+        workspaceConnectionId: "ws_north",
+        kind: "git",
+        name: "owneverything",
+        shortTag: "oe",
+        normalizedRemoteUrl: null,
+        scmHost: null,
+        externalRepoFullName: null,
+        externalRepoId: null,
+        archivedAt: null,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+      checkouts: [],
+      activeCheckout: {
+        id: "chk_oe",
+        repositoryId: "repo_oe",
+        workspaceConnectionId: "ws_north",
+        memberId: "mem_1",
+        canonicalPath: "/repos/oe",
+        grantRef: "/repos",
+        isPrimaryCheckout: true,
+        validationState: "valid",
+        detectedRemoteUrl: null,
+        currentBranch: "main",
+        headSha: "111",
+        dirtyFileCount: 0,
+        activeWorktreeCount: 0,
+        lastInspectedAt: null,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+      },
+    };
+    const repoMissing: WorkspaceRepositoryWithCheckout = {
+      ...repoOe,
+      repository: {
+        ...repoOe.repository,
+        id: "repo_missing",
+        name: "missing-repo",
+        shortTag: "miss",
+      },
+      activeCheckout: {
+        ...repoOe.activeCheckout!,
+        id: "chk_missing",
+        repositoryId: "repo_missing",
+        canonicalPath: "/repos/missing",
+        validationState: "missing",
+      },
+    };
+    const customEnv = {
+      id: "env_custom_1",
+      workspaceConnectionId: "ws_north",
+      memberId: "mem_1",
+      source: "custom" as const,
+      name: "Core Stack",
+      description: null,
+      runtimeKind: "git-worktree" as const,
+      primaryRepositoryId: "repo_oe",
+      referenceRepositoryIds: [],
+      defaultLocalApprovalMode: "accept-edits" as const,
+      maxLocalApprovalMode: "accept-edits" as const,
+      workspaceAuthorityOverride: null,
+      archivedAt: null,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    };
+
+    // 1. ThreadCanvas: source invariants + mismatched project default does NOT render .from-default
+    const canvasSource = fs.readFileSync(
+      path.join(path.dirname(new URL(import.meta.url).pathname), "ThreadCanvas.tsx"),
+      "utf8",
+    );
+    assert.match(
+      canvasSource,
+      /maybeOfferProjectDefault[\s\S]*?currentProjectDefault\?\.environmentId === nextEnv\.id[\s\S]*?setOfferEnv\(null\)/,
+    );
+    assert.match(
+      canvasSource,
+      /isProjectDefaultConsented[\s\S]*?currentProjectDefault\.environmentId === effectiveEnvId/,
+    );
+    assert.match(
+      canvasSource,
+      /setPendingDraftSubmit\([\s\S]*?linkedRecords:/,
+    );
+    assert.match(
+      canvasSource,
+      /const dismissalKey = `\$\{workspaceId\}::\$\{activeProject\.recordId\}`;/,
+    );
+    assert.match(
+      canvasSource,
+      /handleUndoProjectDefault[\s\S]*?fromProjectDefault:\s*Boolean\(/,
+    );
+    // + Add local folder or repo… remains rendered even in the 1+ repo branch
+    const envMenuFooterMatch = canvasSource.match(
+      /customEnvironments\.length === 0 &&[\s\S]*?Manage repos &amp; environments…/,
+    );
+    assert.ok(envMenuFooterMatch);
+    assert.equal(
+      (envMenuFooterMatch[0].match(/Add local folder or repo…/g) ?? []).length,
+      2,
+    );
+
+    const mismatchedDraftHtml = renderToStaticMarkup(
+      createElement(ThreadCanvas, {
+        workspaceName: "Northstar",
+        workspaceId: "ws_north",
+        composeMode: "draft",
+        thread: null,
+        threads: [],
+        workspaceRepositories: [repoOe],
+        workspaceEnvironments: [customEnv],
+        projectDefaultEnvironments: [
+          {
+            workspaceConnectionId: "ws_north",
+            memberId: "mem_1",
+            projectRecordId: "proj_x",
+            environmentId: "repo:repo_oe",
+            updatedAt: "2026-12-22T00:00:00.000Z",
+          },
+        ],
+        draftComposer: {
+          workspaceConnectionId: "ws_north",
+          draftId: "draft_mismatch",
+          text: "",
+          attachments: [],
+          providerId: "claude",
+          model: null,
+          effort: null,
+          environmentKind: "git-worktree",
+          folderPath: "/repos/oe",
+          useWorktree: true,
+          localApprovalMode: "accept-edits",
+          environmentSelection: {
+            mode: "repos",
+            environmentId: "env_custom_1",
+            primaryRepositoryId: "repo_oe",
+            worktree: true,
+            referenceRepositoryIds: [],
+          },
+          linkedRecords: [
+            {
+              module: "projects",
+              entity: "project",
+              recordId: "proj_x",
+              label: "Project X",
+              linkRole: "primary",
+            },
+          ],
+          fromProjectDefault: true,
+          updatedAt: "2026-12-22T00:00:00.000Z",
+        },
+        messages: [],
+        turns: [],
+        streamingDelta: null,
+        interactions: [],
+        queuedInputs: [],
+        records: [],
+        toolExecutions: [],
+        rateLimitState: null,
+        principalMismatchError: null,
+        draftText: "",
+        scrollOffset: 0,
+        snapshotLoaded: true,
+        unreadCutoffSeq: null,
+        stagedAttachments: [],
+        contextRailOpen: false,
+        providers: [
+          {
+            id: "claude",
+            displayName: "Claude Code",
+            supportedProfiles: ["business", "code-execution"],
+            supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+            streaming: true,
+            durableResume: true,
+            cooperativeInterrupt: true,
+            steerWhileRunning: false,
+            compaction: false,
+            supportsMcpHttp: true,
+          },
+        ],
+        providerHealthById: {},
+        grantedFolders: [],
+        operationsByKey: {},
+        onToggleContextRail: () => {},
+        onCreateThread: async () => {},
+        onSendTurn: async () => {},
+        onEnqueueFollowUp: async () => {},
+        onAddGrantedFolder: async () => null,
+        onInspectGitRepo: async () => ({
+          isGitRepo: true,
+          repoRoot: "/repos/oe",
+          currentBranch: "main",
+          headSha: "111",
+          isDetached: false,
+          dirtyFileCount: 0,
+          branches: ["main"],
+        }),
+        onUpdateThreadEnvironment: async () => {},
+        onEditQueuedInput: async () => {},
+        onReorderQueuedInput: async () => {},
+        onCancelQueuedInput: async () => {},
+        onInterruptTurn: async () => {},
+        onResolveInteraction: async () => {},
+        onDraftChange: () => {},
+        onScrollOffsetChange: () => {},
+        onStageAttachment: async () => ({ threadId: "__draft__" }),
+        onRemoveStagedAttachment: async () => {},
+        onOpenExternalUrl: () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.doesNotMatch(mismatchedDraftHtml, /class="from-default"/);
+
+    // 2. Sidebar: Default environment flyout includes repo:<id> even when custom environments exist
+    const sidebarSource = fs.readFileSync(
+      path.join(path.dirname(new URL(import.meta.url).pathname), "Sidebar.tsx"),
+      "utf8",
+    );
+    assert.match(
+      sidebarSource,
+      /const missingRepos = activeWorkspaceRepos[\s\S]*?!byId\.has\(`repo:\$\{entry\.repository\.id\}`\)/,
+    );
+
+    // 3. SettingsView: "Unknown project" / "Removed environment" fallbacks & recordsByThread merge
+    const threadNoExplicit = makeShellThread({
+      id: "th_rec_map",
+      title: "Linked via recordsByThread",
+    });
+    const settingsFallbackHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        subNavIndex: 1,
+        localStatus: STOPPED_LOCAL,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        activeWorkspaceName: "Northstar",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: [],
+        workspaceRepositories: [repoOe],
+        workspaceEnvironments: [customEnv],
+        projectDefaultEnvironments: [
+          {
+            workspaceConnectionId: "ws_north",
+            memberId: "mem_1",
+            projectRecordId: "proj_from_map",
+            environmentId: "env_custom_1",
+            updatedAt: "2026-12-22T00:00:00.000Z",
+          },
+          {
+            workspaceConnectionId: "ws_north",
+            memberId: "mem_1",
+            projectRecordId: "proj_unseen_id",
+            environmentId: "env_removed_id",
+            updatedAt: "2026-12-22T00:00:00.000Z",
+          },
+        ],
+        threads: [threadNoExplicit],
+        recordsByThread: {
+          th_rec_map: [
+            {
+              threadId: "th_rec_map",
+              workspaceId: "ws_north",
+              module: "projects",
+              entity: "project",
+              recordId: "proj_from_map",
+              label: "Project From Map",
+              linkRole: "primary",
+              createdAt: "2026-12-22T00:00:00.000Z",
+            },
+          ],
+        },
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+    assert.match(settingsFallbackHtml, /Project From Map/);
+    assert.match(settingsFallbackHtml, /Unknown project/);
+    assert.match(settingsFallbackHtml, /New threads start in Removed environment/);
+
+    // 4. AutomationsView:
+    //    - paired_desktop mode === "agent" without workingDir uses .auth card (not cloud business-only badge)
+    //    - missing checkout shows "Environment unavailable — checkout missing" & Unavailable badge
+    //    - activeMemberId filters out other member's grant
+    //    - removed boundEnvId renders "Removed environment"
+    const baseSched = {
+      enabled: true,
+      pausedAt: null,
+      pausedReason: null,
+      scheduleKind: "cron" as const,
+      cronExpression: "0 9 * * *",
+      timeZone: "UTC",
+      runAt: null,
+      ownerUserId: "user_1",
+      agentId: null,
+      threadMode: "fresh" as const,
+      threadKey: null,
+      nextRunAt: "Tomorrow 09:00",
+      lastRunAt: null,
+      lastOutcome: null,
+      responsibleMemberId: "user_1",
+      version: 1,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    };
+    const pairedAgentNoWd = {
+      ...baseSched,
+      id: "sched_paired_agent",
+      name: "Paired Agent Job",
+      mode: "agent" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "Check inbox",
+      scriptConfig: null,
+    };
+    const missingCheckoutSched = {
+      ...baseSched,
+      id: "sched_missing_chk",
+      name: "Missing Checkout Job",
+      mode: "script" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "",
+      scriptConfig: {
+        scriptPath: "/repos/missing/run.mjs",
+        workingDir: "/repos/missing",
+        timeoutMs: 60_000,
+      },
+    };
+    const removedEnvSched = {
+      ...baseSched,
+      id: "sched_removed_env",
+      name: "Removed Env Job",
+      mode: "script" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "",
+      scriptConfig: {
+        scriptPath: "/repos/oe/run.mjs",
+        workingDir: "/repos/oe",
+        timeoutMs: 60_000,
+      },
+    };
+
+    const autoRegHtml = renderToStaticMarkup(
+      createElement(AutomationsView, {
+        workspaceName: "Northstar",
+        activeMemberId: "mem_1",
+        subNavIndex: 0,
+        automations: [
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar",
+            schedule: pairedAgentNoWd,
+            threadId: null,
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar",
+            schedule: missingCheckoutSched,
+            threadId: null,
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar",
+            schedule: removedEnvSched,
+            threadId: null,
+          },
+        ],
+        runs: [],
+        operationsByKey: {},
+        workspaceEnvironments: [customEnv],
+        workspaceRepositories: [repoOe, repoMissing],
+        deviceGrants: [
+          // Belongs to another member -> must NOT authorize sched_paired_agent for mem_1
+          {
+            id: "dg_other_member",
+            workspaceId: "ws_north",
+            memberId: "mem_other",
+            scheduleId: "sched_paired_agent",
+            commandIdentity: "claude",
+            workingDir: "",
+            configVersion: "1",
+            environmentId: "builtin:workspace-only",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          {
+            id: "dg_missing_chk",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_missing_chk",
+            commandIdentity: "node",
+            workingDir: "/repos/missing",
+            configVersion: "1",
+            environmentId: "repo:repo_missing",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          {
+            id: "dg_removed_env",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_removed_env",
+            commandIdentity: "node",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: "env_deleted_xyz",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+        ],
+        onRefresh: () => {},
+        onTrigger: async () => {},
+        onPause: async () => {},
+        onResume: async () => {},
+        onOpenThread: () => {},
+      }),
+    );
+    assert.doesNotMatch(autoRegHtml, /Business data only · zero setup/);
+    assert.match(autoRegHtml, /Paired Agent Job[\s\S]*?Needs one-time authorization/);
+    assert.match(autoRegHtml, /<span class="arch">Unavailable<\/span>/);
+    assert.match(autoRegHtml, /Environment unavailable — checkout missing/);
+    assert.match(autoRegHtml, /Removed environment/);
+
+    // 5. Astra re-review frontend regressions:
+    //    - AutomationsView grantMatchesSpec workingDir parity & node identity for .js
+    //    - AutomationsView evaluateScheduleAuth rejects mixed environmentIds across grants
+    //    - AutomationsView Recent runs classifies local historical run even when matchedSchedule is cloud
+    //    - ThreadCanvas switching env clears fromProjectDefault & consent
+    const customEnv2 = {
+      ...customEnv,
+      id: "env_custom_2",
+      name: "Secondary Stack",
+    };
+    const subdirSched = {
+      ...baseSched,
+      id: "sched_subdir_parity",
+      name: "Subdir Parity Job",
+      mode: "script" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "",
+      scriptConfig: {
+        workingDir: "/repos/oe",
+        timeoutMs: 60_000,
+        steps: [
+          {
+            title: "Pkg Step",
+            kind: "script" as const,
+            spec: {
+              scriptPath: "/repos/oe/packages/cli/run.js",
+              workingDir: "/repos/oe/packages/cli",
+            },
+          },
+        ],
+      },
+    };
+    const jsNodeSched = {
+      ...baseSched,
+      id: "sched_js_node",
+      name: "Node JS Job",
+      mode: "script" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "",
+      scriptConfig: {
+        scriptPath: "/repos/oe/run.js",
+        workingDir: "/repos/oe",
+        timeoutMs: 60_000,
+      },
+    };
+    const mixedEnvSched = {
+      ...baseSched,
+      id: "sched_mixed_envs",
+      name: "Mixed Env Pipe",
+      mode: "script" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "",
+      scriptConfig: {
+        workingDir: "/repos/oe",
+        timeoutMs: 60_000,
+        steps: [
+          {
+            title: "Step 1",
+            kind: "script" as const,
+            spec: { scriptPath: "/repos/oe/s1.mjs", workingDir: "/repos/oe" },
+          },
+          {
+            title: "Step 2",
+            kind: "script" as const,
+            spec: { scriptPath: "/repos/oe/s2.mjs", workingDir: "/repos/oe" },
+          },
+        ],
+      },
+    };
+    const nowCloudSched = {
+      ...baseSched,
+      id: "sched_now_cloud",
+      name: "Migrated To Cloud",
+      mode: "agent" as const,
+      executionTarget: "cloud" as const,
+      prompt: "Run cloud",
+      scriptConfig: null,
+    };
+
+    const autoR2Html = renderToStaticMarkup(
+      createElement(AutomationsView, {
+        workspaceName: "Northstar",
+        activeMemberId: "mem_1",
+        subNavIndex: 0,
+        automations: [
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: subdirSched, threadId: null },
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: jsNodeSched, threadId: null },
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: mixedEnvSched, threadId: null },
+        ],
+        runs: [],
+        operationsByKey: {},
+        workspaceEnvironments: [customEnv, customEnv2],
+        workspaceRepositories: [repoOe],
+        deviceGrants: [
+          // Grant workingDir is repo root "/repos/oe", NOT subdir "/repos/oe/packages/cli" -> must NOT cover subdirSched
+          {
+            id: "dg_subdir_root_only",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_subdir_parity",
+            commandIdentity: "/usr/local/bin/node",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: "env_custom_1",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          // Node identity matches .js script
+          {
+            id: "dg_js_node",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_js_node",
+            commandIdentity: "/usr/local/bin/node",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: "env_custom_1",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          // Two active grants across DIFFERENT environmentIds -> must NOT be Authorized
+          {
+            id: "dg_mix_1",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_mixed_envs",
+            commandIdentity: "/repos/oe/s1.mjs",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: "env_custom_1",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          {
+            id: "dg_mix_2",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_mixed_envs",
+            commandIdentity: "/repos/oe/s2.mjs",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: "env_custom_2",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+        ],
+        onRefresh: () => {},
+        onTrigger: async () => {},
+        onPause: async () => {},
+        onResume: async () => {},
+        onOpenThread: () => {},
+      }),
+    );
+    assert.match(autoR2Html, /Subdir Parity Job[\s\S]*?Needs one-time authorization/);
+    assert.match(autoR2Html, /Node JS Job[\s\S]*?Authorized on this Mac/);
+    assert.match(autoR2Html, /Mixed Env Pipe[\s\S]*?Needs one-time authorization/);
+    assert.doesNotMatch(autoR2Html, /Mixed Env Pipe[\s\S]*?Authorized on this Mac/);
+
+    // Non-node commandIdentity must NOT match a .js script
+    const autoJsMismatchHtml = renderToStaticMarkup(
+      createElement(AutomationsView, {
+        workspaceName: "Northstar",
+        activeMemberId: "mem_1",
+        subNavIndex: 0,
+        automations: [
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: jsNodeSched, threadId: null },
+        ],
+        runs: [],
+        operationsByKey: {},
+        workspaceEnvironments: [customEnv],
+        workspaceRepositories: [repoOe],
+        deviceGrants: [
+          {
+            id: "dg_js_wrong_bin",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_js_node",
+            commandIdentity: "python3",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: "env_custom_1",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+        ],
+        onRefresh: () => {},
+        onTrigger: async () => {},
+        onPause: async () => {},
+        onResume: async () => {},
+        onOpenThread: () => {},
+      }),
+    );
+    assert.match(autoJsMismatchHtml, /Node JS Job[\s\S]*?Needs one-time authorization/);
+
+    // Recent runs: historical local run keeps its local environment even when schedule moved to cloud
+    const recentRunsHistoricalHtml = renderToStaticMarkup(
+      createElement(AutomationsView, {
+        workspaceName: "Northstar",
+        activeMemberId: "mem_1",
+        subNavIndex: 1,
+        automations: [
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: nowCloudSched, threadId: null },
+        ],
+        runs: [
+          {
+            id: "run_hist_local",
+            workspaceId: "ws_north",
+            workspaceName: "Northstar",
+            kind: "scheduled",
+            title: "Historical Local Run",
+            status: "succeeded",
+            updatedAt: "2026-12-21T00:01:00.000Z",
+            summary: "Ran locally",
+            error: null,
+            scheduleId: "sched_now_cloud",
+            target: "paired_desktop",
+            environmentId: "env_custom_1",
+            threadId: null,
+          },
+        ],
+        operationsByKey: {},
+        workspaceEnvironments: [customEnv],
+        workspaceRepositories: [repoOe],
+        deviceGrants: [],
+        onRefresh: () => {},
+        onTrigger: async () => {},
+        onPause: async () => {},
+        onResume: async () => {},
+        onOpenThread: () => {},
+      }),
+    );
+    assert.match(recentRunsHistoricalHtml, /Historical Local Run[\s\S]*?Core Stack/);
+    assert.doesNotMatch(recentRunsHistoricalHtml, /Historical Local Run[\s\S]*?Business data only/);
+
+    // ThreadCanvas: applyNamedEnvironmentSelection clears fromProjectDefault & draft escalation consent in both branches
+    const applyEnvMatch = canvasSource.match(
+      /async function applyNamedEnvironmentSelection[\s\S]*?maybeOfferProjectDefault\(env, previousEnvId\);/,
+    );
+    assert.ok(applyEnvMatch, "Expected applyNamedEnvironmentSelection definition in ThreadCanvas.tsx");
+    assert.equal(
+      (applyEnvMatch[0].match(/fromProjectDefault:\s*false/g) ?? []).length >= 2,
+      true,
+      "Both workspace-only and repo branches in applyNamedEnvironmentSelection must clear fromProjectDefault",
+    );
+    assert.equal(
+      (applyEnvMatch[0].match(/clearDraftEscalationConfirmed\(\)/g) ?? []).length >= 2,
+      true,
+      "Both branches in applyNamedEnvironmentSelection must call clearDraftEscalationConfirmed()",
+    );
+
+    // 6. Milestone 2: AutomationsView scheduleAuthEvaluations & tightened fallback + SettingsView grant filtering
+    const evSchedOk = { ...jsNodeSched, id: "sched_ev_ok", name: "Eval Ok" };
+    const evSchedArch = { ...jsNodeSched, id: "sched_ev_arch", name: "Eval Archived" };
+    const evSchedMiss = { ...jsNodeSched, id: "sched_ev_miss", name: "Eval Missing" };
+    const evSchedScope = { ...jsNodeSched, id: "sched_ev_scope", name: "Eval Scope" };
+    const evSchedMixed = { ...jsNodeSched, id: "sched_ev_mixed", name: "Eval Mixed" };
+
+    const evalDrivenHtml = renderToStaticMarkup(
+      createElement(AutomationsView, {
+        workspaceName: "Northstar",
+        activeMemberId: "mem_1",
+        subNavIndex: 0,
+        automations: [
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: evSchedOk, threadId: null },
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: evSchedArch, threadId: null },
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: evSchedMiss, threadId: null },
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: evSchedScope, threadId: null },
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: evSchedMixed, threadId: null },
+        ],
+        runs: [],
+        operationsByKey: {},
+        workspaceEnvironments: [customEnv],
+        workspaceRepositories: [repoOe],
+        deviceGrants: [],
+        scheduleAuthEvaluations: {
+          sched_ev_ok: {
+            scheduleId: "sched_ev_ok",
+            authorized: true,
+            failClosedReason: null,
+            boundEnvironmentId: "env_custom_1",
+            matchedGrantIds: ["dg_1"],
+          },
+          sched_ev_arch: {
+            scheduleId: "sched_ev_arch",
+            authorized: false,
+            failClosedReason: "archived",
+            boundEnvironmentId: "env_deleted",
+            matchedGrantIds: ["dg_2"],
+          },
+          sched_ev_miss: {
+            scheduleId: "sched_ev_miss",
+            authorized: false,
+            failClosedReason: "checkout_missing",
+            boundEnvironmentId: "env_custom_1",
+            matchedGrantIds: ["dg_3"],
+          },
+          sched_ev_scope: {
+            scheduleId: "sched_ev_scope",
+            authorized: false,
+            failClosedReason: "scope_violation",
+            boundEnvironmentId: "env_custom_1",
+            matchedGrantIds: ["dg_4"],
+          },
+          sched_ev_mixed: {
+            scheduleId: "sched_ev_mixed",
+            authorized: false,
+            failClosedReason: "mixed_environments",
+            boundEnvironmentId: null,
+            matchedGrantIds: ["dg_5a", "dg_5b"],
+          },
+        },
+        onRefresh: () => {},
+        onTrigger: async () => {},
+        onPause: async () => {},
+        onResume: async () => {},
+        onOpenThread: () => {},
+      }),
+    );
+    assert.match(evalDrivenHtml, /Eval Ok[\s\S]*?Authorized on this Mac/);
+    assert.match(evalDrivenHtml, /Eval Archived[\s\S]*?Environment archived — choose an active environment to resume\./);
+    assert.match(evalDrivenHtml, /Eval Missing[\s\S]*?Environment unavailable — checkout missing/);
+    assert.match(evalDrivenHtml, /Eval Scope[\s\S]*?Environment scope mismatch — re-authorize to resume\./);
+    assert.match(evalDrivenHtml, /Eval Mixed[\s\S]*?Multiple environments authorized — re-authorize a single environment\./);
+
+    // Fallback (without scheduleAuthEvaluations): legacy exact workingDir match & sibling worktree support
+    const repoWithWorktree: WorkspaceRepositoryWithCheckout = {
+      ...repoOe,
+      checkouts: [
+        repoOe.activeCheckout!,
+        {
+          ...repoOe.activeCheckout!,
+          id: "chk_wt_feat",
+          canonicalPath: "/repos/oe/.worktrees/feat-1",
+          isPrimaryCheckout: false,
+        },
+      ],
+    };
+    const legacyExactSched = {
+      ...baseSched,
+      id: "sched_legacy_exact",
+      name: "Legacy Exact",
+      mode: "script" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "",
+      scriptConfig: {
+        scriptPath: "/repos/oe/run.mjs",
+        workingDir: "/repos/oe",
+        timeoutMs: 60_000,
+      },
+    };
+    const legacyMismatchSched = {
+      ...baseSched,
+      id: "sched_legacy_mismatch",
+      name: "Legacy Mismatch",
+      mode: "script" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "",
+      scriptConfig: {
+        scriptPath: "/repos/oe/packages/cli/run.mjs",
+        workingDir: "/repos/oe/packages/cli",
+        timeoutMs: 60_000,
+      },
+    };
+    const worktreeStepSched = {
+      ...baseSched,
+      id: "sched_wt_ok",
+      name: "Worktree Sibling Ok",
+      mode: "script" as const,
+      executionTarget: "paired_desktop" as const,
+      prompt: "",
+      scriptConfig: {
+        scriptPath: "/repos/oe/run.mjs",
+        workingDir: "/repos/oe",
+        timeoutMs: 60_000,
+      },
+    };
+    const fallbackTightHtml = renderToStaticMarkup(
+      createElement(AutomationsView, {
+        workspaceName: "Northstar",
+        activeMemberId: "mem_1",
+        subNavIndex: 0,
+        automations: [
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: legacyExactSched, threadId: null },
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: legacyMismatchSched, threadId: null },
+          { workspaceId: "ws_north", workspaceName: "Northstar", schedule: worktreeStepSched, threadId: null },
+        ],
+        runs: [],
+        operationsByKey: {},
+        workspaceEnvironments: [customEnv],
+        workspaceRepositories: [repoWithWorktree],
+        deviceGrants: [
+          {
+            id: "dg_leg_ok",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_legacy_exact",
+            commandIdentity: "node",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: null,
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          {
+            id: "dg_leg_bad",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_legacy_mismatch",
+            commandIdentity: "node",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: null,
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          {
+            id: "dg_wt_ok",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_wt_ok",
+            commandIdentity: "node",
+            workingDir: "/repos/oe/.worktrees/feat-1",
+            configVersion: "1",
+            environmentId: "env_custom_1",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+        ],
+        onRefresh: () => {},
+        onTrigger: async () => {},
+        onPause: async () => {},
+        onResume: async () => {},
+        onOpenThread: () => {},
+      }),
+    );
+    assert.match(fallbackTightHtml, /Legacy Exact[\s\S]*?Authorized on this Mac/);
+    assert.match(fallbackTightHtml, /Legacy Mismatch[\s\S]*?Needs one-time authorization/);
+    assert.match(fallbackTightHtml, /Worktree Sibling Ok[\s\S]*?Authorized on this Mac/);
+
+    // SettingsView: Device Execution Grants filtered strictly by activeWorkspaceId & activeMemberId
+    const settingsGrantsHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        localStatus: STOPPED_LOCAL,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        activeWorkspaceName: "Northstar",
+        activeMemberId: "mem_1",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: [],
+        workspaceRepositories: [repoOe],
+        workspaceEnvironments: [customEnv],
+        projectDefaultEnvironments: [],
+        threads: [],
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [
+          {
+            id: "dg_set_mine",
+            workspaceId: "ws_north",
+            memberId: "mem_1",
+            scheduleId: "sched_visible_mine",
+            commandIdentity: "claude",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: "env_custom_1",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          {
+            id: "dg_set_other_mem",
+            workspaceId: "ws_north",
+            memberId: "mem_other",
+            scheduleId: "sched_hidden_mem",
+            commandIdentity: "claude",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: "env_custom_1",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+          {
+            id: "dg_set_other_ws",
+            workspaceId: "ws_other",
+            memberId: "mem_1",
+            scheduleId: "sched_hidden_ws",
+            commandIdentity: "claude",
+            workingDir: "/repos/oe",
+            configVersion: "1",
+            environmentId: "env_custom_1",
+            status: "active",
+            grantedAt: "2026-12-22T00:00:00.000Z",
+            invalidatedAt: null,
+          },
+        ],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+    assert.match(settingsGrantsHtml, /sched_visible_mine/);
+    assert.doesNotMatch(settingsGrantsHtml, /sched_hidden_mem/);
+    assert.doesNotMatch(settingsGrantsHtml, /sched_hidden_ws/);
   });
 });

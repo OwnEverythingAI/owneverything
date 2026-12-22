@@ -1,5 +1,6 @@
 import type { WorkspaceApproval } from "@owneverything/contracts";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import {
@@ -19,6 +20,12 @@ import {
   fetchDesktopEnabledApps,
   prepareOAuthPairing,
 } from "./oauth-client.ts";
+import {
+  assertAllowedScriptSpec,
+  assertGrantedWorkingDir,
+  isPathContainedWithin,
+} from "./policy.ts";
+import { listRepositoryWorktrees } from "./worktree.ts";
 import { ProcessLedger } from "./process-ledger.ts";
 import { mergeDiscoveryIntoCapabilities } from "./providers/discovery-cache.ts";
 import { FakeDriver } from "./providers/fake-driver.ts";
@@ -38,11 +45,14 @@ import {
 } from "./workspace-client.ts";
 import {
   BUILTIN_WORKSPACE_ONLY_ENV_ID,
-  type ApprovalWithWorkspace,
   DESKTOP_CLI_PRESETS,
+  deriveAutomationCommandSpecs,
+  type ApprovalWithWorkspace,
   type DesktopCliPreset,
+  type DeviceExecutionGrant,
   type InteractionDecision,
   type PairedWorkspaceConfig,
+  type ScheduleDeviceAuthEvaluation,
   type SidecarCommand,
   type SidecarOutboundMessage,
   type WorkspaceApprovalDecision,
@@ -313,6 +323,7 @@ async function main(): Promise<void> {
     unsubscribeRevocation = null;
     localRuntime.setProcessLedger(undefined);
     runner.setVerifyDeviceGrant(() => false);
+    runner.setResolveDeviceGrant(undefined);
     runner.setThreadHost(undefined);
     runner.setGateway(undefined);
     runner.setConnectionRegistry(undefined);
@@ -618,13 +629,45 @@ async function main(): Promise<void> {
           runner.setGateway(gateway);
           runner.setConnectionRegistry(connectionRegistry);
           runner.setCliCommands(toCliCommandOverrides(providerOverrides));
+          runner.setResolveDeviceGrant(async (req) => {
+            if (!store || !connectionRegistry) return false;
+            const conn = connectionRegistry.getConnection(req.workspaceId);
+            if (!conn || conn.status !== "connected" || !conn.memberId) {
+              return false;
+            }
+            const primary = await store.findActiveDeviceExecutionGrant({
+              workspaceId: conn.installationId || conn.id,
+              memberId: conn.memberId,
+              scheduleId: req.scheduleId,
+              commandIdentity: req.commandIdentity,
+              workingDir: req.workingDir,
+              configVersion: req.configVersion,
+            });
+            if (primary && primary.status === "active") {
+              return primary;
+            }
+            if (conn.installationId && conn.installationId !== conn.id) {
+              const byConnId = await store.findActiveDeviceExecutionGrant({
+                workspaceId: conn.id,
+                memberId: conn.memberId,
+                scheduleId: req.scheduleId,
+                commandIdentity: req.commandIdentity,
+                workingDir: req.workingDir,
+                configVersion: req.configVersion,
+              });
+              if (byConnId && byConnId.status === "active") {
+                return byConnId;
+              }
+            }
+            return null;
+          });
           runner.setVerifyDeviceGrant(async (req) => {
             if (!store || !connectionRegistry) return false;
             const conn = connectionRegistry.getConnection(req.workspaceId);
             if (!conn || conn.status !== "connected" || !conn.memberId) {
               return false;
             }
-            const primary = await store.getActiveDeviceExecutionGrant({
+            const primary = await store.findActiveDeviceExecutionGrant({
               workspaceId: conn.installationId || conn.id,
               memberId: conn.memberId,
               scheduleId: req.scheduleId,
@@ -636,7 +679,7 @@ async function main(): Promise<void> {
               return true;
             }
             if (conn.installationId && conn.installationId !== conn.id) {
-              const byConnId = await store.getActiveDeviceExecutionGrant({
+              const byConnId = await store.findActiveDeviceExecutionGrant({
                 workspaceId: conn.id,
                 memberId: conn.memberId,
                 scheduleId: req.scheduleId,
@@ -820,6 +863,8 @@ async function main(): Promise<void> {
               grantedFolders,
               p.scopedGrantedFolders,
             );
+          } else {
+            await runner.hydrateGrantPinsFromStore();
           }
           if (localStatus.running && localStatus.origin && connectionRegistry) {
             registerLocalWithRunner();
@@ -1406,9 +1451,47 @@ async function main(): Promise<void> {
           if (!store) {
             throw new Error("Sidecar is not initialized; call initialize first");
           }
-          const params = (cmd.params ?? {}) as { readonly workspaceId?: string };
+          const params = (cmd.params ?? {}) as {
+            readonly workspaceId?: string;
+            readonly memberId?: string;
+          };
+          const requestedWorkspaceId =
+            typeof params.workspaceId === "string"
+              ? params.workspaceId.trim()
+              : "";
+          if (!requestedWorkspaceId) {
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: { grants: [] },
+            });
+            break;
+          }
+          const conn = connectionRegistry?.getConnection(requestedWorkspaceId);
+          const requestedMemberId = params.memberId?.trim();
+          if (
+            conn?.memberId &&
+            requestedMemberId &&
+            requestedMemberId !== conn.memberId
+          ) {
+            throw new SidecarRpcError(
+              "PRINCIPAL_MISMATCH",
+              "memberId does not match authenticated workspace connection member",
+            );
+          }
+          if (!conn || conn.status !== "connected" || !conn.memberId) {
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: { grants: [] },
+            });
+            break;
+          }
           const grants = await store.listDeviceExecutionGrants(
-            params.workspaceId,
+            requestedWorkspaceId,
+            conn.memberId,
           );
           emit({
             type: "response",
@@ -1431,16 +1514,47 @@ async function main(): Promise<void> {
             readonly workingDir: string;
             readonly configVersion: string;
             readonly environmentId?: string | null;
+            readonly scriptPath?: string;
+            readonly replaceForSchedule?: boolean;
+            readonly batchSpecs?: readonly {
+              readonly id?: string;
+              readonly commandIdentity: string;
+              readonly workingDir: string;
+              readonly scriptPath?: string;
+            }[];
           };
           const conn = connectionRegistry?.getConnection(params.workspaceId);
-          const resolvedMemberId =
-            params.memberId?.trim() || conn?.memberId || "";
-          if (!resolvedMemberId) {
-            throw new Error(
-              `Cannot create device grant: memberId could not be resolved for workspace "${params.workspaceId}"`,
+          const requestedMemberId = params.memberId?.trim() ?? "";
+          if (!conn || conn.status !== "connected" || !conn.memberId) {
+            throw new SidecarRpcError(
+              "WORKSPACE_NOT_CONNECTED",
+              `Workspace "${params.workspaceId}" is not connected with an authenticated member`,
             );
           }
+          if (requestedMemberId && requestedMemberId !== conn.memberId) {
+            throw new SidecarRpcError(
+              "PRINCIPAL_MISMATCH",
+              "memberId does not match authenticated workspace connection member",
+            );
+          }
+          const resolvedMemberId = conn.memberId;
+          const replaceForSchedule = assertOptionalBoolean(
+            params.replaceForSchedule,
+            "replaceForSchedule",
+          );
+          const wsGrantedFolders = runner.getGrantedFoldersForPrincipal(
+            params.workspaceId,
+            resolvedMemberId,
+          );
+          const expectedGrantPins = runner.getExpectedGrantPinsForPrincipal(
+            params.workspaceId,
+            resolvedMemberId,
+          );
           let validatedEnvironmentId: string | null = null;
+          let resolvedPrimaryRepoId: string | null = null;
+          let resolvedEnvIsZeroPrimaryOrScratch = false;
+          let resolvedEnvIsGitWorktree = false;
+
           if (
             params.environmentId !== undefined &&
             params.environmentId !== null
@@ -1455,6 +1569,7 @@ async function main(): Promise<void> {
             if (trimmedEnvId) {
               if (trimmedEnvId === BUILTIN_WORKSPACE_ONLY_ENV_ID) {
                 validatedEnvironmentId = BUILTIN_WORKSPACE_ONLY_ENV_ID;
+                resolvedEnvIsZeroPrimaryOrScratch = true;
               } else if (isBuiltinEnvironmentId(trimmedEnvId)) {
                 throw new SidecarRpcError(
                   "NOT_FOUND",
@@ -1467,13 +1582,19 @@ async function main(): Promise<void> {
                   resolvedMemberId,
                   { includeArchived: false },
                 );
-                if (!repoId || !repos.some((r) => r.repository.id === repoId)) {
+                const matchedRepo = repoId
+                  ? repos.find((r) => r.repository.id === repoId)
+                  : undefined;
+                if (!matchedRepo) {
                   throw new SidecarRpcError(
                     "NOT_FOUND",
                     `Workspace environment '${trimmedEnvId}' was not found`,
                   );
                 }
                 validatedEnvironmentId = trimmedEnvId;
+                resolvedPrimaryRepoId = matchedRepo.repository.id;
+                resolvedEnvIsGitWorktree =
+                  matchedRepo.repository.kind === "git";
               } else {
                 const env = await store.getWorkspaceEnvironment({
                   workspaceConnectionId: params.workspaceId,
@@ -1487,27 +1608,226 @@ async function main(): Promise<void> {
                   );
                 }
                 validatedEnvironmentId = env.id;
+                resolvedPrimaryRepoId = env.primaryRepositoryId;
+                resolvedEnvIsZeroPrimaryOrScratch =
+                  env.primaryRepositoryId === null;
+                resolvedEnvIsGitWorktree = env.runtimeKind === "git-worktree";
               }
             }
           }
-          const grant = await store.upsertDeviceExecutionGrant({
-            id: params.id?.trim() || `dg-${randomUUID()}`,
-            workspaceId: params.workspaceId,
-            memberId: resolvedMemberId,
-            scheduleId: params.scheduleId,
-            commandIdentity: params.commandIdentity,
-            workingDir: params.workingDir,
-            configVersion: params.configVersion,
-            environmentId: validatedEnvironmentId,
-            status: "active",
-            grantedAt: new Date().toISOString(),
-            invalidatedAt: null,
-          });
+
+          let realPrimaryCheckout: string | null = null;
+          const allowedPrimaryRoots: string[] = [];
+          if (resolvedPrimaryRepoId !== null) {
+            const repos = await store.listWorkspaceRepositories(
+              params.workspaceId,
+              resolvedMemberId,
+              { includeArchived: false },
+            );
+            const repoEntry = repos.find(
+              (r) => r.repository.id === resolvedPrimaryRepoId,
+            );
+            const checkout = repoEntry?.activeCheckout ?? null;
+            if (
+              !repoEntry ||
+              !checkout ||
+              checkout.validationState !== "valid"
+            ) {
+              throw new SidecarRpcError(
+                "CHECKOUT_UNAVAILABLE",
+                `Environment primary repository '${resolvedPrimaryRepoId}' has no valid local checkout`,
+              );
+            }
+            realPrimaryCheckout = assertGrantedWorkingDir(
+              checkout.canonicalPath,
+              wsGrantedFolders,
+              { expectedGrantPins },
+            );
+            allowedPrimaryRoots.push(realPrimaryCheckout);
+            if (
+              resolvedEnvIsGitWorktree &&
+              repoEntry.repository.kind === "git"
+            ) {
+              try {
+                const worktrees = await listRepositoryWorktrees(
+                  realPrimaryCheckout,
+                  wsGrantedFolders,
+                );
+                const fs = await import("node:fs");
+                for (const wt of worktrees) {
+                  try {
+                    const realWt = fs.realpathSync(wt.path);
+                    if (!allowedPrimaryRoots.includes(realWt)) {
+                      allowedPrimaryRoots.push(realWt);
+                    }
+                  } catch {
+                    // ignore unresolvable worktree entry
+                  }
+                }
+              } catch {
+                // ignore worktree probe error; main checkout remains valid
+              }
+            }
+          }
+
+          const validateGrantItem = (item: {
+            readonly id?: string;
+            readonly commandIdentity: string;
+            readonly workingDir: string;
+            readonly scriptPath?: string;
+          }) => {
+            let resolvedWorkingDir =
+              typeof item.workingDir === "string" ? item.workingDir.trim() : "";
+            let resolvedCommandIdentity =
+              typeof item.commandIdentity === "string"
+                ? item.commandIdentity.trim()
+                : "";
+            const trimmedScriptPath =
+              typeof item.scriptPath === "string" ? item.scriptPath.trim() : "";
+
+            if (resolvedEnvIsZeroPrimaryOrScratch) {
+              if (trimmedScriptPath.length > 0) {
+                throw new SidecarRpcError(
+                  "ENVIRONMENT_SCOPE_VIOLATION",
+                  "scriptPath cannot be authorized for a business-only or read-only environment",
+                );
+              }
+              resolvedWorkingDir = "";
+            } else if (realPrimaryCheckout !== null) {
+              if (!resolvedWorkingDir) {
+                resolvedWorkingDir = realPrimaryCheckout;
+              } else {
+                const realRequested = assertGrantedWorkingDir(
+                  resolvedWorkingDir,
+                  wsGrantedFolders,
+                  { expectedGrantPins },
+                );
+                const contained = allowedPrimaryRoots.some((root) =>
+                  isPathContainedWithin(realRequested, root),
+                );
+                if (!contained) {
+                  throw new SidecarRpcError(
+                    "ENVIRONMENT_SCOPE_VIOLATION",
+                    `workingDir "${resolvedWorkingDir}" is outside the selected environment primary checkout`,
+                  );
+                }
+                resolvedWorkingDir = realRequested;
+              }
+            }
+
+            if (trimmedScriptPath.length > 0) {
+              if (!resolvedWorkingDir) {
+                throw new SidecarRpcError(
+                  "ENVIRONMENT_SCOPE_VIOLATION",
+                  "scriptPath cannot be authorized without a writable workingDir",
+                );
+              }
+              const validatedSpec = assertAllowedScriptSpec(
+                {
+                  ...(resolvedCommandIdentity
+                    ? { command: resolvedCommandIdentity }
+                    : {}),
+                  scriptPath: trimmedScriptPath,
+                  workingDir: resolvedWorkingDir,
+                  shell: false,
+                },
+                wsGrantedFolders,
+              );
+              const realScriptPath =
+                validatedSpec.command === process.execPath
+                  ? validatedSpec.args[0]!
+                  : validatedSpec.command;
+              assertGrantedWorkingDir(
+                path.dirname(realScriptPath),
+                wsGrantedFolders,
+                { expectedGrantPins },
+              );
+              if (
+                realPrimaryCheckout !== null &&
+                !allowedPrimaryRoots.some((root) =>
+                  isPathContainedWithin(realScriptPath, root),
+                )
+              ) {
+                throw new SidecarRpcError(
+                  "ENVIRONMENT_SCOPE_VIOLATION",
+                  `scriptPath "${trimmedScriptPath}" resolves outside the selected environment primary checkout`,
+                );
+              }
+              resolvedCommandIdentity = validatedSpec.command;
+              resolvedWorkingDir = validatedSpec.workingDir;
+            }
+
+            if (!resolvedCommandIdentity) {
+              throw new SidecarRpcError(
+                "INVALID_ARGUMENT",
+                "commandIdentity is required for deviceGrant.grant",
+              );
+            }
+
+            const grantedAt = new Date().toISOString();
+            return {
+              id: item.id?.trim() || `dg-${randomUUID()}`,
+              workspaceId: params.workspaceId,
+              memberId: resolvedMemberId,
+              scheduleId: params.scheduleId,
+              commandIdentity: resolvedCommandIdentity,
+              workingDir: resolvedWorkingDir,
+              configVersion: params.configVersion,
+              environmentId: validatedEnvironmentId,
+              status: "active" as const,
+              grantedAt,
+              invalidatedAt: null,
+            };
+          };
+
+          const rawSpecs =
+            Array.isArray(params.batchSpecs) && params.batchSpecs.length > 0
+              ? params.batchSpecs
+              : [
+                  {
+                    ...(params.id !== undefined ? { id: params.id } : {}),
+                    commandIdentity: params.commandIdentity,
+                    workingDir: params.workingDir,
+                    ...(params.scriptPath !== undefined
+                      ? { scriptPath: params.scriptPath }
+                      : {}),
+                  },
+                ];
+          const grantsToPersist = rawSpecs.map(validateGrantItem);
+
+          if (replaceForSchedule) {
+            const grants = await store.replaceDeviceExecutionGrantsForSchedule({
+              workspaceId: params.workspaceId,
+              memberId: resolvedMemberId,
+              scheduleId: params.scheduleId,
+              grants: grantsToPersist,
+            });
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: {
+                grant: grants[0],
+                ...(Array.isArray(params.batchSpecs) ? { grants } : {}),
+              },
+            });
+            break;
+          }
+
+          const persistedGrants = [];
+          for (const g of grantsToPersist) {
+            persistedGrants.push(await store.upsertDeviceExecutionGrant(g));
+          }
           emit({
             type: "response",
             id: cmdId,
             ok: true,
-            result: { grant },
+            result: {
+              grant: persistedGrants[0],
+              ...(Array.isArray(params.batchSpecs)
+                ? { grants: persistedGrants }
+                : {}),
+            },
           });
           break;
         }
@@ -1520,10 +1840,97 @@ async function main(): Promise<void> {
             readonly id?: string;
             readonly workspaceId?: string;
             readonly scheduleId?: string;
+            readonly memberId?: string;
           };
           const grantId = params.grantId?.trim() || params.id?.trim();
+          const requestedMemberId = params.memberId?.trim();
           if (grantId) {
-            await store.revokeDeviceExecutionGrant(grantId);
+            let scopedWorkspaceId = params.workspaceId?.trim();
+            if (scopedWorkspaceId) {
+              const conn = connectionRegistry?.getConnection(scopedWorkspaceId);
+              if (!conn || conn.status !== "connected" || !conn.memberId) {
+                throw new SidecarRpcError(
+                  "WORKSPACE_NOT_CONNECTED",
+                  `Workspace "${scopedWorkspaceId}" is not connected with an authenticated member`,
+                );
+              }
+              if (requestedMemberId && requestedMemberId !== conn.memberId) {
+                throw new SidecarRpcError(
+                  "PRINCIPAL_MISMATCH",
+                  "memberId does not match authenticated workspace connection member",
+                );
+              }
+              const revokeRes = await store.revokeDeviceExecutionGrant(
+                grantId,
+                {
+                  workspaceId: scopedWorkspaceId,
+                  memberId: conn.memberId,
+                },
+              );
+              if (!revokeRes.revoked) {
+                throw new SidecarRpcError(
+                  revokeRes.reason === "principal_mismatch"
+                    ? "PRINCIPAL_MISMATCH"
+                    : "GRANT_NOT_FOUND",
+                  revokeRes.reason === "principal_mismatch"
+                    ? "Device execution grant belongs to a different workspace or member"
+                    : `Device execution grant '${grantId}' was not found`,
+                );
+              }
+            } else {
+              const existing = await store.getDeviceExecutionGrant(grantId);
+              if (!existing) {
+                throw new SidecarRpcError(
+                  "GRANT_NOT_FOUND",
+                  `Device execution grant '${grantId}' was not found`,
+                );
+              }
+              const conn = connectionRegistry?.getConnection(
+                existing.workspaceId,
+              );
+              if (!conn) {
+                throw new SidecarRpcError(
+                  "PRINCIPAL_MISMATCH",
+                  "Device execution grant belongs to an unconnected workspace",
+                );
+              }
+              if (conn.status !== "connected" || !conn.memberId) {
+                throw new SidecarRpcError(
+                  "WORKSPACE_NOT_CONNECTED",
+                  `Workspace "${existing.workspaceId}" is not connected with an authenticated member`,
+                );
+              }
+              if (existing.memberId !== conn.memberId) {
+                throw new SidecarRpcError(
+                  "PRINCIPAL_MISMATCH",
+                  "Device execution grant belongs to a different member",
+                );
+              }
+              if (requestedMemberId && requestedMemberId !== conn.memberId) {
+                throw new SidecarRpcError(
+                  "PRINCIPAL_MISMATCH",
+                  "memberId does not match authenticated workspace connection member",
+                );
+              }
+              scopedWorkspaceId = existing.workspaceId;
+              const revokeRes = await store.revokeDeviceExecutionGrant(
+                grantId,
+                {
+                  workspaceId: scopedWorkspaceId,
+                  memberId: conn.memberId,
+                },
+              );
+              if (!revokeRes.revoked) {
+                throw new SidecarRpcError(
+                  revokeRes.reason === "principal_mismatch"
+                    ? "PRINCIPAL_MISMATCH"
+                    : "GRANT_NOT_FOUND",
+                  revokeRes.reason === "principal_mismatch"
+                    ? "Device execution grant belongs to a different workspace or member"
+                    : `Device execution grant '${grantId}' was not found`,
+                );
+              }
+            }
             emit({
               type: "response",
               id: cmdId,
@@ -1533,9 +1940,23 @@ async function main(): Promise<void> {
             break;
           }
           if (params.workspaceId && params.scheduleId) {
+            const conn = connectionRegistry?.getConnection(params.workspaceId);
+            if (!conn || conn.status !== "connected" || !conn.memberId) {
+              throw new SidecarRpcError(
+                "WORKSPACE_NOT_CONNECTED",
+                `Workspace "${params.workspaceId}" is not connected with an authenticated member`,
+              );
+            }
+            if (requestedMemberId && requestedMemberId !== conn.memberId) {
+              throw new SidecarRpcError(
+                "PRINCIPAL_MISMATCH",
+                "memberId does not match authenticated workspace connection member",
+              );
+            }
             const inv = await store.invalidateDeviceExecutionGrants(
               params.workspaceId,
               params.scheduleId,
+              conn.memberId,
             );
             emit({
               type: "response",
@@ -1550,6 +1971,636 @@ async function main(): Promise<void> {
             id: cmdId,
             ok: true,
             result: { ok: true },
+          });
+          break;
+        }
+        case "deviceGrant.evaluate": {
+          if (!store) {
+            throw new Error("Sidecar is not initialized; call initialize first");
+          }
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "deviceGrant.evaluate" }
+          >;
+          const params = c.params;
+          const workspaceId =
+            typeof params.workspaceId === "string"
+              ? params.workspaceId.trim()
+              : "";
+          const conn = workspaceId
+            ? connectionRegistry?.getConnection(workspaceId)
+            : undefined;
+          const requestedMemberId =
+            typeof params.memberId === "string" ? params.memberId.trim() : "";
+          if (
+            conn?.memberId &&
+            requestedMemberId &&
+            requestedMemberId !== conn.memberId
+          ) {
+            throw new SidecarRpcError(
+              "PRINCIPAL_MISMATCH",
+              "memberId does not match authenticated workspace connection member",
+            );
+          }
+          const schedules: readonly (typeof params.schedules)[number][] =
+            Array.isArray(params.schedules) ? params.schedules : [];
+          const evaluations: Record<string, ScheduleDeviceAuthEvaluation> = {};
+          if (!workspaceId || !conn || conn.status !== "connected" || !conn.memberId) {
+            for (const schedule of schedules) {
+              evaluations[schedule.id] = {
+                scheduleId: schedule.id,
+                authorized: false,
+                failClosedReason: null,
+                boundEnvironmentId: null,
+                matchedGrantIds: [],
+              };
+            }
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: { evaluations },
+            });
+            break;
+          }
+
+          const resolvedMemberId = conn.memberId;
+          const primaryGrants = await store.listDeviceExecutionGrants(
+            workspaceId,
+            resolvedMemberId,
+          );
+          const extraGrants =
+            conn.installationId && conn.installationId !== workspaceId
+              ? await store.listDeviceExecutionGrants(
+                  conn.installationId,
+                  resolvedMemberId,
+                )
+              : [];
+          const activeGrantById = new Map<string, DeviceExecutionGrant>();
+          for (const g of [...primaryGrants, ...extraGrants]) {
+            if (g.status === "active" && !activeGrantById.has(g.id)) {
+              activeGrantById.set(g.id, g);
+            }
+          }
+          const activeGrants = [...activeGrantById.values()];
+          const wsGrantedFolders = runner.getGrantedFoldersForPrincipal(
+            workspaceId,
+            resolvedMemberId,
+          );
+          const expectedGrantPins = runner.getExpectedGrantPinsForPrincipal(
+            workspaceId,
+            resolvedMemberId,
+          );
+          const activeRepos = await store.listWorkspaceRepositories(
+            workspaceId,
+            resolvedMemberId,
+            { includeArchived: false },
+          );
+          const allEnvs = await store.listWorkspaceEnvironments(
+            workspaceId,
+            resolvedMemberId,
+            { includeArchived: true },
+          );
+
+          type EvaluatedEnvResult =
+            | {
+                readonly ok: true;
+                readonly envId: string;
+                readonly primaryRoots: readonly string[] | null;
+                readonly scratchOrZeroPrimary: boolean;
+              }
+            | {
+                readonly ok: false;
+                readonly reason: "archived" | "checkout_missing" | "scope_violation";
+              };
+          const envEvalCache = new Map<string, EvaluatedEnvResult>();
+          const resolveEnvForEvaluation = async (
+            envId: string,
+          ): Promise<EvaluatedEnvResult> => {
+            const cached = envEvalCache.get(envId);
+            if (cached) return cached;
+            let res: EvaluatedEnvResult;
+            if (envId === BUILTIN_WORKSPACE_ONLY_ENV_ID) {
+              res = {
+                ok: true,
+                envId,
+                primaryRoots: null,
+                scratchOrZeroPrimary: true,
+              };
+            } else if (isBuiltinEnvironmentId(envId)) {
+              res = { ok: false, reason: "archived" };
+            } else if (isAutoRepoEnvironmentId(envId)) {
+              const repoId = extractRepoIdFromAutoEnvironmentId(envId);
+              const entry = repoId
+                ? activeRepos.find((r) => r.repository.id === repoId)
+                : undefined;
+              if (!entry || entry.repository.archivedAt !== null) {
+                res = { ok: false, reason: "archived" };
+              } else {
+                const checkout = entry.activeCheckout;
+                if (
+                  !checkout ||
+                  checkout.validationState !== "valid" ||
+                  checkout.workspaceConnectionId !== workspaceId ||
+                  checkout.memberId !== resolvedMemberId
+                ) {
+                  res = { ok: false, reason: "checkout_missing" };
+                } else {
+                  let realPrimary: string | null = null;
+                  try {
+                    realPrimary = assertGrantedWorkingDir(
+                      checkout.canonicalPath,
+                      wsGrantedFolders,
+                      { expectedGrantPins },
+                    );
+                  } catch {
+                    realPrimary = null;
+                  }
+                  if (!realPrimary) {
+                    res = { ok: false, reason: "checkout_missing" };
+                  } else {
+                    const roots = [realPrimary];
+                    if (entry.repository.kind === "git") {
+                      try {
+                        const worktrees = await listRepositoryWorktrees(
+                          realPrimary,
+                          wsGrantedFolders,
+                        );
+                        for (const wt of worktrees) {
+                          try {
+                            const realWt = fs.realpathSync(wt.path);
+                            if (!roots.includes(realWt)) roots.push(realWt);
+                          } catch {
+                            // ignore unresolvable worktree entry
+                          }
+                        }
+                      } catch {
+                        // ignore worktree probe errors
+                      }
+                    }
+                    res = {
+                      ok: true,
+                      envId,
+                      primaryRoots: roots,
+                      scratchOrZeroPrimary: false,
+                    };
+                  }
+                }
+              }
+            } else {
+              const env = allEnvs.find((e) => e.id === envId);
+              if (!env || env.archivedAt !== null) {
+                res = { ok: false, reason: "archived" };
+              } else {
+                let primaryRoots: string[] | null = null;
+                let scratchOrZeroPrimary = false;
+                let failure: EvaluatedEnvResult | null = null;
+                if (env.primaryRepositoryId !== null) {
+                  const primaryEntry = activeRepos.find(
+                    (r) => r.repository.id === env.primaryRepositoryId,
+                  );
+                  if (!primaryEntry || primaryEntry.repository.archivedAt !== null) {
+                    failure = { ok: false, reason: "archived" };
+                  } else {
+                    const checkout = primaryEntry.activeCheckout;
+                    if (
+                      !checkout ||
+                      checkout.validationState !== "valid" ||
+                      checkout.workspaceConnectionId !== workspaceId ||
+                      checkout.memberId !== resolvedMemberId
+                    ) {
+                      failure = { ok: false, reason: "checkout_missing" };
+                    } else {
+                      let realPrimary: string | null = null;
+                      try {
+                        realPrimary = assertGrantedWorkingDir(
+                          checkout.canonicalPath,
+                          wsGrantedFolders,
+                          { expectedGrantPins },
+                        );
+                      } catch {
+                        realPrimary = null;
+                      }
+                      if (!realPrimary) {
+                        failure = { ok: false, reason: "checkout_missing" };
+                      } else {
+                        const roots = [realPrimary];
+                        if (
+                          env.runtimeKind === "git-worktree" &&
+                          primaryEntry.repository.kind === "git"
+                        ) {
+                          try {
+                            const worktrees = await listRepositoryWorktrees(
+                              realPrimary,
+                              wsGrantedFolders,
+                            );
+                            for (const wt of worktrees) {
+                              try {
+                                const realWt = fs.realpathSync(wt.path);
+                                if (!roots.includes(realWt)) roots.push(realWt);
+                              } catch {
+                                // ignore unresolvable worktree entry
+                              }
+                            }
+                          } catch {
+                            // ignore worktree probe errors
+                          }
+                        }
+                        primaryRoots = roots;
+                      }
+                    }
+                  }
+                } else if (env.runtimeKind === "scratch") {
+                  scratchOrZeroPrimary = true;
+                } else if (env.referenceRepositoryIds.length === 0) {
+                  failure = { ok: false, reason: "archived" };
+                } else {
+                  scratchOrZeroPrimary = true;
+                }
+
+                if (!failure) {
+                  for (const refRepoId of env.referenceRepositoryIds) {
+                    const refEntry = activeRepos.find(
+                      (r) => r.repository.id === refRepoId,
+                    );
+                    if (!refEntry || refEntry.repository.archivedAt !== null) {
+                      failure = { ok: false, reason: "archived" };
+                      break;
+                    }
+                    const refCheckout = refEntry.activeCheckout;
+                    if (
+                      !refCheckout ||
+                      refCheckout.validationState !== "valid" ||
+                      refCheckout.workspaceConnectionId !== workspaceId ||
+                      refCheckout.memberId !== resolvedMemberId
+                    ) {
+                      failure = { ok: false, reason: "checkout_missing" };
+                      break;
+                    }
+                    try {
+                      assertGrantedWorkingDir(
+                        refCheckout.canonicalPath,
+                        wsGrantedFolders,
+                        { expectedGrantPins },
+                      );
+                    } catch {
+                      failure = { ok: false, reason: "checkout_missing" };
+                      break;
+                    }
+                  }
+                }
+
+                res = failure ?? {
+                  ok: true,
+                  envId,
+                  primaryRoots,
+                  scratchOrZeroPrimary,
+                };
+              }
+            }
+            envEvalCache.set(envId, res);
+            return res;
+          };
+
+          for (const schedule of schedules) {
+            const configVersion = String(schedule.version ?? 1);
+            const scheduleGrants = activeGrants.filter(
+              (g) =>
+                g.scheduleId === schedule.id &&
+                g.configVersion === configVersion,
+            );
+            const allScheduleDistinctEnvIds = new Set(
+              scheduleGrants.map((g) => g.environmentId ?? null),
+            );
+            if (allScheduleDistinctEnvIds.size > 1) {
+              evaluations[schedule.id] = {
+                scheduleId: schedule.id,
+                authorized: false,
+                failClosedReason: "mixed_environments",
+                boundEnvironmentId: null,
+                matchedGrantIds: [...new Set(scheduleGrants.map((g) => g.id))],
+              };
+              continue;
+            }
+
+            const specs = deriveAutomationCommandSpecs(
+              schedule,
+              params.providerOverrides,
+            );
+            const matchedGrants: DeviceExecutionGrant[] = [];
+            let allSpecsMatched = true;
+
+            for (const spec of specs) {
+              const specWd = spec.workingDir?.trim() ?? "";
+              let realSpecWd: string | null = null;
+              if (specWd) {
+                try {
+                  realSpecWd = assertGrantedWorkingDir(
+                    specWd,
+                    wsGrantedFolders,
+                    { expectedGrantPins },
+                  );
+                } catch {
+                  realSpecWd = null;
+                }
+              }
+
+              const candidates: DeviceExecutionGrant[] = [];
+              if (!spec.scriptPath) {
+                for (const g of scheduleGrants) {
+                  if (g.commandIdentity !== spec.commandIdentity) continue;
+                  if (
+                    g.environmentId !== null ||
+                    (Boolean(specWd) &&
+                      realSpecWd !== null &&
+                      (g.workingDir === specWd || g.workingDir === realSpecWd))
+                  ) {
+                    candidates.push(g);
+                  }
+                }
+              } else if (realSpecWd !== null) {
+                try {
+                  const validatedSpec = assertAllowedScriptSpec(
+                    {
+                      ...(spec.commandIdentity !== spec.scriptPath
+                        ? { command: spec.commandIdentity }
+                        : {}),
+                      scriptPath: spec.scriptPath,
+                      workingDir: realSpecWd,
+                      shell: false,
+                    },
+                    wsGrantedFolders,
+                  );
+                  for (const g of scheduleGrants) {
+                    if (g.commandIdentity !== validatedSpec.command) continue;
+                    if (
+                      g.environmentId !== null ||
+                      g.workingDir === specWd ||
+                      g.workingDir === realSpecWd
+                    ) {
+                      candidates.push(g);
+                    }
+                  }
+                } catch {
+                  // unresolvable/ungranted scriptPath yields no valid grant candidate
+                }
+              } else if (!specWd) {
+                for (const g of scheduleGrants) {
+                  if (!g.environmentId) continue;
+                  let baseDir: string | null = null;
+                  const envState = await resolveEnvForEvaluation(
+                    g.environmentId,
+                  );
+                  if (
+                    envState.ok &&
+                    !envState.scratchOrZeroPrimary &&
+                    envState.primaryRoots?.length
+                  ) {
+                    baseDir = envState.primaryRoots[0]!;
+                  } else if (!envState.ok && g.workingDir) {
+                    try {
+                      baseDir = assertGrantedWorkingDir(
+                        g.workingDir,
+                        wsGrantedFolders,
+                        { expectedGrantPins },
+                      );
+                    } catch {
+                      baseDir = null;
+                    }
+                  }
+                  if (!baseDir) continue;
+                  try {
+                    const validatedSpec = assertAllowedScriptSpec(
+                      {
+                        ...(spec.commandIdentity !== spec.scriptPath
+                          ? { command: spec.commandIdentity }
+                          : {}),
+                        scriptPath: spec.scriptPath,
+                        workingDir: baseDir,
+                        shell: false,
+                      },
+                      wsGrantedFolders,
+                    );
+                    if (g.commandIdentity === validatedSpec.command) {
+                      candidates.push(g);
+                    }
+                  } catch {
+                    // ignore non-matching or out-of-grant relative scriptPath
+                  }
+                }
+              }
+
+              if (candidates.length === 0) {
+                allSpecsMatched = false;
+                break;
+              }
+              candidates.sort((a, b) => {
+                const aExact = a.workingDir === specWd ? 0 : 1;
+                const bExact = b.workingDir === specWd ? 0 : 1;
+                if (aExact !== bExact) return aExact - bExact;
+                return b.grantedAt.localeCompare(a.grantedAt);
+              });
+              matchedGrants.push(candidates[0]!);
+            }
+
+            const matchedGrantIds = [
+              ...new Set(matchedGrants.map((g) => g.id)),
+            ];
+            if (!allSpecsMatched || matchedGrants.length === 0) {
+              evaluations[schedule.id] = {
+                scheduleId: schedule.id,
+                authorized: false,
+                failClosedReason: null,
+                boundEnvironmentId: null,
+                matchedGrantIds: [],
+              };
+              continue;
+            }
+
+            const distinctEnvIds = new Set(
+              matchedGrants.map((g) => g.environmentId ?? null),
+            );
+            if (distinctEnvIds.size > 1) {
+              evaluations[schedule.id] = {
+                scheduleId: schedule.id,
+                authorized: false,
+                failClosedReason: "mixed_environments",
+                boundEnvironmentId: null,
+                matchedGrantIds,
+              };
+              continue;
+            }
+
+            const boundEnvironmentId = matchedGrants[0]!.environmentId ?? null;
+            if (boundEnvironmentId !== null) {
+              const envState = await resolveEnvForEvaluation(boundEnvironmentId);
+              if (!envState.ok) {
+                evaluations[schedule.id] = {
+                  scheduleId: schedule.id,
+                  authorized: false,
+                  failClosedReason: envState.reason,
+                  boundEnvironmentId,
+                  matchedGrantIds,
+                };
+                continue;
+              }
+
+              let scopeViolation = false;
+              for (const spec of specs) {
+                const rawStepWd = spec.workingDir?.trim() ?? "";
+                const isRawScriptStep =
+                  Boolean(spec.scriptPath) ||
+                  (schedule.mode === "script" &&
+                    (schedule.scriptConfig?.steps?.length
+                      ? schedule.scriptConfig.steps.some(
+                          (s) =>
+                            s.kind === "script" &&
+                            ((typeof s.spec["command"] === "string" &&
+                              s.spec["command"].trim() === spec.commandIdentity) ||
+                              (typeof s.spec["scriptPath"] === "string" &&
+                                s.spec["scriptPath"].trim() === spec.scriptPath)),
+                        )
+                      : spec.commandIdentity !== "pipeline:action"));
+
+                if (envState.scratchOrZeroPrimary) {
+                  if (
+                    rawStepWd.length > 0 ||
+                    Boolean(spec.scriptPath) ||
+                    isRawScriptStep
+                  ) {
+                    scopeViolation = true;
+                    break;
+                  }
+                  continue;
+                }
+
+                const primaryRoots = envState.primaryRoots;
+                if (!primaryRoots || primaryRoots.length === 0) {
+                  scopeViolation = true;
+                  break;
+                }
+                let effectiveWd = primaryRoots[0]!;
+                if (rawStepWd.length > 0) {
+                  try {
+                    const realWd = assertGrantedWorkingDir(
+                      rawStepWd,
+                      wsGrantedFolders,
+                      { expectedGrantPins },
+                    );
+                    if (
+                      !primaryRoots.some((root) =>
+                        isPathContainedWithin(realWd, root),
+                      )
+                    ) {
+                      scopeViolation = true;
+                      break;
+                    }
+                    effectiveWd = realWd;
+                  } catch {
+                    scopeViolation = true;
+                    break;
+                  }
+                }
+
+                if (spec.scriptPath) {
+                  try {
+                    const validatedSpec = assertAllowedScriptSpec(
+                      {
+                        ...(spec.commandIdentity !== spec.scriptPath
+                          ? { command: spec.commandIdentity }
+                          : {}),
+                        scriptPath: spec.scriptPath,
+                        workingDir: effectiveWd,
+                        shell: false,
+                      },
+                      wsGrantedFolders,
+                    );
+                    const scriptTarget =
+                      validatedSpec.command === process.execPath
+                        ? validatedSpec.args[0]!
+                        : validatedSpec.command;
+                    assertGrantedWorkingDir(
+                      path.dirname(scriptTarget),
+                      wsGrantedFolders,
+                      { expectedGrantPins },
+                    );
+                    const realScriptTarget = fs.realpathSync(scriptTarget);
+                    if (
+                      !primaryRoots.some((root) =>
+                        isPathContainedWithin(realScriptTarget, root),
+                      )
+                    ) {
+                      scopeViolation = true;
+                      break;
+                    }
+                  } catch {
+                    scopeViolation = true;
+                    break;
+                  }
+                }
+              }
+
+              evaluations[schedule.id] = {
+                scheduleId: schedule.id,
+                authorized: !scopeViolation,
+                failClosedReason: scopeViolation ? "scope_violation" : null,
+                boundEnvironmentId,
+                matchedGrantIds,
+              };
+            } else {
+              // Legacy grant without bound environment
+              let scopeViolation = false;
+              for (let i = 0; i < matchedGrants.length; i++) {
+                const g = matchedGrants[i]!;
+                const spec = specs[i]!;
+                try {
+                  const realWd = assertGrantedWorkingDir(
+                    g.workingDir,
+                    wsGrantedFolders,
+                    { expectedGrantPins },
+                  );
+                  if (spec.scriptPath) {
+                    const validatedSpec = assertAllowedScriptSpec(
+                      {
+                        ...(spec.commandIdentity !== spec.scriptPath
+                          ? { command: spec.commandIdentity }
+                          : {}),
+                        scriptPath: spec.scriptPath,
+                        workingDir: realWd,
+                        shell: false,
+                      },
+                      wsGrantedFolders,
+                    );
+                    const scriptTarget =
+                      validatedSpec.command === process.execPath
+                        ? validatedSpec.args[0]!
+                        : validatedSpec.command;
+                    assertGrantedWorkingDir(
+                      path.dirname(scriptTarget),
+                      wsGrantedFolders,
+                      { expectedGrantPins },
+                    );
+                  }
+                } catch {
+                  scopeViolation = true;
+                  break;
+                }
+              }
+              evaluations[schedule.id] = {
+                scheduleId: schedule.id,
+                authorized: !scopeViolation,
+                failClosedReason: scopeViolation ? "scope_violation" : null,
+                boundEnvironmentId: null,
+                matchedGrantIds,
+              };
+            }
+          }
+
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { evaluations },
           });
           break;
         }
@@ -1663,9 +2714,14 @@ async function main(): Promise<void> {
             c.params.useWorktree,
             "useWorktree",
           );
+          const fromProjectDefault = assertOptionalBoolean(
+            c.params.fromProjectDefault,
+            "fromProjectDefault",
+          );
           const result = await host.setComposeDraft({
             ...c.params,
             ...(useWorktree !== undefined ? { useWorktree } : {}),
+            ...(fromProjectDefault !== undefined ? { fromProjectDefault } : {}),
           });
           emit({
             type: "response",
@@ -1839,6 +2895,49 @@ async function main(): Promise<void> {
             { method: "env.projectDefault.set" }
           >;
           const result = await host.setProjectDefaultEnvironment(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "env.projectDefaultDismissal.list": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "env.projectDefaultDismissal.list" }
+          >;
+          const result = await host.listProjectDefaultDismissals(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "env.projectDefaultDismissal.set": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "env.projectDefaultDismissal.set" }
+          >;
+          const dismissed = assertOptionalBoolean(
+            c.params.dismissed,
+            "dismissed",
+          );
+          if (dismissed === undefined) {
+            throw new SidecarRpcError(
+              "INVALID_ARGUMENT",
+              "dismissed must be a boolean",
+            );
+          }
+          const result = await host.setProjectDefaultDismissal({
+            ...c.params,
+            dismissed,
+          });
           emit({
             type: "response",
             id: cmdId,
@@ -2385,6 +3484,7 @@ async function main(): Promise<void> {
             c.params.grantedFolders,
             c.params.scopedGrantedFolders,
           );
+          await runner.hydrateGrantPinsFromStore();
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }

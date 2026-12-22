@@ -17,6 +17,7 @@ import type {
   DelegationBatchChildStatus,
   DeviceExecutionGrant,
   DraftEnvironmentSelection,
+  DraftLinkedRecord,
   EnvironmentRuntimeKind,
   InteractionKind,
   InteractionStatus,
@@ -25,6 +26,7 @@ import type {
   LocalRepositoryCheckout,
   MessageRole,
   PausedCheckpointEntry,
+  ProjectDefaultDismissal,
   ProjectDefaultEnvironment,
   ProviderSession,
   QueuedInput,
@@ -818,6 +820,8 @@ export class ThreadStore {
     readonly useWorktree?: boolean;
     readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentSelection?: DraftEnvironmentSelection | null;
+    readonly linkedRecords?: readonly DraftLinkedRecord[] | null;
+    readonly fromProjectDefault?: boolean;
   }): Promise<ComposeDraftState> {
     return this.#call("set_compose_draft", params);
   }
@@ -1367,14 +1371,35 @@ export class ThreadStore {
     return this.#call("upsert_device_execution_grant", { grant });
   }
 
+  replaceDeviceExecutionGrantsForSchedule(params: {
+    readonly workspaceId: string;
+    readonly memberId: string;
+    readonly scheduleId: string;
+    readonly grants: readonly DeviceExecutionGrant[];
+  }): Promise<DeviceExecutionGrant[]> {
+    return this.#call("replace_device_execution_grants_for_schedule", params);
+  }
+
   invalidateDeviceExecutionGrants(
     workspaceId: string,
     scheduleId: string,
+    memberId: string,
   ): Promise<{ invalidated: number }> {
     return this.#call("invalidate_device_execution_grants", {
       workspaceId,
       scheduleId,
+      memberId,
     });
+  }
+
+  invalidateDeviceExecutionGrantsForScheduleMutation(params: {
+    readonly workspaceId: string;
+    readonly scheduleId: string;
+  }): Promise<{ invalidated: number }> {
+    return this.#call(
+      "invalidate_device_execution_grants_for_schedule_mutation",
+      params,
+    );
   }
 
   getActiveDeviceExecutionGrant(params: {
@@ -1388,16 +1413,69 @@ export class ThreadStore {
     return this.#call("get_active_device_execution_grant", params);
   }
 
+  findActiveDeviceExecutionGrant(params: {
+    readonly workspaceId: string;
+    readonly memberId: string;
+    readonly scheduleId: string;
+    readonly commandIdentity: string;
+    readonly workingDir: string;
+    readonly configVersion: string;
+  }): Promise<DeviceExecutionGrant | null> {
+    return this.#call("find_active_device_execution_grant", params);
+  }
+
+  findActiveEnvironmentGrantForSchedule(params: {
+    readonly workspaceId: string;
+    readonly memberId: string;
+    readonly scheduleId: string;
+    readonly configVersion?: string;
+  }): Promise<DeviceExecutionGrant | null> {
+    return this.#call("find_active_environment_grant_for_schedule", params);
+  }
+
+  findAllActiveScheduleGrantsForConfig(params: {
+    readonly workspaceId: string;
+    readonly memberId: string;
+    readonly scheduleId: string;
+    readonly configVersion?: string;
+  }): Promise<DeviceExecutionGrant[]> {
+    return this.#call("find_all_active_schedule_grants_for_config", params);
+  }
+
   listDeviceExecutionGrants(
     workspaceId?: string,
+    memberId?: string,
   ): Promise<DeviceExecutionGrant[]> {
     return this.#call("list_device_execution_grants", {
       ...(workspaceId !== undefined ? { workspaceId } : {}),
+      ...(memberId !== undefined ? { memberId } : {}),
     });
   }
 
-  async revokeDeviceExecutionGrant(grantId: string): Promise<void> {
-    await this.#call("revoke_device_execution_grant", { grantId });
+  getDeviceExecutionGrant(
+    grantId: string,
+  ): Promise<DeviceExecutionGrant | null> {
+    return this.#call("get_device_execution_grant", { grantId });
+  }
+
+  async revokeDeviceExecutionGrant(
+    grantId: string,
+    scope?: {
+      readonly workspaceId?: string | undefined;
+      readonly memberId?: string | undefined;
+    },
+  ): Promise<{
+    readonly ok: boolean;
+    readonly revoked: boolean;
+    readonly reason?: "not_found" | "principal_mismatch" | undefined;
+  }> {
+    return this.#call("revoke_device_execution_grant", {
+      grantId,
+      ...(scope?.workspaceId !== undefined
+        ? { workspaceId: scope.workspaceId }
+        : {}),
+      ...(scope?.memberId !== undefined ? { memberId: scope.memberId } : {}),
+    });
   }
 
   listWorkspaceEnvironments(
@@ -1480,6 +1558,25 @@ export class ThreadStore {
     readonly environmentId: string | null;
   }): Promise<ProjectDefaultEnvironment | null> {
     return this.#call("set_project_default_environment", params);
+  }
+
+  listProjectDefaultDismissals(
+    workspaceConnectionId: string,
+    memberId = "",
+  ): Promise<ProjectDefaultDismissal[]> {
+    return this.#call("list_project_default_dismissals", {
+      workspaceConnectionId,
+      memberId,
+    });
+  }
+
+  setProjectDefaultDismissal(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly projectRecordId: string;
+    readonly dismissed: boolean;
+  }): Promise<ProjectDefaultDismissal | null> {
+    return this.#call("set_project_default_dismissal", params);
   }
 
   async clearWorkspaceEnvironmentsForConnection(

@@ -44,7 +44,7 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 18);
+      assert.equal(info.migrations.length, 19);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
@@ -63,6 +63,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
+      assert.equal(info.migrations[18]!.version, 19);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -89,6 +90,8 @@ describe("ThreadStore + SQLite worker", () => {
         "local_repository_checkouts",
         "messages",
         "paused_checkpoints",
+        "project_default_dismissals",
+        "project_default_environments",
         "provider_sessions",
         "queued_inputs",
         "schema_migrations",
@@ -374,9 +377,15 @@ describe("ThreadStore + SQLite worker", () => {
         grantedAt: new Date().toISOString(),
         invalidatedAt: null,
       });
-      assert.equal((await store.listDeviceExecutionGrants("ws-v2")).length, 1);
+      assert.equal(
+        (await store.listDeviceExecutionGrants("ws-v2", "alice")).length,
+        1,
+      );
       await store.revokeDeviceExecutionGrant("grant-v2");
-      const grantsAfter = await store.listDeviceExecutionGrants("ws-v2");
+      const grantsAfter = await store.listDeviceExecutionGrants(
+        "ws-v2",
+        "alice",
+      );
       assert.equal(grantsAfter[0]!.status, "revoked");
       assert.ok(grantsAfter[0]!.invalidatedAt);
 
@@ -1879,7 +1888,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 18);
+      assert.equal(info.migrations.length, 19);
       assert.equal(info.migrations[9]!.version, 10);
       assert.equal(info.migrations[10]!.version, 11);
       assert.equal(info.migrations[11]!.version, 12);
@@ -1889,6 +1898,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
+      assert.equal(info.migrations[18]!.version, 19);
     } finally {
       await store2.close();
     }
@@ -2307,7 +2317,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 18);
+      assert.equal(info.migrations.length, 19);
       assert.equal(info.migrations[10]!.version, 11);
       assert.equal(info.migrations[11]!.version, 12);
       assert.equal(info.migrations[12]!.version, 13);
@@ -2316,6 +2326,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
+      assert.equal(info.migrations[18]!.version, 19);
 
       const snap = await store2.getThreadSnapshot("th-v11");
       const qOmitted = snap.queuedInputs.find((q) => q.id === "qi-legacy-omitted")!;
@@ -2474,7 +2485,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 18);
+      assert.equal(info.migrations.length, 19);
       assert.equal(info.migrations[11]!.version, 12);
       assert.equal(info.migrations[12]!.version, 13);
       assert.equal(info.migrations[13]!.version, 14);
@@ -2482,6 +2493,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
+      assert.equal(info.migrations[18]!.version, 19);
       assert.ok(info.tables.includes("workspace_repositories"));
       assert.ok(info.tables.includes("local_repository_checkouts"));
 
@@ -3077,12 +3089,13 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 18);
+      assert.equal(info.migrations.length, 19);
       assert.equal(info.migrations[13]!.version, 14);
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
+      assert.equal(info.migrations[18]!.version, 19);
       assert.ok(info.tables.includes("delegation_batches"));
 
       const preParent = await store.getThread("th-pre14-parent");
@@ -3330,11 +3343,12 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 18);
+      assert.equal(info.migrations.length, 19);
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
+      assert.equal(info.migrations[18]!.version, 19);
 
       const rev = await store2.getActiveEnvironmentRevision("th-m15-fr");
       assert.equal(rev?.roots[0]?.access, "ro");
@@ -3614,6 +3628,507 @@ describe("ThreadStore + SQLite worker", () => {
           })
         ).length,
         0,
+      );
+    } finally {
+      await store2.close();
+    }
+  });
+
+  it("Migration 19: upgrades idempotently, persists project_default_dismissals + draft linkedRecords/fromProjectDefault, cleans repo project defaults on archive, and resolves legacy vs env-bound grants", async () => {
+    const dir = makeTempDir("oe-store-v19-");
+    const dbPath = path.join(dir, "threads.db");
+
+    // 1. Seed a DB and simulate pre-v19 state (partial & full rollback) to test idempotency
+    const seedStore = await ThreadStore.open({ dbPath });
+    try {
+      await seedStore.setComposeDraft({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        connectionGeneration: 1,
+        draftId: "draft-pre19",
+        text: "Pre-v19 draft text",
+        environmentKind: "workspace-only",
+        localApprovalMode: "standard",
+      });
+    } finally {
+      await seedStore.close();
+    }
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TABLE IF EXISTS project_default_dismissals;
+      ALTER TABLE compose_drafts DROP COLUMN linked_records_json;
+      ALTER TABLE compose_drafts DROP COLUMN from_project_default;
+      DELETE FROM schema_migrations WHERE version = 19;
+    `);
+    raw.close();
+
+    const store = await ThreadStore.open({ dbPath });
+    try {
+      const info = await store.getSchemaInfo();
+      assert.equal(info.migrations.length, 19);
+      assert.equal(info.migrations[18]!.version, 19);
+      assert.ok(info.tables.includes("project_default_dismissals"));
+
+      // Pre-existing draft hydrates cleanly with null/false defaults
+      const preDraft = await store.getComposeDraft("ws-v19", "mem-1", 1);
+      assert.equal(preDraft?.text, "Pre-v19 draft text");
+      assert.equal(preDraft?.linkedRecords, null);
+      assert.equal(preDraft?.fromProjectDefault, false);
+
+      // Re-running migration 19 when columns already exist is idempotent
+      await store.close();
+      const rawPartial = new DatabaseSync(dbPath);
+      rawPartial.exec("DELETE FROM schema_migrations WHERE version = 19;");
+      rawPartial.close();
+    } finally {
+      await store.close().catch(() => {});
+    }
+
+    const store2 = await ThreadStore.open({ dbPath });
+    try {
+      // 2. project_default_dismissals CRUD, member isolation & connection clear purge
+      const d1 = await store2.setProjectDefaultDismissal({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        projectRecordId: "proj-alpha",
+        dismissed: true,
+      });
+      assert.equal(d1?.projectRecordId, "proj-alpha");
+      assert.ok(d1?.dismissedAt);
+
+      // Upsert updates timestamp without duplicating row
+      const d1Updated = await store2.setProjectDefaultDismissal({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        projectRecordId: "proj-alpha",
+        dismissed: true,
+      });
+      assert.equal(d1Updated?.projectRecordId, "proj-alpha");
+
+      await store2.setProjectDefaultDismissal({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-2",
+        projectRecordId: "proj-beta",
+        dismissed: true,
+      });
+
+      const mem1Dismissals = await store2.listProjectDefaultDismissals(
+        "ws-v19",
+        "mem-1",
+      );
+      assert.deepEqual(
+        mem1Dismissals.map((d) => d.projectRecordId),
+        ["proj-alpha"],
+      );
+      assert.equal(
+        (await store2.listProjectDefaultDismissals("ws-v19", "mem-2")).length,
+        1,
+      );
+
+      // Clearing dismissal removes row
+      const cleared = await store2.setProjectDefaultDismissal({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        projectRecordId: "proj-alpha",
+        dismissed: false,
+      });
+      assert.equal(cleared, null);
+      assert.equal(
+        (await store2.listProjectDefaultDismissals("ws-v19", "mem-1")).length,
+        0,
+      );
+
+      // Re-add dismissal for mem-1 and verify member-scoped clearWorkspaceEnvironmentsForConnection purges only mem-1
+      await store2.setProjectDefaultDismissal({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        projectRecordId: "proj-gamma",
+        dismissed: true,
+      });
+      await store2.clearWorkspaceEnvironmentsForConnection("ws-v19", "mem-1");
+      assert.equal(
+        (await store2.listProjectDefaultDismissals("ws-v19", "mem-1")).length,
+        0,
+      );
+      assert.equal(
+        (await store2.listProjectDefaultDismissals("ws-v19", "mem-2")).length,
+        1,
+      );
+      await store2.clearWorkspaceEnvironmentsForConnection("ws-v19");
+      assert.equal(
+        (await store2.listProjectDefaultDismissals("ws-v19", "mem-2")).length,
+        0,
+      );
+
+      // 3. compose_drafts linked_records_json & from_project_default persistence + attachment reset
+      const savedDraft = await store2.setComposeDraft({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        connectionGeneration: 1,
+        draftId: "draft-proj-1",
+        text: "Draft in project",
+        environmentKind: "granted-folder",
+        folderPath: "/tmp/repo-a",
+        localApprovalMode: "accept-edits",
+        linkedRecords: [
+          {
+            module: "projects",
+            entity: "project",
+            recordId: "proj-alpha",
+            label: "Alpha Launch",
+            linkRole: "primary",
+          },
+        ],
+        fromProjectDefault: true,
+      });
+      assert.equal(savedDraft.fromProjectDefault, true);
+      assert.deepEqual(savedDraft.linkedRecords, [
+        {
+          module: "projects",
+          entity: "project",
+          recordId: "proj-alpha",
+          label: "Alpha Launch",
+          linkRole: "primary",
+        },
+      ]);
+
+      // Preserved across partial setComposeDraft updates on same draftId
+      const partialUpdate = await store2.setComposeDraft({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        connectionGeneration: 1,
+        draftId: "draft-proj-1",
+        text: "Edited draft text",
+      });
+      assert.equal(partialUpdate.fromProjectDefault, true);
+      assert.equal(partialUpdate.linkedRecords?.length, 1);
+
+      // Switching draftId via upsertComposeDraftAttachment resets linked_records_json and from_project_default
+      const resetViaAttachment = await store2.upsertComposeDraftAttachment({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        connectionGeneration: 1,
+        draftId: "draft-fresh-2",
+        attachment: {
+          id: "att-1",
+          name: "spec.txt",
+          path: "/tmp/spec.txt",
+          mimeType: "text/plain",
+          byteLen: 12,
+        },
+      });
+      assert.equal(resetViaAttachment.linkedRecords, null);
+      assert.equal(resetViaAttachment.fromProjectDefault, false);
+
+      // 4. updateWorkspaceRepository({ archive: true }) cleans project_default_environments for 'repo:' || id
+      //    while preserving device_execution_grants so PairedRunner fails closed
+      const repoReg = await store2.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        kind: "git",
+        name: "core-repo",
+        shortTag: "core",
+        canonicalPath: "/tmp/core-repo",
+        grantRef: "/tmp",
+        validationState: "valid",
+      });
+      const repoEnvId = `repo:${repoReg.repository.id}`;
+      await store2.setProjectDefaultEnvironment({
+        workspaceConnectionId: "ws-v19",
+        memberId: "mem-1",
+        projectRecordId: "proj-alpha",
+        environmentId: repoEnvId,
+      });
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-repo-arch",
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-repo",
+        commandIdentity: "claude",
+        workingDir: "/tmp/core-repo",
+        configVersion: "1",
+        environmentId: repoEnvId,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+
+      await store2.updateWorkspaceRepository({
+        workspaceConnectionId: "ws-v19",
+        repositoryId: repoReg.repository.id,
+        archive: true,
+      });
+      assert.equal(
+        (await store2.listProjectDefaultEnvironments("ws-v19", "mem-1")).length,
+        0,
+      );
+      // Omitted or empty memberId returns [] (fail-closed principal scoping)
+      assert.deepEqual(await store2.listDeviceExecutionGrants("ws-v19"), []);
+      assert.deepEqual(
+        await store2.listDeviceExecutionGrants("ws-v19", ""),
+        [],
+      );
+      const preservedGrants = await store2.listDeviceExecutionGrants(
+        "ws-v19",
+        "mem-1",
+      );
+      assert.equal(preservedGrants.length, 1);
+      assert.equal(preservedGrants[0]?.status, "active");
+      assert.equal(preservedGrants[0]?.environmentId, repoEnvId);
+
+      // 5. Grant resolution: legacy environment_id IS NULL requires exact working_dir;
+      //    environment_id IS NOT NULL matches across differing working_dir (preferring exact match)
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-legacy",
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-legacy",
+        commandIdentity: "node",
+        workingDir: "/tmp/legacy-dir",
+        configVersion: "1",
+        environmentId: null,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      assert.equal(
+        await store2.findActiveDeviceExecutionGrant({
+          workspaceId: "ws-v19",
+          memberId: "mem-1",
+          scheduleId: "sched-legacy",
+          commandIdentity: "node",
+          workingDir: "/tmp/other-dir",
+          configVersion: "1",
+        }),
+        null,
+      );
+      assert.equal(
+        (
+          await store2.getActiveDeviceExecutionGrant({
+            workspaceId: "ws-v19",
+            memberId: "mem-1",
+            scheduleId: "sched-legacy",
+            commandIdentity: "node",
+            workingDir: "/tmp/legacy-dir",
+            configVersion: "1",
+          })
+        )?.id,
+        "dg-legacy",
+      );
+      // Legacy grant has environment_id NULL so findActiveEnvironmentGrantForSchedule returns null
+      assert.equal(
+        await store2.findActiveEnvironmentGrantForSchedule({
+          workspaceId: "ws-v19",
+          memberId: "mem-1",
+          scheduleId: "sched-legacy",
+        }),
+        null,
+      );
+
+      // Environment-bound grant matches even when workingDir is "" or a worktree/scratch dir
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-env-bound",
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-env",
+        commandIdentity: "claude",
+        workingDir: "",
+        configVersion: "2",
+        environmentId: "builtin:workspace-only",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      assert.equal(
+        (
+          await store2.findActiveDeviceExecutionGrant({
+            workspaceId: "ws-v19",
+            memberId: "mem-1",
+            scheduleId: "sched-env",
+            commandIdentity: "claude",
+            workingDir: "/tmp/per-run-scratch",
+            configVersion: "2",
+          })
+        )?.id,
+        "dg-env-bound",
+      );
+      assert.equal(
+        (
+          await store2.findActiveEnvironmentGrantForSchedule({
+            workspaceId: "ws-v19",
+            memberId: "mem-1",
+            scheduleId: "sched-env",
+            configVersion: "2",
+          })
+        )?.id,
+        "dg-env-bound",
+      );
+      assert.equal(
+        await store2.findActiveEnvironmentGrantForSchedule({
+          workspaceId: "ws-v19",
+          memberId: "mem-1",
+          scheduleId: "sched-env",
+          configVersion: "99",
+        }),
+        null,
+      );
+
+      // invalidateDeviceExecutionGrants requires non-empty memberId (empty memberId leaves grants intact),
+      // while invalidateDeviceExecutionGrantsForScheduleMutation invalidates across members on schedule edit
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-inv-1",
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-inv",
+        commandIdentity: "claude",
+        workingDir: "",
+        configVersion: "1",
+        environmentId: "builtin:workspace-only",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-inv-2",
+        workspaceId: "ws-v19",
+        memberId: "mem-2",
+        scheduleId: "sched-inv",
+        commandIdentity: "claude",
+        workingDir: "",
+        configVersion: "1",
+        environmentId: "builtin:workspace-only",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+
+      const emptyInv = await store2.invalidateDeviceExecutionGrants(
+        "ws-v19",
+        "sched-inv",
+        "",
+      );
+      assert.equal(emptyInv.invalidated, 0);
+      assert.equal(
+        (await store2.getDeviceExecutionGrant("dg-inv-1"))?.status,
+        "active",
+      );
+      assert.equal(
+        (await store2.getDeviceExecutionGrant("dg-inv-2"))?.status,
+        "active",
+      );
+
+      const mem1Inv = await store2.invalidateDeviceExecutionGrants(
+        "ws-v19",
+        "sched-inv",
+        "mem-1",
+      );
+      assert.equal(mem1Inv.invalidated, 1);
+      assert.equal(
+        (await store2.getDeviceExecutionGrant("dg-inv-1"))?.status,
+        "invalidated",
+      );
+      assert.equal(
+        (await store2.getDeviceExecutionGrant("dg-inv-2"))?.status,
+        "active",
+      );
+
+      const schedMutInv =
+        await store2.invalidateDeviceExecutionGrantsForScheduleMutation({
+          workspaceId: "ws-v19",
+          scheduleId: "sched-inv",
+        });
+      assert.equal(schedMutInv.invalidated, 1);
+      assert.equal(
+        (await store2.getDeviceExecutionGrant("dg-inv-2"))?.status,
+        "invalidated",
+      );
+
+      // findAllActiveScheduleGrantsForConfig filters strictly by (workspaceId, memberId, scheduleId, status='active', optional configVersion)
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-cfg-1a",
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-multi-cfg",
+        commandIdentity: "claude",
+        workingDir: "/tmp/a",
+        configVersion: "1",
+        environmentId: "env-a",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-cfg-1b",
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-multi-cfg",
+        commandIdentity: "codex",
+        workingDir: "/tmp/b",
+        configVersion: "1",
+        environmentId: "env-b",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-cfg-v2",
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-multi-cfg",
+        commandIdentity: "claude",
+        workingDir: "/tmp/a",
+        configVersion: "2",
+        environmentId: "env-a",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-cfg-revoked",
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-multi-cfg",
+        commandIdentity: "gemini",
+        workingDir: "/tmp/a",
+        configVersion: "1",
+        environmentId: "env-a",
+        status: "revoked",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: new Date().toISOString(),
+      });
+      await store2.upsertDeviceExecutionGrant({
+        id: "dg-cfg-other-mem",
+        workspaceId: "ws-v19",
+        memberId: "mem-2",
+        scheduleId: "sched-multi-cfg",
+        commandIdentity: "claude",
+        workingDir: "/tmp/a",
+        configVersion: "1",
+        environmentId: "env-a",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+
+      const v1Grants = await store2.findAllActiveScheduleGrantsForConfig({
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-multi-cfg",
+        configVersion: "1",
+      });
+      assert.deepEqual(
+        v1Grants.map((g) => g.id).sort(),
+        ["dg-cfg-1a", "dg-cfg-1b"],
+      );
+      const allActiveForMem1 = await store2.findAllActiveScheduleGrantsForConfig({
+        workspaceId: "ws-v19",
+        memberId: "mem-1",
+        scheduleId: "sched-multi-cfg",
+      });
+      assert.deepEqual(
+        allActiveForMem1.map((g) => g.id).sort(),
+        ["dg-cfg-1a", "dg-cfg-1b", "dg-cfg-v2"],
       );
     } finally {
       await store2.close();

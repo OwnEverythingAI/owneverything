@@ -19,6 +19,7 @@ import {
   type DelegationBatchChildStatus,
   type DeviceExecutionGrant,
   type DraftEnvironmentSelection,
+  type DraftLinkedRecord,
   type EnvironmentRuntimeKind,
   type InteractionKind,
   type InteractionStatus,
@@ -28,6 +29,7 @@ import {
   type MessageContentBlock,
   type MessageRole,
   type PausedCheckpointEntry,
+  type ProjectDefaultDismissal,
   type ProjectDefaultEnvironment,
   type ProviderSession,
   type ProviderSessionStatus,
@@ -773,6 +775,21 @@ const MIGRATIONS: ReadonlyArray<{
       -- are added idempotently in #applyMigrations via PRAGMA table_info checks.
     `,
   },
+  {
+    version: 19,
+    sql: `
+      CREATE TABLE IF NOT EXISTS project_default_dismissals (
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL DEFAULT '',
+        project_record_id TEXT NOT NULL,
+        dismissed_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_connection_id, member_id, project_record_id)
+      );
+
+      -- linked_records_json and from_project_default columns on compose_drafts
+      -- are added idempotently in #applyMigrations via PRAGMA table_info checks.
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -1421,6 +1438,62 @@ function mapProjectDefaultEnvironment(
   };
 }
 
+function mapProjectDefaultDismissal(
+  row: Record<string, unknown>,
+): ProjectDefaultDismissal {
+  return {
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    memberId: String(row["member_id"] ?? ""),
+    projectRecordId: String(row["project_record_id"]),
+    dismissedAt: String(row["dismissed_at"]),
+  };
+}
+
+function parseDraftLinkedRecords(raw: unknown): DraftLinkedRecord[] | null {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return null;
+  }
+  const parsed = safeJsonParse<unknown>(raw, null);
+  if (!Array.isArray(parsed)) {
+    return null;
+  }
+  const out: DraftLinkedRecord[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const module = typeof obj["module"] === "string" ? obj["module"].trim() : "";
+    const entity = typeof obj["entity"] === "string" ? obj["entity"].trim() : "";
+    const recordId =
+      typeof obj["recordId"] === "string" ? obj["recordId"].trim() : "";
+    const label = typeof obj["label"] === "string" ? obj["label"].trim() : "";
+    const linkRole =
+      obj["linkRole"] === "primary"
+        ? "primary"
+        : obj["linkRole"] === "linked"
+          ? "linked"
+          : null;
+    if (module && entity && recordId && label && linkRole) {
+      out.push({ module, entity, recordId, label, linkRole });
+    }
+  }
+  return out;
+}
+
+function serializeDraftLinkedRecords(
+  records: readonly DraftLinkedRecord[] | null | undefined,
+): string | null {
+  if (!records) return null;
+  return JSON.stringify(
+    records.map((r) => ({
+      module: r.module,
+      entity: r.entity,
+      recordId: r.recordId,
+      label: r.label,
+      linkRole: r.linkRole,
+    })),
+  );
+}
+
 function mapViewState(
   threadId: string,
   row: Record<string, unknown> | undefined,
@@ -1744,6 +1817,8 @@ function mapComposeDraft(row: Record<string, unknown>): ComposeDraftState {
   const environmentSelection = parseDraftEnvironmentSelection(
     row["environment_selection_json"],
   );
+  const linkedRecords = parseDraftLinkedRecords(row["linked_records_json"]);
+  const fromProjectDefault = Number(row["from_project_default"] ?? 0) === 1;
   return {
     workspaceConnectionId: String(row["workspace_connection_id"]),
     draftId: String(row["draft_id"]),
@@ -1760,6 +1835,8 @@ function mapComposeDraft(row: Record<string, unknown>): ComposeDraftState {
     useWorktree: Number(row["use_worktree"]) === 1,
     localApprovalMode: envKind === "workspace-only" ? "standard" : rawMode,
     environmentSelection,
+    linkedRecords,
+    fromProjectDefault,
     updatedAt: String(row["updated_at"]),
   };
 }
@@ -2145,6 +2222,24 @@ class SqliteWorkerEngine {
           if (!existingGrantCols.has("environment_id")) {
             this.#db.exec(
               "ALTER TABLE device_execution_grants ADD COLUMN environment_id TEXT",
+            );
+          }
+        } else if (migration.version === 19) {
+          this.#db.exec(migration.sql);
+          const draftCols = this.#db
+            .prepare("PRAGMA table_info('compose_drafts')")
+            .all() as Array<{ name: string }>;
+          const existingDraftCols = new Set(
+            draftCols.map((c) => String(c.name)),
+          );
+          if (!existingDraftCols.has("linked_records_json")) {
+            this.#db.exec(
+              "ALTER TABLE compose_drafts ADD COLUMN linked_records_json TEXT",
+            );
+          }
+          if (!existingDraftCols.has("from_project_default")) {
+            this.#db.exec(
+              "ALTER TABLE compose_drafts ADD COLUMN from_project_default INTEGER NOT NULL DEFAULT 0",
             );
           }
         } else {
@@ -6277,7 +6372,9 @@ class SqliteWorkerEngine {
                  environment_id = excluded.environment_id,
                  config_version = excluded.config_version,
                  status = excluded.status,
-                 invalidated_at = excluded.invalidated_at`,
+                 invalidated_at = excluded.invalidated_at
+               WHERE device_execution_grants.workspace_id = excluded.workspace_id
+                 AND device_execution_grants.member_id = excluded.member_id`,
             )
             .run(
               g.id,
@@ -6292,24 +6389,144 @@ class SqliteWorkerEngine {
               g.grantedAt,
               g.invalidatedAt,
             );
+          const owner = this.#db
+            .prepare(
+              "SELECT workspace_id, member_id FROM device_execution_grants WHERE id = ?",
+            )
+            .get(g.id) as
+            | { workspace_id?: unknown; member_id?: unknown }
+            | undefined;
+          if (
+            !owner ||
+            String(owner.workspace_id) !== g.workspaceId ||
+            String(owner.member_id) !== g.memberId
+          ) {
+            throw new Error(
+              `Device execution grant "${g.id}" belongs to a different workspace or member`,
+            );
+          }
           return g;
         });
       }
 
+      case "replace_device_execution_grants_for_schedule": {
+        const p = params as {
+          workspaceId: string;
+          memberId: string;
+          scheduleId: string;
+          grants: readonly DeviceExecutionGrant[];
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              "UPDATE device_execution_grants SET status = 'invalidated', invalidated_at = ? WHERE workspace_id = ? AND member_id = ? AND schedule_id = ? AND status = 'active'",
+            )
+            .run(ts, p.workspaceId, p.memberId, p.scheduleId);
+          const stmt = this.#db.prepare(
+            `INSERT INTO device_execution_grants
+             (id, workspace_id, member_id, schedule_id, command_identity, working_dir, environment_id, config_version, status, granted_at, invalidated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               command_identity = excluded.command_identity,
+               working_dir = excluded.working_dir,
+               environment_id = excluded.environment_id,
+               config_version = excluded.config_version,
+               status = excluded.status,
+               invalidated_at = excluded.invalidated_at
+             WHERE device_execution_grants.workspace_id = excluded.workspace_id
+               AND device_execution_grants.member_id = excluded.member_id`,
+          );
+          const ownerStmt = this.#db.prepare(
+            "SELECT workspace_id, member_id FROM device_execution_grants WHERE id = ?",
+          );
+          for (const g of p.grants) {
+            if (g.workspaceId !== p.workspaceId || g.memberId !== p.memberId) {
+              throw new Error(
+                `Device execution grant "${g.id}" principal does not match replacement target`,
+              );
+            }
+            stmt.run(
+              g.id,
+              g.workspaceId,
+              g.memberId,
+              g.scheduleId,
+              g.commandIdentity,
+              g.workingDir,
+              g.environmentId ?? null,
+              g.configVersion,
+              g.status,
+              g.grantedAt,
+              g.invalidatedAt,
+            );
+            const owner = ownerStmt.get(g.id) as
+              | { workspace_id?: unknown; member_id?: unknown }
+              | undefined;
+            if (
+              !owner ||
+              String(owner.workspace_id) !== p.workspaceId ||
+              String(owner.member_id) !== p.memberId
+            ) {
+              throw new Error(
+                `Device execution grant "${g.id}" belongs to a different workspace or member`,
+              );
+            }
+          }
+          return p.grants;
+        });
+      }
+
       case "invalidate_device_execution_grants": {
-        const p = params as { workspaceId: string; scheduleId: string };
+        const p = params as {
+          workspaceId?: unknown;
+          scheduleId?: unknown;
+          memberId?: unknown;
+        };
+        const workspaceId =
+          typeof p.workspaceId === "string" ? p.workspaceId.trim() : "";
+        const memberId =
+          typeof p.memberId === "string" ? p.memberId.trim() : "";
+        const scheduleId =
+          typeof p.scheduleId === "string" ? p.scheduleId.trim() : "";
+        if (!workspaceId || !memberId || !scheduleId) {
+          return { invalidated: 0 };
+        }
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const res = this.#db
+            .prepare(
+              "UPDATE device_execution_grants SET status = 'invalidated', invalidated_at = ? WHERE workspace_id = ? AND member_id = ? AND schedule_id = ? AND status = 'active'",
+            )
+            .run(ts, workspaceId, memberId, scheduleId);
+          return { invalidated: res.changes };
+        });
+      }
+
+      case "invalidate_device_execution_grants_for_schedule_mutation": {
+        const p = params as {
+          workspaceId?: unknown;
+          scheduleId?: unknown;
+        };
+        const workspaceId =
+          typeof p.workspaceId === "string" ? p.workspaceId.trim() : "";
+        const scheduleId =
+          typeof p.scheduleId === "string" ? p.scheduleId.trim() : "";
+        if (!workspaceId || !scheduleId) {
+          return { invalidated: 0 };
+        }
         const ts = nowIso();
         return this.#withTx(() => {
           const res = this.#db
             .prepare(
               "UPDATE device_execution_grants SET status = 'invalidated', invalidated_at = ? WHERE workspace_id = ? AND schedule_id = ? AND status = 'active'",
             )
-            .run(ts, p.workspaceId, p.scheduleId);
+            .run(ts, workspaceId, scheduleId);
           return { invalidated: res.changes };
         });
       }
 
-      case "get_active_device_execution_grant": {
+      case "get_active_device_execution_grant":
+      case "find_active_device_execution_grant": {
         const p = params as {
           workspaceId: string;
           memberId: string;
@@ -6322,8 +6539,10 @@ class SqliteWorkerEngine {
           .prepare(
             `SELECT * FROM device_execution_grants
              WHERE workspace_id = ? AND member_id = ? AND schedule_id = ?
-               AND command_identity = ? AND working_dir = ? AND config_version = ?
+               AND command_identity = ? AND config_version = ?
                AND status = 'active'
+               AND ((environment_id IS NULL AND working_dir = ?) OR environment_id IS NOT NULL)
+             ORDER BY CASE WHEN working_dir = ? THEN 0 ELSE 1 END, granted_at DESC
              LIMIT 1`,
           )
           .get(
@@ -6331,8 +6550,9 @@ class SqliteWorkerEngine {
             p.memberId,
             p.scheduleId,
             p.commandIdentity,
-            p.workingDir,
             p.configVersion,
+            p.workingDir,
+            p.workingDir,
           ) as Record<string, unknown> | undefined;
         if (!row) return null;
         return {
@@ -6352,20 +6572,89 @@ class SqliteWorkerEngine {
         };
       }
 
-      case "list_device_execution_grants": {
-        const workspaceId = params["workspaceId"] as string | undefined;
-        const rows = (
-          workspaceId
+      case "find_active_environment_grant_for_schedule": {
+        const p = params as {
+          workspaceId: string;
+          memberId: string;
+          scheduleId: string;
+          configVersion?: string;
+        };
+        const row = (
+          p.configVersion !== undefined
             ? this.#db
                 .prepare(
-                  "SELECT * FROM device_execution_grants WHERE workspace_id = ? ORDER BY granted_at DESC",
+                  `SELECT * FROM device_execution_grants
+                   WHERE workspace_id = ? AND member_id = ? AND schedule_id = ?
+                     AND config_version = ? AND environment_id IS NOT NULL
+                     AND status = 'active'
+                   ORDER BY granted_at DESC
+                   LIMIT 1`,
                 )
-                .all(workspaceId)
+                .get(p.workspaceId, p.memberId, p.scheduleId, p.configVersion)
             : this.#db
                 .prepare(
-                  "SELECT * FROM device_execution_grants ORDER BY granted_at DESC",
+                  `SELECT * FROM device_execution_grants
+                   WHERE workspace_id = ? AND member_id = ? AND schedule_id = ?
+                     AND environment_id IS NOT NULL AND status = 'active'
+                   ORDER BY granted_at DESC
+                   LIMIT 1`,
                 )
-                .all()
+                .get(p.workspaceId, p.memberId, p.scheduleId)
+        ) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        return {
+          id: String(row["id"]),
+          workspaceId: String(row["workspace_id"]),
+          memberId: String(row["member_id"]),
+          scheduleId: String(row["schedule_id"]),
+          commandIdentity: String(row["command_identity"]),
+          workingDir: String(row["working_dir"]),
+          environmentId:
+            row["environment_id"] != null ? String(row["environment_id"]) : null,
+          configVersion: String(row["config_version"]),
+          status: String(row["status"]) as DeviceExecutionGrant["status"],
+          grantedAt: String(row["granted_at"]),
+          invalidatedAt:
+            row["invalidated_at"] != null ? String(row["invalidated_at"]) : null,
+        };
+      }
+
+      case "find_all_active_schedule_grants_for_config": {
+        const p = params as {
+          workspaceId?: unknown;
+          memberId?: unknown;
+          scheduleId?: unknown;
+          configVersion?: unknown;
+        };
+        const workspaceId =
+          typeof p.workspaceId === "string" ? p.workspaceId.trim() : "";
+        const memberId =
+          typeof p.memberId === "string" ? p.memberId.trim() : "";
+        const scheduleId =
+          typeof p.scheduleId === "string" ? p.scheduleId.trim() : "";
+        const configVersion =
+          typeof p.configVersion === "string" ? p.configVersion : undefined;
+        if (!workspaceId || !memberId || !scheduleId) {
+          return [];
+        }
+        const rows = (
+          configVersion !== undefined
+            ? this.#db
+                .prepare(
+                  `SELECT * FROM device_execution_grants
+                   WHERE workspace_id = ? AND member_id = ? AND schedule_id = ?
+                     AND config_version = ? AND status = 'active'
+                   ORDER BY granted_at DESC`,
+                )
+                .all(workspaceId, memberId, scheduleId, configVersion)
+            : this.#db
+                .prepare(
+                  `SELECT * FROM device_execution_grants
+                   WHERE workspace_id = ? AND member_id = ? AND schedule_id = ?
+                     AND status = 'active'
+                   ORDER BY granted_at DESC`,
+                )
+                .all(workspaceId, memberId, scheduleId)
         ) as Array<Record<string, unknown>>;
         return rows.map((row) => ({
           id: String(row["id"]),
@@ -6384,16 +6673,105 @@ class SqliteWorkerEngine {
         }));
       }
 
+      case "list_device_execution_grants": {
+        const workspaceId =
+          typeof params["workspaceId"] === "string"
+            ? params["workspaceId"].trim()
+            : "";
+        const memberId =
+          typeof params["memberId"] === "string"
+            ? params["memberId"].trim()
+            : "";
+        if (!workspaceId || !memberId) {
+          return [];
+        }
+        const rows = this.#db
+          .prepare(
+            "SELECT * FROM device_execution_grants WHERE workspace_id = ? AND member_id = ? ORDER BY granted_at DESC",
+          )
+          .all(workspaceId, memberId) as Array<Record<string, unknown>>;
+        return rows.map((row) => ({
+          id: String(row["id"]),
+          workspaceId: String(row["workspace_id"]),
+          memberId: String(row["member_id"]),
+          scheduleId: String(row["schedule_id"]),
+          commandIdentity: String(row["command_identity"]),
+          workingDir: String(row["working_dir"]),
+          environmentId:
+            row["environment_id"] != null ? String(row["environment_id"]) : null,
+          configVersion: String(row["config_version"]),
+          status: String(row["status"]) as DeviceExecutionGrant["status"],
+          grantedAt: String(row["granted_at"]),
+          invalidatedAt:
+            row["invalidated_at"] != null ? String(row["invalidated_at"]) : null,
+        }));
+      }
+
+      case "get_device_execution_grant": {
+        const grantId = String(params["grantId"]);
+        const row = this.#db
+          .prepare("SELECT * FROM device_execution_grants WHERE id = ?")
+          .get(grantId) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        return {
+          id: String(row["id"]),
+          workspaceId: String(row["workspace_id"]),
+          memberId: String(row["member_id"]),
+          scheduleId: String(row["schedule_id"]),
+          commandIdentity: String(row["command_identity"]),
+          workingDir: String(row["working_dir"]),
+          environmentId:
+            row["environment_id"] != null ? String(row["environment_id"]) : null,
+          configVersion: String(row["config_version"]),
+          status: String(row["status"]) as DeviceExecutionGrant["status"],
+          grantedAt: String(row["granted_at"]),
+          invalidatedAt:
+            row["invalidated_at"] != null ? String(row["invalidated_at"]) : null,
+        };
+      }
+
       case "revoke_device_execution_grant": {
         const grantId = String(params["grantId"]);
+        const workspaceId =
+          typeof params["workspaceId"] === "string"
+            ? params["workspaceId"]
+            : undefined;
+        const memberId =
+          typeof params["memberId"] === "string"
+            ? params["memberId"]
+            : undefined;
         const ts = nowIso();
         return this.#withTx(() => {
-          this.#db
+          const existing = this.#db
             .prepare(
-              "UPDATE device_execution_grants SET status = 'revoked', invalidated_at = ? WHERE id = ?",
+              "SELECT workspace_id, member_id FROM device_execution_grants WHERE id = ?",
             )
-            .run(ts, grantId);
-          return { ok: true };
+            .get(grantId) as
+            | { workspace_id?: unknown; member_id?: unknown }
+            | undefined;
+          if (!existing) {
+            return { ok: false, revoked: false, reason: "not_found" };
+          }
+          if (
+            (workspaceId !== undefined &&
+              String(existing.workspace_id) !== workspaceId) ||
+            (memberId !== undefined && String(existing.member_id) !== memberId)
+          ) {
+            return { ok: false, revoked: false, reason: "principal_mismatch" };
+          }
+          const info =
+            workspaceId !== undefined && memberId !== undefined
+              ? this.#db
+                  .prepare(
+                    "UPDATE device_execution_grants SET status = 'revoked', invalidated_at = ? WHERE id = ? AND workspace_id = ? AND member_id = ?",
+                  )
+                  .run(ts, grantId, workspaceId, memberId)
+              : this.#db
+                  .prepare(
+                    "UPDATE device_execution_grants SET status = 'revoked', invalidated_at = ? WHERE id = ?",
+                  )
+                  .run(ts, grantId);
+          return { ok: info.changes > 0, revoked: info.changes > 0 };
         });
       }
 
@@ -7166,6 +7544,8 @@ class SqliteWorkerEngine {
           useWorktree?: boolean;
           localApprovalMode?: LocalApprovalMode;
           environmentSelection?: DraftEnvironmentSelection | null;
+          linkedRecords?: readonly DraftLinkedRecord[] | null;
+          fromProjectDefault?: boolean;
         };
         const memberId = p.memberId ?? "";
         const connectionGeneration = p.connectionGeneration ?? 1;
@@ -7251,12 +7631,26 @@ class SqliteWorkerEngine {
               : sameDraft && existing["environment_selection_json"] != null
                 ? String(existing["environment_selection_json"])
                 : null;
+          const nextLinkedRecordsJson =
+            p.linkedRecords !== undefined
+              ? serializeDraftLinkedRecords(p.linkedRecords)
+              : sameDraft && existing["linked_records_json"] != null
+                ? String(existing["linked_records_json"])
+                : null;
+          const nextFromProjectDefault =
+            p.fromProjectDefault !== undefined
+              ? p.fromProjectDefault
+                ? 1
+                : 0
+              : sameDraft
+                ? Number(existing["from_project_default"] ?? 0)
+                : 0;
 
           this.#db
             .prepare(
               `INSERT INTO compose_drafts
-               (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, environment_selection_json, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, environment_selection_json, linked_records_json, from_project_default, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(workspace_connection_id, member_id) DO UPDATE SET
                  connection_generation = excluded.connection_generation,
                  draft_id = excluded.draft_id,
@@ -7270,6 +7664,8 @@ class SqliteWorkerEngine {
                  use_worktree = excluded.use_worktree,
                  local_approval_mode = excluded.local_approval_mode,
                  environment_selection_json = excluded.environment_selection_json,
+                 linked_records_json = excluded.linked_records_json,
+                 from_project_default = excluded.from_project_default,
                  updated_at = excluded.updated_at`,
             )
             .run(
@@ -7287,6 +7683,8 @@ class SqliteWorkerEngine {
               nextUseWorktree,
               nextLocalApprovalMode,
               nextEnvironmentSelectionJson,
+              nextLinkedRecordsJson,
+              nextFromProjectDefault,
               ts,
             );
 
@@ -7355,8 +7753,8 @@ class SqliteWorkerEngine {
             this.#db
               .prepare(
                 `INSERT INTO compose_drafts
-                 (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, environment_selection_json, updated_at)
-                 VALUES (?, ?, ?, ?, '', ?, NULL, NULL, NULL, 'workspace-only', NULL, 0, 'standard', NULL, ?)
+                 (workspace_connection_id, member_id, connection_generation, draft_id, text, attachments_json, provider_id, model, effort, environment_kind, folder_path, use_worktree, local_approval_mode, environment_selection_json, linked_records_json, from_project_default, updated_at)
+                 VALUES (?, ?, ?, ?, '', ?, NULL, NULL, NULL, 'workspace-only', NULL, 0, 'standard', NULL, NULL, 0, ?)
                  ON CONFLICT(workspace_connection_id, member_id) DO UPDATE SET
                    connection_generation = excluded.connection_generation,
                    draft_id = excluded.draft_id,
@@ -7370,6 +7768,8 @@ class SqliteWorkerEngine {
                    use_worktree = 0,
                    local_approval_mode = 'standard',
                    environment_selection_json = NULL,
+                   linked_records_json = NULL,
+                   from_project_default = 0,
                    updated_at = excluded.updated_at`,
               )
               .run(
@@ -8101,6 +8501,15 @@ class SqliteWorkerEngine {
               p.workspaceConnectionId,
             );
 
+          if (p.archive === true) {
+            this.#db
+              .prepare(
+                `DELETE FROM project_default_environments
+                 WHERE workspace_connection_id = ? AND environment_id = ?`,
+              )
+              .run(p.workspaceConnectionId, `repo:${p.repositoryId}`);
+          }
+
           const updated = this.#db
             .prepare("SELECT * FROM workspace_repositories WHERE id = ?")
             .get(p.repositoryId) as Record<string, unknown>;
@@ -8503,6 +8912,60 @@ class SqliteWorkerEngine {
         });
       }
 
+      case "list_project_default_dismissals": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId = String(params["memberId"] ?? "");
+        const rows = this.#db
+          .prepare(
+            `SELECT * FROM project_default_dismissals
+             WHERE workspace_connection_id = ? AND member_id = ?
+             ORDER BY project_record_id ASC`,
+          )
+          .all(workspaceConnectionId, memberId) as Array<
+          Record<string, unknown>
+        >;
+        return rows.map(mapProjectDefaultDismissal);
+      }
+
+      case "set_project_default_dismissal": {
+        const p = params as {
+          readonly workspaceConnectionId: string;
+          readonly memberId: string;
+          readonly projectRecordId: string;
+          readonly dismissed: boolean;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          if (!p.dismissed) {
+            this.#db
+              .prepare(
+                `DELETE FROM project_default_dismissals
+                 WHERE workspace_connection_id = ? AND member_id = ? AND project_record_id = ?`,
+              )
+              .run(p.workspaceConnectionId, p.memberId, p.projectRecordId);
+            return null;
+          }
+          this.#db
+            .prepare(
+              `INSERT INTO project_default_dismissals
+               (workspace_connection_id, member_id, project_record_id, dismissed_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(workspace_connection_id, member_id, project_record_id)
+               DO UPDATE SET dismissed_at = excluded.dismissed_at`,
+            )
+            .run(p.workspaceConnectionId, p.memberId, p.projectRecordId, ts);
+          const row = this.#db
+            .prepare(
+              `SELECT * FROM project_default_dismissals
+               WHERE workspace_connection_id = ? AND member_id = ? AND project_record_id = ?`,
+            )
+            .get(p.workspaceConnectionId, p.memberId, p.projectRecordId) as
+            | Record<string, unknown>
+            | undefined;
+          return row ? mapProjectDefaultDismissal(row) : null;
+        });
+      }
+
       case "clear_workspace_environments_for_connection": {
         const workspaceConnectionId = String(params["workspaceConnectionId"]);
         const memberId =
@@ -8511,6 +8974,11 @@ class SqliteWorkerEngine {
             : undefined;
         return this.#withTx(() => {
           if (memberId !== undefined) {
+            this.#db
+              .prepare(
+                "DELETE FROM project_default_dismissals WHERE workspace_connection_id = ? AND member_id = ?",
+              )
+              .run(workspaceConnectionId, memberId);
             this.#db
               .prepare(
                 "DELETE FROM project_default_environments WHERE workspace_connection_id = ? AND member_id = ?",
@@ -8522,6 +8990,11 @@ class SqliteWorkerEngine {
               )
               .run(workspaceConnectionId, memberId);
           } else {
+            this.#db
+              .prepare(
+                "DELETE FROM project_default_dismissals WHERE workspace_connection_id = ?",
+              )
+              .run(workspaceConnectionId);
             this.#db
               .prepare(
                 "DELETE FROM project_default_environments WHERE workspace_connection_id = ?",

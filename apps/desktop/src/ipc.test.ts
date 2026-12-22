@@ -1057,4 +1057,166 @@ describe("Cockpit IPC isolation boundary", () => {
       globalObj.window = prevWindow;
     }
   });
+
+  it("enforces Rust ALLOWED_THREAD_RPC_METHODS parity for projectDefaultDismissal and forwards draft linkedRecords + fromProjectDefault", async () => {
+    const ipcPolicyRs = fs.readFileSync(
+      path.resolve(
+        path.dirname(new URL(import.meta.url).pathname),
+        "../src-tauri/src/ipc_policy.rs",
+      ),
+      "utf8",
+    );
+    const allowlistBlockMatch = ipcPolicyRs.match(
+      /pub const ALLOWED_THREAD_RPC_METHODS:[\s\S]*?=\s*&\[([\s\S]*?)\];/,
+    );
+    assert.ok(allowlistBlockMatch, "Missing ALLOWED_THREAD_RPC_METHODS in ipc_policy.rs");
+    const allowlistedMethods = new Set(
+      Array.from(allowlistBlockMatch[1]!.matchAll(/"([^"]+)"/g)).map(
+        (m) => m[1]!,
+      ),
+    );
+    for (const requiredMethod of [
+      "env.projectDefaultDismissal.list",
+      "env.projectDefaultDismissal.set",
+      "env.projectDefault.list",
+      "env.projectDefault.set",
+      "draft.set",
+      "thread.createAndSend",
+      "deviceGrant.grant",
+      "deviceGrant.evaluate",
+    ]) {
+      assert.equal(
+        allowlistedMethods.has(requiredMethod),
+        true,
+        `Method ${requiredMethod} must be allowlisted in Rust ipc_policy.rs`,
+      );
+    }
+
+    const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd, args) => {
+          recorded.push({ cmd, ...(args !== undefined ? { args } : {}) });
+          return {};
+        },
+      },
+    };
+
+    try {
+      await desktopIpc.listProjectDefaultDismissals({
+        workspaceConnectionId: "ws_1",
+      });
+      await desktopIpc.setProjectDefaultDismissal({
+        workspaceConnectionId: "ws_1",
+        projectRecordId: "proj_1",
+        dismissed: true,
+      });
+      await desktopIpc.setDraft({
+        workspaceConnectionId: "ws_1",
+        draftId: "draft-proj",
+        text: "Investigate project",
+        environmentKind: "git-worktree",
+        folderPath: "/repos/oe",
+        useWorktree: true,
+        localApprovalMode: "accept-edits",
+        linkedRecords: [
+          {
+            module: "projects",
+            entity: "project",
+            recordId: "proj_1",
+            label: "Launch Q4",
+            linkRole: "primary",
+          },
+        ],
+        fromProjectDefault: true,
+      });
+      await desktopIpc.evaluateDeviceGrants({
+        workspaceId: "ws_1",
+        memberId: "mem_1",
+        schedules: [
+          {
+            id: "sched_1",
+            mode: "agent",
+            version: 2,
+            scriptConfig: { commandId: "claude" },
+          },
+        ],
+      });
+
+      assert.deepEqual(
+        recorded.map((r) => ({
+          cmd: r.cmd,
+          method: r.args?.["method"],
+          params: r.args?.["params"],
+        })),
+        [
+          {
+            cmd: "desktop_thread_rpc",
+            method: "env.projectDefaultDismissal.list",
+            params: { workspaceConnectionId: "ws_1" },
+          },
+          {
+            cmd: "desktop_thread_rpc",
+            method: "env.projectDefaultDismissal.set",
+            params: {
+              workspaceConnectionId: "ws_1",
+              projectRecordId: "proj_1",
+              dismissed: true,
+            },
+          },
+          {
+            cmd: "desktop_thread_rpc",
+            method: "draft.set",
+            params: {
+              workspaceConnectionId: "ws_1",
+              draftId: "draft-proj",
+              text: "Investigate project",
+              environmentKind: "git-worktree",
+              folderPath: "/repos/oe",
+              useWorktree: true,
+              localApprovalMode: "accept-edits",
+              linkedRecords: [
+                {
+                  module: "projects",
+                  entity: "project",
+                  recordId: "proj_1",
+                  label: "Launch Q4",
+                  linkRole: "primary",
+                },
+              ],
+              fromProjectDefault: true,
+            },
+          },
+          {
+            cmd: "desktop_thread_rpc",
+            method: "deviceGrant.evaluate",
+            params: {
+              workspaceId: "ws_1",
+              memberId: "mem_1",
+              schedules: [
+                {
+                  id: "sched_1",
+                  mode: "agent",
+                  version: 2,
+                  scriptConfig: { commandId: "claude" },
+                },
+              ],
+            },
+          },
+        ],
+      );
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
 });
