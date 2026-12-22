@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-ops",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "description": "OwnEverything Ops module: signed alert intake, deduplicated alert records and policy-driven Projects tasks and Support tickets.",
   "license": "Apache-2.0",
   "type": "module",
