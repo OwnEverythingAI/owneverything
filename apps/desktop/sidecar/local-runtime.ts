@@ -25,6 +25,12 @@ export interface LocalCommandSpec {
   readonly cwd?: string | undefined;
 }
 
+export interface LocalWebProcessInfo {
+  readonly pid: number | null;
+  readonly pgid: number | null;
+  readonly exitedPid?: number | undefined;
+}
+
 export interface LocalWorkspaceRuntimeOptions {
   readonly webRoot?: string | undefined;
   readonly serverCommand?: LocalCommandSpec | undefined;
@@ -35,8 +41,14 @@ export interface LocalWorkspaceRuntimeOptions {
   readonly healthPollIntervalMs?: number | undefined;
   readonly stopGraceMs?: number | undefined;
   readonly onDiagnostic?: ((message: string) => void) | undefined;
+  readonly onProcessChange?:
+    | ((proc: LocalWebProcessInfo | null) => void)
+    | undefined;
   readonly attachExitHooks?: boolean | undefined;
   readonly processLedger?: ProcessLedger | undefined;
+  readonly signalChildFn?:
+    | ((child: ChildProcess, signal: NodeJS.Signals) => boolean)
+    | undefined;
 }
 
 const DEFAULT_HEALTH_TIMEOUT_MS = 60_000;
@@ -459,42 +471,65 @@ function sendSignalToChild(child: ChildProcess, sig: NodeJS.Signals): boolean {
   }
 }
 
+function isChildProcessExited(child: ChildProcess): boolean {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return true;
+  }
+  if (!child.pid) {
+    return true;
+  }
+  try {
+    process.kill(child.pid, 0);
+    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === "ESRCH";
+  }
+}
+
 async function terminateChildProcess(
   child: ChildProcess,
   graceMs: number,
-): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
+  signalFn: (child: ChildProcess, sig: NodeJS.Signals) => boolean = sendSignalToChild,
+): Promise<boolean> {
+  if (isChildProcessExited(child)) {
+    return true;
   }
 
-  await new Promise<void>((resolve) => {
+  return await new Promise<boolean>((resolve) => {
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const done = () => {
+    const finish = (terminated: boolean) => {
       if (settled) return;
       settled = true;
       if (killTimer) clearTimeout(killTimer);
-      child.removeListener("close", done);
-      child.removeListener("exit", done);
-      resolve();
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      child.removeListener("close", onExit);
+      child.removeListener("exit", onExit);
+      resolve(terminated);
     };
 
-    child.once("close", done);
-    child.once("exit", done);
+    const onExit = () => {
+      finish(true);
+    };
 
-    if (!sendSignalToChild(child, "SIGTERM")) {
-      done();
+    child.once("close", onExit);
+    child.once("exit", onExit);
+
+    if (!signalFn(child, "SIGTERM")) {
+      finish(isChildProcessExited(child));
       return;
     }
 
     killTimer = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
-        sendSignalToChild(child, "SIGKILL");
+        signalFn(child, "SIGKILL");
       }
-      // Guarantee resolution shortly after SIGKILL even if stdio stays open briefly.
-      const fallback = setTimeout(done, 500);
-      fallback.unref?.();
+      // Re-check actual process liveness shortly after SIGKILL.
+      fallbackTimer = setTimeout(() => finish(isChildProcessExited(child)), 500);
+      fallbackTimer.unref?.();
     }, Math.max(50, graceMs));
     killTimer.unref?.();
   });
@@ -554,6 +589,8 @@ interface ActiveLocalServer {
   readonly origin: string;
   readonly mcpUrl: string;
   readonly configKey: string;
+  readonly notifyProcessExited: (exitedPid?: number) => void;
+  readonly failedCleanup?: boolean | undefined;
 }
 
 export class LocalWorkspaceRuntime {
@@ -561,6 +598,7 @@ export class LocalWorkspaceRuntime {
   readonly #fetch: typeof fetch;
   #processLedger: ProcessLedger | undefined;
   #active: ActiveLocalServer | null = null;
+  #latestSpawnedChild: ChildProcess | null = null;
   #lifecycleQueue: Promise<unknown> = Promise.resolve();
   #startAbortController: AbortController | null = null;
   #abortedStopGraceMs: number | undefined;
@@ -584,8 +622,8 @@ export class LocalWorkspaceRuntime {
   getStatus(): LocalWorkspaceStatus {
     if (
       !this.#active ||
-      this.#active.child.exitCode !== null ||
-      this.#active.child.signalCode !== null
+      this.#active.failedCleanup ||
+      isChildProcessExited(this.#active.child)
     ) {
       return {
         running: false,
@@ -655,12 +693,8 @@ export class LocalWorkspaceRuntime {
       agentEncryptionKey,
     ]);
 
-    if (
-      this.#active &&
-      this.#active.child.exitCode === null &&
-      this.#active.child.signalCode === null
-    ) {
-      if (this.#active.configKey === configKey) {
+    if (this.#active && !isChildProcessExited(this.#active.child)) {
+      if (!this.#active.failedCleanup && this.#active.configKey === configKey) {
         return this.getStatus();
       }
       await this.#stopInternal();
@@ -721,8 +755,25 @@ export class LocalWorkspaceRuntime {
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
       });
+      this.#latestSpawnedChild = child;
       const webStartedAtMs = Date.now();
       const webPid = child.pid ?? null;
+      let notifiedProcessExit = false;
+      const notifyProcessExited = (exitedPid?: number) => {
+        if (notifiedProcessExit) return;
+        notifiedProcessExit = true;
+        this.#options.onProcessChange?.({
+          pid: null,
+          pgid: null,
+          ...(exitedPid !== undefined ? { exitedPid } : {}),
+        });
+      };
+      if (webPid) {
+        this.#options.onProcessChange?.({
+          pid: webPid,
+          pgid: process.platform !== "win32" ? webPid : null,
+        });
+      }
       const webRegPromise =
         webPid && this.#processLedger
           ? this.#processLedger.registerChildProcess({
@@ -735,7 +786,14 @@ export class LocalWorkspaceRuntime {
               threadId: null,
             })
           : Promise.resolve();
-      const markWebExited = () => {
+      const markWebExited = (exitedChild: ChildProcess) => {
+        if (this.#active && this.#active.child !== exitedChild) {
+          return;
+        }
+        if (!this.#active && this.#latestSpawnedChild !== exitedChild) {
+          return;
+        }
+        notifyProcessExited(exitedChild.pid ?? undefined);
         if (webPid) {
           void webRegPromise
             .then(
@@ -765,14 +823,21 @@ export class LocalWorkspaceRuntime {
       });
 
       child.once("error", (err) => {
-        markWebExited();
         childExitedMessage = scrubSensitiveText(err.message, secrets);
+        if (isChildProcessExited(child)) {
+          markWebExited(child);
+          if (this.#active?.child === child) {
+            this.#active = null;
+          }
+        }
       });
       child.once("close", (code, signal) => {
-        markWebExited();
         childExitedMessage = `Local server exited (code=${code ?? "null"}, signal=${signal ?? "none"})`;
-        if (this.#active?.child === child) {
-          this.#active = null;
+        if (isChildProcessExited(child)) {
+          markWebExited(child);
+          if (this.#active?.child === child) {
+            this.#active = null;
+          }
         }
       });
 
@@ -827,6 +892,7 @@ export class LocalWorkspaceRuntime {
                   origin,
                   mcpUrl,
                   configKey,
+                  notifyProcessExited,
                 };
                 return this.getStatus();
               }
@@ -869,13 +935,31 @@ export class LocalWorkspaceRuntime {
           ),
         );
       } catch (err) {
-        await terminateChildProcess(
+        const terminated = await terminateChildProcess(
           child,
           this.#abortedStopGraceMs ??
             this.#options.stopGraceMs ??
             DEFAULT_ORPHAN_GRACE_MS,
+          this.#options.signalChildFn,
         );
-        this.#active = null;
+        if (terminated) {
+          notifyProcessExited(child.pid ?? undefined);
+          if (this.#active?.child === child) {
+            this.#active = null;
+          }
+        } else {
+          // Retain child tracking so stop() and subsequent start() cannot abandon
+          // or overwrite an unconfirmed orphan process, and Rust keeps its PID.
+          this.#active = {
+            child,
+            port,
+            origin,
+            mcpUrl,
+            configKey,
+            notifyProcessExited,
+            failedCleanup: true,
+          };
+        }
         throw err;
       }
     } finally {
@@ -888,12 +972,19 @@ export class LocalWorkspaceRuntime {
 
   async #stopInternal(graceMs?: number): Promise<LocalWorkspaceStatus> {
     const current = this.#active;
-    this.#active = null;
     if (current) {
-      await terminateChildProcess(
+      const terminated = await terminateChildProcess(
         current.child,
         graceMs ?? this.#options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS,
+        this.#options.signalChildFn,
       );
+      if (!terminated) {
+        throw new Error(
+          `Failed to terminate local workspace server process (pid ${current.child.pid ?? "unknown"})`,
+        );
+      }
+      this.#active = null;
+      current.notifyProcessExited(current.child.pid ?? undefined);
     }
     return this.getStatus();
   }

@@ -64,6 +64,8 @@ use url::Url;
 
 const LOCAL_WORKSPACE_WINDOW_LABEL: &str = "workspace-local";
 const PENDING_HANDOFF_MAX_AGE: Duration = Duration::from_secs(55);
+const SHUTDOWN_LOCAL_MODE_TIMEOUT: Duration = Duration::from_secs(7);
+const SHUTDOWN_SIDECAR_TIMEOUT: Duration = Duration::from_secs(5);
 const DESKTOP_EMBED_INIT_SCRIPT: &str = r#"(function(){
   var observing = false;
   function mark(){
@@ -379,6 +381,21 @@ pub fn acquire_instance_lock(lock_path: &Path) -> Result<InstanceLockGuard, Inst
     })
 }
 
+#[cfg(target_os = "macos")]
+fn terminate_keep_awake_child(mut child: std::process::Child) {
+    let _ = child.kill();
+    match child.try_wait() {
+        Ok(Some(_)) | Err(_) => {}
+        Ok(None) => {
+            let _ = std::thread::Builder::new()
+                .name("oe-keepawake-reap".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct KeepAwakeManager {
     child: Mutex<Option<std::process::Child>>,
@@ -390,34 +407,36 @@ impl KeepAwakeManager {
         {
             use std::process::{Command, Stdio};
 
-            let Ok(mut guard) = self.child.lock() else {
-                return false;
-            };
-            if let Some(existing) = guard.as_mut()
-                && let Ok(Some(_)) = existing.try_wait()
-            {
-                *guard = None;
-            }
-
-            if active_turns > 0 {
-                if guard.is_none()
-                    && let Ok(child) = Command::new("/usr/bin/caffeinate")
-                        .args(["-i", "-w", &std::process::id().to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
+            let taken_to_kill = {
+                let Ok(mut guard) = self.child.lock() else {
+                    return false;
+                };
+                if let Some(existing) = guard.as_mut()
+                    && let Ok(Some(_)) = existing.try_wait()
                 {
-                    *guard = Some(child);
+                    *guard = None;
                 }
-                guard.is_some()
-            } else {
-                if let Some(mut existing) = guard.take() {
-                    let _ = existing.kill();
-                    let _ = existing.wait();
+
+                if active_turns > 0 {
+                    if guard.is_none()
+                        && let Ok(child) = Command::new("/usr/bin/caffeinate")
+                            .args(["-i", "-w", &std::process::id().to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                    {
+                        *guard = Some(child);
+                    }
+                    return guard.is_some();
                 }
-                false
+                guard.take()
+            };
+
+            if let Some(existing) = taken_to_kill {
+                terminate_keep_awake_child(existing);
             }
+            false
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -935,9 +954,9 @@ pub struct AppState {
     config_path: PathBuf,
     resource_dir: Option<PathBuf>,
     explicit_quit: AtomicBool,
+    shutting_down: AtomicBool,
     tray_available: AtomicBool,
     oauth_flow: Mutex<Option<ActiveOAuthFlow>>,
-    inline_view_lock: Mutex<()>,
     workspace_policies: Mutex<HashMap<String, Arc<Mutex<WorkspaceNavigationPolicy>>>>,
     active_webview_sessions: Mutex<HashMap<String, String>>,
     pending_handoffs: Mutex<HashMap<String, PendingDesktopHandoff>>,
@@ -1265,7 +1284,7 @@ fn build_local_mode_status(state: &AppState) -> LocalModeStatus {
 }
 
 fn is_local_mode_active(state: &AppState) -> bool {
-    let pg_running = state.pg_supervisor.snapshot().running;
+    let pg_running = state.pg_supervisor.is_running();
     let node_running = state
         .local_runtime
         .lock()
@@ -1288,59 +1307,92 @@ async fn sync_sidecar(state: &AppState) -> Result<(), String> {
         .await
 }
 
+fn stop_local_workspace_rpc_timeout(shutting_down: bool) -> Duration {
+    if shutting_down {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
+fn clear_local_runtime_state(state: &AppState) {
+    if let Ok(mut rt) = state.local_runtime.lock() {
+        rt.node_running = false;
+        rt.local_origin = None;
+        rt.mcp_url = None;
+        rt.external_database_url = None;
+        rt.session_id = None;
+    }
+
+    if let Ok(mut pending) = state.pending_handoffs.lock() {
+        pending.remove("local");
+    }
+}
+
 async fn stop_local_mode_inner<R: tauri::Runtime>(
     app: Option<&AppHandle<R>>,
     state: &AppState,
 ) -> Result<(), String> {
-    if state.sidecar.is_running().await {
+    if is_local_mode_active(state) {
+        let timeout = stop_local_workspace_rpc_timeout(state.shutting_down.load(Ordering::SeqCst));
         let _ = state
             .sidecar
-            .send_command_with_timeout(
-                "stop_local_workspace",
-                serde_json::json!({}),
-                Duration::from_secs(15),
-            )
+            .send_command_if_initialized("stop_local_workspace", serde_json::json!({}), timeout)
             .await;
     }
 
-    state.pg_supervisor.stop_pg17()?;
+    state
+        .pg_supervisor
+        .stop_pg17_bounded(Duration::from_secs(10))
+        .await?;
 
+    clear_local_runtime_state(state);
+
+    if let Some(app_handle) = app
+        && !state.shutting_down.load(Ordering::SeqCst)
     {
-        let _inline_guard = state.inline_view_lock.lock();
-        if let Ok(mut rt) = state.local_runtime.lock() {
-            rt.node_running = false;
-            rt.local_origin = None;
-            rt.mcp_url = None;
-            rt.external_database_url = None;
-            rt.session_id = None;
-        }
-
-        if let Ok(mut pending) = state.pending_handoffs.lock() {
-            pending.remove("local");
-        }
-
-        if let Some(app_handle) = app {
-            close_workspace_child_webview_locked(
-                app_handle,
-                state,
-                LOCAL_WORKSPACE_WINDOW_LABEL,
-                true,
-            );
-        }
+        close_workspace_child_webview(app_handle, state, LOCAL_WORKSPACE_WINDOW_LABEL, true);
     }
 
     Ok(())
 }
 
 async fn shutdown_all_services(state: &AppState) {
+    state.shutting_down.store(true, Ordering::SeqCst);
+    state.pg_supervisor.begin_shutdown();
+    state.sidecar.begin_shutdown();
     if let Ok(mut guard) = state.oauth_flow.lock()
         && let Some(flow) = guard.take()
     {
         let _ = flow.cancel_tx.send(true);
     }
     state.keep_awake.sync_active_turns(0);
-    let _ = stop_local_mode_inner::<tauri::Wry>(None, state).await;
-    state.sidecar.shutdown().await;
+
+    let _ = tokio::time::timeout(SHUTDOWN_LOCAL_MODE_TIMEOUT, async {
+        if is_local_mode_active(state) {
+            let _ = state
+                .sidecar
+                .send_command_if_initialized(
+                    "stop_local_workspace",
+                    serde_json::json!({}),
+                    Duration::from_secs(3),
+                )
+                .await;
+            let _ = state
+                .pg_supervisor
+                .stop_pg17_bounded(Duration::from_secs(3))
+                .await;
+        }
+    })
+    .await;
+    clear_local_runtime_state(state);
+
+    // Always shut down the sidecar with an independent bounded budget even if Local Mode
+    // cleanup timed out above.
+    state
+        .sidecar
+        .shutdown_with_timeout(SHUTDOWN_SIDECAR_TIMEOUT)
+        .await;
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1410,12 +1462,7 @@ fn webview_profile_bytes_from_session(session_id: Option<&str>, fallback_seed: &
     out
 }
 
-fn close_workspace_child_webview_locked<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    state: &AppState,
-    label: &str,
-    clear_browsing_data: bool,
-) {
+fn clear_webview_tracking_maps(state: &AppState, label: &str) {
     if let Ok(mut policies) = state.workspace_policies.lock() {
         policies.remove(label);
     }
@@ -1425,12 +1472,6 @@ fn close_workspace_child_webview_locked<R: tauri::Runtime>(
     if let Ok(mut verifiers) = state.active_handoff_verifiers.lock() {
         verifiers.remove(label);
     }
-    if let Some(wv) = app.get_webview(label) {
-        if clear_browsing_data {
-            let _ = wv.clear_all_browsing_data();
-        }
-        let _ = wv.close();
-    }
 }
 
 fn close_workspace_child_webview<R: tauri::Runtime>(
@@ -1439,8 +1480,16 @@ fn close_workspace_child_webview<R: tauri::Runtime>(
     label: &str,
     clear_browsing_data: bool,
 ) {
-    let _inline_guard = state.inline_view_lock.lock();
-    close_workspace_child_webview_locked(app, state, label, clear_browsing_data);
+    clear_webview_tracking_maps(state, label);
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(wv) = app.get_webview(label) {
+        if clear_browsing_data {
+            let _ = wv.clear_all_browsing_data();
+        }
+        let _ = wv.close();
+    }
 }
 
 fn default_main_window_inline_bounds<R: tauri::Runtime>(
@@ -1662,8 +1711,10 @@ pub(crate) fn upsert_paired_workspace(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_oauth_pairing_state<R: tauri::Runtime>(
     app: &AppHandle<R>,
+    state: &AppState,
     status: &str,
     flow_id: &str,
     base_url: &str,
@@ -1671,6 +1722,9 @@ fn emit_oauth_pairing_state<R: tauri::Runtime>(
     workspace: Option<WorkspaceSummary>,
     error: Option<String>,
 ) {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
     let payload = OAuthPairingStateEvent {
         status: status.to_string(),
         flow_id: flow_id.to_string(),
@@ -1726,6 +1780,7 @@ fn cancel_active_oauth_flow<R: tauri::Runtime>(
         if emit_event {
             emit_oauth_pairing_state(
                 app,
+                state,
                 "cancelled",
                 &flow.flow_id,
                 &flow.base_url,
@@ -1773,18 +1828,31 @@ fn take_valid_pending_handoff(
     Some((handoff_url, pending.verifier))
 }
 
+fn current_workspace_session_id(state: &AppState, workspace_id: &str) -> Option<String> {
+    if workspace_id == "local" {
+        state
+            .local_runtime
+            .lock()
+            .ok()
+            .and_then(|rt| rt.session_id.clone())
+    } else {
+        state.config.lock().ok().and_then(|cfg| {
+            cfg.workspaces
+                .iter()
+                .find(|w| w.id == workspace_id)
+                .and_then(|w| w.session_id.clone())
+        })
+    }
+}
+
 fn set_inline_workspace_view_inner<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     input: SetInlineWorkspaceViewInput,
 ) -> Result<(), String> {
-    let _inline_guard = state
-        .inline_view_lock
-        .lock()
-        .map_err(|_| "Inline view lock poisoned".to_string())?;
-    let main_window = app
-        .get_window("main")
-        .ok_or_else(|| "Main cockpit window is not available".to_string())?;
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return Ok(());
+    }
 
     let has_active_oauth = state
         .oauth_flow
@@ -1796,6 +1864,9 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
         if let Some(ref bounds) = input.bounds {
             validate_inline_bounds(bounds)?;
         }
+        let main_window = app
+            .get_window("main")
+            .ok_or_else(|| "Main cockpit window is not available".to_string())?;
         // System-browser OAuth keeps all child WebViews hidden so the main UI
         // browser-sign-in card ("Open in browser" + "Copy sign-in link") stays visible.
         hide_workspace_child_webviews(&main_window, None);
@@ -1803,6 +1874,9 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
     }
 
     if !input.visible {
+        let main_window = app
+            .get_window("main")
+            .ok_or_else(|| "Main cockpit window is not available".to_string())?;
         hide_workspace_child_webviews(&main_window, None);
         return Ok(());
     }
@@ -1896,6 +1970,9 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
     };
     let rect = logical_rect_from_bounds(bounds);
 
+    let main_window = app
+        .get_window("main")
+        .ok_or_else(|| "Main cockpit window is not available".to_string())?;
     hide_workspace_child_webviews(&main_window, Some(&label));
 
     if let Some(existing) = app.get_webview(&label) {
@@ -1907,8 +1984,12 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
             .as_deref()
             == session_id.as_deref();
         if existing_session_matches {
-            if let Ok(policies) = state.workspace_policies.lock()
-                && let Some(policy_lock) = policies.get(&label)
+            let policy_lock_opt = state
+                .workspace_policies
+                .lock()
+                .ok()
+                .and_then(|policies| policies.get(&label).cloned());
+            if let Some(policy_lock) = policy_lock_opt
                 && let Ok(mut policy) = policy_lock.lock()
                 && policy.paired_origin.scheme() == "https"
             {
@@ -1925,7 +2006,12 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
         }
         // Existing child WebView belongs to a rotated/stale pairing session; tear it down
         // before attaching a fresh isolated profile below.
-        close_workspace_child_webview_locked(app, state, &label, true);
+        close_workspace_child_webview(app, state, &label, true);
+    }
+
+    if state.shutting_down.load(Ordering::SeqCst) {
+        clear_webview_tracking_maps(state, &label);
+        return Ok(());
     }
 
     let profile_id = webview_profile_bytes_from_session(session_id.as_deref(), &label);
@@ -1952,10 +2038,19 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
         LogicalPosition::new(bounds.x, bounds.y),
         LogicalSize::new(bounds.width, bounds.height),
     ) {
-        if let Ok(mut verifiers) = state.active_handoff_verifiers.lock() {
-            verifiers.remove(&label);
-        }
+        clear_webview_tracking_maps(state, &label);
         return Err(format!("Failed to attach inline workspace WebView: {e}"));
+    }
+
+    // Re-check shutdown and session rotation after add_child (which ran without locks)
+    // so concurrent re-pairing/unpairing/shutdown never leaves a stale WebView attached.
+    if state.shutting_down.load(Ordering::SeqCst) {
+        clear_webview_tracking_maps(state, &label);
+        return Ok(());
+    }
+    if current_workspace_session_id(state, workspace_id) != session_id {
+        close_workspace_child_webview(app, state, &label, true);
+        return Ok(());
     }
     if let Some(sid) = session_id
         && let Ok(mut sessions) = state.active_webview_sessions.lock()
@@ -1995,24 +2090,17 @@ async fn desktop_pair_workspace<R: tauri::Runtime>(
     input: PairWorkspaceInput,
 ) -> Result<WorkspaceSummary, String> {
     assert_main_cockpit_caller(&webview)?;
-    let summary = {
-        let _inline_guard = state
-            .inline_view_lock
-            .lock()
-            .map_err(|_| "Inline view lock poisoned".to_string())?;
-        let summary = upsert_paired_workspace(
-            &state,
-            &input.name,
-            &input.base_url,
-            &input.token,
-            None,
-            None,
-        )?;
-        // Re-pairing a workspace rotates its isolated WebView profile_identifier and clears
-        // any open child WebView's browsing data atomically under inline_view_lock.
-        close_workspace_child_webview_locked(&app, &state, &workspace_window_label(&summary.id), true);
-        summary
-    };
+    let summary = upsert_paired_workspace(
+        &state,
+        &input.name,
+        &input.base_url,
+        &input.token,
+        None,
+        None,
+    )?;
+    // Re-pairing a workspace rotates its isolated WebView profile_identifier and clears
+    // any open child WebView's browsing data.
+    close_workspace_child_webview(&app, &state, &workspace_window_label(&summary.id), true);
     sync_sidecar(&state).await?;
     Ok(summary)
 }
@@ -2026,30 +2114,24 @@ async fn desktop_unpair_workspace<R: tauri::Runtime>(
 ) -> Result<(), String> {
     assert_main_cockpit_caller(&webview)?;
     validate_paired_workspace_id(&workspace_id)?;
+    delete_paired_workspace_token(state.token_store.as_ref(), &workspace_id)?;
     {
-        let _inline_guard = state
-            .inline_view_lock
+        let mut cfg = state
+            .config
             .lock()
-            .map_err(|_| "Inline view lock poisoned".to_string())?;
-        delete_paired_workspace_token(state.token_store.as_ref(), &workspace_id)?;
-        {
-            let mut cfg = state
-                .config
-                .lock()
-                .map_err(|_| "Desktop config lock poisoned".to_string())?;
-            cfg.workspaces.retain(|w| w.id != workspace_id);
-            save_config(&state.config_path, &cfg)?;
-        }
-        if let Ok(mut sync) = state.sync_states.lock() {
-            sync.remove(&workspace_id);
-        }
-        if let Ok(mut pending) = state.pending_handoffs.lock() {
-            pending.remove(&workspace_id);
-        }
-
-        let window_label = workspace_window_label(&workspace_id);
-        close_workspace_child_webview_locked(&app, &state, &window_label, true);
+            .map_err(|_| "Desktop config lock poisoned".to_string())?;
+        cfg.workspaces.retain(|w| w.id != workspace_id);
+        save_config(&state.config_path, &cfg)?;
     }
+    if let Ok(mut sync) = state.sync_states.lock() {
+        sync.remove(&workspace_id);
+    }
+    if let Ok(mut pending) = state.pending_handoffs.lock() {
+        pending.remove(&workspace_id);
+    }
+
+    let window_label = workspace_window_label(&workspace_id);
+    close_workspace_child_webview(&app, &state, &window_label, true);
 
     sync_sidecar(&state).await?;
     Ok(())
@@ -2100,14 +2182,13 @@ fn reload_inline_workspace_view_inner<R: tauri::Runtime>(
     state: &AppState,
     raw_workspace_id: &str,
 ) -> Result<(), String> {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let workspace_id = raw_workspace_id.trim();
     if workspace_id.is_empty() {
         return Err("workspaceId is required".to_string());
     }
-    let _inline_guard = state
-        .inline_view_lock
-        .lock()
-        .map_err(|_| "Inline view lock poisoned".to_string())?;
     let has_active_oauth = state
         .oauth_flow
         .lock()
@@ -2170,9 +2251,6 @@ fn reload_inline_workspace_view_inner<R: tauri::Runtime>(
         return Ok(());
     }
 
-    let Some(existing) = app.get_webview(&label) else {
-        return Ok(());
-    };
     let existing_session_matches = state
         .active_webview_sessions
         .lock()
@@ -2181,9 +2259,13 @@ fn reload_inline_workspace_view_inner<R: tauri::Runtime>(
         .as_deref()
         == expected_session_id.as_deref();
     if !existing_session_matches {
-        close_workspace_child_webview_locked(app, state, &label, true);
+        close_workspace_child_webview(app, state, &label, true);
         return Ok(());
     }
+
+    let Some(existing) = app.get_webview(&label) else {
+        return Ok(());
+    };
 
     // Only reload when the WebView is resting on a regular paired-origin page.
     // Never interrupt an active desktop handoff trampoline, permitted external SSO
@@ -2288,6 +2370,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
             clear_oauth_flow_if_matches(&state, &flow_id);
             emit_oauth_pairing_state(
                 &app,
+                &state,
                 "error",
                 &flow_id,
                 &base_url,
@@ -2381,10 +2464,13 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
         match outcome {
             OAuthCallbackOutcome::FlowCancelled => {}
             OAuthCallbackOutcome::Timeout => {
-                if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some() {
+                if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some()
+                    && !bg_state.shutting_down.load(Ordering::SeqCst)
+                {
                     close_workspace_child_webview(&bg_app, &bg_state, &bg_label, false);
                     emit_oauth_pairing_state(
                         &bg_app,
+                        &bg_state,
                         "error",
                         &bg_flow_id,
                         &bg_base_url,
@@ -2395,10 +2481,13 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                 }
             }
             OAuthCallbackOutcome::Cancelled => {
-                if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some() {
+                if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some()
+                    && !bg_state.shutting_down.load(Ordering::SeqCst)
+                {
                     close_workspace_child_webview(&bg_app, &bg_state, &bg_label, false);
                     emit_oauth_pairing_state(
                         &bg_app,
+                        &bg_state,
                         "cancelled",
                         &bg_flow_id,
                         &bg_base_url,
@@ -2409,10 +2498,13 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                 }
             }
             OAuthCallbackOutcome::Error(err) => {
-                if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some() {
+                if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some()
+                    && !bg_state.shutting_down.load(Ordering::SeqCst)
+                {
                     close_workspace_child_webview(&bg_app, &bg_state, &bg_label, false);
                     emit_oauth_pairing_state(
                         &bg_app,
+                        &bg_state,
                         "error",
                         &bg_flow_id,
                         &bg_base_url,
@@ -2423,11 +2515,14 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                 }
             }
             OAuthCallbackOutcome::Code(code) => {
-                if !is_oauth_flow_active(&bg_state, &bg_flow_id) {
+                if bg_state.shutting_down.load(Ordering::SeqCst)
+                    || !is_oauth_flow_active(&bg_state, &bg_flow_id)
+                {
                     return;
                 }
                 emit_oauth_pairing_state(
                     &bg_app,
+                    &bg_state,
                     "exchanging",
                     &bg_flow_id,
                     &bg_base_url,
@@ -2455,17 +2550,23 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                     _ = cancel_rx.changed() => return,
                     res = exchange_fut => res,
                 };
-                if *cancel_rx.borrow() || !is_oauth_flow_active(&bg_state, &bg_flow_id) {
+                if *cancel_rx.borrow()
+                    || bg_state.shutting_down.load(Ordering::SeqCst)
+                    || !is_oauth_flow_active(&bg_state, &bg_flow_id)
+                {
                     return;
                 }
 
                 let exchange_val = match exchange_res {
                     Ok(val) => val,
                     Err(err) => {
-                        if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some() {
+                        if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some()
+                            && !bg_state.shutting_down.load(Ordering::SeqCst)
+                        {
                             close_workspace_child_webview(&bg_app, &bg_state, &bg_label, false);
                             emit_oauth_pairing_state(
                                 &bg_app,
+                                &bg_state,
                                 "error",
                                 &bg_flow_id,
                                 &bg_base_url,
@@ -2484,10 +2585,13 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && s.starts_with("oe_user_"));
                 let Some(token_str) = access_token else {
-                    if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some() {
+                    if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some()
+                        && !bg_state.shutting_down.load(Ordering::SeqCst)
+                    {
                         close_workspace_child_webview(&bg_app, &bg_state, &bg_label, false);
                         emit_oauth_pairing_state(
                             &bg_app,
+                            &bg_state,
                             "error",
                             &bg_flow_id,
                             &bg_base_url,
@@ -2502,13 +2606,14 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                 // Atomic commit point: claim the active OAuth flow before mutating persisted
                 // workspace credentials or staging any handoff token, so a concurrent
                 // cancellation can never leave an orphaned committed pairing behind.
-                if *cancel_rx.borrow() || clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_none()
+                if *cancel_rx.borrow()
+                    || bg_state.shutting_down.load(Ordering::SeqCst)
+                    || clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_none()
                 {
                     return;
                 }
 
                 let persist_res = {
-                    let _inline_guard = bg_state.inline_view_lock.lock();
                     let res = upsert_paired_workspace(
                         &bg_state,
                         &display_name,
@@ -2517,48 +2622,54 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                         console_origin_str,
                         oidc_origin_str,
                     );
-                    if let Ok(ref summary) = res {
-                        close_workspace_child_webview_locked(
-                            &bg_app,
-                            &bg_state,
-                            &workspace_window_label(&summary.id),
-                            true,
+                    if let Ok(ref summary) = res
+                        && supports_desktop_session
+                        && let (Some(handoff_token), Some(exchange_url)) = (
+                            exchange_val
+                                .get("desktopHandoffToken")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            exchange_val
+                                .get("desktopHandoffExchangeUrl")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                        )
+                        && let Ok(mut pending) = bg_state.pending_handoffs.lock()
+                    {
+                        pending.insert(
+                            summary.id.clone(),
+                            PendingDesktopHandoff {
+                                exchange_url: exchange_url.to_string(),
+                                handoff_token: SecretString::new(handoff_token.to_string()),
+                                verifier: pkce.webview_verifier.clone(),
+                                created_at: Instant::now(),
+                            },
                         );
-                        if supports_desktop_session
-                            && let (Some(handoff_token), Some(exchange_url)) = (
-                                exchange_val
-                                    .get("desktopHandoffToken")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty()),
-                                exchange_val
-                                    .get("desktopHandoffExchangeUrl")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty()),
-                            )
-                            && let Ok(mut pending) = bg_state.pending_handoffs.lock()
-                        {
-                            pending.insert(
-                                summary.id.clone(),
-                                PendingDesktopHandoff {
-                                    exchange_url: exchange_url.to_string(),
-                                    handoff_token: SecretString::new(handoff_token.to_string()),
-                                    verifier: pkce.webview_verifier.clone(),
-                                    created_at: Instant::now(),
-                                },
-                            );
-                        }
                     }
                     res
                 };
                 match persist_res {
                     Ok(summary) => {
+                        if bg_state.shutting_down.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        close_workspace_child_webview(
+                            &bg_app,
+                            &bg_state,
+                            &workspace_window_label(&summary.id),
+                            true,
+                        );
                         let _ = sync_sidecar(&bg_state).await;
+                        if bg_state.shutting_down.load(Ordering::SeqCst) {
+                            return;
+                        }
                         close_workspace_child_webview(&bg_app, &bg_state, &bg_label, false);
                         restore_main_window(&bg_app);
                         emit_oauth_pairing_state(
                             &bg_app,
+                            &bg_state,
                             "completed",
                             &bg_flow_id,
                             &bg_base_url,
@@ -2568,9 +2679,13 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                         );
                     }
                     Err(err) => {
+                        if bg_state.shutting_down.load(Ordering::SeqCst) {
+                            return;
+                        }
                         close_workspace_child_webview(&bg_app, &bg_state, &bg_label, false);
                         emit_oauth_pairing_state(
                             &bg_app,
+                            &bg_state,
                             "error",
                             &bg_flow_id,
                             &bg_base_url,
@@ -2586,6 +2701,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
 
     emit_oauth_pairing_state(
         &app,
+        &state,
         "awaiting_user",
         &flow_id,
         &base_url,
@@ -2626,6 +2742,9 @@ async fn start_local_mode_inner(
     preferred_port: Option<u16>,
 ) -> Result<LocalModeStatus, String> {
     let _local_guard = state.local_mode_lock.lock().await;
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return Err("Desktop application is shutting down".to_string());
+    }
     let secrets =
         resolve_or_initialize_local_secrets(state.pg_supervisor.data_dir(), state.token_store.as_ref())?;
 
@@ -2642,6 +2761,16 @@ async fn start_local_mode_inner(
         let started = state.pg_supervisor.start_pg17(state.token_store.as_ref())?;
         (started.database_url, !was_running)
     };
+
+    if state.shutting_down.load(Ordering::SeqCst) {
+        if started_pg_here {
+            let _ = state
+                .pg_supervisor
+                .stop_pg17_bounded(Duration::from_secs(3))
+                .await;
+        }
+        return Err("Desktop application is shutting down".to_string());
+    }
 
     let existing_cfg = load_local_config(state.pg_supervisor.data_dir());
     let effective_preferred_port = preferred_port.or(existing_cfg.preferred_web_port);
@@ -2666,11 +2795,32 @@ async fn start_local_mode_inner(
         Ok(val) => val,
         Err(err) => {
             if started_pg_here {
-                let _ = state.pg_supervisor.stop_pg17();
+                let _ = state
+                    .pg_supervisor
+                    .stop_pg17_bounded(Duration::from_secs(3))
+                    .await;
             }
             return Err(err);
         }
     };
+
+    if state.shutting_down.load(Ordering::SeqCst) {
+        let _ = state
+            .sidecar
+            .send_command_if_initialized(
+                "stop_local_workspace",
+                serde_json::json!({}),
+                Duration::from_secs(2),
+            )
+            .await;
+        if started_pg_here {
+            let _ = state
+                .pg_supervisor
+                .stop_pg17_bounded(Duration::from_secs(3))
+                .await;
+        }
+        return Err("Desktop application is shutting down".to_string());
+    }
 
     let finalize = (|| -> Result<(), String> {
         persist_bootstrapped_local_credentials(state.token_store.as_ref(), &mut result)?;
@@ -2712,18 +2862,19 @@ async fn start_local_mode_inner(
     })();
 
     if let Err(err) = finalize {
-        if state.sidecar.is_running().await {
-            let _ = state
-                .sidecar
-                .send_command_with_timeout(
-                    "stop_local_workspace",
-                    serde_json::json!({}),
-                    Duration::from_secs(15),
-                )
-                .await;
-        }
+        let _ = state
+            .sidecar
+            .send_command_if_initialized(
+                "stop_local_workspace",
+                serde_json::json!({}),
+                Duration::from_secs(15),
+            )
+            .await;
         if started_pg_here {
-            let _ = state.pg_supervisor.stop_pg17();
+            let _ = state
+                .pg_supervisor
+                .stop_pg17_bounded(Duration::from_secs(5))
+                .await;
         }
         return Err(err);
     }
@@ -2906,10 +3057,6 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
     let workspace_url = ws_origin.as_str().trim_end_matches('/').to_string();
 
     {
-        let _inline_guard = state
-            .inline_view_lock
-            .lock()
-            .map_err(|_| "Inline view lock poisoned".to_string())?;
         let fresh_session_id = generate_webview_session_id()?;
         let mut cfg = state
             .config
@@ -2946,7 +3093,7 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
         if let Ok(mut pending) = state.pending_handoffs.lock() {
             pending.remove(&migrated_ws_id);
         }
-        close_workspace_child_webview_locked(
+        close_workspace_child_webview(
             &app,
             &state,
             &workspace_window_label(&migrated_ws_id),
@@ -3620,6 +3767,9 @@ fn desktop_set_attention_badge<R: tauri::Runtime>(
 ) -> Result<(), String> {
     assert_main_cockpit_caller(&webview)?;
     state.attention_count.store(count, Ordering::SeqCst);
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if let Some(win) = webview.app_handle().get_window("main") {
         let badge = if count > 0 {
@@ -3740,18 +3890,44 @@ fn restore_main_window<R: tauri::Runtime>(app_handle: &AppHandle<R>) {
 }
 
 fn refresh_tray_status(state: &AppState) {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
     let active_turns = state.sidecar.active_turns();
     let keep_awake_active = state.keep_awake.is_active();
     let attention_count = state.attention_count.load(Ordering::SeqCst);
     let label = format_tray_status_label(active_turns, keep_awake_active, attention_count);
-    if let Ok(guard) = state.tray_handles.lock()
-        && let Some(ref handles) = *guard
-    {
-        let _ = handles.status_item.set_text(label);
+    let status_item = state
+        .tray_handles
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|h| h.status_item.clone()));
+    if let Some(item) = status_item {
+        let _ = item.set_text(label);
     }
 }
 
-fn is_main_window_visible_and_focused(app: &AppHandle) -> bool {
+fn handle_active_turns_update<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    count: usize,
+) {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+    let keep_awake_active = state.keep_awake.sync_active_turns(count);
+    refresh_tray_status(state);
+    let _ = app.emit_to(
+        "main",
+        "desktop://active-turns",
+        serde_json::json!({
+            "activeTurnsCount": count,
+            "keepAwakeActive": keep_awake_active,
+        }),
+    );
+}
+
+fn is_main_window_visible_and_focused<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     let Some(win) = app.get_window("main") else {
         return false;
     };
@@ -3759,8 +3935,8 @@ fn is_main_window_visible_and_focused(app: &AppHandle) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_desktop_notification(
-    app: &AppHandle,
+fn dispatch_desktop_notification<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: &Arc<AppState>,
     kind: NotificationKind,
     title: &str,
@@ -3770,6 +3946,9 @@ fn dispatch_desktop_notification(
     view: &str,
     thread_id: Option<&str>,
 ) {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
     let prefs = match state.config.lock() {
         Ok(cfg) => cfg.notifications.clone(),
         Err(_) => return,
@@ -3828,7 +4007,15 @@ fn format_approval_notification(payload: &Value) -> (String, String) {
     )
 }
 
-fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, payload: Value) {
+fn handle_sidecar_event<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &Arc<AppState>,
+    event: &str,
+    payload: Value,
+) {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
     match event {
         "sync_state" => {
             if let Ok(sync_state) = serde_json::from_value::<WorkspaceSyncState>(payload.clone())
@@ -3902,12 +4089,11 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
             let _ = app.emit_to("main", "desktop://migration-progress", payload);
         }
         "sidecar_exited" => {
-            let _inline_guard = state.inline_view_lock.lock();
             reset_local_runtime_on_sidecar_stop(&state.local_runtime);
             if let Ok(mut pending) = state.pending_handoffs.lock() {
                 pending.remove("local");
             }
-            close_workspace_child_webview_locked(app, state, LOCAL_WORKSPACE_WINDOW_LABEL, true);
+            close_workspace_child_webview(app, state, LOCAL_WORKSPACE_WINDOW_LABEL, true);
         }
         "sidecar_status" => {
             if payload
@@ -3915,17 +4101,11 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| matches!(s, "restarting" | "degraded" | "stopped"))
             {
-                let _inline_guard = state.inline_view_lock.lock();
                 reset_local_runtime_on_sidecar_stop(&state.local_runtime);
                 if let Ok(mut pending) = state.pending_handoffs.lock() {
                     pending.remove("local");
                 }
-                close_workspace_child_webview_locked(
-                    app,
-                    state,
-                    LOCAL_WORKSPACE_WINDOW_LABEL,
-                    true,
-                );
+                close_workspace_child_webview(app, state, LOCAL_WORKSPACE_WINDOW_LABEL, true);
             }
             let _ = app.emit_to("main", "desktop://sidecar-status", payload);
         }
@@ -3992,33 +4172,43 @@ fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) -> Option<TrayMenuHand
     let mut builder = TrayIconBuilder::with_id("oe-desktop-tray")
         .tooltip("OwnEverything Desktop")
         .menu(&menu)
-        .on_menu_event(move |app_handle, event| match event.id().as_ref() {
-            "open_cockpit" => {
-                restore_main_window(app_handle);
+        .on_menu_event(move |app_handle, event| {
+            if state.shutting_down.load(Ordering::SeqCst) {
+                return;
             }
-            "new_thread" => {
-                restore_main_window(app_handle);
-                let _ = app_handle.emit_to(
-                    "main",
-                    "desktop://tray-action",
-                    serde_json::json!({ "action": "new_thread" }),
-                );
+            match event.id().as_ref() {
+                "open_cockpit" => {
+                    restore_main_window(app_handle);
+                }
+                "new_thread" => {
+                    restore_main_window(app_handle);
+                    let _ = app_handle.emit_to(
+                        "main",
+                        "desktop://tray-action",
+                        serde_json::json!({ "action": "new_thread" }),
+                    );
+                }
+                "open_approvals" => {
+                    restore_main_window(app_handle);
+                    let _ = app_handle.emit_to(
+                        "main",
+                        "desktop://tray-action",
+                        serde_json::json!({ "action": "approvals" }),
+                    );
+                }
+                "quit" => {
+                    state.explicit_quit.store(true, Ordering::SeqCst);
+                    app_handle.exit(0);
+                }
+                _ => {}
             }
-            "open_approvals" => {
-                restore_main_window(app_handle);
-                let _ = app_handle.emit_to(
-                    "main",
-                    "desktop://tray-action",
-                    serde_json::json!({ "action": "approvals" }),
-                );
-            }
-            "quit" => {
-                state.explicit_quit.store(true, Ordering::SeqCst);
-                app_handle.exit(0);
-            }
-            _ => {}
         })
         .on_tray_icon_event(|tray, event| {
+            if let Some(st) = tray.app_handle().try_state::<Arc<AppState>>()
+                && st.shutting_down.load(Ordering::SeqCst)
+            {
+                return;
+            }
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -4336,12 +4526,12 @@ pub fn run() {
             config_path,
             resource_dir,
             explicit_quit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
             tray_handles: Mutex::new(None),
             oauth_flow: Mutex::new(None),
-            inline_view_lock: Mutex::new(()),
             workspace_policies: Mutex::new(HashMap::new()),
             active_webview_sessions: Mutex::new(HashMap::new()),
             pending_handoffs: Mutex::new(HashMap::new()),
@@ -4451,12 +4641,12 @@ pub fn run() {
                 config_path,
                 resource_dir,
                 explicit_quit: AtomicBool::new(false),
+                shutting_down: AtomicBool::new(false),
                 tray_available: AtomicBool::new(false),
                 notification_cooldowns: Mutex::new(HashMap::new()),
                 attention_count: AtomicUsize::new(0),
                 tray_handles: Mutex::new(None),
                 oauth_flow: Mutex::new(None),
-                inline_view_lock: Mutex::new(()),
                 workspace_policies: Mutex::new(HashMap::new()),
                 active_webview_sessions: Mutex::new(HashMap::new()),
                 pending_handoffs: Mutex::new(HashMap::new()),
@@ -4488,16 +4678,7 @@ pub fn run() {
                 let turns_app = app_handle.clone();
                 state.sidecar.set_active_turns_callback(Arc::new(move |count| {
                     if let Some(st) = turns_state.upgrade() {
-                        let keep_awake_active = st.keep_awake.sync_active_turns(count);
-                        refresh_tray_status(&st);
-                        let _ = turns_app.emit_to(
-                            "main",
-                            "desktop://active-turns",
-                            serde_json::json!({
-                                "activeTurnsCount": count,
-                                "keepAwakeActive": keep_awake_active,
-                            }),
-                        );
+                        handle_active_turns_update(&turns_app, &st, count);
                     }
                 }));
             }
@@ -4505,7 +4686,14 @@ pub fn run() {
             app.manage(Arc::clone(&state));
 
             let notif_app = app_handle.clone();
+            let notif_state = Arc::downgrade(&state);
             let _ = app.notification().on_action(move |action_event| {
+                if notif_state
+                    .upgrade()
+                    .is_some_and(|st| st.shutting_down.load(Ordering::SeqCst))
+                {
+                    return;
+                }
                 restore_main_window(&notif_app);
                 let extra = action_event.notification().map(|n| n.extra());
                 let workspace_id = extra
@@ -4542,7 +4730,14 @@ pub fn run() {
 
             if let Ok(app_menu) = build_app_menu(&app_handle) {
                 let _ = app.set_menu(app_menu);
-                app.on_menu_event(|app_handle, event| {
+                let menu_state = Arc::downgrade(&state);
+                app.on_menu_event(move |app_handle, event| {
+                    if menu_state
+                        .upgrade()
+                        .is_some_and(|st| st.shutting_down.load(Ordering::SeqCst))
+                    {
+                        return;
+                    }
                     if event.id().as_ref() == "reload_workspace" {
                         let _ = app_handle.emit_to(
                             "main",
@@ -4555,6 +4750,9 @@ pub fn run() {
 
             let boot_state = Arc::clone(&state);
             tauri::async_runtime::spawn(async move {
+                if boot_state.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
                 let has_workspaces = boot_state
                     .config
                     .lock()
@@ -4574,6 +4772,9 @@ pub fn run() {
                     let Some(st) = wake_state.upgrade() else {
                         break;
                     };
+                    if st.shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let now_instant = Instant::now();
                     let now_sys = SystemTime::now();
                     let jumped = detect_wall_clock_wake_jump(
@@ -4585,7 +4786,10 @@ pub fn run() {
                     );
                     prev_instant = now_instant;
                     prev_sys = now_sys;
-                    if jumped.is_some() && st.sidecar.is_running().await {
+                    if jumped.is_some()
+                        && !st.shutting_down.load(Ordering::SeqCst)
+                        && st.sidecar.is_running().await
+                    {
                         let _ = st
                             .sidecar
                             .send_command("system_wake", serde_json::json!({}))
@@ -4669,6 +4873,9 @@ pub fn run() {
         .expect("error while building OwnEverything Desktop");
 
     app.run(|app_handle, event| {
+        if !matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            return;
+        }
         let Some(state) = app_handle.try_state::<Arc<AppState>>() else {
             return;
         };
@@ -4711,6 +4918,9 @@ pub fn run() {
                     tray_available,
                 ) == DesktopLifecycleAction::ShutdownLocalAndSidecar =>
             {
+                state.shutting_down.store(true, Ordering::SeqCst);
+                state.pg_supervisor.begin_shutdown();
+                state.sidecar.begin_shutdown();
                 let st = Arc::clone(&state);
                 tauri::async_runtime::block_on(shutdown_all_services(&st));
             }
@@ -4811,12 +5021,12 @@ mod tests {
             config_path: PathBuf::from("paired-desktop.json"),
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             tray_available: AtomicBool::new(true),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
             tray_handles: Mutex::new(None),
             oauth_flow: Mutex::new(None),
-            inline_view_lock: Mutex::new(()),
             workspace_policies: Mutex::new(HashMap::new()),
             active_webview_sessions: Mutex::new(HashMap::new()),
             pending_handoffs: Mutex::new(HashMap::new()),
@@ -4875,12 +5085,12 @@ mod tests {
             config_path: temp_root.join("paired-desktop.json"),
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
             tray_handles: Mutex::new(None),
             oauth_flow: Mutex::new(None),
-            inline_view_lock: Mutex::new(()),
             workspace_policies: Mutex::new(HashMap::new()),
             active_webview_sessions: Mutex::new(HashMap::new()),
             pending_handoffs: Mutex::new(HashMap::new()),
@@ -7131,6 +7341,619 @@ mod tests {
         assert_eq!(scoped_all[0].member_id, "mem-1");
 
         let _ = app.get_window("main");
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn shutting_down_guards_tray_sidecar_events_and_webview_close() {
+        use std::sync::atomic::Ordering;
+        use tauri::Manager;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "oe-shutdown-guards-test-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let state = create_test_app_state(&temp_root);
+        let app = build_mock_cockpit_app(Arc::clone(&state));
+        let main_window = tauri::window::WindowBuilder::new(&app, "main")
+            .inner_size(1220.0, 820.0)
+            .build()
+            .expect("main mock window");
+        let _main_wv = main_window
+            .add_child(
+                tauri::webview::WebviewBuilder::new(
+                    "main",
+                    tauri::WebviewUrl::App("index.html".into()),
+                ),
+                tauri::LogicalPosition::new(0.0, 0.0),
+                tauri::LogicalSize::new(1220.0, 820.0),
+            )
+            .expect("main mock webview");
+        let _local_wv = main_window
+            .add_child(
+                tauri::webview::WebviewBuilder::new(
+                    super::LOCAL_WORKSPACE_WINDOW_LABEL,
+                    tauri::WebviewUrl::External("http://127.0.0.1:4321".parse().unwrap()),
+                ),
+                tauri::LogicalPosition::new(48.0, 0.0),
+                tauri::LogicalSize::new(1172.0, 820.0),
+            )
+            .expect("local workspace mock webview");
+
+        state.workspace_policies.lock().unwrap().insert(
+            super::LOCAL_WORKSPACE_WINDOW_LABEL.to_string(),
+            Arc::new(Mutex::new(crate::ipc_policy::WorkspaceNavigationPolicy::new(
+                "http://127.0.0.1:4321".parse().unwrap(),
+                None,
+                None,
+                None,
+                false,
+            ))),
+        );
+        state.active_webview_sessions.lock().unwrap().insert(
+            super::LOCAL_WORKSPACE_WINDOW_LABEL.to_string(),
+            "sess-1".to_string(),
+        );
+        state.active_handoff_verifiers.lock().unwrap().insert(
+            super::LOCAL_WORKSPACE_WINDOW_LABEL.to_string(),
+            crate::keychain::SecretString::new("ver-1".to_string()),
+        );
+        state.local_runtime.lock().unwrap().node_running = true;
+
+        assert!(!state.shutting_down.load(Ordering::SeqCst));
+        state.shutting_down.store(true, Ordering::SeqCst);
+
+        // Tray refresh and active-turns update must return early without blocking or panicking.
+        super::refresh_tray_status(&state);
+        super::handle_active_turns_update(app.handle(), &state, 3);
+
+        // Sidecar events must be ignored while shutting down (no sync_state mutation, no webview close).
+        super::handle_sidecar_event(
+            app.handle(),
+            &state,
+            "sync_state",
+            serde_json::json!({
+                "workspaceId": "ws-1",
+                "connected": true,
+            }),
+        );
+        super::handle_sidecar_event(
+            app.handle(),
+            &state,
+            "sidecar_exited",
+            serde_json::json!({ "generation": 1 }),
+        );
+        super::handle_sidecar_event(
+            app.handle(),
+            &state,
+            "sidecar_status",
+            serde_json::json!({ "status": "stopped", "generation": 1 }),
+        );
+
+        assert!(
+            state.sync_states.lock().unwrap().is_empty(),
+            "handle_sidecar_event must ignore sync_state while shutting down"
+        );
+        assert!(
+            state.local_runtime.lock().unwrap().node_running,
+            "handle_sidecar_event must skip sidecar_exited/stopped handlers while shutting down"
+        );
+        assert!(
+            app.get_webview(super::LOCAL_WORKSPACE_WINDOW_LABEL).is_some(),
+            "handle_sidecar_event must not close child webview while shutting down"
+        );
+
+        // Explicit close_workspace_child_webview cleans in-memory tracking maps while skipping
+        // AppKit/WebView clear_all_browsing_data/close calls during shutdown.
+        super::close_workspace_child_webview(
+            app.handle(),
+            &state,
+            super::LOCAL_WORKSPACE_WINDOW_LABEL,
+            true,
+        );
+        assert!(state.workspace_policies.lock().unwrap().is_empty());
+        assert!(state.active_webview_sessions.lock().unwrap().is_empty());
+        assert!(state.active_handoff_verifiers.lock().unwrap().is_empty());
+        assert!(
+            app.get_webview(super::LOCAL_WORKSPACE_WINDOW_LABEL).is_some(),
+            "webview close must be skipped while shutting down"
+        );
+
+        // Once shutting_down is false, normal behavior applies.
+        state.shutting_down.store(false, Ordering::SeqCst);
+        super::handle_sidecar_event(
+            app.handle(),
+            &state,
+            "sync_state",
+            serde_json::json!({
+                "workspaceId": "ws-1",
+                "connected": true,
+            }),
+        );
+        assert!(state.sync_states.lock().unwrap().contains_key("ws-1"));
+        super::close_workspace_child_webview(
+            app.handle(),
+            &state,
+            super::LOCAL_WORKSPACE_WINDOW_LABEL,
+            true,
+        );
+        assert!(app.get_webview(super::LOCAL_WORKSPACE_WINDOW_LABEL).is_none());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_local_mode_inner_skips_rpc_when_local_mode_inactive_and_sends_when_active() {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(
+            super::stop_local_workspace_rpc_timeout(false),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            super::stop_local_workspace_rpc_timeout(true),
+            Duration::from_secs(3)
+        );
+
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "oe-stop-local-rpc-test-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let script = temp_root.join("mock-sidecar.mjs");
+        let methods_log = temp_root.join("methods.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+import fs from "node:fs";
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({{ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }}) + "\n");
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  fs.appendFileSync({log_path}, msg.method + "\n");
+  if (msg.method === "shutdown") {{
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    process.exit(0);
+  }}
+  process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+}});
+"#,
+                log_path = serde_json::to_string(&methods_log.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let state = Arc::new(AppState {
+            config: Mutex::new(DesktopConfig::default()),
+            sync_states: Mutex::new(HashMap::new()),
+            local_runtime: Mutex::new(LocalRuntimeState::default()),
+            local_mode_lock: tokio::sync::Mutex::new(()),
+            token_store: Arc::new(InMemoryTokenStore::default()),
+            sidecar: SidecarSupervisor::new(
+                script,
+                Arc::new(move |ev, _| {
+                    events_cb.lock().unwrap().push(ev);
+                }),
+            ),
+            pg_supervisor: PgSupervisor::new(temp_root.join("data"), None),
+            keep_awake: KeepAwakeManager::default(),
+            instance_lock: Mutex::new(None),
+            config_path: temp_root.join("paired-desktop.json"),
+            resource_dir: None,
+            explicit_quit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            tray_available: AtomicBool::new(false),
+            notification_cooldowns: Mutex::new(HashMap::new()),
+            attention_count: AtomicUsize::new(0),
+            tray_handles: Mutex::new(None),
+            oauth_flow: Mutex::new(None),
+            workspace_policies: Mutex::new(HashMap::new()),
+            active_webview_sessions: Mutex::new(HashMap::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
+            active_handoff_verifiers: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        // Start sidecar in Paired Cloud Mode (Local Mode NOT active).
+        state
+            .sidecar
+            .send_command("probe_clis", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(state.sidecar.is_running().await);
+        assert!(!super::is_local_mode_active(&state));
+
+        super::stop_local_mode_inner::<tauri::test::MockRuntime>(None, &state)
+            .await
+            .unwrap();
+        let after_inactive_stop = std::fs::read_to_string(&methods_log).unwrap_or_default();
+        assert_eq!(
+            after_inactive_stop
+                .lines()
+                .filter(|l| *l == "stop_local_workspace")
+                .count(),
+            0,
+            "stop_local_mode_inner must skip stop_local_workspace RPC when local mode is inactive; log: {after_inactive_stop}"
+        );
+
+        // When Local Mode IS active, stop_local_mode_inner sends stop_local_workspace once and clears state.
+        state.local_runtime.lock().unwrap().node_running = true;
+        assert!(super::is_local_mode_active(&state));
+        super::stop_local_mode_inner::<tauri::test::MockRuntime>(None, &state)
+            .await
+            .unwrap();
+        assert!(!super::is_local_mode_active(&state));
+        let after_active_stop = std::fs::read_to_string(&methods_log).unwrap_or_default();
+        assert_eq!(
+            after_active_stop
+                .lines()
+                .filter(|l| *l == "stop_local_workspace")
+                .count(),
+            1,
+            "stop_local_mode_inner must send stop_local_workspace when local mode is active; log: {after_active_stop}"
+        );
+
+        // shutdown_all_services sets shutting_down, skips stop_local_workspace when inactive,
+        // and shuts down sidecar without emitting stopped/exited events.
+        events.lock().unwrap().clear();
+        super::shutdown_all_services(&state).await;
+        assert!(state.shutting_down.load(Ordering::SeqCst));
+        assert!(!state.sidecar.is_running().await);
+
+        let after_shutdown = std::fs::read_to_string(&methods_log).unwrap_or_default();
+        assert_eq!(
+            after_shutdown
+                .lines()
+                .filter(|l| *l == "stop_local_workspace")
+                .count(),
+            1,
+            "shutdown_all_services must not send extra stop_local_workspace when local mode is inactive; log: {after_shutdown}"
+        );
+        assert_eq!(
+            after_shutdown.lines().filter(|l| *l == "shutdown").count(),
+            1,
+            "shutdown_all_services must send shutdown RPC; log: {after_shutdown}"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "shutdown_all_services must not emit sidecar events after shutdown begins: {:?}",
+            *events.lock().unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_all_services_handles_uninitialized_sidecar_and_prevents_start_local_mode() {
+        use std::sync::atomic::Ordering;
+
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "oe-shutdown-uninit-local-test-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let script = temp_root.join("uninit-sidecar.mjs");
+        let methods_log = temp_root.join("methods.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+import fs from "node:fs";
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({{ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }}) + "\n");
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  fs.appendFileSync({log_path}, msg.method + "\n");
+  // Hang initialize so sidecar stays uninitialized.
+}});
+"#,
+                log_path = serde_json::to_string(&methods_log.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let state = Arc::new(AppState {
+            config: Mutex::new(DesktopConfig::default()),
+            sync_states: Mutex::new(HashMap::new()),
+            local_runtime: Mutex::new(LocalRuntimeState {
+                node_running: true,
+                local_origin: Some("http://127.0.0.1:4321".to_string()),
+                mcp_url: Some("http://127.0.0.1:4321/api/mcp".to_string()),
+                external_database_url: None,
+                session_id: None,
+            }),
+            local_mode_lock: tokio::sync::Mutex::new(()),
+            token_store: Arc::new(InMemoryTokenStore::default()),
+            sidecar: SidecarSupervisor::new(script, Arc::new(|_, _| {})),
+            pg_supervisor: PgSupervisor::new(temp_root.join("data"), None),
+            keep_awake: KeepAwakeManager::default(),
+            instance_lock: Mutex::new(None),
+            config_path: temp_root.join("paired-desktop.json"),
+            resource_dir: None,
+            explicit_quit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            tray_available: AtomicBool::new(false),
+            notification_cooldowns: Mutex::new(HashMap::new()),
+            attention_count: AtomicUsize::new(0),
+            tray_handles: Mutex::new(None),
+            oauth_flow: Mutex::new(None),
+            workspace_policies: Mutex::new(HashMap::new()),
+            active_webview_sessions: Mutex::new(HashMap::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
+            active_handoff_verifiers: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        // Start sidecar initialization in background so process is spawned but uninitialized.
+        let init_state = Arc::clone(&state);
+        let start_handle = tokio::spawn(async move {
+            init_state
+                .sidecar
+                .send_command("probe_clis", serde_json::json!({}))
+                .await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_deadline && !state.sidecar.is_running().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.sidecar.is_running().await);
+        assert!(super::is_local_mode_active(&state));
+
+        let started = Instant::now();
+        super::shutdown_all_services(&state).await;
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(state.shutting_down.load(Ordering::SeqCst));
+        assert!(!state.sidecar.is_running().await);
+        assert!(!super::is_local_mode_active(&state));
+        assert!(start_handle.await.unwrap().is_err());
+
+        let logged = std::fs::read_to_string(&methods_log).unwrap_or_default();
+        assert!(
+            !logged.lines().any(|l| l == "stop_local_workspace" || l == "shutdown"),
+            "shutdown with uninitialized sidecar must skip stop_local_workspace & shutdown RPCs; log: {logged}"
+        );
+
+        // start_local_mode_inner must refuse to start once shutting_down is true.
+        let start_err = super::start_local_mode_inner(&state, None)
+            .await
+            .unwrap_err();
+        assert!(start_err.contains("shutting down"));
+        assert!(!super::is_local_mode_active(&state));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_all_services_still_kills_sidecar_when_pg_stop_stalls() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "oe-shutdown-pg-stall-test-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = temp_root.join("data");
+        let cluster_dir = data_dir.join("pg17").join("cluster");
+        std::fs::create_dir_all(&cluster_dir).unwrap();
+        std::fs::write(cluster_dir.join("PG_VERSION"), "17\n").unwrap();
+
+        // Spawn a real detached postgres process with `-D <cluster_dir>` as fake postmaster.
+        let fake_postgres = temp_root.join("postgres");
+        let fake_postgres_src = temp_root.join("fake_postgres.c");
+        std::fs::write(
+            &fake_postgres_src,
+            "#include <unistd.h>\nint main(void) { for (;;) sleep(1); return 0; }\n",
+        )
+        .unwrap();
+        let cc_bin = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        let cc_status = Command::new(&cc_bin)
+            .args([
+                "-o",
+                fake_postgres.to_str().unwrap(),
+                fake_postgres_src.to_str().unwrap(),
+            ])
+            .status()
+            .expect("C compiler (`cc`) must execute to build mock postgres binary");
+        assert!(cc_status.success(), "cc failed: {cc_status}");
+        let pid_out = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "\"$1\" -D \"$2\" 30 >/dev/null 2>&1 & echo $!",
+                "sh",
+                fake_postgres.to_str().unwrap(),
+                cluster_dir.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        let postmaster_pid: u32 = String::from_utf8_lossy(&pid_out.stdout)
+            .trim()
+            .parse()
+            .expect("detached postgres-named sleep pid");
+        std::fs::write(
+            cluster_dir.join("postmaster.pid"),
+            format!("{postmaster_pid}\n{}\n", cluster_dir.display()),
+        )
+        .unwrap();
+
+        let hanging_pg_ctl = temp_root.join("hanging-pg_ctl");
+        std::fs::write(
+            &hanging_pg_ctl,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\" status\"*) exit 0 ;;\n\
+               *\" stop\"*) sleep 30 ;;\n\
+             esac\n\
+             exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hanging_pg_ctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res_dir = temp_root.join("resources");
+        let bin_dir = res_dir.join("postgres").join("17").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        for name in crate::binary_resolver::REQUIRED_PG_BINARIES {
+            let p = bin_dir.join(crate::binary_resolver::exe_name(name));
+            let body = match *name {
+                "pg_ctl" => "#!/bin/sh\n\
+                    if [ \"$1\" = \"--version\" ]; then echo \"pg_ctl (PostgreSQL) 17.4\"; exit 0; fi\n\
+                    case \"$*\" in\n\
+                      *\" status\"*) exit 0 ;;\n\
+                      *\" stop\"*) sleep 30 ;;\n\
+                    esac\n\
+                    exit 0\n",
+                "psql" => "#!/bin/sh\necho \"1\"\nexit 0\n",
+                _ => "#!/bin/sh\nexit 0\n",
+            };
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let sidecar_script = temp_root.join("sidecar.mjs");
+        let sidecar_pid_file = temp_root.join("sidecar.pid");
+        std::fs::write(
+            &sidecar_script,
+            format!(
+                r#"
+import fs from "node:fs";
+import readline from "node:readline";
+fs.writeFileSync({pid_path}, String(process.pid));
+process.stdout.write(JSON.stringify({{ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }}) + "\n");
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method === "shutdown") {{
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    process.exit(0);
+  }}
+  process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+}});
+"#,
+                pid_path = serde_json::to_string(&sidecar_pid_file.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let store = Arc::new(InMemoryTokenStore::default());
+        crate::keychain::ensure_local_secrets(store.as_ref()).unwrap();
+        let pg_sup = PgSupervisor::new(data_dir, Some(res_dir));
+        let _started_pg = pg_sup.start_pg17(store.as_ref()).unwrap();
+        // Replace with hanging pg_ctl + real postmaster pidfile after start_pg17 succeeds.
+        std::fs::write(
+            cluster_dir.join("postmaster.pid"),
+            format!("{postmaster_pid}\n{}\n", cluster_dir.display()),
+        )
+        .unwrap();
+        std::fs::copy(&hanging_pg_ctl, bin_dir.join("pg_ctl")).unwrap();
+
+        let state = Arc::new(AppState {
+            config: Mutex::new(DesktopConfig::default()),
+            sync_states: Mutex::new(HashMap::new()),
+            local_runtime: Mutex::new(LocalRuntimeState {
+                node_running: true,
+                local_origin: Some("http://127.0.0.1:4321".to_string()),
+                mcp_url: Some("http://127.0.0.1:4321/api/mcp".to_string()),
+                external_database_url: None,
+                session_id: None,
+            }),
+            local_mode_lock: tokio::sync::Mutex::new(()),
+            token_store: store,
+            sidecar: SidecarSupervisor::new(sidecar_script, Arc::new(|_, _| {})),
+            pg_supervisor: pg_sup,
+            keep_awake: KeepAwakeManager::default(),
+            instance_lock: Mutex::new(None),
+            config_path: temp_root.join("paired-desktop.json"),
+            resource_dir: None,
+            explicit_quit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            tray_available: AtomicBool::new(false),
+            notification_cooldowns: Mutex::new(HashMap::new()),
+            attention_count: AtomicUsize::new(0),
+            tray_handles: Mutex::new(None),
+            oauth_flow: Mutex::new(None),
+            workspace_policies: Mutex::new(HashMap::new()),
+            active_webview_sessions: Mutex::new(HashMap::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
+            active_handoff_verifiers: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        state
+            .sidecar
+            .send_command("probe_clis", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(state.sidecar.is_running().await);
+        let sidecar_pid: u32 = std::fs::read_to_string(&sidecar_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let started = Instant::now();
+        super::shutdown_all_services(&state).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "shutdown_all_services took too long with stalling pg_ctl: {elapsed:?}"
+        );
+        assert!(!state.sidecar.is_running().await);
+        assert!(!super::is_local_mode_active(&state));
+        // Confirm both sidecar and postmaster pids were killed by shutdown_all_services at OS level.
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            // SAFETY: kill(pid, 0) only probes existence.
+            assert_ne!(unsafe { kill(sidecar_pid as i32, 0) }, 0);
+            assert_ne!(unsafe { kill(postmaster_pid as i32, 0) }, 0);
+        }
+
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

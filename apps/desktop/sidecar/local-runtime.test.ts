@@ -826,4 +826,308 @@ setInterval(() => {}, 1000);
       await store.close();
     }
   });
+
+  it("emits onProcessChange on spawn and clears to null on stop", async () => {
+    const dir = await makeTempDir("oe-local-proc-cb-");
+    const serverScript = path.join(dir, "server.mjs");
+    await writeFile(
+      serverScript,
+      `
+import http from "node:http";
+const port = Number(process.env.PORT);
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ ok: true }));
+});
+server.listen(port, "127.0.0.1");
+process.on("SIGTERM", () => {
+  server.close(() => process.exit(0));
+});
+`,
+    );
+
+    const events: Array<{
+      readonly pid: number | null;
+      readonly pgid: number | null;
+      readonly exitedPid?: number | undefined;
+    } | null> = [];
+    const runtime = new LocalWorkspaceRuntime({
+      serverCommand: { command: process.execPath, args: [serverScript], cwd: dir },
+      migrateCommand: null,
+      healthTimeoutMs: 5_000,
+      healthPollIntervalMs: 30,
+      onProcessChange: (proc) => events.push(proc),
+    });
+
+    const started = await runtime.start({
+      databaseUrl: "postgres://owneverything:pw123@127.0.0.1:5432/owneverything",
+      authSecret: "local_auth_secret_at_least_32_characters_long",
+      agentEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
+    });
+    assert.equal(started.running, true);
+    assert.equal(events.length, 1);
+    const spawnedPid = events[0]?.pid ?? 0;
+    assert.ok(spawnedPid > 1);
+    assert.equal(events[0]?.pgid, process.platform === "win32" ? null : spawnedPid);
+    assert.doesNotThrow(() => process.kill(spawnedPid, 0));
+
+    await runtime.stop();
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[1], { pid: null, pgid: null, exitedPid: spawnedPid });
+    assert.throws(() => process.kill(spawnedPid, 0), { code: "ESRCH" });
+  });
+
+  it("retains active process and skips onProcessChange(null) when termination fails", async () => {
+    const dir = await makeTempDir("oe-local-proc-fail-");
+    const serverScript = path.join(dir, "server.mjs");
+    await writeFile(
+      serverScript,
+      `
+import http from "node:http";
+const port = Number(process.env.PORT);
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ ok: true }));
+});
+server.listen(port, "127.0.0.1");
+process.on("SIGTERM", () => {
+  server.close(() => process.exit(0));
+});
+`,
+    );
+
+    const events: Array<{
+      readonly pid: number | null;
+      readonly pgid: number | null;
+      readonly exitedPid?: number | undefined;
+    } | null> = [];
+    let allowSignal = false;
+    const runtime = new LocalWorkspaceRuntime({
+      serverCommand: { command: process.execPath, args: [serverScript], cwd: dir },
+      migrateCommand: null,
+      healthTimeoutMs: 5_000,
+      healthPollIntervalMs: 30,
+      stopGraceMs: 60,
+      onProcessChange: (proc) => events.push(proc),
+      signalChildFn: (child, sig) => {
+        if (!allowSignal) return false;
+        if (process.platform !== "win32" && child.pid) {
+          try {
+            process.kill(-child.pid, sig);
+            return true;
+          } catch {
+            // fallback
+          }
+        }
+        return child.kill(sig);
+      },
+    });
+
+    const started = await runtime.start({
+      databaseUrl: "postgres://owneverything:pw123@127.0.0.1:5432/owneverything",
+      authSecret: "local_auth_secret_at_least_32_characters_long",
+      agentEncryptionKey: Buffer.alloc(32, 8).toString("base64"),
+    });
+    assert.equal(started.running, true);
+    const spawnedPid = events[0]?.pid ?? 0;
+    assert.ok(spawnedPid > 1);
+
+    try {
+      await assert.rejects(
+        () => runtime.stop(),
+        /Failed to terminate local workspace server process/,
+      );
+      assert.equal(runtime.getStatus().running, true);
+      assert.equal(events.length, 1);
+      assert.doesNotThrow(() => process.kill(spawnedPid, 0));
+
+      allowSignal = true;
+      await runtime.stop();
+      assert.equal(runtime.getStatus().running, false);
+      assert.equal(events.length, 2);
+      assert.deepEqual(events[1], { pid: null, pgid: null, exitedPid: spawnedPid });
+      assert.throws(() => process.kill(spawnedPid, 0), { code: "ESRCH" });
+    } finally {
+      try {
+        process.kill(spawnedPid, "SIGKILL");
+      } catch {
+        // already dead
+      }
+    }
+  });
+
+  it("retains tracking and blocks subsequent start when startup failure cleanup fails", async () => {
+    const dir = await makeTempDir("oe-local-start-fail-");
+    const hangScript = path.join(dir, "hang.mjs");
+    await writeFile(
+      hangScript,
+      `
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+    );
+
+    const events: Array<{
+      readonly pid: number | null;
+      readonly pgid: number | null;
+      readonly exitedPid?: number | undefined;
+    } | null> = [];
+    let allowSignal = false;
+    const runtime = new LocalWorkspaceRuntime({
+      serverCommand: { command: process.execPath, args: [hangScript], cwd: dir },
+      migrateCommand: null,
+      healthTimeoutMs: 120,
+      healthPollIntervalMs: 30,
+      stopGraceMs: 60,
+      onProcessChange: (proc) => events.push(proc),
+      signalChildFn: (child, sig) => {
+        if (!allowSignal) return false;
+        if (process.platform !== "win32" && child.pid) {
+          try {
+            process.kill(-child.pid, sig);
+            return true;
+          } catch {
+            // fallback
+          }
+        }
+        return child.kill(sig);
+      },
+    });
+
+    const params = {
+      databaseUrl: "postgres://owneverything:pw123@127.0.0.1:5432/owneverything",
+      authSecret: "local_auth_secret_at_least_32_characters_long",
+      agentEncryptionKey: Buffer.alloc(32, 9).toString("base64"),
+    };
+
+    await assert.rejects(() => runtime.start(params), /Timed out waiting for local workspace health/);
+    assert.equal(events.length, 1);
+    const leakedPid = events[0]?.pid ?? 0;
+    assert.ok(leakedPid > 1);
+    assert.equal(runtime.getStatus().running, false);
+
+    try {
+      await assert.rejects(
+        () => runtime.start(params),
+        /Failed to terminate local workspace server process/,
+      );
+      assert.equal(events.length, 1, "must not emit onProcessChange(null) while child is alive");
+      assert.doesNotThrow(() => process.kill(leakedPid, 0));
+
+      allowSignal = true;
+      await runtime.stop();
+      assert.equal(events.length, 2);
+      assert.deepEqual(events[1], { pid: null, pgid: null, exitedPid: leakedPid });
+      assert.throws(() => process.kill(leakedPid, 0), { code: "ESRCH" });
+    } finally {
+      try {
+        process.kill(leakedPid, "SIGKILL");
+      } catch {
+        // already dead
+      }
+    }
+  });
+
+  it("ignores delayed close on an old child after a replacement server starts", async () => {
+    const dir = await makeTempDir("oe-local-delayed-close-");
+    const serverScript = path.join(dir, "server.mjs");
+    const holderPidFile = path.join(dir, "holder.pid");
+    await writeFile(
+      serverScript,
+      `
+import fs from "node:fs";
+import http from "node:http";
+import { spawn } from "node:child_process";
+
+const port = Number(process.env.PORT);
+// Hold stdout open briefly via a detached grandchild only on first start so "close" fires after "exit".
+if (process.env.OWNEVERYTHING_AUTH_SECRET?.includes("first")) {
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 300);"], {
+    detached: true,
+    stdio: ["ignore", "inherit", "ignore"],
+  });
+  holder.unref();
+  fs.writeFileSync(${JSON.stringify(holderPidFile)}, String(holder.pid ?? ""));
+}
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ ok: true }));
+});
+server.listen(port, "127.0.0.1");
+process.on("SIGTERM", () => {
+  server.close(() => process.exit(0));
+});
+`,
+    );
+
+    const events: Array<{
+      readonly pid: number | null;
+      readonly pgid: number | null;
+      readonly exitedPid?: number | undefined;
+    } | null> = [];
+    const runtime = new LocalWorkspaceRuntime({
+      serverCommand: { command: process.execPath, args: [serverScript], cwd: dir },
+      migrateCommand: null,
+      healthTimeoutMs: 5_000,
+      healthPollIntervalMs: 30,
+      onProcessChange: (proc) => events.push(proc),
+      signalChildFn: (child, sig) => child.kill(sig),
+    });
+
+    await runtime.start({
+      databaseUrl: "postgres://owneverything:pw123@127.0.0.1:5432/owneverything",
+      authSecret: "first_local_auth_secret_at_least_32_characters",
+      agentEncryptionKey: Buffer.alloc(32, 10).toString("base64"),
+    });
+    const firstPid = events[0]?.pid ?? 0;
+    assert.ok(firstPid > 1);
+    const holderPid = Number((await readFile(holderPidFile, "utf8")).trim());
+    assert.ok(Number.isInteger(holderPid) && holderPid > 1, "holder grandchild must start");
+
+    try {
+      await runtime.start({
+        databaseUrl: "postgres://owneverything:pw123@127.0.0.1:5432/owneverything",
+        authSecret: "second_local_auth_secret_at_least_32_characters",
+        agentEncryptionKey: Buffer.alloc(32, 10).toString("base64"),
+      });
+      assert.equal(events.length, 3);
+      assert.deepEqual(events[1], { pid: null, pgid: null, exitedPid: firstPid });
+      const secondPid = events[2]?.pid ?? 0;
+      assert.ok(secondPid > 1 && secondPid !== firstPid);
+      assert.doesNotThrow(
+        () => process.kill(holderPid, 0),
+        "stdout holder grandchild must remain alive across replacement so close fires later",
+      );
+
+      // Wait until the first child's stdout holder grandchild exits and fires delayed "close".
+      const waitDeadline = Date.now() + 2_000;
+      while (Date.now() < waitDeadline) {
+        try {
+          process.kill(holderPid, 0);
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        } catch {
+          break;
+        }
+      }
+      assert.throws(() => process.kill(holderPid, 0), { code: "ESRCH" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      assert.equal(runtime.getStatus().running, true);
+      assert.equal(
+        events.length,
+        3,
+        "delayed close on replaced child must not clear active status or emit exit event",
+      );
+
+      await runtime.stop();
+      assert.equal(events.length, 4);
+      assert.deepEqual(events[3], { pid: null, pgid: null, exitedPid: secondPid });
+    } finally {
+      try {
+        process.kill(holderPid, "SIGKILL");
+      } catch {
+        // already dead
+      }
+    }
+  });
 });

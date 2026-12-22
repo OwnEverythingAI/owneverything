@@ -91,6 +91,15 @@ type EmittableSidecarMessage =
         readonly workspaceConnectionId: string;
         readonly reason: string;
       };
+    }
+  | {
+      readonly type: "event";
+      readonly event: "local_web_process";
+      readonly payload: {
+        readonly pid: number | null;
+        readonly pgid: number | null;
+        readonly exitedPid?: number | undefined;
+      };
     };
 
 function emit(message: EmittableSidecarMessage): void {
@@ -290,6 +299,13 @@ async function main(): Promise<void> {
 
   const localRuntime = new LocalWorkspaceRuntime({
     onDiagnostic: logDiagnostic,
+    onProcessChange(proc) {
+      emit({
+        type: "event",
+        event: "local_web_process",
+        payload: proc ?? { pid: null, pgid: null },
+      });
+    },
   });
 
   const closeThreadRuntime = async (): Promise<void> => {
@@ -320,11 +336,31 @@ async function main(): Promise<void> {
   let shutdownPromise: Promise<void> | null = null;
   const shutdownAll = (graceMs = 3_000): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
-    shutdownPromise = Promise.allSettled([
-      localRuntime.stop(graceMs),
-      runner.close(),
-      closeThreadRuntime(),
-    ]).then(() => {});
+    shutdownPromise = (async () => {
+      const results = await Promise.allSettled([
+        localRuntime.stop(graceMs),
+        runner.close(),
+        closeThreadRuntime(),
+      ]);
+      const localStopResult = results[0];
+      for (const res of results) {
+        if (res.status === "rejected") {
+          logDiagnostic(
+            `Shutdown step failed: ${
+              res.reason instanceof Error ? res.reason.message : String(res.reason)
+            }`,
+          );
+        }
+      }
+      if (localStopResult.status === "rejected") {
+        throw localStopResult.reason instanceof Error
+          ? localStopResult.reason
+          : new Error(String(localStopResult.reason));
+      }
+      if (localRuntime.getStatus().running) {
+        throw new Error("Local workspace runtime remained running after stop()");
+      }
+    })();
     return shutdownPromise;
   };
 
@@ -2900,10 +2936,21 @@ async function main(): Promise<void> {
           break;
         }
         case "shutdown": {
-          await shutdownAll(3_000);
-          emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
-          rl.close();
-          process.exit(0);
+          try {
+            await shutdownAll(3_000);
+            emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
+            rl.close();
+            process.exit(0);
+          } catch (err) {
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: false,
+              error: err instanceof Error ? err.message : "Sidecar shutdown failed",
+            });
+            rl.close();
+            process.exit(1);
+          }
           break;
         }
         default: {
