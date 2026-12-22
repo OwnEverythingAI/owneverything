@@ -83,42 +83,134 @@ pub fn evaluate_run_event_policy(
     }
 }
 
-pub fn has_initialized_pg_cluster(data_dir: &Path) -> bool {
-    if pg_cluster_dir(data_dir, PG_TARGET_MAJOR)
-        .join("PG_VERSION")
-        .is_file()
-    {
-        return true;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgClusterState {
+    Absent,
+    Initialized {
+        has_target_pg17: bool,
+        other_versions: Vec<String>,
+    },
+}
+
+impl PgClusterState {
+    pub fn is_initialized(&self) -> bool {
+        matches!(self, Self::Initialized { .. })
     }
-    let Ok(entries) = fs::read_dir(data_dir) else {
-        return false;
+}
+
+/// Authoritative, fallible inspection of PostgreSQL cluster state under `data_dir`.
+/// Shared by startup, status reporting, and secret recovery so inaccessible directories
+/// or non-target PG versions fail closed instead of silently regenerating keys.
+pub fn inspect_pg_cluster_state(data_dir: &Path) -> Result<PgClusterState, String> {
+    let target_version_file = pg_cluster_dir(data_dir, PG_TARGET_MAJOR).join("PG_VERSION");
+    let has_target_pg17 = match fs::symlink_metadata(&target_version_file) {
+        Ok(meta) => meta.file_type().is_file(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "Unable to inspect PostgreSQL cluster at '{}': {err}",
+                target_version_file.display()
+            ));
+        }
     };
-    for entry in entries.flatten() {
+
+    let mut other_versions = Vec::new();
+    let entries = match fs::read_dir(data_dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return if has_target_pg17 {
+                Ok(PgClusterState::Initialized {
+                    has_target_pg17: true,
+                    other_versions,
+                })
+            } else {
+                Ok(PgClusterState::Absent)
+            };
+        }
+        Err(err) => {
+            return Err(format!(
+                "Unable to inspect local PostgreSQL data directory '{}': {err}",
+                data_dir.display()
+            ));
+        }
+    };
+
+    let target_dir_name = format!("pg{PG_TARGET_MAJOR}");
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            format!(
+                "Unable to read entry in local PostgreSQL data directory '{}': {err}",
+                data_dir.display()
+            )
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("pg") || name_str == target_dir_name {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir()
-            && path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.starts_with("pg"))
-            && path.join("cluster").join("PG_VERSION").is_file()
-        {
-            return true;
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            format!(
+                "Unable to inspect PostgreSQL directory '{}': {err}",
+                path.display()
+            )
+        })?;
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let ver_path = path.join("cluster").join("PG_VERSION");
+        match fs::symlink_metadata(&ver_path) {
+            Ok(ver_meta) if ver_meta.file_type().is_file() => {
+                other_versions.push(name_str.to_string());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Unable to inspect PostgreSQL cluster version marker '{}': {err}",
+                    ver_path.display()
+                ));
+            }
         }
     }
-    false
+    other_versions.sort();
+
+    if has_target_pg17 || !other_versions.is_empty() {
+        Ok(PgClusterState::Initialized {
+            has_target_pg17,
+            other_versions,
+        })
+    } else {
+        Ok(PgClusterState::Absent)
+    }
+}
+
+#[allow(dead_code)]
+pub fn has_initialized_pg_cluster(data_dir: &Path) -> bool {
+    match inspect_pg_cluster_state(data_dir) {
+        Ok(state) => state.is_initialized(),
+        // Fail closed when data_dir cannot be inspected so callers never treat an
+        // unreadable existing cluster as absent.
+        Err(_) => true,
+    }
 }
 
 /// Fails closed when an initialized cluster (`PG_VERSION`) already exists on disk
-/// but any of the local Keychain secrets (`local:pg17:password`, `local:auth_secret`,
-/// `local:agent_encryption_key`) is missing or invalid.
+/// (or the data directory cannot be inspected) and any of the local secrets
+/// (`local:pg17:password`, `local:auth_secret`, `local:agent_encryption_key`) is
+/// missing or invalid.
 pub fn resolve_or_initialize_local_secrets(
     data_dir: &Path,
     token_store: &dyn TokenStore,
 ) -> Result<LocalSecrets, String> {
-    if has_initialized_pg_cluster(data_dir) {
+    let cluster_state = inspect_pg_cluster_state(data_dir)?;
+    if cluster_state.is_initialized() {
+        let store_label = token_store.backend_kind().display_label();
         return get_local_secrets(token_store)?.ok_or_else(|| {
             format!(
-                "Existing local PostgreSQL cluster found in '{}', but local Keychain secrets are missing or incomplete; refusing to regenerate keys to prevent data loss",
+                "Existing local PostgreSQL cluster found in '{}', but local secrets are missing or incomplete in {store_label}; refusing to regenerate keys to prevent data loss. Import existing Keychain secrets or restore your vault before starting Local Mode.",
                 data_dir.display()
             )
         });
@@ -1346,6 +1438,7 @@ pub struct StartedPg17 {
 
 #[derive(Debug, Clone)]
 pub struct PgRuntimeSnapshot {
+    #[allow(dead_code)]
     pub initialized: bool,
     pub running: bool,
     pub port: Option<u16>,
@@ -1474,9 +1567,11 @@ impl PgSupervisor {
     }
 
     pub fn is_initialized(&self) -> bool {
-        pg_cluster_dir(&self.data_dir, PG_TARGET_MAJOR)
-            .join("PG_VERSION")
-            .is_file()
+        matches!(inspect_pg_cluster_state(&self.data_dir), Ok(state) if state.is_initialized())
+    }
+
+    pub fn inspect_cluster_state(&self) -> Result<PgClusterState, String> {
+        inspect_pg_cluster_state(&self.data_dir)
     }
 
     pub fn snapshot(&self) -> PgRuntimeSnapshot {
@@ -2848,5 +2943,71 @@ fs.writeFileSync({backup_pid}, String(backup.pid ?? ""));
             is_unix_pid_alive(other_pid),
             "other cluster's postgres pid {other_pid} must stay alive"
         );
+    }
+
+    #[test]
+    fn inspect_pg_cluster_state_distinguishes_absent_pg17_older_versions_and_unreadable_dir() {
+        use super::{PgClusterState, PgSupervisor, has_initialized_pg_cluster, inspect_pg_cluster_state};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let base = std::env::temp_dir().join(format!(
+            "oe-pg-inspect-state-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Empty directory -> Absent
+        assert_eq!(
+            inspect_pg_cluster_state(&base).unwrap(),
+            PgClusterState::Absent
+        );
+        assert!(!has_initialized_pg_cluster(&base));
+
+        // 2. Non-target PG16 cluster -> Initialized with other_versions=["pg16"]
+        let pg16_cluster = base.join("pg16").join("cluster");
+        fs::create_dir_all(&pg16_cluster).unwrap();
+        fs::write(pg16_cluster.join("PG_VERSION"), "16\n").unwrap();
+        assert_eq!(
+            inspect_pg_cluster_state(&base).unwrap(),
+            PgClusterState::Initialized {
+                has_target_pg17: false,
+                other_versions: vec!["pg16".to_string()],
+            }
+        );
+        assert!(has_initialized_pg_cluster(&base));
+        assert!(PgSupervisor::new(base.clone(), None).is_initialized());
+
+        // 3. Target PG17 cluster alongside PG16 -> Initialized with has_target_pg17=true
+        let pg17_cluster = base.join("pg17").join("cluster");
+        fs::create_dir_all(&pg17_cluster).unwrap();
+        fs::write(pg17_cluster.join("PG_VERSION"), "17\n").unwrap();
+        assert_eq!(
+            inspect_pg_cluster_state(&base).unwrap(),
+            PgClusterState::Initialized {
+                has_target_pg17: true,
+                other_versions: vec!["pg16".to_string()],
+            }
+        );
+
+        // 4. Unreadable data directory must fail closed with Err (never Absent)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = base.join("locked");
+            fs::create_dir_all(&locked_dir).unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let is_root = unsafe { libc::geteuid() == 0 };
+            if !is_root {
+                assert!(inspect_pg_cluster_state(&locked_dir).is_err());
+                assert!(has_initialized_pg_cluster(&locked_dir));
+            }
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

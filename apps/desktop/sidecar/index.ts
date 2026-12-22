@@ -703,6 +703,7 @@ async function main(): Promise<void> {
           providerRegistry = new ProviderRegistry({
             processLedger: ledger,
             sessionPool,
+            ...(appDataDir ? { appDataDir } : {}),
             ...(fakeDriverEnabled ? { includeFakeDriver: true } : {}),
           });
           if (p.byokCredentials && typeof p.byokCredentials === "object") {
@@ -916,7 +917,7 @@ async function main(): Promise<void> {
             type: "response",
             id: cmdId,
             ok: true,
-            result: { providers, catalogs },
+            result: { providers, catalogs, overrides: { ...providerOverrides } },
           });
           break;
         }

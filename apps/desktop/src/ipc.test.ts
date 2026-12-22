@@ -1219,4 +1219,68 @@ describe("Cockpit IPC isolation boundary", () => {
       globalObj.window = prevWindow;
     }
   });
+
+  it("routes legacy Keychain import and secret storage recovery reset commands through desktop IPC", async () => {
+    const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd, args) => {
+          recorded.push({ cmd, ...(args !== undefined ? { args } : {}) });
+          if (cmd === "desktop_import_legacy_keychain_secrets") {
+            return {
+              importedKeys: 3,
+              skippedExisting: 0,
+              hasLocalSecrets: true,
+              importedInstallationId: "11111111-2222-4333-8444-555555555555",
+            };
+          }
+          return {
+            ok: true,
+            relaunchRequired: false,
+            message: "reset",
+            status: {
+              mode: "paired",
+              initialized: false,
+              pgRunning: false,
+              pgPort: null,
+              localOrigin: null,
+              mcpUrl: null,
+              nodeRunning: false,
+              hasLocalKeys: false,
+              dataDir: "/tmp/oe",
+              secretStorageBackend: "local_file",
+              secretStorageState: "empty",
+              secretStorageMessage: null,
+            },
+          };
+        },
+      },
+    };
+
+    try {
+      const imported = await desktopIpc.importLegacyKeychainSecrets();
+      assert.equal(imported.importedKeys, 3);
+      assert.equal(imported.hasLocalSecrets, true);
+
+      const reset = await desktopIpc.resetSecretStorageRecovery(true);
+      assert.equal(reset.ok, true);
+
+      assert.deepEqual(recorded, [
+        { cmd: "desktop_import_legacy_keychain_secrets" },
+        { cmd: "desktop_reset_secret_storage_recovery", args: { confirm: true } },
+      ]);
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
 });

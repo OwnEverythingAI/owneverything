@@ -342,14 +342,22 @@ describe("GeminiAcpDriver (agy + gemini)", () => {
       binDir,
       `
 const capturePath = ${JSON.stringify(capturePath)};
+const argv = process.argv.slice(2);
+const geminiDirIdx = argv.indexOf("--gemini-dir");
+const resolvedGeminiDir =
+  geminiDirIdx >= 0 && argv[geminiDirIdx + 1]
+    ? path.resolve(process.env.HOME || "", argv[geminiDirIdx + 1])
+    : path.join(process.env.HOME || "", ".gemini");
 const state = {
-  argv: process.argv.slice(2),
+  argv,
   cwd: process.cwd(),
   home: process.env.HOME,
+  geminiDir: resolvedGeminiDir,
+  xdgConfigHome: process.env.XDG_CONFIG_HOME,
   hasAmbientApiKey: Boolean(process.env.GEMINI_API_KEY),
   hasAmbientAdc: Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS),
-  copiedAuthExists: fs.existsSync(path.join(process.env.HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token")),
-  copiedSettingsExists: fs.existsSync(path.join(process.env.HOME, ".gemini", "antigravity-cli", "settings.json")),
+  copiedAuthExists: fs.existsSync(path.join(resolvedGeminiDir, "antigravity-cli", "antigravity-oauth-token")),
+  copiedSettingsExists: fs.existsSync(path.join(resolvedGeminiDir, "antigravity-cli", "settings.json")),
   initParams: null,
   newSessionParams: null,
   clientErrors: [],
@@ -592,6 +600,8 @@ rl.on("line", (line) => {
         argv: string[];
         cwd: string;
         home: string;
+        geminiDir: string;
+        xdgConfigHome: string;
         hasAmbientApiKey: boolean;
         hasAmbientAdc: boolean;
         copiedAuthExists: boolean;
@@ -619,7 +629,19 @@ rl.on("line", (line) => {
       };
 
       assert.equal(fs.realpathSync(captured.cwd), fs.realpathSync(scratchCwd));
-      assert.equal(captured.home, expectedIsolatedHome);
+      assert.equal(
+        captured.geminiDir,
+        path.join(expectedIsolatedHome, ".gemini"),
+      );
+      assert.equal(
+        captured.xdgConfigHome,
+        path.join(expectedIsolatedHome, ".config"),
+      );
+      if (process.platform === "darwin") {
+        assert.equal(captured.home, os.homedir());
+      } else {
+        assert.equal(captured.home, expectedIsolatedHome);
+      }
       assert.equal(captured.hasAmbientApiKey, false);
       assert.equal(captured.hasAmbientAdc, false);
       assert.ok(captured.argv.includes("acp"));
@@ -1940,12 +1962,20 @@ function recordCall(entry) {
   calls.push(entry);
   fs.writeFileSync(logPath, JSON.stringify(calls, null, 2));
 }
+const argv = process.argv.slice(2);
+const geminiDirIdx = argv.indexOf("--gemini-dir");
+const resolvedGeminiDir =
+  geminiDirIdx >= 0 && argv[geminiDirIdx + 1]
+    ? path.resolve(process.env.HOME || "", argv[geminiDirIdx + 1])
+    : path.join(process.env.HOME || "", ".gemini");
 recordCall({
   type: "spawn",
-  argv: process.argv.slice(2),
+  argv,
   home: process.env.HOME,
-  ambientSettingsLeaked: fs.existsSync(path.join(process.env.HOME || "", ".gemini", "settings.json")),
-  copiedOauth: fs.existsSync(path.join(process.env.HOME || "", ".gemini", "antigravity-cli", "antigravity-oauth-token")),
+  geminiDir: resolvedGeminiDir,
+  xdgConfigHome: process.env.XDG_CONFIG_HOME,
+  ambientSettingsLeaked: fs.existsSync(path.join(resolvedGeminiDir, "settings.json")),
+  copiedOauth: fs.existsSync(path.join(resolvedGeminiDir, "antigravity-cli", "antigravity-oauth-token")),
 });
 
 if (process.env.ACP_DISCOVER_HANG === "1") {
@@ -2897,5 +2927,134 @@ rl.on("line", (line) => {
     };
     assert.equal(captured.outcomes.find((o) => o.id === 1)?.result.outcome.optionId, "allow");
     assert.equal(captured.outcomes.find((o) => o.id === 2)?.result.outcome.optionId, "deny");
+  });
+
+  it("uses real HOME on darwin and isolated HOME on linux while always passing absolute --gemini-dir and GEMINI_CLI_HOME + GEMINI_FORCE_FILE_STORAGE", async () => {
+    const base = makeTempDir("oe-gem-platform-iso-");
+    const binDir = path.join(base, "bin");
+    const appDataDir = path.join(base, "app-data");
+    const scratchCwd = path.join(base, "scratch");
+    const realHome = process.env["HOME"] || os.homedir();
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    const captureScript = (capFile: string) => `
+const capFile = ${JSON.stringify(capFile)};
+fs.writeFileSync(capFile, JSON.stringify({
+  argv: process.argv.slice(2),
+  home: process.env.HOME,
+  xdgConfig: process.env.XDG_CONFIG_HOME,
+  xdgData: process.env.XDG_DATA_HOME,
+  xdgState: process.env.XDG_STATE_HOME,
+  xdgCache: process.env.XDG_CACHE_HOME,
+  geminiCliHome: process.env.GEMINI_CLI_HOME,
+  geminiForceFileStorage: process.env.GEMINI_FORCE_FILE_STORAGE,
+}));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { sessionId: "acp-plat-1", models: { currentModelId: "gemini-2.5-flash", availableModels: [{ modelId: "gemini-2.5-flash", name: "Flash" }] } } }) + "\\n");
+  }
+});
+`;
+
+    // 1. agy on darwin: preserves real HOME, passes absolute --gemini-dir under session dir, isolates XDG_*
+    const agyDarwinCap = path.join(base, "agy-darwin.json");
+    writeMockAgyBinary(binDir, captureScript(agyDarwinCap), { name: "agy", versionOutput: "1.6.2" });
+    const agyDarwin = new GeminiAcpDriver({ kind: "agy", platform: "darwin" });
+    const hAgyDarwin = await agyDarwin.startOrResumeSession(
+      {
+        sessionId: "ps-agy-darwin",
+        threadId: "th-agy-darwin",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      () => {},
+    );
+    await hAgyDarwin.close();
+    const agyDarwinData = JSON.parse(fs.readFileSync(agyDarwinCap, "utf8")) as {
+      argv: string[];
+      home: string;
+      xdgConfig: string;
+      geminiCliHome?: string;
+    };
+    const agyGeminiIdx = agyDarwinData.argv.indexOf("--gemini-dir");
+    assert.ok(agyGeminiIdx >= 0, "expected --gemini-dir flag");
+    const agyGeminiDir = agyDarwinData.argv[agyGeminiIdx + 1]!;
+    assert.equal(path.isAbsolute(agyGeminiDir), true);
+    assert.equal(
+      agyGeminiDir,
+      path.join(appDataDir, "isolated-homes", "agy", "ps-agy-darwin", ".gemini"),
+    );
+    assert.ok(agyDarwinData.argv.includes("--include-default-customizations=false"));
+    assert.equal(agyDarwinData.home, realHome);
+    assert.ok(
+      agyDarwinData.xdgConfig.startsWith(
+        path.join(appDataDir, "isolated-homes", "agy", "ps-agy-darwin"),
+      ),
+    );
+
+    // 2. agy on linux: isolates HOME under agy-homes as well as --gemini-dir
+    const agyLinuxCap = path.join(base, "agy-linux.json");
+    writeMockAgyBinary(binDir, captureScript(agyLinuxCap), { name: "agy", versionOutput: "1.6.2" });
+    const agyLinux = new GeminiAcpDriver({ kind: "agy", platform: "linux" });
+    const hAgyLinux = await agyLinux.startOrResumeSession(
+      {
+        sessionId: "ps-agy-linux",
+        threadId: "th-agy-linux",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      () => {},
+    );
+    await hAgyLinux.close();
+    const agyLinuxData = JSON.parse(fs.readFileSync(agyLinuxCap, "utf8")) as {
+      home: string;
+      argv: string[];
+    };
+    assert.notEqual(agyLinuxData.home, realHome);
+    assert.equal(
+      agyLinuxData.home,
+      path.join(appDataDir, "isolated-homes", "agy", "ps-agy-linux"),
+    );
+
+    // 3. gemini on darwin: real HOME + isolated GEMINI_CLI_HOME + GEMINI_FORCE_FILE_STORAGE="true"
+    const gemDarwinCap = path.join(base, "gem-darwin.json");
+    writeMockAgyBinary(binDir, captureScript(gemDarwinCap), { name: "gemini", versionOutput: "0.2.0" });
+    const gemDarwin = new GeminiAcpDriver({ kind: "gemini", platform: "darwin" });
+    const hGemDarwin = await gemDarwin.startOrResumeSession(
+      {
+        sessionId: "ps-gem-darwin",
+        threadId: "th-gem-darwin",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        cwd: scratchCwd,
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      () => {},
+    );
+    await hGemDarwin.close();
+    const gemDarwinData = JSON.parse(fs.readFileSync(gemDarwinCap, "utf8")) as {
+      home: string;
+      geminiCliHome?: string;
+      geminiForceFileStorage?: string;
+    };
+    assert.equal(gemDarwinData.home, realHome);
+    assert.equal(
+      gemDarwinData.geminiCliHome,
+      path.join(appDataDir, "isolated-homes", "gemini", "ps-gem-darwin"),
+    );
+    assert.equal(gemDarwinData.geminiForceFileStorage, "true");
   });
 });

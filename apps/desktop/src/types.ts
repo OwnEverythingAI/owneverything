@@ -337,6 +337,45 @@ export interface WorkspaceSyncStateEvent {
 
 export type DesktopMode = "local" | "paired";
 
+export type SecretStorageBackendKind =
+  | "data_protection_keychain"
+  | "os_keychain"
+  | "local_file";
+
+export type SecretStorageState =
+  | "ready"
+  | "empty"
+  | "recovery_required"
+  | "unavailable";
+
+export function formatSecretStorageBackendLabel(
+  backend: SecretStorageBackendKind | null | undefined,
+): string {
+  switch (backend) {
+    case "data_protection_keychain":
+      return "macOS Data Protection Keychain";
+    case "local_file":
+      return "Local secret vault (0600, dev/unsigned)";
+    case "os_keychain":
+    default:
+      return "OS Keychain";
+  }
+}
+
+export interface LegacyImportResult {
+  readonly importedKeys: number;
+  readonly skippedExisting: number;
+  readonly hasLocalSecrets: boolean;
+  readonly importedInstallationId: string | null;
+}
+
+export interface SecretStorageRecoveryResetResult {
+  readonly ok: boolean;
+  readonly relaunchRequired: boolean;
+  readonly message: string;
+  readonly status: LocalModeStatus;
+}
+
 export interface LocalModeStatus {
   readonly mode: DesktopMode;
   readonly initialized: boolean;
@@ -347,6 +386,9 @@ export interface LocalModeStatus {
   readonly nodeRunning: boolean;
   readonly hasLocalKeys: boolean;
   readonly dataDir: string;
+  readonly secretStorageBackend?: SecretStorageBackendKind;
+  readonly secretStorageState?: SecretStorageState;
+  readonly secretStorageMessage?: string | null;
 }
 
 export interface MigrateLocalToCloudInput {

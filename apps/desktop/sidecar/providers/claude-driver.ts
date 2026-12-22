@@ -230,6 +230,8 @@ export interface ClaudeDriverOptions {
   readonly sessionPool?: SessionPool;
   readonly workspaceConnectionId?: string;
   readonly sourceHome?: string;
+  readonly appDataDir?: string;
+  readonly platform?: NodeJS.Platform;
   readonly interruptGraceMs?: number;
   readonly probeTimeoutMs?: number;
   readonly firstResponseTimeoutMs?: number;
@@ -419,21 +421,38 @@ export function buildClaudeDiscoveryEnv(
     readonly ledgerMarker: string;
     readonly isolatedTempHome: string;
     readonly isolatedClaudeDir?: string;
+    readonly sourceHome?: string;
+    readonly platform?: NodeJS.Platform;
   },
 ): NodeJS.ProcessEnv {
+  const platform = options.platform ?? process.platform;
+  const preserveHomeForMacKeychain = platform === "darwin";
   const isolatedTempHome = options.isolatedTempHome;
   const isolatedClaudeDir =
     options.isolatedClaudeDir ?? path.join(isolatedTempHome, ".claude");
+  const realHome = options.sourceHome ?? rawEnv["HOME"] ?? os.homedir();
+
+  // On macOS, Claude Code stores OAuth credentials in the macOS Keychain keyed by
+  // default config dir; overriding HOME or CLAUDE_CONFIG_DIR breaks Keychain lookup
+  // and can trigger "Keychain Not Found" modals. Mirror session HOME/USER/LOGNAME
+  // while retaining strict discovery allowlisting and isolated XDG_* dirs (ADR 0099).
   const env: NodeJS.ProcessEnv = {
     PATH: options.resolvedPath || rawEnv["PATH"] || "/usr/local/bin:/usr/bin:/bin",
-    HOME: isolatedTempHome,
+    HOME: preserveHomeForMacKeychain ? realHome : isolatedTempHome,
     LANG: rawEnv["LANG"] ?? "en_US.UTF-8",
     TERM: rawEnv["TERM"] ?? "xterm-256color",
     XDG_CONFIG_HOME: path.join(isolatedTempHome, ".config"),
     XDG_DATA_HOME: path.join(isolatedTempHome, ".local", "share"),
     XDG_STATE_HOME: path.join(isolatedTempHome, ".local", "state"),
     XDG_CACHE_HOME: path.join(isolatedTempHome, ".cache"),
-    CLAUDE_CONFIG_DIR: isolatedClaudeDir,
+    ...(preserveHomeForMacKeychain
+      ? {
+          ...(rawEnv["USER"] !== undefined ? { USER: rawEnv["USER"] } : {}),
+          ...(rawEnv["LOGNAME"] !== undefined
+            ? { LOGNAME: rawEnv["LOGNAME"] }
+            : {}),
+        }
+      : { CLAUDE_CONFIG_DIR: isolatedClaudeDir }),
     [OE_LEDGER_MARKER]: options.ledgerMarker,
   };
 
@@ -443,6 +462,8 @@ export function buildClaudeDiscoveryEnv(
     if (
       key === "PATH" ||
       key === "HOME" ||
+      key === "USER" ||
+      key === "LOGNAME" ||
       key === "CLAUDE_CONFIG_DIR" ||
       key.startsWith("XDG_")
     ) {
@@ -1006,6 +1027,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
   readonly #sessionPool?: SessionPool | undefined;
   readonly #workspaceConnectionId: string;
   readonly #sourceHome?: string | undefined;
+  readonly #appDataDir?: string | undefined;
+  readonly #platform: NodeJS.Platform;
   readonly #interruptGraceMs: number;
   readonly #probeTimeoutMs: number;
   readonly #firstResponseTimeoutMs: number;
@@ -1047,6 +1070,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
     this.#sessionPool = options.sessionPool;
     this.#workspaceConnectionId = options.workspaceConnectionId ?? "local";
     this.#sourceHome = options.sourceHome;
+    this.#appDataDir = options.appDataDir;
+    this.#platform = options.platform ?? process.platform;
     this.#interruptGraceMs =
       options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
     this.#probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
@@ -1225,7 +1250,13 @@ export class ClaudeCodeDriver implements ProviderDriver {
       path.join(os.tmpdir(), "oe-claude-discover-"),
     );
     const isolatedTempHome = path.join(tempBase, "home");
-    const tempEmptyCwd = path.join(tempBase, "cwd");
+    const preserveHomeForMacKeychain = this.#platform === "darwin";
+    // On macOS (real HOME), use a stable empty discovery cwd under appDataDir so
+    // Claude Code does not accumulate unbounded per-cwd entries in ~/.claude.json.
+    const discoveryCwd =
+      preserveHomeForMacKeychain && this.#appDataDir
+        ? path.join(path.resolve(this.#appDataDir), "discovery", "claude-cwd")
+        : path.join(tempBase, "cwd");
     const spawnedChildren = new Set<ChildProcessWithoutNullStreams>();
     const queue = new AsyncUserMessageQueue();
     const abortController = new AbortController();
@@ -1270,35 +1301,38 @@ export class ClaudeCodeDriver implements ProviderDriver {
     try {
       const isolatedClaudeDir = path.join(isolatedTempHome, ".claude");
       fs.mkdirSync(isolatedClaudeDir, { recursive: true, mode: 0o700 });
-      fs.mkdirSync(tempEmptyCwd, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(discoveryCwd, { recursive: true, mode: 0o700 });
       fs.chmodSync(tempBase, 0o700);
       fs.chmodSync(isolatedTempHome, 0o700);
       fs.chmodSync(isolatedClaudeDir, 0o700);
-      fs.chmodSync(tempEmptyCwd, 0o700);
+      fs.chmodSync(discoveryCwd, 0o700);
 
-      // Copy ONLY auth credential files per ADR 0092; exclude hooks, MCPs, plugins, settings.
+      // Copy ONLY auth credential files per ADR 0092 when using an isolated home
+      // (non-macOS); exclude hooks, MCPs, plugins, and ambient settings.
       const sourceHome = this.#sourceHome ?? os.homedir();
-      const credsSrc = path.join(sourceHome, ".claude", ".credentials.json");
-      if (fs.existsSync(credsSrc)) {
-        const credsDst = path.join(isolatedClaudeDir, ".credentials.json");
-        fs.copyFileSync(credsSrc, credsDst);
-        fs.chmodSync(credsDst, 0o600);
-      }
-      const configSrc = path.join(sourceHome, ".claude.json");
-      if (fs.existsSync(configSrc)) {
-        try {
-          const rawConfig = fs.readFileSync(configSrc, "utf8");
-          const sanitizedConfig = sanitizeClaudeDiscoveryConfig(rawConfig);
-          if (sanitizedConfig !== null) {
-            const configDst = path.join(isolatedTempHome, ".claude.json");
-            fs.writeFileSync(configDst, JSON.stringify(sanitizedConfig), {
-              encoding: "utf8",
-              mode: 0o600,
-            });
-            fs.chmodSync(configDst, 0o600);
+      if (!preserveHomeForMacKeychain) {
+        const credsSrc = path.join(sourceHome, ".claude", ".credentials.json");
+        if (fs.existsSync(credsSrc)) {
+          const credsDst = path.join(isolatedClaudeDir, ".credentials.json");
+          fs.copyFileSync(credsSrc, credsDst);
+          fs.chmodSync(credsDst, 0o600);
+        }
+        const configSrc = path.join(sourceHome, ".claude.json");
+        if (fs.existsSync(configSrc)) {
+          try {
+            const rawConfig = fs.readFileSync(configSrc, "utf8");
+            const sanitizedConfig = sanitizeClaudeDiscoveryConfig(rawConfig);
+            if (sanitizedConfig !== null) {
+              const configDst = path.join(isolatedTempHome, ".claude.json");
+              fs.writeFileSync(configDst, JSON.stringify(sanitizedConfig), {
+                encoding: "utf8",
+                mode: 0o600,
+              });
+              fs.chmodSync(configDst, 0o600);
+            }
+          } catch {
+            // Ignore unreadable .claude.json during isolated discovery.
           }
-        } catch {
-          // Ignore unreadable .claude.json during isolated discovery.
         }
       }
 
@@ -1311,9 +1345,11 @@ export class ClaudeCodeDriver implements ProviderDriver {
           ledgerMarker,
           isolatedTempHome,
           isolatedClaudeDir,
+          sourceHome,
+          platform: this.#platform,
         });
         const child = spawn(spawnOpts.command, spawnOpts.args, {
-          cwd: tempEmptyCwd,
+          cwd: discoveryCwd,
           env,
           shell: false,
           detached: process.platform !== "win32",
@@ -1334,13 +1370,14 @@ export class ClaudeCodeDriver implements ProviderDriver {
       const q = this.#queryFn({
         prompt: queue,
         options: {
-          cwd: tempEmptyCwd,
+          cwd: discoveryCwd,
           pathToClaudeCodeExecutable: health.binaryPath,
           tools: [],
           permissionMode: "plan",
           settingSources: [],
           persistSession: false,
           strictMcpConfig: true,
+          extraArgs: { restricted: null },
           abortController,
           canUseTool: async () => ({
             behavior: "deny",

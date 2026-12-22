@@ -7,6 +7,7 @@ import { OE_LEDGER_MARKER, ProcessLedger } from "../process-ledger.ts";
 import { ThreadStore } from "../store/thread-store.ts";
 import {
   assertSafeCodexThreadResponse,
+  buildIsolatedCodexConfigToml,
   CodexDriver,
   FALLBACK_CODEX_MODELS,
   inspectCodexAuthJson,
@@ -2452,5 +2453,28 @@ rl.on("line", (line) => {
       captured.serverResponses.find((r) => r.id === 201)?.result?.["decision"],
       "decline",
     );
+  });
+
+  it("buildIsolatedCodexConfigToml pins file credential stores at TOML root and respects bearerTokenEnvVar override", () => {
+    const defaultToml = buildIsolatedCodexConfigToml({
+      capabilityProfile: "business",
+      gatewayUrl: "http://127.0.0.1:43210/mcp/s1",
+      hasGatewayToken: true,
+    });
+    const featuresIdx = defaultToml.indexOf("[features]");
+    const cliStoreIdx = defaultToml.indexOf('cli_auth_credentials_store = "file"');
+    const mcpStoreIdx = defaultToml.indexOf('mcp_oauth_credentials_store = "file"');
+    assert.ok(cliStoreIdx >= 0 && cliStoreIdx < featuresIdx, "cli_auth_credentials_store must be at TOML root");
+    assert.ok(mcpStoreIdx >= 0 && mcpStoreIdx < featuresIdx, "mcp_oauth_credentials_store must be at TOML root");
+    assert.match(defaultToml, /bearer_token_env_var = "OE_GATEWAY_TOKEN"/);
+
+    const runnerToml = buildIsolatedCodexConfigToml({
+      capabilityProfile: "business",
+      gatewayUrl: "http://127.0.0.1:43210/mcp/run1",
+      hasGatewayToken: true,
+      bearerTokenEnvVar: "OWNEVERYTHING_RUN_TOKEN",
+    });
+    assert.match(runnerToml, /bearer_token_env_var = "OWNEVERYTHING_RUN_TOKEN"/);
+    assert.doesNotMatch(runnerToml, /OE_GATEWAY_TOKEN/);
   });
 });

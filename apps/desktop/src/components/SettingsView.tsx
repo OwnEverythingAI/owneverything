@@ -4,6 +4,7 @@ import { formatIpcError } from "../ipc.ts";
 import { cockpitStore } from "../store/cockpitStore.ts";
 import {
   BUILTIN_WORKSPACE_ONLY_ENV_ID,
+  formatSecretStorageBackendLabel,
   type ByokCredentialStatus,
   type ByokProviderId,
   type CliProbeResult,
@@ -14,6 +15,7 @@ import {
   type EnvironmentRuntimeKind,
   type GhProbeResult,
   type GhRepoEntry,
+  type LegacyImportResult,
   type LocalApprovalMode,
   type LocalModeStatus,
   type NotificationPrefs,
@@ -23,6 +25,7 @@ import {
   type ProviderModelDiscoveryEntry,
   type ProviderUsageResult,
   type RememberedComposerDefaults,
+  type SecretStorageRecoveryResetResult,
   type SidecarStatusEvent,
   type ThreadRecord,
   type ThreadSummary,
@@ -199,6 +202,10 @@ export interface SettingsViewProps {
     apiKey: string,
   ) => Promise<unknown>;
   readonly onDeleteByokCredential: (providerId: ByokProviderId) => Promise<unknown>;
+  readonly onImportLegacyKeychain?: () => Promise<LegacyImportResult | void>;
+  readonly onResetSecretStorageRecovery?: (
+    confirm: boolean,
+  ) => Promise<SecretStorageRecoveryResetResult | void>;
 }
 
 function connectionBadgeClass(status: WorkspaceConnection["status"]): string {
@@ -285,6 +292,8 @@ export function SettingsView({
   onSaveNotificationPrefs,
   onSaveByokCredential,
   onDeleteByokCredential,
+  onImportLegacyKeychain,
+  onResetSecretStorageRecovery,
 }: SettingsViewProps) {
   const [draftOverrides, setDraftOverrides] = useState<ProviderOverridesMap>(
     () => ({ ...providerOverrides }),
@@ -773,11 +782,19 @@ export function SettingsView({
             inTauri={inTauri}
             busy={localBusy}
             status={localStatus}
+            importBusy={effectiveOps["secrets:importLegacy"]?.busy ?? false}
+            resetBusy={effectiveOps["secrets:resetRecovery"]?.busy ?? false}
             onStartLocal={onStartLocal}
             onStopLocal={onStopLocal}
             onOpenLocalWindow={onOpenLocalWindow}
             onOpenPairForm={onOpenPairModal}
             onOpenMoveToCloud={onOpenMoveToCloud}
+            {...(onImportLegacyKeychain
+              ? { onImportLegacyKeychain }
+              : {})}
+            {...(onResetSecretStorageRecovery
+              ? { onResetSecretStorageRecovery }
+              : {})}
           />
 
           <div className="card" style={{ marginTop: 14 }}>
@@ -3218,7 +3235,9 @@ export function SettingsView({
           Bring Your Own Key (API)
         </div>
         <p className="muted" style={{ marginBottom: 12 }}>
-          Store Anthropic, OpenAI, or Google API keys in the OS Keychain for Workspace-only threads. Keys never touch SQLite, config files, or WebView storage.
+          {localStatus?.secretStorageBackend === "local_file"
+            ? "Store Anthropic, OpenAI, or Google API keys in this build's private local secret vault (0600 file in app data, used for debug and unsigned builds). Keys never touch SQLite, config files, or WebView storage. Note: other local processes running as your user (including code-execution threads) can read 0600 files."
+            : `Store Anthropic, OpenAI, or Google API keys in ${formatSecretStorageBackendLabel(localStatus?.secretStorageBackend)} for Workspace-only threads. Keys never touch SQLite, config files, or WebView storage.`}
         </p>
         <div className="row-list">
           {BYOK_PROVIDERS.map((entry) => {
@@ -3228,6 +3247,10 @@ export function SettingsView({
             const op = operationsByKey[`byok:${entry.id}`];
             const draftKey = byokDraftKeys[entry.id] ?? "";
             const busy = op?.busy ?? false;
+            const saveLabel =
+              localStatus?.secretStorageBackend === "local_file"
+                ? "Save to Local Vault"
+                : "Save to Keychain";
             return (
               <form
                 key={entry.id}
@@ -3277,7 +3300,7 @@ export function SettingsView({
                     className="btn p"
                     disabled={!inTauri || busy || !draftKey.trim()}
                   >
-                    {busy ? "Saving..." : "Save to Keychain"}
+                    {busy ? "Saving..." : saveLabel}
                   </button>
                   {status?.configured && (
                     <button

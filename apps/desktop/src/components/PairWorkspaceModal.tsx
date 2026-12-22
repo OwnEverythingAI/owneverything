@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
-import type { PairWorkspaceInput } from "../types.ts";
+import {
+  formatSecretStorageBackendLabel,
+  type PairWorkspaceInput,
+  type SecretStorageBackendKind,
+} from "../types.ts";
 
 export interface PairWorkspaceModalProps {
   readonly open: boolean;
@@ -8,6 +12,7 @@ export interface PairWorkspaceModalProps {
   readonly initialName?: string;
   readonly inTauri: boolean;
   readonly pairBusy: boolean;
+  readonly secretStorageBackend?: SecretStorageBackendKind;
   readonly onClose: () => void;
   readonly onStartOAuth: (input: {
     readonly baseUrl: string;
@@ -81,10 +86,12 @@ export function PairWorkspaceModal({
   initialName = "",
   inTauri,
   pairBusy,
+  secretStorageBackend,
   onClose,
   onStartOAuth,
   onSubmitManualPair,
 }: PairWorkspaceModalProps) {
+  const storageLabel = formatSecretStorageBackendLabel(secretStorageBackend);
   const [baseUrl, setBaseUrl] = useState(initialBaseUrl);
   const [name, setName] = useState(initialName);
   const [token, setToken] = useState("");
@@ -246,7 +253,7 @@ export function PairWorkspaceModal({
             {advancedOpen && (
               <div className="adv-panel row-list">
                 <label className="field-label">
-                  Personal AI Token (stored in OS Keychain)
+                  Personal AI Token (stored in {storageLabel})
                   <input
                     type="password"
                     placeholder="oe_user_..."

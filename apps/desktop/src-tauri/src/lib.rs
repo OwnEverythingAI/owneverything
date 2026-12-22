@@ -18,12 +18,16 @@ use crate::ipc_policy::{
     validate_inline_bounds, validate_thread_rpc_method,
 };
 use crate::keychain::{
-    ALLOWED_BYOK_PROVIDERS, KeyringTokenStore, SecretString, TokenStore, delete_byok_credential,
-    delete_paired_workspace_token, ensure_local_installation_id, get_byok_credential,
+    ALLOWED_BYOK_PROVIDERS, LegacyImportResult, OsLegacyKeyringReader, SecretStorageBackendKind,
+    SecretStorageState, SecretString, TokenStore, UnavailableTokenStore, delete_byok_credential,
+    delete_paired_workspace_token, ensure_local_secrets, finalize_file_vault_migration_cleanup,
+    generate_installation_id, get_byok_credential, get_local_installation_id,
     get_local_owner_email, get_local_owner_password, get_local_personal_token, get_local_secrets,
-    get_paired_workspace_token, has_local_secrets, has_paired_workspace_token, set_byok_credential,
-    set_local_owner_email, set_local_owner_password, set_local_personal_token,
-    set_paired_workspace_token, validate_allowed_byok_provider_id, validate_paired_workspace_id,
+    get_paired_workspace_token, has_local_secrets, has_paired_workspace_token,
+    import_legacy_keychain_into_store, initialize_platform_token_store, is_valid_installation_id,
+    set_byok_credential, set_local_owner_email, set_local_owner_password,
+    set_local_personal_token, set_paired_workspace_token, validate_allowed_byok_provider_id,
+    validate_paired_workspace_id,
 };
 use crate::oauth::{
     ActiveOAuthFlow, OAUTH_FLOW_TIMEOUT, OAUTH_WEBVIEW_LABEL_PREFIX, OAuthCallbackOutcome,
@@ -32,7 +36,7 @@ use crate::oauth::{
     oauth_webview_label,
 };
 use crate::pg_supervisor::{
-    DesktopLifecycleAction, DesktopRunEventKind, LocalModeConfig, PgSupervisor,
+    DesktopLifecycleAction, DesktopRunEventKind, LocalModeConfig, PgClusterState, PgSupervisor,
     evaluate_run_event_policy, load_local_config, resolve_data_dir,
     resolve_or_initialize_local_secrets, save_local_config,
 };
@@ -147,6 +151,10 @@ struct DesktopConfig {
     notifications: NotificationPrefs,
     #[serde(default = "default_true")]
     keep_running_in_tray: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_installation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secret_storage_backend: Option<SecretStorageBackendKind>,
 }
 
 impl Default for DesktopConfig {
@@ -158,6 +166,8 @@ impl Default for DesktopConfig {
             provider_overrides: HashMap::new(),
             notifications: NotificationPrefs::default(),
             keep_running_in_tray: true,
+            local_installation_id: None,
+            secret_storage_backend: None,
         }
     }
 }
@@ -237,6 +247,18 @@ pub struct LocalModeStatus {
     pub node_running: bool,
     pub has_local_keys: bool,
     pub data_dir: String,
+    pub secret_storage_backend: SecretStorageBackendKind,
+    pub secret_storage_state: SecretStorageState,
+    pub secret_storage_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretStorageRecoveryResetResult {
+    pub ok: bool,
+    pub relaunch_required: bool,
+    pub message: String,
+    pub status: LocalModeStatus,
 }
 
 #[derive(Clone, Deserialize)]
@@ -952,6 +974,7 @@ pub struct AppState {
     attention_count: AtomicUsize,
     tray_handles: Mutex<Option<TrayMenuHandles>>,
     config_path: PathBuf,
+    config_load_error: Option<String>,
     resource_dir: Option<PathBuf>,
     explicit_quit: AtomicBool,
     shutting_down: AtomicBool,
@@ -976,27 +999,157 @@ fn local_database_url_override() -> Option<String> {
     None
 }
 
-fn load_config(path: &Path) -> DesktopConfig {
+fn load_config_checked(path: &Path) -> Result<Option<DesktopConfig>, String> {
     match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-        Err(_) => DesktopConfig::default(),
+        Ok(raw) => serde_json::from_str::<DesktopConfig>(&raw)
+            .map(Some)
+            .map_err(|e| format!("Corrupted desktop config '{}': {e}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "Failed to read desktop config '{}': {err}",
+            path.display()
+        )),
     }
 }
 
-fn save_config(path: &Path, config: &DesktopConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create desktop config directory: {e}"))?;
+#[cfg(test)]
+fn load_config(path: &Path) -> DesktopConfig {
+    load_config_checked(path).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn fsync_config_dir(dir: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+    {
+        let _ = file.sync_all();
     }
-    let json = serde_json::to_string_pretty(config)
-        .map_err(|e| format!("Failed to serialize desktop config: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("Failed to save desktop config: {e}"))?;
+}
+
+#[cfg(not(unix))]
+fn fsync_config_dir(_dir: &Path) {}
+
+fn save_config(path: &Path, config: &DesktopConfig) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Desktop config path '{}' has no parent directory", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create desktop config directory: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let json = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("Failed to serialize desktop config: {e}"))?;
+
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes).map_err(|e| format!("CSPRNG failure: {e}"))?;
+    let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("paired-desktop.json");
+    let tmp_path = parent.join(format!(".{file_name}.{}.{rand_hex}.tmp", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed to create temp desktop config: {e}"))?;
+    let write_res = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write desktop config: {err}"));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to replace desktop config atomically: {err}"));
+    }
+    fsync_config_dir(parent);
+    Ok(())
+}
+
+fn ensure_config_writable(state: &AppState) -> Result<(), String> {
+    if let Some(ref err) = state.config_load_error {
+        return Err(format!(
+            "Refusing to overwrite desktop configuration while recovery is needed: {err}"
+        ));
     }
     Ok(())
+}
+
+fn save_state_config(state: &AppState, config: &DesktopConfig) -> Result<(), String> {
+    ensure_config_writable(state)?;
+    save_config(&state.config_path, config)
+}
+
+fn has_prior_threads_db_evidence(app_data_dir: &Path, data_dir: &Path) -> bool {
+    for candidate in [app_data_dir.join("threads.db"), data_dir.join("threads.db")] {
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => return true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            // Fail closed on inaccessible metadata so we never mint a conflicting ID.
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Resolves the non-secret `local_installation_id` once during startup without
+/// orphaning existing Local Mode bindings/grants on upgrade (ADR 0099).
+/// Returns `true` if `config.local_installation_id` was populated and should be persisted.
+fn resolve_startup_local_installation_id(
+    config: &mut DesktopConfig,
+    token_store: &dyn TokenStore,
+    data_dir: &Path,
+    app_data_dir: &Path,
+) -> bool {
+    if config
+        .local_installation_id
+        .as_deref()
+        .is_some_and(is_valid_installation_id)
+    {
+        return false;
+    }
+
+    if token_store.is_available()
+        && let Ok(Some(vault_id)) = get_local_installation_id(token_store)
+        && is_valid_installation_id(&vault_id)
+    {
+        config.local_installation_id = Some(vault_id);
+        return true;
+    }
+
+    let cluster_absent = matches!(
+        crate::pg_supervisor::inspect_pg_cluster_state(data_dir),
+        Ok(PgClusterState::Absent)
+    );
+    let has_prior_threads = has_prior_threads_db_evidence(app_data_dir, data_dir);
+
+    // Defer minting if prior-install evidence exists or secret storage is unavailable,
+    // so explicit legacy recovery can restore the original installation ID without conflict.
+    if !token_store.is_available() || !cluster_absent || has_prior_threads {
+        return false;
+    }
+
+    if let Ok(fresh_id) = generate_installation_id() {
+        config.local_installation_id = Some(fresh_id);
+        return true;
+    }
+    false
 }
 
 fn workspace_window_label(workspace_id: &str) -> String {
@@ -1117,19 +1270,43 @@ fn collect_sidecar_payloads(
 }
 
 fn collect_local_credentials_payload(
+    config: &DesktopConfig,
     token_store: &dyn TokenStore,
-) -> Result<LocalCredentialsPayload, String> {
-    let installation_id = ensure_local_installation_id(token_store)?;
-    let personal_token = get_local_personal_token(token_store)?;
-    let owner_email = get_local_owner_email(token_store)?;
-    let owner_password =
-        get_local_owner_password(token_store)?.map(|secret| secret.expose().to_string());
-    Ok(LocalCredentialsPayload {
+) -> Result<Option<LocalCredentialsPayload>, String> {
+    let installation_id = if let Some(cfg_id) = config
+        .local_installation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_installation_id(id))
+    {
+        Some(cfg_id.to_string())
+    } else if token_store.is_available() {
+        get_local_installation_id(token_store)?
+            .map(|s| s.trim().to_string())
+            .filter(|id| is_valid_installation_id(id))
+    } else {
+        None
+    };
+
+    let Some(installation_id) = installation_id else {
+        return Ok(None);
+    };
+
+    let (personal_token, owner_email, owner_password) = if token_store.is_available() {
+        (
+            get_local_personal_token(token_store)?,
+            get_local_owner_email(token_store)?,
+            get_local_owner_password(token_store)?.map(|secret| secret.expose().to_string()),
+        )
+    } else {
+        (None, None, None)
+    };
+    Ok(Some(LocalCredentialsPayload {
         installation_id,
         personal_token,
         owner_email,
         owner_password,
-    })
+    }))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1201,7 +1378,9 @@ fn build_sidecar_init_context(
 ) -> SidecarInitContext {
     let (workspaces, granted_folders, scoped_granted_folders) =
         collect_sidecar_payloads(config, token_store);
-    let local_credentials = collect_local_credentials_payload(token_store).ok();
+    let local_credentials = collect_local_credentials_payload(config, token_store)
+        .ok()
+        .flatten();
     let byok_credentials = collect_byok_init_credentials(token_store);
     SidecarInitContext {
         app_data_dir,
@@ -1257,6 +1436,7 @@ fn persist_bootstrapped_local_credentials(
 
 fn build_local_mode_status(state: &AppState) -> LocalModeStatus {
     let pg_snapshot = state.pg_supervisor.snapshot();
+    let cluster_res = state.pg_supervisor.inspect_cluster_state();
     let local_cfg = load_local_config(state.pg_supervisor.data_dir());
     let local_rt = state
         .local_runtime
@@ -1270,16 +1450,71 @@ fn build_local_mode_status(state: &AppState) -> LocalModeStatus {
         "paired".to_string()
     };
 
+    let cluster_initialized = match &cluster_res {
+        Ok(cluster_state) => cluster_state.is_initialized(),
+        // Fail closed when data_dir cannot be inspected so UI never advertises fresh setup.
+        Err(_) => true,
+    };
+    let initialized = cluster_initialized || local_rt.external_database_url.is_some();
+    let store_available = state.token_store.is_available();
+    let has_local_keys = store_available && has_local_secrets(state.token_store.as_ref());
+    let has_installation_id = state
+        .config
+        .lock()
+        .ok()
+        .and_then(|c| c.local_installation_id.clone())
+        .is_some_and(|id| is_valid_installation_id(&id))
+        || (store_available
+            && get_local_installation_id(state.token_store.as_ref())
+                .ok()
+                .flatten()
+                .is_some_and(|id| is_valid_installation_id(&id)));
+
+    let secret_storage_backend = state.token_store.backend_kind();
+    let (secret_storage_state, secret_storage_message) = if let Some(ref cfg_err) =
+        state.config_load_error
+    {
+        (
+            SecretStorageState::RecoveryRequired,
+            Some(format!(
+                "Desktop configuration could not be loaded safely: {cfg_err}"
+            )),
+        )
+    } else if !store_available {
+        (
+            state.token_store.storage_state(),
+            state.token_store.availability_error(),
+        )
+    } else if let Err(ref cluster_err) = cluster_res {
+        (SecretStorageState::Unavailable, Some(cluster_err.clone()))
+    } else if initialized && (!has_local_keys || !has_installation_id) {
+        (
+            SecretStorageState::RecoveryRequired,
+            Some(format!(
+                "An existing Local Mode database was found at '{}', but its local secrets are not present in {}. Import your existing macOS Keychain secrets or reset secret storage recovery.",
+                pg_snapshot.data_dir.display(),
+                secret_storage_backend.display_label()
+            )),
+        )
+    } else if has_local_keys {
+        (SecretStorageState::Ready, None)
+    } else {
+        (SecretStorageState::Empty, None)
+    };
+
     LocalModeStatus {
         mode,
-        initialized: pg_snapshot.initialized || local_rt.external_database_url.is_some(),
+        initialized,
         pg_running: pg_snapshot.running,
         pg_port: pg_snapshot.port,
         local_origin: local_rt.local_origin,
         mcp_url: local_rt.mcp_url,
         node_running: local_rt.node_running,
-        has_local_keys: has_local_secrets(state.token_store.as_ref()),
+        has_local_keys,
         data_dir: pg_snapshot.data_dir.to_string_lossy().into_owned(),
+        secret_storage_backend,
+        secret_storage_state,
+        secret_storage_message,
     }
 }
 
@@ -1688,7 +1923,7 @@ pub(crate) fn upsert_paired_workspace(
             session_id: Some(fresh_session_id),
         });
     }
-    save_config(&state.config_path, &cfg)?;
+    save_state_config(state, &cfg)?;
 
     if let Ok(mut pending) = state.pending_handoffs.lock() {
         pending.remove(&id);
@@ -1939,7 +2174,7 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
                 (ws.clone(), mutated)
             };
             if needs_save {
-                let _ = save_config(&state.config_path, &cfg);
+                let _ = save_state_config(state, &cfg);
             }
             ws_cloned
         };
@@ -2121,7 +2356,7 @@ async fn desktop_unpair_workspace<R: tauri::Runtime>(
             .lock()
             .map_err(|_| "Desktop config lock poisoned".to_string())?;
         cfg.workspaces.retain(|w| w.id != workspace_id);
-        save_config(&state.config_path, &cfg)?;
+        save_state_config(&state, &cfg)?;
     }
     if let Ok(mut sync) = state.sync_states.lock() {
         sync.remove(&workspace_id);
@@ -2745,10 +2980,61 @@ async fn start_local_mode_inner(
     if state.shutting_down.load(Ordering::SeqCst) {
         return Err("Desktop application is shutting down".to_string());
     }
-    let secrets =
-        resolve_or_initialize_local_secrets(state.pg_supervisor.data_dir(), state.token_store.as_ref())?;
+    ensure_config_writable(state)?;
+    if !state.token_store.is_available() {
+        return Err(state.token_store.availability_error().unwrap_or_else(|| {
+            "Secret storage is currently unavailable; resolve recovery before starting Local Mode."
+                .to_string()
+        }));
+    }
 
     let env_db_override = local_database_url_override();
+
+    // Resolve cluster state & secrets before minting or starting PG17.
+    let (secrets, cluster_initialized) = if env_db_override.is_some() {
+        (ensure_local_secrets(state.token_store.as_ref())?, false)
+    } else {
+        let cluster_state = state.pg_supervisor.inspect_cluster_state()?;
+        let resolved = resolve_or_initialize_local_secrets(
+            state.pg_supervisor.data_dir(),
+            state.token_store.as_ref(),
+        )?;
+        (resolved, cluster_state.is_initialized())
+    };
+
+    // Ensure local_installation_id is resolved without silently minting a new ID for
+    // an already-initialized cluster (ADR 0099). When the cluster is Absent (e.g. a
+    // cloud-only user starting Local Mode for the first time), mint it now so the
+    // sidecar never falls back to the placeholder "local" ID.
+    let local_credentials = {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Desktop config lock poisoned".to_string())?;
+        if !cfg
+            .local_installation_id
+            .as_deref()
+            .is_some_and(is_valid_installation_id)
+        {
+            if let Some(vault_id) = get_local_installation_id(state.token_store.as_ref())?
+                .filter(|id| is_valid_installation_id(id))
+            {
+                cfg.local_installation_id = Some(vault_id);
+                save_state_config(state, &cfg)?;
+            } else if cluster_initialized {
+                return Err(format!(
+                    "An existing Local Mode database was found at '{}', but its local installation ID is missing from {}. Import your existing macOS Keychain secrets or reset secret storage recovery before starting Local Mode.",
+                    state.pg_supervisor.data_dir().display(),
+                    state.token_store.backend_kind().display_label()
+                ));
+            } else {
+                cfg.local_installation_id = Some(generate_installation_id()?);
+                save_state_config(state, &cfg)?;
+            }
+        }
+        collect_local_credentials_payload(&cfg, state.token_store.as_ref())?
+            .ok_or_else(|| "Failed to resolve local installation ID for Local Mode".to_string())?
+    };
 
     let (database_url, started_pg_here) = if let Some(override_url) = env_db_override {
         let secret_url = SecretString::new(override_url);
@@ -2774,7 +3060,6 @@ async fn start_local_mode_inner(
 
     let existing_cfg = load_local_config(state.pg_supervisor.data_dir());
     let effective_preferred_port = preferred_port.or(existing_cfg.preferred_web_port);
-    let local_credentials = collect_local_credentials_payload(state.token_store.as_ref())?;
 
     let sidecar_res = state
         .sidecar
@@ -3088,7 +3373,7 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
                 session_id: Some(fresh_session_id),
             });
         }
-        save_config(&state.config_path, &cfg)?;
+        save_state_config(&state, &cfg)?;
         drop(cfg);
         if let Ok(mut pending) = state.pending_handoffs.lock() {
             pending.remove(&migrated_ws_id);
@@ -3358,6 +3643,7 @@ async fn desktop_add_granted_folder<R: tauri::Runtime>(
     member_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     assert_main_cockpit_caller(&webview)?;
+    ensure_config_writable(&state)?;
 
     let (returned, legacy_all, scoped_all) = {
         let mut cfg = state
@@ -3468,6 +3754,7 @@ async fn desktop_prepare_clone_folder<R: tauri::Runtime>(
     member_id: Option<String>,
 ) -> Result<PrepareCloneFolderResult, String> {
     assert_main_cockpit_caller(&webview)?;
+    ensure_config_writable(&state)?;
 
     let (result, legacy_all, scoped_all) = {
         let mut cfg = state
@@ -3505,6 +3792,7 @@ async fn desktop_remove_granted_folder<R: tauri::Runtime>(
     member_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     assert_main_cockpit_caller(&webview)?;
+    ensure_config_writable(&state)?;
     let (returned, legacy_all, scoped_all) = {
         let mut cfg = state
             .config
@@ -3648,7 +3936,7 @@ async fn desktop_set_provider_overrides<R: tauri::Runtime>(
             .lock()
             .map_err(|_| "Desktop config lock poisoned".to_string())?;
         cfg.provider_overrides = validated.clone();
-        save_config(&state.config_path, &cfg)?;
+        save_state_config(&state, &cfg)?;
     }
     state.sidecar.set_provider_overrides(validated.clone());
 
@@ -3752,7 +4040,7 @@ fn desktop_set_notification_prefs<R: tauri::Runtime>(
     if let Some(keep) = keep_running_in_tray {
         cfg.keep_running_in_tray = keep;
     }
-    save_config(&state.config_path, &cfg)?;
+    save_state_config(&state, &cfg)?;
     Ok(DesktopPrefsResponse {
         prefs: cfg.notifications.clone(),
         keep_running_in_tray: cfg.keep_running_in_tray,
@@ -3835,6 +4123,126 @@ async fn desktop_delete_byok_credential<R: tauri::Runtime>(
     let creds_map = collect_byok_credentials_map(state.token_store.as_ref());
     state.sidecar.push_byok_credentials(creds_map).await?;
     Ok(())
+}
+
+#[tauri::command]
+async fn desktop_import_legacy_keychain_secrets<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<LegacyImportResult, String> {
+    assert_main_cockpit_caller(&webview)?;
+    let _local_guard = state.local_mode_lock.lock().await;
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return Err("Desktop application is shutting down".to_string());
+    }
+    ensure_config_writable(&state)?;
+    if !state.token_store.is_available() {
+        return Err(state.token_store.availability_error().unwrap_or_else(|| {
+            "Active secret store is unavailable; resolve recovery before importing legacy Keychain secrets."
+                .to_string()
+        }));
+    }
+
+    let (known_workspace_ids, existing_config_id) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Desktop config lock poisoned".to_string())?;
+        let ids: Vec<String> = cfg.workspaces.iter().map(|w| w.id.clone()).collect();
+        (ids, cfg.local_installation_id.clone())
+    };
+
+    let token_store = Arc::clone(&state.token_store);
+    let import_res = tokio::task::spawn_blocking(move || {
+        let legacy_reader = OsLegacyKeyringReader::new();
+        import_legacy_keychain_into_store(
+            &legacy_reader,
+            token_store.as_ref(),
+            &known_workspace_ids,
+            existing_config_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Legacy Keychain import task failed: {e}"))??;
+
+    if let Some(ref imported_id) = import_res.imported_installation_id
+        && is_valid_installation_id(imported_id)
+    {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Desktop config lock poisoned".to_string())?;
+        if cfg.local_installation_id.is_none() {
+            cfg.local_installation_id = Some(imported_id.clone());
+            save_state_config(&state, &cfg)?;
+        }
+    }
+
+    if state.sidecar.is_running().await {
+        let _ = sync_sidecar(&state).await;
+        let creds_map = collect_byok_credentials_map(state.token_store.as_ref());
+        let _ = state.sidecar.push_byok_credentials(creds_map).await;
+    }
+
+    Ok(import_res)
+}
+
+#[tauri::command]
+async fn desktop_reset_secret_storage_recovery<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppState>>,
+    confirm: bool,
+) -> Result<SecretStorageRecoveryResetResult, String> {
+    assert_main_cockpit_caller(&webview)?;
+    if !confirm {
+        return Err(
+            "Explicit confirmation is required to reset secret storage recovery".to_string(),
+        );
+    }
+    let _local_guard = state.local_mode_lock.lock().await;
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return Err("Desktop application is shutting down".to_string());
+    }
+    if is_local_mode_active(&state) {
+        return Err("Stop Local Mode before resetting secret storage recovery".to_string());
+    }
+    ensure_config_writable(&state)?;
+
+    let cluster_state = state.pg_supervisor.inspect_cluster_state();
+    let cluster_absent = matches!(cluster_state, Ok(PgClusterState::Absent));
+    let cluster_initialized = matches!(cluster_state, Ok(ref s) if s.is_initialized());
+    let store_available = state.token_store.is_available();
+
+    {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Desktop config lock poisoned".to_string())?;
+        cfg.secret_storage_backend = None;
+        if store_available && cluster_absent && cfg.local_installation_id.is_none() {
+            cfg.local_installation_id = Some(generate_installation_id()?);
+        }
+        save_state_config(&state, &cfg)?;
+    }
+
+    let relaunch_required = !store_available;
+    let message = if relaunch_required {
+        "Cleared the saved secret storage backend pin. Relaunch OwnEverything Desktop to start fresh on this build's secret store (existing paired workspace tokens and BYOK keys will need to be re-entered or re-imported).".to_string()
+    } else if cluster_initialized && !has_local_secrets(state.token_store.as_ref()) {
+        format!(
+            "Cleared the saved secret storage backend pin. Your existing PostgreSQL database at '{}' still requires its original local keys; import legacy Keychain secrets or archive/move that data directory before re-initializing Local Mode.",
+            state.pg_supervisor.data_dir().display()
+        )
+    } else {
+        "Secret storage recovery state has been reset. You can continue setting up Local Mode or pairing workspaces.".to_string()
+    };
+
+    Ok(SecretStorageRecoveryResetResult {
+        ok: true,
+        relaunch_required,
+        message,
+        status: build_local_mode_status(&state),
+    })
 }
 
 fn open_url_in_os_browser(url: &str) -> Result<(), String> {
@@ -4290,6 +4698,10 @@ impl TokenStore for SmokeEphemeralTokenStore {
         map.remove(workspace_id);
         Ok(())
     }
+
+    fn backend_kind(&self) -> SecretStorageBackendKind {
+        SecretStorageBackendKind::LocalFile
+    }
 }
 
 async fn http_get_health_status(origin: &str) -> Result<(u16, String), String> {
@@ -4524,6 +4936,7 @@ pub fn run() {
             keep_awake: KeepAwakeManager::default(),
             instance_lock: Mutex::new(None),
             config_path,
+            config_load_error: None,
             resource_dir,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -4582,15 +4995,22 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let app_handle = app.handle().clone();
+            let data_dir = resolve_data_dir();
             let config_dir = app
                 .path()
                 .app_config_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("owneverything-desktop"));
+                .unwrap_or_else(|_| data_dir.clone());
             let config_path = config_dir.join("paired-desktop.json");
-            let initial_config = load_config(&config_path);
+            let (mut initial_config, config_load_error) = match load_config_checked(&config_path) {
+                Ok(Some(cfg)) => (cfg, None),
+                Ok(None) => (DesktopConfig::default(), None),
+                Err(err) => {
+                    eprintln!("OwnEverything Desktop: {err}");
+                    (DesktopConfig::default(), Some(err))
+                }
+            };
             let resource_dir = app.path().resource_dir().ok();
             let sidecar_script = SidecarSupervisor::resolve_script_path(resource_dir.as_deref());
-            let data_dir = resolve_data_dir();
             let app_data_dir = app
                 .path()
                 .app_data_dir()
@@ -4610,6 +5030,51 @@ pub fn run() {
                     return Err(Box::new(err));
                 }
             };
+
+            let token_store: Arc<dyn TokenStore> = if let Some(ref cfg_err) = config_load_error {
+                Arc::new(UnavailableTokenStore::new(
+                    SecretStorageBackendKind::OsKeychain,
+                    SecretStorageState::RecoveryRequired,
+                    format!(
+                        "Desktop configuration could not be loaded safely; refusing to initialize or migrate secrets: {cfg_err}"
+                    ),
+                ))
+            } else {
+                let bootstrap = initialize_platform_token_store(
+                    &app_data_dir,
+                    initial_config.secret_storage_backend,
+                    cfg!(any(debug_assertions, test)),
+                );
+                if bootstrap.should_persist_pin {
+                    initial_config.secret_storage_backend = Some(bootstrap.resolved_backend);
+                    match save_config(&config_path, &initial_config) {
+                        Ok(()) => {
+                            if let Some(ref source_path) =
+                                bootstrap.pending_source_file_to_unlink_after_pin
+                            {
+                                finalize_file_vault_migration_cleanup(source_path);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "OwnEverything Desktop: failed to persist secret storage backend pin (preserving any migrated source vault): {err}"
+                            );
+                        }
+                    }
+                }
+                bootstrap.store
+            };
+
+            if config_load_error.is_none()
+                && resolve_startup_local_installation_id(
+                    &mut initial_config,
+                    token_store.as_ref(),
+                    &data_dir,
+                    &app_data_dir,
+                )
+            {
+                let _ = save_config(&config_path, &initial_config);
+            }
 
             let state_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::new(Mutex::new(None));
             let state_slot_cb = Arc::clone(&state_slot);
@@ -4633,12 +5098,13 @@ pub fn run() {
                 sync_states: Mutex::new(HashMap::new()),
                 local_runtime: Mutex::new(LocalRuntimeState::default()),
                 local_mode_lock: tokio::sync::Mutex::new(()),
-                token_store: Arc::new(KeyringTokenStore::new()),
+                token_store,
                 sidecar,
                 pg_supervisor: PgSupervisor::new(data_dir.clone(), resource_dir.clone()),
                 keep_awake: KeepAwakeManager::default(),
                 instance_lock: Mutex::new(Some(instance_lock_guard)),
                 config_path,
+                config_load_error,
                 resource_dir,
                 explicit_quit: AtomicBool::new(false),
                 shutting_down: AtomicBool::new(false),
@@ -4868,6 +5334,8 @@ pub fn run() {
             desktop_list_byok_credentials,
             desktop_set_byok_credential,
             desktop_delete_byok_credential,
+            desktop_import_legacy_keychain_secrets,
+            desktop_reset_secret_storage_recovery,
         ])
         .build(desktop_context())
         .expect("error while building OwnEverything Desktop");
@@ -5019,6 +5487,7 @@ mod tests {
             keep_awake: KeepAwakeManager::default(),
             instance_lock: Mutex::new(None),
             config_path: PathBuf::from("paired-desktop.json"),
+            config_load_error: None,
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -5083,6 +5552,7 @@ mod tests {
             keep_awake: KeepAwakeManager::default(),
             instance_lock: Mutex::new(None),
             config_path: temp_root.join("paired-desktop.json"),
+            config_load_error: None,
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -5136,6 +5606,8 @@ mod tests {
                 super::desktop_list_byok_credentials,
                 super::desktop_set_byok_credential,
                 super::desktop_delete_byok_credential,
+                super::desktop_import_legacy_keychain_secrets,
+                super::desktop_reset_secret_storage_recovery,
             ])
             .build(super::desktop_context())
             .expect("mock tauri app builds cleanly")
@@ -5702,6 +6174,14 @@ mod tests {
             (
                 "desktop_delete_byok_credential",
                 tauri::ipc::InvokeBody::Json(serde_json::json!({ "providerId": "openai" })),
+            ),
+            (
+                "desktop_import_legacy_keychain_secrets",
+                tauri::ipc::InvokeBody::default(),
+            ),
+            (
+                "desktop_reset_secret_storage_recovery",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "confirm": true })),
             ),
         ]);
         assert_eq!(
@@ -6277,16 +6757,26 @@ mod tests {
     #[test]
     fn local_credentials_roundtrip_and_strip_bootstrapped_credentials_from_result() {
         use crate::keychain::{
-            get_local_installation_id, get_local_owner_email, get_local_owner_password,
+            generate_installation_id, get_local_owner_email, get_local_owner_password,
             get_local_personal_token,
         };
 
         let store = InMemoryTokenStore::default();
-        let initial = collect_local_credentials_payload(&store).unwrap();
-        assert!(!initial.installation_id.is_empty());
+        let fresh_id = generate_installation_id().unwrap();
+        let cfg = DesktopConfig {
+            local_installation_id: Some(fresh_id.clone()),
+            ..DesktopConfig::default()
+        };
+        let initial = collect_local_credentials_payload(&cfg, &store)
+            .unwrap()
+            .expect("config installation_id should yield credentials payload");
+        assert_eq!(initial.installation_id, fresh_id);
         assert_eq!(initial.personal_token, None);
         assert_eq!(initial.owner_email, None);
         assert_eq!(initial.owner_password, None);
+
+        // Read-only: must not write local_installation_id into secret storage.
+        assert_eq!(crate::keychain::get_local_installation_id(&store).unwrap(), None);
 
         let mut sidecar_result = serde_json::json!({
             "ok": true,
@@ -6302,11 +6792,7 @@ mod tests {
         // Credentials must be stripped from result immediately
         assert!(sidecar_result.get("bootstrappedLocalCredentials").is_none());
 
-        // Persisted cleanly in Keychain under dedicated local:* keys
-        assert_eq!(
-            get_local_installation_id(&store).unwrap(),
-            Some(initial.installation_id.clone())
-        );
+        // Persisted cleanly in secret storage under dedicated local:* keys
         assert_eq!(
             get_local_personal_token(&store).unwrap(),
             Some("oe_user_local_bootstrapped_123".to_string())
@@ -6325,7 +6811,7 @@ mod tests {
         let ctx = build_sidecar_init_context(
             PathBuf::from("/tmp/app-data"),
             PathBuf::from("/tmp/data"),
-            &DesktopConfig::default(),
+            &cfg,
             &store,
         );
         let creds = ctx.local_credentials.expect("local credentials included");
@@ -7559,6 +8045,7 @@ rl.on("line", (line) => {{
             keep_awake: KeepAwakeManager::default(),
             instance_lock: Mutex::new(None),
             config_path: temp_root.join("paired-desktop.json"),
+            config_load_error: None,
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -7701,6 +8188,7 @@ rl.on("line", (line) => {{
             keep_awake: KeepAwakeManager::default(),
             instance_lock: Mutex::new(None),
             config_path: temp_root.join("paired-desktop.json"),
+            config_load_error: None,
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -7907,6 +8395,7 @@ rl.on("line", (line) => {{
             keep_awake: KeepAwakeManager::default(),
             instance_lock: Mutex::new(None),
             config_path: temp_root.join("paired-desktop.json"),
+            config_load_error: None,
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -7955,5 +8444,343 @@ rl.on("line", (line) => {{
         }
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn load_config_checked_and_atomic_save_config_preserve_corrupt_files() {
+        use crate::keychain::SecretStorageBackendKind;
+
+        let base = std::env::temp_dir().join(format!(
+            "oe-config-durability-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("paired-desktop.json");
+
+        // Missing file -> Ok(None)
+        assert!(super::load_config_checked(&cfg_path).unwrap().is_none());
+
+        // Atomic save + round-trip of installation ID and backend pin
+        let original_id = crate::keychain::generate_installation_id().unwrap();
+        let cfg = DesktopConfig {
+            local_installation_id: Some(original_id.clone()),
+            secret_storage_backend: Some(SecretStorageBackendKind::OsKeychain),
+            ..DesktopConfig::default()
+        };
+        super::save_config(&cfg_path, &cfg).unwrap();
+        let loaded = super::load_config_checked(&cfg_path)
+            .unwrap()
+            .expect("saved config should load");
+        assert_eq!(loaded.local_installation_id.as_deref(), Some(original_id.as_str()));
+        assert_eq!(
+            loaded.secret_storage_backend,
+            Some(SecretStorageBackendKind::OsKeychain)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Corrupt JSON -> Err (never silently defaulted)
+        std::fs::write(&cfg_path, "{broken json").unwrap();
+        let err = super::load_config_checked(&cfg_path).unwrap_err();
+        assert!(err.contains("Corrupted desktop config"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_startup_local_installation_id_defers_on_prior_evidence_and_adopts_vault_id() {
+        use crate::keychain::{
+            LOCAL_INSTALLATION_ID_KEY, SecretStorageBackendKind, SecretStorageState, TokenStore,
+            UnavailableTokenStore, generate_installation_id, is_valid_installation_id,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "oe-resolve-install-id-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fresh_data = base.join("fresh-data");
+        let fresh_app = base.join("fresh-app");
+        std::fs::create_dir_all(&fresh_data).unwrap();
+        std::fs::create_dir_all(&fresh_app).unwrap();
+
+        // 1. Fresh install with available store mints a valid UUID
+        let store = InMemoryTokenStore::with_backend(SecretStorageBackendKind::LocalFile);
+        let mut cfg = DesktopConfig::default();
+        assert!(super::resolve_startup_local_installation_id(
+            &mut cfg,
+            &store,
+            &fresh_data,
+            &fresh_app
+        ));
+        let minted = cfg.local_installation_id.clone().expect("minted UUID");
+        assert!(is_valid_installation_id(&minted));
+
+        // 2. Subsequent startup preserves existing valid ID without modifying config
+        assert!(!super::resolve_startup_local_installation_id(
+            &mut cfg,
+            &store,
+            &fresh_data,
+            &fresh_app
+        ));
+        assert_eq!(cfg.local_installation_id.as_deref(), Some(minted.as_str()));
+
+        // 3. Valid ID present in active vault is adopted into config even if cluster exists
+        let vault_id = generate_installation_id().unwrap();
+        store.set_token(LOCAL_INSTALLATION_ID_KEY, &vault_id).unwrap();
+        let pg_dir = base.join("existing-pg");
+        std::fs::create_dir_all(pg_dir.join("pg17").join("cluster")).unwrap();
+        std::fs::write(pg_dir.join("pg17").join("cluster").join("PG_VERSION"), "17\n").unwrap();
+        let mut cfg_adopt = DesktopConfig::default();
+        assert!(super::resolve_startup_local_installation_id(
+            &mut cfg_adopt,
+            &store,
+            &pg_dir,
+            &fresh_app
+        ));
+        assert_eq!(
+            cfg_adopt.local_installation_id.as_deref(),
+            Some(vault_id.as_str())
+        );
+
+        // 4. Existing PG cluster with empty store MUST defer minting (None) to avoid orphaning
+        let empty_store = InMemoryTokenStore::with_backend(SecretStorageBackendKind::LocalFile);
+        let mut cfg_pg_defer = DesktopConfig::default();
+        assert!(!super::resolve_startup_local_installation_id(
+            &mut cfg_pg_defer,
+            &empty_store,
+            &pg_dir,
+            &fresh_app
+        ));
+        assert_eq!(cfg_pg_defer.local_installation_id, None);
+
+        // 5. Existing threads.db with empty store MUST also defer minting
+        let threads_app = base.join("threads-app");
+        std::fs::create_dir_all(&threads_app).unwrap();
+        std::fs::write(threads_app.join("threads.db"), "sqlite").unwrap();
+        let mut cfg_threads_defer = DesktopConfig::default();
+        assert!(!super::resolve_startup_local_installation_id(
+            &mut cfg_threads_defer,
+            &empty_store,
+            &fresh_data,
+            &threads_app
+        ));
+        assert_eq!(cfg_threads_defer.local_installation_id, None);
+
+        // 6. Unavailable token store defers minting even on fresh directories
+        let unavail = UnavailableTokenStore::new(
+            SecretStorageBackendKind::OsKeychain,
+            SecretStorageState::RecoveryRequired,
+            "pinned".to_string(),
+        );
+        let mut cfg_unavail = DesktopConfig::default();
+        assert!(!super::resolve_startup_local_installation_id(
+            &mut cfg_unavail,
+            &unavail,
+            &fresh_data,
+            &fresh_app
+        ));
+        assert_eq!(cfg_unavail.local_installation_id, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_mode_status_reports_backend_and_recovery_required_states() {
+        use crate::keychain::{
+            SecretStorageBackendKind, SecretStorageState, UnavailableTokenStore,
+            generate_installation_id,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "oe-status-states-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Fresh empty store -> Empty
+        let state = create_test_app_state(&base);
+        let st_empty = build_local_mode_status(&state);
+        assert_eq!(st_empty.secret_storage_backend, SecretStorageBackendKind::LocalFile);
+        assert_eq!(st_empty.secret_storage_state, SecretStorageState::Empty);
+        assert!(!st_empty.initialized);
+        assert!(!st_empty.has_local_keys);
+
+        // 2. Existing PG16 cluster without keys -> initialized=true, RecoveryRequired
+        let pg16_dir = base.join("data").join("pg16").join("cluster");
+        std::fs::create_dir_all(&pg16_dir).unwrap();
+        std::fs::write(pg16_dir.join("PG_VERSION"), "16\n").unwrap();
+        let st_recovery = build_local_mode_status(&state);
+        assert!(st_recovery.initialized);
+        assert!(!st_recovery.has_local_keys);
+        assert_eq!(st_recovery.secret_storage_state, SecretStorageState::RecoveryRequired);
+        assert!(st_recovery.secret_storage_message.is_some());
+
+        // 3. Keys present but missing installation ID on initialized cluster -> still RecoveryRequired
+        ensure_local_secrets(state.token_store.as_ref()).unwrap();
+        let st_missing_id = build_local_mode_status(&state);
+        assert!(st_missing_id.has_local_keys);
+        assert_eq!(st_missing_id.secret_storage_state, SecretStorageState::RecoveryRequired);
+
+        // 4. Both keys and valid installation ID -> Ready
+        state.config.lock().unwrap().local_installation_id =
+            Some(generate_installation_id().unwrap());
+        let st_ready = build_local_mode_status(&state);
+        assert_eq!(st_ready.secret_storage_state, SecretStorageState::Ready);
+        assert!(st_ready.secret_storage_message.is_none());
+
+        // 5. UnavailableTokenStore propagates its backend + state + error
+        let unavail_state = Arc::new(AppState {
+            config: Mutex::new(DesktopConfig::default()),
+            sync_states: Mutex::new(HashMap::new()),
+            local_runtime: Mutex::new(LocalRuntimeState::default()),
+            local_mode_lock: tokio::sync::Mutex::new(()),
+            token_store: Arc::new(UnavailableTokenStore::new(
+                SecretStorageBackendKind::DataProtectionKeychain,
+                SecretStorageState::RecoveryRequired,
+                "entitlement missing".to_string(),
+            )),
+            sidecar: SidecarSupervisor::new(PathBuf::from("sidecar/index.ts"), Arc::new(|_, _| {})),
+            pg_supervisor: PgSupervisor::new(base.join("empty-data"), None),
+            keep_awake: KeepAwakeManager::default(),
+            instance_lock: Mutex::new(None),
+            config_path: base.join("paired-desktop.json"),
+            config_load_error: None,
+            resource_dir: None,
+            explicit_quit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            tray_available: AtomicBool::new(false),
+            notification_cooldowns: Mutex::new(HashMap::new()),
+            attention_count: AtomicUsize::new(0),
+            tray_handles: Mutex::new(None),
+            oauth_flow: Mutex::new(None),
+            workspace_policies: Mutex::new(HashMap::new()),
+            active_webview_sessions: Mutex::new(HashMap::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
+            active_handoff_verifiers: Arc::new(Mutex::new(HashMap::new())),
+        });
+        let st_unavail = build_local_mode_status(&unavail_state);
+        assert_eq!(
+            st_unavail.secret_storage_backend,
+            SecretStorageBackendKind::DataProtectionKeychain
+        );
+        assert_eq!(st_unavail.secret_storage_state, SecretStorageState::RecoveryRequired);
+        assert_eq!(
+            st_unavail.secret_storage_message.as_deref(),
+            Some("entitlement missing")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desktop_reset_secret_storage_recovery_requires_confirm_clears_pin_and_preserves_pg() {
+        use crate::keychain::{SecretStorageBackendKind, is_valid_installation_id};
+
+        let base = std::env::temp_dir().join(format!(
+            "oe-reset-recovery-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        struct TestWebview(tauri::Webview<tauri::test::MockRuntime>);
+        impl AsRef<tauri::Webview<tauri::test::MockRuntime>> for TestWebview {
+            fn as_ref(&self) -> &tauri::Webview<tauri::test::MockRuntime> {
+                &self.0
+            }
+        }
+
+        let state = create_test_app_state(&base);
+        state.config.lock().unwrap().secret_storage_backend =
+            Some(SecretStorageBackendKind::OsKeychain);
+        let app = build_mock_cockpit_app(Arc::clone(&state));
+        let main_window = tauri::window::WindowBuilder::new(&app, "main")
+            .inner_size(1220.0, 820.0)
+            .build()
+            .unwrap();
+        let main_wv = TestWebview(
+            main_window
+                .add_child(
+                    tauri::webview::WebviewBuilder::new(
+                        "main",
+                        tauri::WebviewUrl::App("index.html".into()),
+                    ),
+                    tauri::LogicalPosition::new(0.0, 0.0),
+                    tauri::LogicalSize::new(1220.0, 820.0),
+                )
+                .unwrap(),
+        );
+        let local_ipc_url: url::Url = if cfg!(any(windows, target_os = "android")) {
+            "https://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        }
+        .parse()
+        .unwrap();
+
+        // confirm=false must be rejected
+        let rejected = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_reset_secret_storage_recovery".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({ "confirm": false })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(rejected.is_err());
+
+        // confirm=true on absent cluster clears pin AND mints a valid local_installation_id
+        let ok = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_reset_secret_storage_recovery".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url,
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({ "confirm": true })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("confirmed recovery reset should succeed");
+        let parsed = ok
+            .deserialize::<super::SecretStorageRecoveryResetResult>()
+            .unwrap();
+        assert!(parsed.ok);
+        assert!(!parsed.relaunch_required);
+
+        let saved = super::load_config(&state.config_path);
+        assert_eq!(saved.secret_storage_backend, None);
+        assert!(
+            saved
+                .local_installation_id
+                .as_deref()
+                .is_some_and(is_valid_installation_id)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

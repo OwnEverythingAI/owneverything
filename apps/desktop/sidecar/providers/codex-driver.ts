@@ -125,7 +125,7 @@ export function inspectCodexAuthJson(authJsonPath: string): {
         authenticated: false,
         authStatus: "unauthenticated",
         authMessage:
-          "Sign in to Codex (`codex login`) or configure ~/.codex/auth.json.",
+          "Sign in to Codex with file auth storage (`codex login`) or configure ~/.codex/auth.json.",
       };
     }
     const raw = fs.readFileSync(authJsonPath, "utf8");
@@ -1099,8 +1099,16 @@ export function buildIsolatedCodexConfigToml(params: {
   readonly capabilityProfile: CapabilityProfile;
   readonly gatewayUrl?: string | null;
   readonly hasGatewayToken: boolean;
+  readonly bearerTokenEnvVar?: string;
 }): string {
-  const lines: string[] = [];
+  const bearerTokenEnvVar = params.bearerTokenEnvVar ?? "OE_GATEWAY_TOKEN";
+  const lines: string[] = [
+    // Keep both CLI auth and MCP OAuth strictly file-backed inside CODEX_HOME so
+    // isolated HOME environments never invoke macOS Keychain (ADR 0099).
+    'cli_auth_credentials_store = "file"',
+    'mcp_oauth_credentials_store = "file"',
+    "",
+  ];
 
   if (
     params.capabilityProfile === "business" ||
@@ -1153,7 +1161,7 @@ export function buildIsolatedCodexConfigToml(params: {
       "",
       "[mcp_servers.owneverything]",
       `url = ${JSON.stringify(params.gatewayUrl)}`,
-      'bearer_token_env_var = "OE_GATEWAY_TOKEN"',
+      `bearer_token_env_var = ${JSON.stringify(bearerTokenEnvVar)}`,
     );
   }
 

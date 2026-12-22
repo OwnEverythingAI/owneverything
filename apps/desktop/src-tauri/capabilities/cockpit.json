@@ -38,6 +38,8 @@
     "allow-desktop-set-attention-badge",
     "allow-desktop-list-byok-credentials",
     "allow-desktop-set-byok-credential",
-    "allow-desktop-delete-byok-credential"
+    "allow-desktop-delete-byok-credential",
+    "allow-desktop-import-legacy-keychain-secrets",
+    "allow-desktop-reset-secret-storage-recovery"
   ]
 }

@@ -51,6 +51,7 @@ import {
   type GitStatusResult,
   type InlineView,
   type InlineWebviewBounds,
+  type LegacyImportResult,
   type LocalApprovalMode,
   type LocalModeStatus,
   type NotificationClickedPayload,
@@ -58,6 +59,7 @@ import {
   type OAuthFlowState,
   type OAuthPairingStartResult,
   type OAuthPairingStateEvent,
+  type SecretStorageRecoveryResetResult,
   type OperationState,
   type OptimisticUserMessage,
   type PairWorkspaceInput,
@@ -515,6 +517,10 @@ export interface CockpitTransport {
     apiKey: string,
   ): Promise<ByokCredentialStatus>;
   deleteByokCredential(providerId: ByokProviderId): Promise<void>;
+  importLegacyKeychainSecrets?(): Promise<LegacyImportResult>;
+  resetSecretStorageRecovery?(
+    confirm: boolean,
+  ): Promise<SecretStorageRecoveryResetResult>;
 }
 
 const defaultTransport: CockpitTransport = {
@@ -561,6 +567,9 @@ const defaultTransport: CockpitTransport = {
     desktopIpc.setByokCredential(providerId, apiKey),
   deleteByokCredential: (providerId) =>
     desktopIpc.deleteByokCredential(providerId),
+  importLegacyKeychainSecrets: () => desktopIpc.importLegacyKeychainSecrets(),
+  resetSecretStorageRecovery: (confirm) =>
+    desktopIpc.resetSecretStorageRecovery(confirm),
 };
 
 export interface CreateCockpitStoreOptions {
@@ -1896,6 +1905,8 @@ export function createCockpitStore(
     scheduleDeltaFlush();
   };
 
+  const LAZY_CLI_PROVIDER_IDS = new Set(["agy", "gemini", "claude", "codex"]);
+
   const resolveThreadProviderId = (
     thread: ThreadSummary | null | undefined,
   ): string | null => {
@@ -1905,6 +1916,52 @@ export function createCockpitStore(
       return envProv.trim();
     }
     return thread.providerId ?? null;
+  };
+
+  const resolveStartupProviderDiscoveryIds = (
+    snapshot: CockpitState,
+    wsId: string | null,
+  ): string[] => {
+    const targets = new Set<string>();
+    for (const id of snapshot.providerOrder) {
+      if (!LAZY_CLI_PROVIDER_IDS.has(id)) {
+        targets.add(id);
+      }
+    }
+    const activeTid = wsId ? snapshot.activeThreadIdByWorkspace[wsId] : null;
+    const activeThread = activeTid ? snapshot.threadsById[activeTid] : undefined;
+    const activeProvider =
+      (activeTid
+        ? snapshot.composerSelectionByThreadId[activeTid]?.providerId
+        : undefined) ??
+      resolveThreadProviderId(activeThread) ??
+      (wsId ? snapshot.draftComposerByWorkspace[wsId]?.providerId : undefined) ??
+      (wsId ? snapshot.defaultsByWorkspace[wsId]?.providerId : undefined) ??
+      snapshot.providerOrder[0];
+    if (activeProvider && snapshot.providersById[activeProvider]) {
+      targets.add(activeProvider);
+    }
+    return Array.from(targets);
+  };
+
+  const inFlightLazyCatalog = new Set<string>();
+  const scheduleLazyProviderCatalog = (
+    providerId: string | null | undefined,
+  ): void => {
+    if (!transport.isTauri()) return;
+    const id = providerId?.trim();
+    if (!id) return;
+    if (!state.providersById[id]) return;
+    const existing = state.providerCatalogs[id];
+    if (existing && !existing.stale) return;
+    if (inFlightLazyCatalog.has(id)) return;
+    inFlightLazyCatalog.add(id);
+    void actions
+      .refreshProviderCatalog(id)
+      .catch(() => {})
+      .finally(() => {
+        inFlightLazyCatalog.delete(id);
+      });
   };
 
   const applySnapshotToState = (
@@ -3296,11 +3353,7 @@ export function createCockpitStore(
       await runOperation("init", async () => {
         await Promise.all([
           actions.refreshConnections(),
-          actions.refreshProviders().then(() => {
-            void actions.refreshProviderCatalog().catch(() => {});
-          }),
-          actions.probeProviders().catch(() => {}),
-          actions.refreshProviderUsage("agy").catch(() => null),
+          actions.refreshProviders(),
           actions.refreshNotificationPrefs().catch(() => null),
           actions.refreshByokCredentials().catch(() => []),
         ]);
@@ -3328,7 +3381,7 @@ export function createCockpitStore(
           ]);
           await actions.refreshThreads(wsId);
           await actions.subscribeWorkspace(wsId).catch(() => null);
-          void loadWorkspaceDraftAndDefaults(wsId).catch(() => null);
+          await loadWorkspaceDraftAndDefaults(wsId).catch(() => null);
           const activeTid =
             state.composeModeByWorkspace[wsId] === "draft"
               ? null
@@ -3362,6 +3415,12 @@ export function createCockpitStore(
           await actions.refreshOperationalLists();
         }
         await actions.refreshApprovalsAcrossWorkspaces().catch(() => {});
+        // Lazily discover only non-CLI providers and the active provider on boot
+        // so inactive external CLIs (e.g. agy while on Codex) are never spawned
+        // unprompted (ADR 0099).
+        for (const pid of resolveStartupProviderDiscoveryIds(state, wsId)) {
+          scheduleLazyProviderCatalog(pid);
+        }
       });
     },
 
@@ -3881,6 +3940,7 @@ export function createCockpitStore(
         const res = await transport.threadRpc<{
           providers: DriverCapabilities[];
           catalogs?: Readonly<Record<string, ProviderModelDiscoveryEntry>>;
+          overrides?: ProviderOverridesMap;
         }>("provider.list", {});
         if (reqSeq < appliedAllCatalogSeq) return;
         const providersList = res.providers ?? [];
@@ -3902,6 +3962,10 @@ export function createCockpitStore(
           }
           const nextCatalogs = { ...prev.providerCatalogs };
           const nextHealth = { ...prev.providerHealthById };
+          const nextOverrides: ProviderOverridesMap = {
+            ...prev.providerOverrides,
+            ...(res.overrides ?? {}),
+          };
           let catalogsUpdated = false;
           if (res.catalogs) {
             for (const [id, entry] of Object.entries(res.catalogs)) {
@@ -3919,6 +3983,7 @@ export function createCockpitStore(
             providersById,
             providerOrder,
             providerHealthById: nextHealth,
+            providerOverrides: nextOverrides,
             ...(catalogsUpdated ? { providerCatalogs: nextCatalogs } : {}),
           };
         });
@@ -4661,6 +4726,7 @@ export function createCockpitStore(
       const switchSeqAtStart = workspaceSwitchSeq;
       const selectSeq = ++threadSelectSeq;
       const existingThread = state.threadsById[threadId];
+      scheduleLazyProviderCatalog(resolveThreadProviderId(existingThread));
       const existingVs = state.viewStateByThread[threadId];
       const prevWs =
         existingThread?.workspaceConnectionId ?? state.activeWorkspaceId;
@@ -5908,6 +5974,9 @@ export function createCockpitStore(
           },
         };
       });
+      if (patch.providerId !== undefined) {
+        scheduleLazyProviderCatalog(patch.providerId);
+      }
     },
 
     updateDraftComposer(
@@ -6007,6 +6076,9 @@ export function createCockpitStore(
           },
         };
       });
+      if (patch.providerId !== undefined) {
+        scheduleLazyProviderCatalog(patch.providerId);
+      }
 
       if (!transport.isTauri()) return;
       const prevTimer = pendingDraftComposerTimers.get(wsId);
@@ -8753,6 +8825,40 @@ export function createCockpitStore(
       });
     },
 
+    async importLegacyKeychainSecrets(): Promise<LegacyImportResult> {
+      return runOperation("secrets:importLegacy", async () => {
+        const fn =
+          transport.importLegacyKeychainSecrets ??
+          (() => desktopIpc.importLegacyKeychainSecrets());
+        const result = await fn();
+        await Promise.allSettled([
+          actions.refreshConnections(),
+          actions.refreshByokCredentials(),
+        ]);
+        const summary =
+          result.importedKeys > 0
+            ? `Imported ${result.importedKeys} secret${result.importedKeys === 1 ? "" : "s"} from legacy macOS Keychain.`
+            : "No new secrets found to import from legacy macOS Keychain.";
+        actions.showToast(summary);
+        return result;
+      });
+    },
+
+    async resetSecretStorageRecovery(
+      confirm: boolean,
+    ): Promise<SecretStorageRecoveryResetResult> {
+      return runOperation("secrets:resetRecovery", async () => {
+        const fn =
+          transport.resetSecretStorageRecovery ??
+          ((c: boolean) => desktopIpc.resetSecretStorageRecovery(c));
+        const result = await fn(confirm);
+        setState((prev) => ({ ...prev, localStatus: result.status }));
+        await actions.refreshConnections().catch(() => {});
+        actions.showToast(result.message);
+        return result;
+      });
+    },
+
     async addGrantedFolder(
       workspaceId?: string,
       memberIdOverride?: string,
@@ -10065,9 +10171,9 @@ export function createCockpitStore(
         const saved = await transport.setByokCredential(providerId, apiKey);
         await Promise.allSettled([
           actions.refreshByokCredentials(),
-          actions.probeProviders(),
+          actions.probeProviders("byok"),
           actions.refreshProviders(),
-          actions.refreshProviderCatalog(undefined, true),
+          actions.refreshProviderCatalog("byok", true),
         ]);
         return saved;
       });
@@ -10078,9 +10184,9 @@ export function createCockpitStore(
         await transport.deleteByokCredential(providerId);
         await Promise.allSettled([
           actions.refreshByokCredentials(),
-          actions.probeProviders(),
+          actions.probeProviders("byok"),
           actions.refreshProviders(),
-          actions.refreshProviderCatalog(undefined, true),
+          actions.refreshProviderCatalog("byok", true),
         ]);
       });
     },
@@ -10309,14 +10415,32 @@ export function createCockpitStore(
       overrides: ProviderOverridesMap,
     ): Promise<ProviderOverridesMap> {
       return runOperation("providers:overrides", async () => {
+        const prevOverrides = state.providerOverrides;
         const saved = await transport.setProviderOverrides(overrides);
         setState((prev) => ({ ...prev, providerOverrides: saved }));
+        const changedProviderIds = Array.from(
+          new Set([
+            ...Object.keys(prevOverrides),
+            ...Object.keys(saved),
+          ]),
+        ).filter(
+          (id) =>
+            (prevOverrides[id] ?? "") !== (saved[id] ?? "") &&
+            Boolean(state.providersById[id]),
+        );
+        const agyChanged =
+          (prevOverrides["agy"] ?? "") !== (saved["agy"] ?? "");
+        const catalogRefreshes =
+          changedProviderIds.length > 0
+            ? changedProviderIds.map((id) =>
+                actions.refreshProviderCatalog(id, true),
+              )
+            : [actions.refreshProviderCatalog(undefined, true)];
         await Promise.allSettled([
           actions.probeClis(),
           actions.refreshProviders(),
-          actions.probeProviders(),
-          actions.refreshProviderCatalog(undefined, true),
-          actions.refreshProviderUsage("agy"),
+          ...catalogRefreshes,
+          ...(agyChanged ? [actions.refreshProviderUsage("agy")] : []),
         ]);
         return saved;
       });

@@ -18,6 +18,8 @@ import { FakeDriver } from "./providers/fake-driver.ts";
 import { CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS } from "./providers/claude-driver.ts";
 import {
   PairedRunner,
+  buildCliArgs,
+  buildScrubbedEnv,
   isForbiddenPipelineAction,
   loadCliOverridesFromEnv,
   normalizeGatekeeperStdout,
@@ -12842,5 +12844,86 @@ process.stdout.write(JSON.stringify({ cwd: fs.realpathSync(process.cwd()) }));
     } finally {
       unpChild.kill("SIGKILL");
     }
+  });
+
+  it("unattended runner enforces strict Claude MCP confinement, rejects Gemini business, and pins Codex file credential stores with OWNEVERYTHING_RUN_TOKEN", () => {
+    // 1. Claude confined run WITHOUT mcpConfigPath still passes --strict-mcp-config unconditionally
+    const claudeNoMcp = buildCliArgs({
+      preset: "claude",
+      spec: { command: "claude" },
+      prompt: "Check status",
+      capabilityProfile: "business",
+      localApprovalMode: "standard",
+      hasBoundEnvironment: true,
+    });
+    assert.ok(claudeNoMcp.includes("--strict-mcp-config"));
+    assert.ok(claudeNoMcp.includes("--setting-sources"));
+
+    // Custom spec.args on confined Claude also appends --strict-mcp-config unconditionally
+    const claudeSpecArgs = buildCliArgs({
+      preset: "claude",
+      spec: { command: "claude", args: ["--print"] },
+      prompt: "Check status",
+      capabilityProfile: "business",
+      localApprovalMode: "standard",
+      hasBoundEnvironment: true,
+    });
+    assert.ok(claudeSpecArgs.includes("--strict-mcp-config"));
+
+    // 2. Gemini business profile rejected fail-closed
+    assert.throws(
+      () =>
+        buildCliArgs({
+          preset: "gemini",
+          spec: { command: "gemini" },
+          prompt: "hello",
+          capabilityProfile: "business",
+          localApprovalMode: "standard",
+          hasBoundEnvironment: true,
+        }),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "ENVIRONMENT_SCOPE_VIOLATION",
+    );
+
+    // 3. Confined Codex places file credential store flags before `exec` and uses OWNEVERYTHING_RUN_TOKEN
+    const codexArgs = buildCliArgs({
+      preset: "codex",
+      spec: { command: "codex" },
+      prompt: "Audit repo",
+      capabilityProfile: "code-execution",
+      localApprovalMode: "standard",
+      hasBoundEnvironment: true,
+      mcpUrl: "http://127.0.0.1:44444/mcp/run",
+    });
+    const execIdx = codexArgs.indexOf("exec");
+    const cliStoreIdx = codexArgs.indexOf('cli_auth_credentials_store="file"');
+    const mcpStoreIdx = codexArgs.indexOf('mcp_oauth_credentials_store="file"');
+    assert.ok(cliStoreIdx >= 0 && cliStoreIdx < execIdx);
+    assert.ok(mcpStoreIdx >= 0 && mcpStoreIdx < execIdx);
+    assert.ok(
+      codexArgs.includes(
+        'mcp_servers.owneverything.bearer_token_env_var="OWNEVERYTHING_RUN_TOKEN"',
+      ),
+    );
+
+    // 4. buildScrubbedEnv passes CODEX_HOME, GEMINI_CLI_HOME + GEMINI_FORCE_FILE_STORAGE, XDG_*, and USER/LOGNAME when requested
+    const scrubbed = buildScrubbedEnv({
+      tempDir: "/tmp/oe-run",
+      preset: "codex",
+      isolatedHome: "/Users/real",
+      codexHome: "/tmp/oe-run/codex-home",
+      geminiCliHome: "/tmp/oe-run/gemini-home",
+      geminiForceFileStorage: true,
+      xdgBaseDir: "/tmp/oe-run/xdg",
+      preserveUserEnv: true,
+      runToken: "oe_run_test_tok",
+    });
+    assert.equal(scrubbed["HOME"], "/Users/real");
+    assert.equal(scrubbed["CODEX_HOME"], "/tmp/oe-run/codex-home");
+    assert.equal(scrubbed["GEMINI_CLI_HOME"], "/tmp/oe-run/gemini-home");
+    assert.equal(scrubbed["GEMINI_FORCE_FILE_STORAGE"], "true");
+    assert.equal(scrubbed["XDG_CONFIG_HOME"], "/tmp/oe-run/xdg/.config");
+    assert.equal(scrubbed["OWNEVERYTHING_RUN_TOKEN"], "oe_run_test_tok");
+    assert.equal(scrubbed["OWNEVERYTHING_MCP_CONFIG"], undefined);
   });
 });
