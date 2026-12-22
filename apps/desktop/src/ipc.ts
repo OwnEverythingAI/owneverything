@@ -25,6 +25,7 @@ import type {
   GitRepoInspection,
   GitStatusResult,
   InlineWebviewBounds,
+  LegacyImportResult,
   LocalApprovalMode,
   LocalModeStatus,
   MigrateLocalToCloudInput,
@@ -44,6 +45,7 @@ import type {
   ScheduleDeviceAuthEvaluation,
   ScheduledJobWithWorkspace,
   ScopedGrantedFolder,
+  SecretStorageRecoveryResetResult,
   SendTurnResult,
   SetInlineWorkspaceViewInput,
   SidecarStatusEvent,
@@ -118,7 +120,9 @@ export type DesktopCommandName =
   | "desktop_set_attention_badge"
   | "desktop_list_byok_credentials"
   | "desktop_set_byok_credential"
-  | "desktop_delete_byok_credential";
+  | "desktop_delete_byok_credential"
+  | "desktop_import_legacy_keychain_secrets"
+  | "desktop_reset_secret_storage_recovery";
 
 export interface TauriChannelHandle {
   readonly id: number;
@@ -1318,6 +1322,21 @@ export const desktopIpc = {
     return invokeDesktop<MigrateLocalToCloudResponse>(
       "desktop_migrate_local_to_cloud",
       { input },
+    );
+  },
+
+  importLegacyKeychainSecrets(): Promise<LegacyImportResult> {
+    return invokeDesktop<LegacyImportResult>(
+      "desktop_import_legacy_keychain_secrets",
+    );
+  },
+
+  resetSecretStorageRecovery(
+    confirm: boolean,
+  ): Promise<SecretStorageRecoveryResetResult> {
+    return invokeDesktop<SecretStorageRecoveryResetResult>(
+      "desktop_reset_secret_storage_recovery",
+      { confirm },
     );
   },
 

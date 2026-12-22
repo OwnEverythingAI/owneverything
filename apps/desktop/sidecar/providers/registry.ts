@@ -27,6 +27,7 @@ import type {
 export interface ProviderRegistryOptions {
   readonly includeFakeDriver?: boolean;
   readonly includeFake?: boolean;
+  readonly appDataDir?: string;
   readonly fakeOptions?: FakeDriverOptions;
   readonly codexOptions?: CodexDriverOptions;
   readonly agyOptions?: Omit<GeminiAcpDriverOptions, "kind">;
@@ -75,6 +76,7 @@ export class ProviderRegistry {
 
     const claude = new ClaudeCodeDriver({
       ...sharedDeps,
+      ...(options.appDataDir ? { appDataDir: options.appDataDir } : {}),
       ...options.claudeOptions,
     });
     this.#drivers.set(claude.capabilities.id, claude);

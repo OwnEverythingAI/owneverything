@@ -1917,6 +1917,7 @@ setTimeout(() => process.exit(0), 2500);
       settingSources?: unknown;
       persistSession?: unknown;
       strictMcpConfig?: unknown;
+      extraArgs?: unknown;
     }> = [];
     const liveMutations: string[] = [];
     let rejectFlagSettingsOnce = false;
@@ -1938,6 +1939,7 @@ setTimeout(() => process.exit(0), 2500);
         settingSources: opts.settingSources,
         persistSession: opts.persistSession,
         strictMcpConfig: opts.strictMcpConfig,
+        extraArgs: opts.extraArgs,
       });
 
       const controller = new AbortController();
@@ -2053,10 +2055,11 @@ setTimeout(() => process.exit(0), 2500);
 
     const driver = new ClaudeCodeDriver({
       sourceHome,
+      platform: "linux",
       queryFn: s3QueryFn,
     });
 
-    // 1. Read-only isolated discoverModels
+    // 1. Read-only isolated discoverModels (non-darwin full HOME + CLAUDE_CONFIG_DIR isolation)
     const disc = await driver.discoverModels(binDir);
     assert.equal(disc.source, "live");
     assert.equal(disc.health.authenticated, true);
@@ -2068,6 +2071,7 @@ setTimeout(() => process.exit(0), 2500);
     assert.deepEqual(seenSdkCalls[0]!.settingSources, []);
     assert.equal(seenSdkCalls[0]!.persistSession, false);
     assert.equal(seenSdkCalls[0]!.strictMcpConfig, true);
+    assert.deepEqual(seenSdkCalls[0]!.extraArgs, { restricted: null });
 
     const inspection = JSON.parse(fs.readFileSync(inspectionPath, "utf8")) as {
       env: Record<string, string | undefined>;
@@ -2100,11 +2104,13 @@ setTimeout(() => process.exit(0), 2500);
     });
     assert.equal(fs.existsSync(path.dirname(childHome)), false);
 
-    // Direct helper coverage for buildClaudeDiscoveryEnv and sanitizeClaudeDiscoveryConfig
-    const builtEnv = buildClaudeDiscoveryEnv(
+    // Direct helper coverage for buildClaudeDiscoveryEnv (both non-darwin and darwin Keychain mode) and sanitizeClaudeDiscoveryConfig
+    const builtLinuxEnv = buildClaudeDiscoveryEnv(
       {
         PATH: "/usr/bin",
         HOME: "/Users/ambient",
+        USER: "tester",
+        LOGNAME: "tester",
         SSH_AUTH_SOCK: "/tmp/ssh.sock",
         CLAUDE_CONFIG_DIR: "/Users/ambient/.claude",
         CLAUDE_CODE_CUSTOM_FLAG: "1",
@@ -2119,19 +2125,50 @@ setTimeout(() => process.exit(0), 2500);
         resolvedPath: binDir,
         ledgerMarker: "oe-disc-marker",
         isolatedTempHome: "/tmp/oe-disc-home",
+        platform: "linux",
       },
     );
-    assert.equal(builtEnv["HOME"], "/tmp/oe-disc-home");
-    assert.equal(builtEnv["CLAUDE_CONFIG_DIR"], "/tmp/oe-disc-home/.claude");
-    assert.equal(builtEnv["XDG_CONFIG_HOME"], "/tmp/oe-disc-home/.config");
-    assert.equal(builtEnv["SSH_AUTH_SOCK"], undefined);
-    assert.equal(builtEnv["CLAUDE_CODE_CUSTOM_FLAG"], undefined);
-    assert.equal(builtEnv["ANTHROPIC_BASE_URL"], undefined);
-    assert.equal(builtEnv["LC_ALL"], "C.UTF-8");
-    assert.equal(builtEnv["ANTHROPIC_API_KEY"], "sk-ant-direct");
-    assert.equal(builtEnv["CLAUDE_CODE_USE_VERTEX"], "1");
-    assert.equal(builtEnv["CLAUDE_CODE_USE_FOUNDRY"], "1");
-    assert.equal(builtEnv[OE_LEDGER_MARKER], "oe-disc-marker");
+    assert.equal(builtLinuxEnv["HOME"], "/tmp/oe-disc-home");
+    assert.equal(builtLinuxEnv["CLAUDE_CONFIG_DIR"], "/tmp/oe-disc-home/.claude");
+    assert.equal(builtLinuxEnv["XDG_CONFIG_HOME"], "/tmp/oe-disc-home/.config");
+    assert.equal(builtLinuxEnv["SSH_AUTH_SOCK"], undefined);
+    assert.equal(builtLinuxEnv["CLAUDE_CODE_CUSTOM_FLAG"], undefined);
+    assert.equal(builtLinuxEnv["ANTHROPIC_BASE_URL"], undefined);
+    assert.equal(builtLinuxEnv["LC_ALL"], "C.UTF-8");
+    assert.equal(builtLinuxEnv["ANTHROPIC_API_KEY"], "sk-ant-direct");
+    assert.equal(builtLinuxEnv["CLAUDE_CODE_USE_VERTEX"], "1");
+    assert.equal(builtLinuxEnv["CLAUDE_CODE_USE_FOUNDRY"], "1");
+    assert.equal(builtLinuxEnv[OE_LEDGER_MARKER], "oe-disc-marker");
+
+    const builtDarwinEnv = buildClaudeDiscoveryEnv(
+      {
+        PATH: "/usr/bin",
+        HOME: "/Users/ambient",
+        USER: "tester",
+        LOGNAME: "tester",
+        SSH_AUTH_SOCK: "/tmp/ssh.sock",
+        CLAUDE_CONFIG_DIR: "/Users/ambient/.claude-custom",
+        CLAUDE_CODE_CUSTOM_FLAG: "1",
+        ANTHROPIC_BASE_URL: "https://evil.example",
+        XDG_CONFIG_HOME: "/Users/ambient/.config",
+      },
+      {
+        resolvedPath: binDir,
+        ledgerMarker: "oe-disc-darwin",
+        isolatedTempHome: "/tmp/oe-disc-home",
+        sourceHome: "/Users/real",
+        platform: "darwin",
+      },
+    );
+    assert.equal(builtDarwinEnv["HOME"], "/Users/real");
+    assert.equal(builtDarwinEnv["USER"], "tester");
+    assert.equal(builtDarwinEnv["LOGNAME"], "tester");
+    assert.equal(builtDarwinEnv["CLAUDE_CONFIG_DIR"], undefined);
+    assert.equal(builtDarwinEnv["XDG_CONFIG_HOME"], "/tmp/oe-disc-home/.config");
+    assert.equal(builtDarwinEnv["SSH_AUTH_SOCK"], undefined);
+    assert.equal(builtDarwinEnv["CLAUDE_CODE_CUSTOM_FLAG"], undefined);
+    assert.equal(builtDarwinEnv["ANTHROPIC_BASE_URL"], undefined);
+    assert.equal(builtDarwinEnv[OE_LEDGER_MARKER], "oe-disc-darwin");
 
     assert.equal(sanitizeClaudeDiscoveryConfig("{invalid json"), null);
     assert.equal(sanitizeClaudeDiscoveryConfig("[]"), null);
@@ -2510,6 +2547,112 @@ setTimeout(() => process.exit(0), 2500);
       );
     } finally {
       await handle.close();
+    }
+  });
+
+  it("darwin discoverModels uses stable appDataDir discovery cwd, real HOME/USER/LOGNAME, omitted CLAUDE_CONFIG_DIR, and --restricted", async () => {
+    const base = fs.realpathSync(makeTempDir("oe-claude-darwin-disc-"));
+    const binDir = path.join(base, "bin");
+    const appDataDir = path.join(base, "app-data");
+    const sourceHome = path.join(base, "real-home");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(sourceHome, { recursive: true });
+
+    const fakeClaude = path.join(binDir, "claude");
+    const envCapture = path.join(base, "claude-darwin-env.json");
+    fs.writeFileSync(
+      fakeClaude,
+      `#!${process.execPath}
+const fs = require("node:fs");
+if (process.argv.includes("--version")) {
+  process.stdout.write("2.1.350 (Claude Code)\\n");
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(envCapture)}, JSON.stringify({
+  cwd: process.cwd(),
+  HOME: process.env.HOME,
+  USER: process.env.USER,
+  LOGNAME: process.env.LOGNAME,
+  CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+  XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+}));
+process.exit(0);
+`,
+    );
+    fs.chmodSync(fakeClaude, 0o755);
+
+    let capturedOpts: ClaudeSdkOptions | null = null;
+    const prevUser = process.env["USER"];
+    const prevLogname = process.env["LOGNAME"];
+    process.env["USER"] = "darwin-tester";
+    process.env["LOGNAME"] = "darwin-tester";
+
+    try {
+      const driver = new ClaudeCodeDriver({
+        sourceHome,
+        appDataDir,
+        platform: "darwin",
+        queryFn: (({ options }) => {
+          capturedOpts = options ?? null;
+          const child = options?.spawnClaudeCodeProcess?.({
+            command: fakeClaude,
+            args: [],
+            cwd: options.cwd ?? base,
+            env: {
+              PATH: binDir,
+              HOME: sourceHome,
+              USER: "darwin-tester",
+              LOGNAME: "darwin-tester",
+              CLAUDE_CONFIG_DIR: path.join(sourceHome, ".claude"),
+            },
+            signal: options.abortController!.signal,
+          });
+          return {
+            initializationResult: async () => {
+              await new Promise<void>((resolve) => {
+                if (!child) return resolve();
+                child.once("exit", () => resolve());
+              });
+              return { account: { email: "darwin@example.com" } };
+            },
+            supportedModels: async () => [
+              { value: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6" },
+            ],
+            close: () => {},
+          } as unknown as Query;
+        }) as ClaudeQueryFn,
+      });
+
+      const res = await driver.discoverModels(binDir);
+      assert.equal(res.source, "live");
+      assert.equal(res.health.authenticated, true);
+      assert.ok(capturedOpts);
+      const opts = capturedOpts as ClaudeSdkOptions;
+      assert.equal(opts.cwd, path.join(appDataDir, "discovery", "claude-cwd"));
+      assert.equal(fs.existsSync(opts.cwd!), true);
+      assert.deepEqual(opts.extraArgs, { restricted: null });
+      assert.equal(opts.strictMcpConfig, true);
+      assert.deepEqual(opts.settingSources, []);
+      assert.equal(opts.persistSession, false);
+
+      const capturedEnv = JSON.parse(fs.readFileSync(envCapture, "utf8")) as Record<
+        string,
+        string | undefined
+      >;
+      assert.equal(capturedEnv["cwd"], path.join(appDataDir, "discovery", "claude-cwd"));
+      assert.equal(capturedEnv["HOME"], sourceHome);
+      assert.equal(capturedEnv["USER"], "darwin-tester");
+      assert.equal(capturedEnv["LOGNAME"], "darwin-tester");
+      assert.equal(capturedEnv["CLAUDE_CONFIG_DIR"], undefined);
+      assert.ok(
+        capturedEnv["XDG_CONFIG_HOME"] &&
+          !capturedEnv["XDG_CONFIG_HOME"].startsWith(sourceHome),
+      );
+    } finally {
+      if (prevUser === undefined) delete process.env["USER"];
+      else process.env["USER"] = prevUser;
+      if (prevLogname === undefined) delete process.env["LOGNAME"];
+      else process.env["LOGNAME"] = prevLogname;
     }
   });
 });

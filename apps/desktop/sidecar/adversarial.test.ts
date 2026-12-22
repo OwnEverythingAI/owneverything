@@ -1511,11 +1511,18 @@ rl.on("line", (line) => {
       binDir,
       `
 const capPath = ${JSON.stringify(agyCapturePath)};
+const argv = process.argv.slice(2);
+const geminiDirIdx = argv.indexOf("--gemini-dir");
+const resolvedGeminiDir =
+  geminiDirIdx >= 0 && argv[geminiDirIdx + 1]
+    ? path.resolve(process.env.HOME || "", argv[geminiDirIdx + 1])
+    : path.join(process.env.HOME || "", ".gemini");
 const cap = {
-  argv: process.argv.slice(2),
+  argv,
   cwd: process.cwd(),
   home: process.env.HOME,
-  hasGlobalSettings: fs.existsSync(path.join(process.env.HOME, ".gemini", "antigravity-cli", "settings.json")),
+  geminiDir: resolvedGeminiDir,
+  hasGlobalSettings: fs.existsSync(path.join(resolvedGeminiDir, "antigravity-cli", "settings.json")),
   initParams: null,
   fsReadError: null,
   fsWriteError: null,

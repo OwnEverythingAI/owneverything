@@ -1928,6 +1928,12 @@ export function App() {
             onDeleteByokCredential={(providerId) =>
               cockpitStore.removeByokCredential(providerId)
             }
+            onImportLegacyKeychain={() =>
+              cockpitStore.importLegacyKeychainSecrets()
+            }
+            onResetSecretStorageRecovery={(confirm) =>
+              cockpitStore.resetSecretStorageRecovery(confirm)
+            }
           />
         </section>
       )}
@@ -1965,6 +1971,9 @@ export function App() {
         initialName={pairInitialName}
         inTauri={inTauri}
         pairBusy={pairBusy}
+        {...(state.localStatus?.secretStorageBackend
+          ? { secretStorageBackend: state.localStatus.secretStorageBackend }
+          : {})}
         onClose={() => setShowPairModal(false)}
         onStartOAuth={({ baseUrl, name }) => {
           cockpitStore.beginOAuthPairing(baseUrl, name);
@@ -1978,6 +1987,9 @@ export function App() {
       <MoveToCloudModal
         open={showMoveToCloud}
         inTauri={inTauri}
+        {...(state.localStatus?.secretStorageBackend
+          ? { secretStorageBackend: state.localStatus.secretStorageBackend }
+          : {})}
         onClose={() => setShowMoveToCloud(false)}
         onCompleted={handleMigrationCompleted}
       />

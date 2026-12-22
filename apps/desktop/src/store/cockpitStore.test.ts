@@ -1258,7 +1258,12 @@ describe("cockpitStore", () => {
           };
         }
         if (method === "connection.list") return { connections: [...mockConnections] };
-        if (method === "provider.list") return { providers: [] };
+        if (method === "provider.list") {
+          return {
+            providers: [],
+            overrides: { codex: "/opt/custom/codex" },
+          };
+        }
         if (method === "thread.list") return { threads: [] };
         if (method === "deviceGrant.evaluate") {
           return {
@@ -12547,6 +12552,189 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
       // Disconnected evaluateAutomationGrants clears auth cache without throwing
       await store.evaluateAutomationGrants("ws_missing_conn", [baseSchedule], "mem_1");
       assert.deepEqual(store.getSnapshot().automationAuthByScheduleId, {});
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("ADR 0099: initialize() never probes inactive CLI providers or calls provider.usage('agy'), lazily discovers on provider switch, and scopes BYOK refreshes", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const transport = makeMockTransport(
+      async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "provider.list") {
+          return {
+            providers: [
+              {
+                id: "codex",
+                displayName: "Codex",
+                kind: "codex",
+                supportedProfiles: ["business", "code-execution"],
+                defaultModel: "gpt-5.4",
+                models: [{ id: "gpt-5.4", label: "GPT-5.4" }],
+              },
+              {
+                id: "agy",
+                displayName: "Antigravity",
+                kind: "agy",
+                supportedProfiles: ["business", "code-execution"],
+                defaultModel: "gemini-2.5-pro",
+                models: [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }],
+              },
+              {
+                id: "byok",
+                displayName: "BYOK",
+                kind: "byok",
+                supportedProfiles: ["business"],
+                defaultModel: "anthropic:claude-sonnet-4-5",
+                models: [],
+              },
+            ],
+            overrides: { codex: "/opt/bin/codex" },
+          };
+        }
+        if (method === "provider.listModels") {
+          const pid = String(params["providerId"] ?? "");
+          return {
+            catalogs: pid
+              ? {
+                  [pid]: {
+                    providerId: pid,
+                    source: "live",
+                    discoveredAt: new Date().toISOString(),
+                    models: [{ id: `${pid}-model`, label: `${pid} Model` }],
+                    health: {
+                      installed: true,
+                      authenticated: true,
+                      usable: true,
+                      authStatus: "authenticated",
+                    },
+                  },
+                }
+              : {},
+            providers: [],
+          };
+        }
+        if (method === "connection.list") {
+          return {
+            connections: [
+              {
+                id: "ws_lazy",
+                kind: "paired",
+                name: "Lazy Studio",
+                baseUrl: "https://lazy.example.com",
+                installationId: "inst_lazy",
+                memberId: "mem_1",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+              },
+            ],
+          };
+        }
+        if (method === "defaults.get") {
+          return {
+            defaults: {
+              providerId: "codex",
+              model: "gpt-5.4",
+              effort: null,
+              environmentKind: "workspace-only",
+              folderPath: null,
+              preferWorktree: false,
+              localApprovalMode: "standard",
+              autoAcceptEditsOptIn: false,
+            },
+          };
+        }
+        if (method === "draft.get") return { draft: null };
+        if (method === "thread.list") return [];
+        return {};
+      },
+      {
+        listWorkspaces: async () => [
+          {
+            id: "ws_lazy",
+            name: "Lazy Studio",
+            baseUrl: "https://lazy.example.com",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        ],
+        listByokCredentials: async () => [
+          { providerId: "anthropic", configured: false, keyHint: null },
+        ],
+        setByokCredential: async (providerId, apiKey) => ({
+          providerId,
+          configured: true,
+          keyHint: `...${apiKey.slice(-4)}`,
+        }),
+        deleteByokCredential: async () => {},
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.initialize();
+
+      // 1. Zero automatic provider.usage calls (especially NOT agy) and zero provider.probe calls at startup
+      assert.equal(
+        rpcCalls.some((c) => c.method === "provider.usage"),
+        false,
+        "initialize() must never call provider.usage automatically",
+      );
+      assert.equal(
+        rpcCalls.some((c) => c.method === "provider.probe"),
+        false,
+        "initialize() must not probe all CLIs automatically",
+      );
+
+      // 2. Startup hydrated providerOverrides from provider.list without calling provider.probe
+      assert.deepEqual(store.getSnapshot().providerOverrides, {
+        codex: "/opt/bin/codex",
+      });
+
+      // 3. Startup model discovery targeted only non-CLI ("byok") + active provider ("codex"), never inactive "agy"
+      const startupModelProviders = rpcCalls
+        .filter((c) => c.method === "provider.listModels")
+        .map((c) => c.params["providerId"]);
+      assert.equal(
+        startupModelProviders.includes(undefined),
+        false,
+        "initialize() must never invoke unscoped provider.listModels()",
+      );
+      assert.equal(
+        startupModelProviders.includes("agy"),
+        false,
+        "initialize() must not discover inactive agy provider while codex is active",
+      );
+      assert.equal(startupModelProviders.includes("codex"), true);
+
+      // 4. Switching draft composer to "agy" lazily triggers discovery for "agy"
+      rpcCalls.length = 0;
+      store.updateDraftComposer("ws_lazy", { providerId: "agy" });
+      await new Promise((r) => setTimeout(r, 30));
+      const lazyModelProviders = rpcCalls
+        .filter((c) => c.method === "provider.listModels")
+        .map((c) => c.params["providerId"]);
+      assert.deepEqual(lazyModelProviders, ["agy"]);
+
+      // 5. Saving/removing a BYOK credential only refreshes "byok", never "agy" or usage
+      rpcCalls.length = 0;
+      await store.saveByokCredential("anthropic", "sk-ant-test-key-1234");
+      assert.equal(
+        rpcCalls.some((c) => c.method === "provider.usage"),
+        false,
+      );
+      const byokListModels = rpcCalls
+        .filter((c) => c.method === "provider.listModels")
+        .map((c) => c.params["providerId"]);
+      assert.deepEqual(byokListModels, ["byok"]);
+      const byokProbes = rpcCalls
+        .filter((c) => c.method === "provider.probe")
+        .map((c) => c.params["providerId"]);
+      assert.deepEqual(byokProbes, ["byok"]);
     } finally {
       store._disposeTimers();
     }

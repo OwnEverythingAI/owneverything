@@ -33,6 +33,8 @@ fn main() {
             "desktop_list_byok_credentials",
             "desktop_set_byok_credential",
             "desktop_delete_byok_credential",
+            "desktop_import_legacy_keychain_secrets",
+            "desktop_reset_secret_storage_recovery",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

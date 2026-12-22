@@ -5538,4 +5538,138 @@ describe("M2B + M3C Multi-Repo & Explicit Subthreads Shell", () => {
     assert.doesNotMatch(settingsGrantsHtml, /sched_hidden_mem/);
     assert.doesNotMatch(settingsGrantsHtml, /sched_hidden_ws/);
   });
+
+  it("renders backend-accurate secret storage copy and recovery controls without false Keychain or Will Provision claims", () => {
+    const recoveryLocalStatus: LocalModeStatus = {
+      ...STOPPED_LOCAL,
+      initialized: true,
+      hasLocalKeys: false,
+      secretStorageBackend: "local_file",
+      secretStorageState: "recovery_required",
+      secretStorageMessage:
+        "Existing PostgreSQL cluster found, but keys are absent in local secret vault (0600).",
+    };
+
+    const recoverySettingsHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        localStatus: recoveryLocalStatus,
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: [],
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+        onImportLegacyKeychain: async () => {},
+        onResetSecretStorageRecovery: async () => {},
+      }),
+    );
+
+    // Local file vault recovery state: never falsely shows "Will Provision" or "Save to Keychain"
+    assert.match(recoverySettingsHtml, /Local secret vault \(0600, dev\/unsigned\): Recovery required/);
+    assert.doesNotMatch(recoverySettingsHtml, /Will Provision/);
+    assert.match(recoverySettingsHtml, /Import Existing Keychain Secrets/);
+    assert.match(recoverySettingsHtml, /Reset Secret Storage Recovery\.\.\./);
+    assert.match(recoverySettingsHtml, /Save to Local Vault/);
+    assert.doesNotMatch(recoverySettingsHtml, /Save to Keychain/);
+    assert.match(recoverySettingsHtml, /once or once per legacy item/);
+
+    // Data Protection Keychain ready state renders exact Apple backend name
+    const dpReadyHtml = renderToStaticMarkup(
+      createElement(SettingsView, {
+        inTauri: true,
+        localStatus: {
+          ...STOPPED_LOCAL,
+          secretStorageBackend: "data_protection_keychain",
+          secretStorageState: "ready",
+          secretStorageMessage: null,
+        },
+        sidecarStatus: null,
+        activeWorkspaceId: "ws_north",
+        workspaces: [],
+        connections: [],
+        providers: [],
+        providerHealthById: {},
+        providerUsageById: {},
+        grantedFolders: [],
+        cliProbes: [],
+        providerOverrides: {},
+        byokCredentials: [],
+        deviceGrants: [],
+        notificationPrefs: null,
+        keepRunningInTray: true,
+        operationsByKey: {},
+        onStartLocal: async () => {},
+        onStopLocal: async () => {},
+        onOpenLocalWindow: async () => {},
+        onOpenPairModal: () => {},
+        onOpenMoveToCloud: () => {},
+        onOpenWorkspaceWindow: async () => {},
+        onUnpairWorkspace: async () => {},
+        onRefreshConnections: async () => {},
+        onRetrySidecar: async () => {},
+        onAddGrantedFolder: async () => {},
+        onRemoveGrantedFolder: async () => {},
+        onSaveProviderOverrides: async (o) => o,
+        onProbeProviders: async () => {},
+        onRefreshUsage: async () => {},
+        onRefreshDeviceGrants: async () => {},
+        onGrantDeviceExecution: async () => {},
+        onRevokeDeviceExecution: async () => {},
+        onSaveNotificationPrefs: async () => {},
+        onSaveByokCredential: async () => {},
+        onDeleteByokCredential: async () => {},
+      }),
+    );
+    assert.match(dpReadyHtml, /macOS Data Protection Keychain: Ready/);
+    assert.match(dpReadyHtml, /Save to Keychain/);
+
+    // PairWorkspaceModal reflects active backend honestly
+    const pairLocalVaultHtml = renderToStaticMarkup(
+      createElement(PairWorkspaceModal, {
+        open: true,
+        initialMode: "advanced",
+        inTauri: true,
+        pairBusy: false,
+        secretStorageBackend: "local_file",
+        onClose: () => {},
+        onStartOAuth: () => {},
+        onSubmitManualPair: async () => {},
+      }),
+    );
+    assert.match(
+      pairLocalVaultHtml,
+      /Personal AI Token \(stored in Local secret vault \(0600, dev\/unsigned\)\)/,
+    );
+    assert.doesNotMatch(pairLocalVaultHtml, /stored in OS Keychain/);
+  });
 });

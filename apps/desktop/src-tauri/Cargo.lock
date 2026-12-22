@@ -2653,8 +2653,12 @@ name = "owneverything-desktop"
 version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
  "getrandom 0.4.4",
  "keyring",
+ "libc",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "tauri",

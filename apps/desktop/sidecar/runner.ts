@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import {
   ReportPairedScheduledRun,
@@ -46,7 +46,9 @@ import { OE_LEDGER_MARKER, type ProcessLedger } from "./process-ledger.ts";
 import {
   CLAUDE_BUSINESS_DISALLOWED_TOOLS,
   CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS,
+  sanitizeClaudeDiscoveryConfig,
 } from "./providers/claude-driver.ts";
+import { buildIsolatedCodexConfigToml } from "./providers/codex-driver.ts";
 import type { ReferenceRepoRoot } from "./reference-tools.ts";
 import type {
   CapabilityProfile,
@@ -366,7 +368,7 @@ function resolveCliCommand(
   return { command: preset };
 }
 
-function buildCliArgs(params: {
+export function buildCliArgs(params: {
   readonly preset: DesktopCliPreset;
   readonly spec: CliCommandOverride;
   readonly prompt: string;
@@ -396,6 +398,12 @@ function buildCliArgs(params: {
     throw new PolicyError(
       "ENVIRONMENT_SCOPE_VIOLATION",
       `CLI preset "${preset}" cannot enforce unattended environment confinement (${capabilityProfile}/${localApprovalMode})`,
+    );
+  }
+  if (preset === "gemini" && capabilityProfile === "business") {
+    throw new PolicyError(
+      "ENVIRONMENT_SCOPE_VIOLATION",
+      'CLI preset "gemini" does not support business capability profile confinement',
     );
   }
   switch (preset) {
@@ -443,14 +451,15 @@ function buildCliArgs(params: {
           confinementArgs.push("--disallowedTools", "Bash,PowerShell");
         }
       }
+      const strictMcpArgs = mcpConfigPath
+        ? ["--mcp-config", mcpConfigPath, "--strict-mcp-config"]
+        : ["--strict-mcp-config"];
       if (spec.args?.length) {
         if (isConfined) {
           return [
             ...spec.args,
             ...confinementArgs,
-            ...(mcpConfigPath
-              ? ["--mcp-config", mcpConfigPath, "--strict-mcp-config"]
-              : []),
+            ...strictMcpArgs,
             prompt,
           ];
         }
@@ -461,9 +470,11 @@ function buildCliArgs(params: {
       return [
         "--print",
         ...confinementArgs,
-        ...(mcpConfigPath
-          ? ["--mcp-config", mcpConfigPath, "--strict-mcp-config"]
-          : []),
+        ...(isConfined
+          ? strictMcpArgs
+          : mcpConfigPath
+            ? ["--mcp-config", mcpConfigPath, "--strict-mcp-config"]
+            : []),
         prompt,
       ];
     }
@@ -474,10 +485,19 @@ function buildCliArgs(params: {
         localApprovalMode === "standard"
           ? "read-only"
           : "workspace-write";
+      const fileStoreArgs = isConfined
+        ? [
+            "-c",
+            'cli_auth_credentials_store="file"',
+            "-c",
+            'mcp_oauth_credentials_store="file"',
+          ]
+        : [];
       if (spec.args?.length) {
         if (isConfined) {
           return [
             ...spec.args,
+            ...fileStoreArgs,
             "--sandbox",
             sandboxMode,
             ...(mcpConfigPath ? ["--mcp-config", mcpConfigPath] : []),
@@ -490,6 +510,7 @@ function buildCliArgs(params: {
       }
       return mcpUrl
         ? [
+            ...fileStoreArgs,
             "--sandbox",
             sandboxMode,
             "-c",
@@ -501,6 +522,7 @@ function buildCliArgs(params: {
             prompt,
           ]
         : [
+            ...fileStoreArgs,
             "--sandbox",
             sandboxMode,
             "exec",
@@ -541,9 +563,14 @@ function buildCliArgs(params: {
   }
 }
 
-function buildScrubbedEnv(params: {
+export function buildScrubbedEnv(params: {
   readonly tempDir: string;
   readonly isolatedHome?: string | undefined;
+  readonly codexHome?: string | undefined;
+  readonly geminiCliHome?: string | undefined;
+  readonly geminiForceFileStorage?: boolean | undefined;
+  readonly xdgBaseDir?: string | undefined;
+  readonly preserveUserEnv?: boolean | undefined;
   readonly preset?: DesktopCliPreset | undefined;
   readonly capabilityProfile?: CapabilityProfile | undefined;
   readonly localApprovalMode?: "standard" | "accept-edits" | undefined;
@@ -558,6 +585,29 @@ function buildScrubbedEnv(params: {
     LANG: process.env["LANG"] ?? "en_US.UTF-8",
     TERM: "dumb",
     TMPDIR: params.tempDir,
+    ...(params.preserveUserEnv
+      ? {
+          ...(process.env["USER"] !== undefined
+            ? { USER: process.env["USER"] }
+            : {}),
+          ...(process.env["LOGNAME"] !== undefined
+            ? { LOGNAME: process.env["LOGNAME"] }
+            : {}),
+        }
+      : {}),
+    ...(params.xdgBaseDir
+      ? {
+          XDG_CONFIG_HOME: path.join(params.xdgBaseDir, ".config"),
+          XDG_DATA_HOME: path.join(params.xdgBaseDir, ".local", "share"),
+          XDG_STATE_HOME: path.join(params.xdgBaseDir, ".local", "state"),
+          XDG_CACHE_HOME: path.join(params.xdgBaseDir, ".cache"),
+        }
+      : {}),
+    ...(params.codexHome ? { CODEX_HOME: params.codexHome } : {}),
+    ...(params.geminiCliHome ? { GEMINI_CLI_HOME: params.geminiCliHome } : {}),
+    ...(params.geminiForceFileStorage
+      ? { GEMINI_FORCE_FILE_STORAGE: "true" }
+      : {}),
     ...(params.mcpConfigPath
       ? { OWNEVERYTHING_MCP_CONFIG: params.mcpConfigPath }
       : {}),
@@ -6618,15 +6668,123 @@ export class PairedRunner {
 
     try {
       await chmod(tempDir, 0o700);
+      const isConfined =
+        Boolean(params.hasBoundEnvironment) ||
+        capabilityProfile !== "code-execution" ||
+        localApprovalMode === "standard";
+      const realHome = process.env["HOME"] || homedir();
+      const isDarwin = process.platform === "darwin";
+
       let isolatedHome: string | undefined;
-      if (params.skipCwdGrantCheck) {
+      let codexHome: string | undefined;
+      let geminiCliHome: string | undefined;
+      let geminiForceFileStorage = false;
+      let xdgBaseDir: string | undefined;
+      let preserveUserEnv = false;
+
+      if (preset === "codex" && isConfined) {
+        codexHome = path.join(tempDir, "codex-home");
+        await mkdir(codexHome, { recursive: true });
+        await chmod(codexHome, 0o700);
+        const sourceCodexAuth = path.join(realHome, ".codex", "auth.json");
+        if (fs.existsSync(sourceCodexAuth)) {
+          const targetAuth = path.join(codexHome, "auth.json");
+          await copyFile(sourceCodexAuth, targetAuth);
+          await chmod(targetAuth, 0o600);
+        }
+        const configPath = path.join(codexHome, "config.toml");
+        await writeFile(
+          configPath,
+          buildIsolatedCodexConfigToml({
+            capabilityProfile,
+            gatewayUrl: params.mcpUrl ?? null,
+            hasGatewayToken: Boolean(params.mcpUrl && params.runToken),
+            bearerTokenEnvVar: "OWNEVERYTHING_RUN_TOKEN",
+          }),
+          { mode: 0o600 },
+        );
+        await chmod(configPath, 0o600);
+        // Isolate HOME only for business/folder-read (matching CodexDriver) so
+        // code-execution + standard approval retains git/ssh/toolchain HOME access.
+        if (
+          capabilityProfile === "business" ||
+          capabilityProfile === "folder-read"
+        ) {
+          isolatedHome = codexHome;
+        }
+        xdgBaseDir = codexHome;
+      } else if (preset === "claude" && isConfined) {
+        const xdgDir = path.join(tempDir, "claude-xdg");
+        await mkdir(xdgDir, { recursive: true });
+        await chmod(xdgDir, 0o700);
+        xdgBaseDir = xdgDir;
+        if (isDarwin) {
+          // Keep real HOME/USER/LOGNAME on macOS so Claude Code reads Keychain
+          // credentials without triggering "Keychain Not Found" modals (ADR 0099).
+          preserveUserEnv = true;
+        } else if (
+          params.skipCwdGrantCheck ||
+          capabilityProfile === "business"
+        ) {
+          isolatedHome = path.join(tempDir, "home");
+          const isolatedClaudeDir = path.join(isolatedHome, ".claude");
+          await mkdir(isolatedClaudeDir, { recursive: true });
+          await chmod(isolatedHome, 0o700);
+          await chmod(isolatedClaudeDir, 0o700);
+          const credsSrc = path.join(realHome, ".claude", ".credentials.json");
+          if (fs.existsSync(credsSrc)) {
+            const credsDst = path.join(isolatedClaudeDir, ".credentials.json");
+            await copyFile(credsSrc, credsDst);
+            await chmod(credsDst, 0o600);
+          }
+          const configSrc = path.join(realHome, ".claude.json");
+          if (fs.existsSync(configSrc)) {
+            try {
+              const sanitized = sanitizeClaudeDiscoveryConfig(
+                fs.readFileSync(configSrc, "utf8"),
+              );
+              if (sanitized !== null) {
+                const configDst = path.join(isolatedHome, ".claude.json");
+                await writeFile(configDst, JSON.stringify(sanitized), {
+                  mode: 0o600,
+                });
+                await chmod(configDst, 0o600);
+              }
+            } catch {
+              // Ignore unreadable .claude.json during isolated setup.
+            }
+          }
+        }
+      } else if (preset === "gemini" && isConfined) {
+        geminiCliHome = path.join(tempDir, "gemini-home");
+        const isolatedGeminiDir = path.join(geminiCliHome, ".gemini");
+        await mkdir(isolatedGeminiDir, { recursive: true });
+        await chmod(geminiCliHome, 0o700);
+        await chmod(isolatedGeminiDir, 0o700);
+        for (const authFile of ["oauth_creds.json", "google_accounts.json"]) {
+          const src = path.join(realHome, ".gemini", authFile);
+          if (fs.existsSync(src)) {
+            const dst = path.join(isolatedGeminiDir, authFile);
+            await copyFile(src, dst);
+            await chmod(dst, 0o600);
+          }
+        }
+        geminiForceFileStorage = true;
+        xdgBaseDir = geminiCliHome;
+        if (!isDarwin) {
+          isolatedHome = geminiCliHome;
+        }
+      } else if (params.skipCwdGrantCheck) {
         isolatedHome = path.join(tempDir, "home");
         await mkdir(isolatedHome, { recursive: true });
         await chmod(isolatedHome, 0o700);
       }
+
       let mcpConfigPath: string | undefined;
+      let envMcpConfigPath: string | undefined;
       if (params.mcpUrl && params.runToken) {
         mcpConfigPath = path.join(tempDir, "mcp-config.json");
+        envMcpConfigPath = mcpConfigPath;
         await writeFile(
           mcpConfigPath,
           JSON.stringify(
@@ -6642,6 +6800,16 @@ export class PairedRunner {
             null,
             2,
           ),
+          { mode: 0o600 },
+        );
+      } else if (preset === "claude" && isConfined) {
+        // Supply an empty MCP config alongside --strict-mcp-config so ambient
+        // ~/.claude.json MCP servers can never load in confined runs without
+        // advertising an OwnEverything gateway via OWNEVERYTHING_MCP_CONFIG.
+        mcpConfigPath = path.join(tempDir, "empty-mcp-config.json");
+        await writeFile(
+          mcpConfigPath,
+          JSON.stringify({ mcpServers: {} }, null, 2),
           { mode: 0o600 },
         );
       }
@@ -6660,10 +6828,15 @@ export class PairedRunner {
       const env = buildScrubbedEnv({
         tempDir,
         isolatedHome,
+        codexHome,
+        geminiCliHome,
+        geminiForceFileStorage,
+        xdgBaseDir,
+        preserveUserEnv,
         preset,
         capabilityProfile,
         localApprovalMode,
-        mcpConfigPath,
+        mcpConfigPath: envMcpConfigPath,
         agentId: params.agentId,
         runId: params.runId,
         runToken: params.runToken,

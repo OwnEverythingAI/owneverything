@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
 import { desktopIpc } from "./ipc.ts";
-import type {
-  MigrateLocalToCloudResponse,
-  MigrationProgressEvent,
+import {
+  formatSecretStorageBackendLabel,
+  type MigrateLocalToCloudResponse,
+  type MigrationProgressEvent,
+  type SecretStorageBackendKind,
 } from "./types.ts";
 
 export interface MoveToCloudModalProps {
   readonly open: boolean;
   readonly inTauri: boolean;
+  readonly secretStorageBackend?: SecretStorageBackendKind;
   readonly onClose: () => void;
   readonly onCompleted: (result: MigrateLocalToCloudResponse) => Promise<void>;
 }
@@ -22,9 +25,11 @@ const MIGRATION_STEPS = [
 export function MoveToCloudModal({
   open,
   inTauri,
+  secretStorageBackend,
   onClose,
   onCompleted,
 }: MoveToCloudModalProps) {
+  const storageLabel = formatSecretStorageBackendLabel(secretStorageBackend);
   const [cloudApiUrl, setCloudApiUrl] = useState("");
   const [workspaceId, setWorkspaceId] = useState("");
   const [workspaceName, setWorkspaceName] = useState("");
@@ -153,8 +158,8 @@ export function MoveToCloudModal({
               Workspace <strong>{completed.workspaceId}</strong> is live at{" "}
               <span className="mono">{completed.workspaceUrl}</span> (org{" "}
               <span className="mono">{completed.organizationId}</span>). A
-              Desktop Personal AI Token was minted and stored in your OS
-              Keychain, and embedded PG 17 was cleanly stopped.
+              Desktop Personal AI Token was minted and stored in{" "}
+              {storageLabel}, and embedded PG 17 was cleanly stopped.
             </p>
             <button type="button" className="primary" onClick={onClose}>
               Done

@@ -361,6 +361,7 @@ export interface GeminiAcpDriverOptions {
   readonly sourceAgyAppDataDir?: string;
   readonly sourceGeminiDir?: string;
   readonly sourceHome?: string;
+  readonly platform?: NodeJS.Platform;
   readonly byokGeminiApiKey?: string;
   readonly byokCredentialsPath?: string;
   readonly interruptGraceMs?: number;
@@ -817,6 +818,7 @@ export class GeminiAcpDriver implements ProviderDriver {
   readonly #sourceAgyAppDataDir: string;
   readonly #sourceGeminiDir: string;
   readonly #sourceHome?: string | undefined;
+  readonly #platform: NodeJS.Platform;
   readonly #byokGeminiApiKey?: string | undefined;
   readonly #byokCredentialsPath?: string | undefined;
   readonly #interruptGraceMs: number;
@@ -833,11 +835,14 @@ export class GeminiAcpDriver implements ProviderDriver {
     this.capabilities = {
       id: kind,
       displayName: kind === "agy" ? "Antigravity (agy)" : "Gemini CLI",
-      // Fail-closed per ADR 0092:
-      // - `agy >= 1.6.0` blocks native file reads/writes & commands outside scratch cwd
-      //   via `--sandbox --include-default-customizations=false`, per-session isolated
-      //   HOME/app-data/gemini dirs, disabled ACP fs/terminal capabilities, and
-      //   auto-denied `session/request_permission` (except strict OwnEverything MCP).
+      // Fail-closed per ADR 0092 & ADR 0099:
+      // - `agy >= 1.6.0` enables `--sandbox` (terminal restrictions) and
+      //   `--include-default-customizations=false`, isolates `.gemini` via absolute
+      //   `--gemini-dir` plus isolated `XDG_*` dirs (and isolated `HOME` on non-macOS;
+      //   on macOS real `HOME` is preserved so Security.framework finds Login Keychain
+      //   without triggering "Keychain Not Found"), disables ACP fs/terminal
+      //   capabilities, and auto-denies `session/request_permission` (except strict
+      //   OwnEverything MCP).
       // - `gemini` binary is absent from the verified runtime environment, so `"business"`
       //   is omitted fail-closed for `gemini` unless explicitly overridden after verification.
       supportedProfiles:
@@ -872,6 +877,7 @@ export class GeminiAcpDriver implements ProviderDriver {
     this.#sourceGeminiDir =
       options.sourceGeminiDir ?? path.join(os.homedir(), ".gemini");
     this.#sourceHome = options.sourceHome;
+    this.#platform = options.platform ?? process.platform;
     this.#byokGeminiApiKey = options.byokGeminiApiKey;
     this.#byokCredentialsPath = options.byokCredentialsPath;
     this.#interruptGraceMs =
@@ -955,7 +961,10 @@ export class GeminiAcpDriver implements ProviderDriver {
     }
   }
 
-  #buildAcpSpawnArgs(capabilityProfile: CapabilityProfile): string[] {
+  #buildAcpSpawnArgs(
+    capabilityProfile: CapabilityProfile,
+    isolatedGeminiDir?: string,
+  ): string[] {
     return this.#kind === "agy"
       ? [
           "acp",
@@ -965,7 +974,7 @@ export class GeminiAcpDriver implements ProviderDriver {
           "--app-data-dir",
           "antigravity-cli",
           "--gemini-dir",
-          ".gemini",
+          isolatedGeminiDir ?? ".gemini",
           "--process-per-session",
           "--disable-telemetry",
         ]
@@ -973,6 +982,41 @@ export class GeminiAcpDriver implements ProviderDriver {
           "--acp",
           ...(capabilityProfile !== "code-execution" ? ["--sandbox"] : []),
         ];
+  }
+
+  #buildIsolatedAcpEnv(params: {
+    readonly isolatedHome: string;
+    readonly resolvedPath: string;
+    readonly apiKey?: string | undefined;
+    readonly adcPath?: string | undefined;
+    readonly ledgerMarker?: string | undefined;
+  }): NodeJS.ProcessEnv {
+    const realHome = this.#sourceHome ?? process.env["HOME"] ?? os.homedir();
+    // On macOS, overriding HOME to a directory without Library/Keychains causes
+    // Security.framework to display a modal "Keychain Not Found / Reset To Defaults"
+    // dialog when agy/gemini touches Keychain. Keep real HOME on darwin and isolate
+    // state via --gemini-dir (agy) / GEMINI_CLI_HOME + GEMINI_FORCE_FILE_STORAGE
+    // (gemini) and XDG_* directories (ADR 0099).
+    const preserveHomeForMacKeychain = this.#platform === "darwin";
+    return {
+      HOME: preserveHomeForMacKeychain ? realHome : params.isolatedHome,
+      PATH: params.resolvedPath || "/usr/local/bin:/usr/bin:/bin",
+      LANG: process.env["LANG"] ?? "en_US.UTF-8",
+      TERM: process.env["TERM"] ?? "xterm-256color",
+      XDG_CONFIG_HOME: path.join(params.isolatedHome, ".config"),
+      XDG_DATA_HOME: path.join(params.isolatedHome, ".local", "share"),
+      XDG_STATE_HOME: path.join(params.isolatedHome, ".local", "state"),
+      XDG_CACHE_HOME: path.join(params.isolatedHome, ".cache"),
+      ...(this.#kind === "gemini"
+        ? {
+            GEMINI_CLI_HOME: params.isolatedHome,
+            GEMINI_FORCE_FILE_STORAGE: "true",
+          }
+        : {}),
+      ...(params.ledgerMarker ? { [OE_LEDGER_MARKER]: params.ledgerMarker } : {}),
+      ...(params.apiKey ? { GEMINI_API_KEY: params.apiKey } : {}),
+      ...(params.adcPath ? { GOOGLE_APPLICATION_CREDENTIALS: params.adcPath } : {}),
+    };
   }
 
   async probe(
@@ -1155,21 +1199,19 @@ export class GeminiAcpDriver implements ProviderDriver {
       fs.chmodSync(tempScratchCwd, 0o700);
 
       this.#copyAuthFilesToIsolated(isolatedAgyAppDataDir, isolatedGeminiDir);
-      const spawnArgs = this.#buildAcpSpawnArgs("folder-read");
+      const spawnArgs = this.#buildAcpSpawnArgs("folder-read", isolatedGeminiDir);
       const apiKey =
         this.#byokGeminiApiKey ?? process.env["GEMINI_API_KEY"];
       const adcPath =
         this.#byokCredentialsPath ??
         process.env["GOOGLE_APPLICATION_CREDENTIALS"];
 
-      const scrubbedEnv: NodeJS.ProcessEnv = {
-        HOME: isolatedHome,
-        PATH: resolvedPath || "/usr/local/bin:/usr/bin:/bin",
-        LANG: process.env["LANG"] ?? "en_US.UTF-8",
-        TERM: process.env["TERM"] ?? "xterm-256color",
-        ...(apiKey ? { GEMINI_API_KEY: apiKey } : {}),
-        ...(adcPath ? { GOOGLE_APPLICATION_CREDENTIALS: adcPath } : {}),
-      };
+      const scrubbedEnv = this.#buildIsolatedAcpEnv({
+        isolatedHome,
+        resolvedPath,
+        apiKey,
+        adcPath,
+      });
 
       const spawnChild = spawn(health.binaryPath, spawnArgs, {
         cwd: tempScratchCwd,
@@ -1433,7 +1475,10 @@ export class GeminiAcpDriver implements ProviderDriver {
       // Copy ONLY auth credential files; never copy global settings.json, MCPs, hooks, or plugins.
       this.#copyAuthFilesToIsolated(isolatedAgyAppDataDir, isolatedGeminiDir);
 
-      const spawnArgs = this.#buildAcpSpawnArgs(params.capabilityProfile);
+      const spawnArgs = this.#buildAcpSpawnArgs(
+        params.capabilityProfile,
+        isolatedGeminiDir,
+      );
 
       // Scrub ambient GEMINI_API_KEY / GOOGLE_APPLICATION_CREDENTIALS in business mode
       // unless explicitly configured via BYOK options.
@@ -1447,15 +1492,13 @@ export class GeminiAcpDriver implements ProviderDriver {
           process.env["GOOGLE_APPLICATION_CREDENTIALS"]);
 
       const ledgerMarker = generateChildLedgerMarker();
-      const scrubbedEnv: NodeJS.ProcessEnv = {
-        HOME: isolatedHome,
-        PATH: resolvedPath || "/usr/local/bin:/usr/bin:/bin",
-        LANG: process.env["LANG"] ?? "en_US.UTF-8",
-        TERM: process.env["TERM"] ?? "xterm-256color",
-        [OE_LEDGER_MARKER]: ledgerMarker,
-        ...(apiKey ? { GEMINI_API_KEY: apiKey } : {}),
-        ...(adcPath ? { GOOGLE_APPLICATION_CREDENTIALS: adcPath } : {}),
-      };
+      const scrubbedEnv = this.#buildIsolatedAcpEnv({
+        isolatedHome,
+        resolvedPath,
+        apiKey,
+        adcPath,
+        ledgerMarker,
+      });
 
       const startedAtMs = Date.now();
       const child = spawn(health.binaryPath, spawnArgs, {
