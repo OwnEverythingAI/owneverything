@@ -1278,6 +1278,7 @@ export class GeminiAcpDriver implements ProviderDriver {
           }
           options.signal.addEventListener("abort", onAbort, { once: true });
         }
+        // Keep the discovery timeout ref'd until clearTimeout() runs on settlement.
         const timer = setTimeout(() => {
           finishReject(
             new Error(
@@ -1285,7 +1286,6 @@ export class GeminiAcpDriver implements ProviderDriver {
             ),
           );
         }, timeoutMs);
-        timer.unref?.();
 
         (async () => {
           await connection.initialize({

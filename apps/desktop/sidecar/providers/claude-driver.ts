@@ -1413,6 +1413,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
           }
           options.signal.addEventListener("abort", onAbort, { once: true });
         }
+        // Keep the discovery timeout ref'd until clearTimeout() runs on settlement
+        // so Node 22 does not drain the event loop when an injected queryFn holds no handles.
         const timer = setTimeout(() => {
           finishReject(
             new Error(
@@ -1420,7 +1422,6 @@ export class ClaudeCodeDriver implements ProviderDriver {
             ),
           );
         }, timeoutMs);
-        timer.unref?.();
 
         Promise.all([q.initializationResult(), q.supportedModels()]).then(
           (res) => {

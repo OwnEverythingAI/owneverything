@@ -1825,12 +1825,12 @@ export class CodexDriver implements ProviderDriver {
             }
             options.signal.addEventListener("abort", onAbort, { once: true });
           }
+          // Keep the discovery timeout ref'd until clearTimeout() runs on settlement.
           const timer = setTimeout(() => {
             finishReject(
               new Error(`Codex model discovery timed out after ${timeoutMs}ms`),
             );
           }, timeoutMs);
-          timer.unref?.();
 
           discoveryPromise.then(
             (res) => {
