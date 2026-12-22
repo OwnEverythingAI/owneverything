@@ -19,6 +19,7 @@ pub const SIDECAR_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_NDJSON_LINE_BYTES: usize = 8 * 1024 * 1024;
 pub const SIDECAR_READY_TIMEOUT: Duration = Duration::from_secs(8);
 pub const SIDECAR_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SIDECAR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const RESTART_BACKOFF_MS: [u64; 4] = [500, 1_000, 2_000, 5_000];
 const MAX_RESTARTS_PER_WINDOW: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
@@ -258,6 +259,13 @@ struct RestartState {
     next_restart_at: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LocalWebProcessTarget {
+    generation: u64,
+    pid: u32,
+    pgid: Option<u32>,
+}
+
 struct SidecarInner {
     script_path: PathBuf,
     resource_dir: Option<PathBuf>,
@@ -269,6 +277,7 @@ struct SidecarInner {
     active_generation: AtomicU64,
     active_turns: Arc<AtomicUsize>,
     shutting_down: AtomicBool,
+    shutdown_notify: tokio::sync::Notify,
     degraded: AtomicBool,
     restart_state: std::sync::Mutex<RestartState>,
     startup_lock: Mutex<()>,
@@ -276,11 +285,23 @@ struct SidecarInner {
     channels: Arc<Mutex<HashMap<ChannelSubKey, tauri::ipc::Channel<Value>>>>,
     workspace_channels: Arc<Mutex<HashMap<WorkspaceChannelSubKey, tauri::ipc::Channel<Value>>>>,
     process: Arc<Mutex<Option<RunningSidecar>>>,
+    active_pid: std::sync::Mutex<Option<(u64, Option<u32>)>>,
+    local_web_process: std::sync::Mutex<Option<LocalWebProcessTarget>>,
     on_event: SidecarEventCallback,
     ready_timeout: Duration,
     initialize_timeout: Duration,
     #[cfg(test)]
     restart_backoff_override: std::sync::Mutex<Option<Duration>>,
+}
+
+impl Drop for SidecarInner {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.local_web_process.lock()
+            && let Some(target) = guard.take()
+        {
+            signal_local_web_target(target, 9);
+        }
+    }
 }
 
 pub struct SidecarSupervisor {
@@ -301,13 +322,15 @@ where
 #[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    fn getuid() -> u32;
 }
 
 fn send_signal_to_process_group(pid: u32, sig: i32) {
     #[cfg(unix)]
     {
-        if pid > 0 && pid <= i32::MAX as u32 {
+        if pid > 1 && pid <= i32::MAX as u32 {
             // SAFETY: Negative PID targets the child's isolated process group created via `process_group(0)`.
+            // Guarding `pid > 1` guarantees we never pass `-1` (which signals all user processes).
             let rc = unsafe { kill(-(pid as i32), sig as std::ffi::c_int) };
             if rc != 0 {
                 // Fall back to signaling the direct process PID if group no longer exists.
@@ -321,26 +344,349 @@ fn send_signal_to_process_group(pid: u32, sig: i32) {
     }
 }
 
-async fn terminate_process_tree(pid: Option<u32>, child: &mut Child, grace: Duration) {
+#[cfg(unix)]
+fn is_unix_pid_alive(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` checks existence without sending a signal.
+    let rc = unsafe { kill(pid as std::ffi::c_int, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM
+}
+
+#[cfg(unix)]
+fn parse_ps_local_web_identity(stdout: &str, pid: u32, expected_pgid: Option<u32>) -> bool {
+    let Some(line) = stdout.lines().find(|l| !l.trim().is_empty()) else {
+        return false;
+    };
+    let mut parts = line.split_whitespace();
+    let Some(uid_str) = parts.next() else {
+        return false;
+    };
+    let Some(pgid_str) = parts.next() else {
+        return false;
+    };
+    let Ok(proc_uid) = uid_str.parse::<u32>() else {
+        return false;
+    };
+    let Ok(proc_pgid) = pgid_str.parse::<u32>() else {
+        return false;
+    };
+    // SAFETY: `getuid()` has no preconditions and is thread-safe.
+    let my_uid = unsafe { getuid() };
+    if proc_uid != my_uid {
+        return false;
+    }
+    let target_pgid = expected_pgid.unwrap_or(pid);
+    if proc_pgid <= 1 || proc_pgid != target_pgid {
+        return false;
+    }
+    let comm_raw = parts.collect::<Vec<_>>().join(" ");
+    let base = Path::new(comm_raw.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(comm_raw.trim())
+        .to_ascii_lowercase();
+    base == "node"
+        || base.starts_with("node")
+        || base.contains("owneverything")
+        || base == "tsx"
+        || base == "bun"
+}
+
+#[cfg(unix)]
+fn verify_local_web_process_identity_bounded_sync(
+    ps_bin: &str,
+    pid: u32,
+    expected_pgid: Option<u32>,
+    max_wait: Duration,
+) -> bool {
+    use std::io::Read;
+    use std::process::{Command as StdCommand, Stdio};
+
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    if let Some(pgid) = expected_pgid
+        && (pgid <= 1 || pgid != pid)
+    {
+        return false;
+    }
+    let Ok(mut child) = StdCommand::new(ps_bin)
+        .args(["-p", &pid.to_string(), "-o", "uid=,pgid=,comm="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let mut stdout_buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut stdout_buf);
+                }
+                return parse_ps_local_web_identity(&stdout_buf, pid, expected_pgid);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.try_wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+fn verify_local_web_process_identity(pid: u32, expected_pgid: Option<u32>) -> bool {
+    verify_local_web_process_identity_bounded_sync(
+        "ps",
+        pid,
+        expected_pgid,
+        Duration::from_millis(250),
+    )
+}
+
+#[cfg(unix)]
+async fn verify_local_web_process_identity_bounded_with_ps(
+    ps_bin: &str,
+    pid: u32,
+    expected_pgid: Option<u32>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    if let Some(pgid) = expected_pgid
+        && (pgid <= 1 || pgid != pid)
+    {
+        return false;
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return false;
+    }
+    let mut cmd = tokio::process::Command::new(ps_bin);
+    cmd.args(["-p", &pid.to_string(), "-o", "uid=,pgid=,comm="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let stdout_pipe = child.stdout.take();
+    let timed = tokio::time::timeout_at(deadline, async {
+        let read_fut = async {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (status_res, buf) = tokio::join!(child.wait(), read_fut);
+        let status = status_res.ok()?;
+        status.success().then_some(buf)
+    })
+    .await;
+
+    match timed {
+        Ok(Some(buf)) => {
+            parse_ps_local_web_identity(&String::from_utf8_lossy(&buf), pid, expected_pgid)
+        }
+        Ok(None) => false,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(50), child.wait()).await;
+            false
+        }
+    }
+}
+
+fn parse_local_web_process_target(generation: u64, payload: &Value) -> Option<LocalWebProcessTarget> {
+    let pid = payload
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&p| p > 1 && p <= i32::MAX as u32)?;
+    let pgid_val = payload.get("pgid");
+    let pgid = match pgid_val {
+        None | Some(Value::Null) => {
+            #[cfg(unix)]
+            {
+                return None;
+            }
+            #[cfg(not(unix))]
+            None
+        }
+        Some(v) => {
+            let parsed = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&g| g > 1 && g <= i32::MAX as u32 && g == pid)?;
+            Some(parsed)
+        }
+    };
+    Some(LocalWebProcessTarget {
+        generation,
+        pid,
+        pgid,
+    })
+}
+
+fn send_verified_local_web_signal(target: LocalWebProcessTarget, sig: i32) {
+    if target.pid <= 1 || target.pid > i32::MAX as u32 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(pgid) = target.pgid {
+            send_signal_to_process_group(pgid, sig);
+        } else {
+            // SAFETY: validated pid > 1 and <= i32::MAX and verified process identity.
+            unsafe {
+                let _ = kill(target.pid as std::ffi::c_int, sig as std::ffi::c_int);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (target, sig);
+}
+
+fn signal_local_web_target(target: LocalWebProcessTarget, sig: i32) {
+    if target.pid <= 1 || target.pid > i32::MAX as u32 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        if !verify_local_web_process_identity_bounded_sync(
+            "ps",
+            target.pid,
+            target.pgid,
+            Duration::from_millis(100),
+        ) {
+            return;
+        }
+        send_verified_local_web_signal(target, sig);
+    }
+    #[cfg(not(unix))]
+    let _ = (target, sig);
+}
+
+async fn terminate_local_web_target_with_ps(
+    target: LocalWebProcessTarget,
+    grace: Duration,
+    deadline: tokio::time::Instant,
+    ps_bin: &str,
+) -> bool {
+    #[cfg(unix)]
+    {
+        if target.pid <= 1 || target.pid > i32::MAX as u32 {
+            return true;
+        }
+        if !is_unix_pid_alive(target.pid) {
+            return true;
+        }
+        if !verify_local_web_process_identity_bounded_with_ps(
+            ps_bin,
+            target.pid,
+            target.pgid,
+            deadline,
+        )
+        .await
+        {
+            return false;
+        }
+        if !grace.is_zero() && tokio::time::Instant::now() < deadline {
+            send_verified_local_web_signal(target, 15); // SIGTERM
+            let term_deadline = deadline.min(tokio::time::Instant::now() + grace);
+            while tokio::time::Instant::now() < term_deadline {
+                if !is_unix_pid_alive(target.pid) {
+                    return true;
+                }
+                let remaining = term_deadline.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::sleep(remaining.min(Duration::from_millis(15))).await;
+            }
+        }
+        send_verified_local_web_signal(target, 9); // SIGKILL
+        let kill_deadline =
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(150));
+        while tokio::time::Instant::now() < kill_deadline {
+            if !is_unix_pid_alive(target.pid) {
+                return true;
+            }
+            let remaining = kill_deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(15))).await;
+        }
+        !is_unix_pid_alive(target.pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, grace, deadline, ps_bin);
+        true
+    }
+}
+
+async fn terminate_local_web_target(
+    target: LocalWebProcessTarget,
+    grace: Duration,
+    deadline: tokio::time::Instant,
+) -> bool {
+    terminate_local_web_target_with_ps(target, grace, deadline, "ps").await
+}
+
+async fn terminate_process_tree_with_reap(
+    pid: Option<u32>,
+    child: &mut Child,
+    grace: Duration,
+    reap_wait: Duration,
+) {
     if let Ok(Some(_)) = child.try_wait() {
         return;
     }
 
-    if let Some(raw_pid) = pid {
-        send_signal_to_process_group(raw_pid, 15); // SIGTERM
-    } else {
-        let _ = child.start_kill();
-    }
+    if !grace.is_zero() {
+        if let Some(raw_pid) = pid {
+            send_signal_to_process_group(raw_pid, 15); // SIGTERM
+        } else {
+            let _ = child.start_kill();
+        }
 
-    if tokio::time::timeout(grace, child.wait()).await.is_ok() {
-        return;
+        if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+            return;
+        }
     }
 
     if let Some(raw_pid) = pid {
         send_signal_to_process_group(raw_pid, 9); // SIGKILL
     }
-    let _ = child.kill().await;
-    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+    let _ = child.start_kill();
+    let effective_reap = reap_wait.max(Duration::from_millis(200));
+    let _ = tokio::time::timeout(effective_reap, child.wait()).await;
+}
+
+async fn terminate_process_tree(pid: Option<u32>, child: &mut Child, grace: Duration) {
+    terminate_process_tree_with_reap(pid, child, grace, Duration::from_millis(500)).await;
 }
 
 pub fn record_restart_attempt(timestamps: &mut VecDeque<Instant>, now: Instant) -> Option<Duration> {
@@ -590,7 +936,24 @@ pub fn build_validated_provider_overrides_env(
 }
 
 impl SidecarInner {
+    fn dispose_pending_sub(&self, sub: Option<PendingSubscription>) {
+        if let Some(sub) = sub
+            && self.shutting_down.load(Ordering::SeqCst)
+        {
+            std::mem::forget(sub);
+        }
+    }
+
+    fn dispose_channel(&self, ch: tauri::ipc::Channel<Value>) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            std::mem::forget(ch);
+        }
+    }
+
     fn emit_status(&self, status: &str, generation: u64, restart_count: Option<usize>, error: Option<String>) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         let payload = SidecarStatusPayload {
             status: status.to_string(),
             generation,
@@ -604,9 +967,15 @@ impl SidecarInner {
 
     fn update_active_turns(&self, count: usize) {
         self.active_turns.store(count, Ordering::SeqCst);
-        if let Ok(guard) = self.active_turns_callback.lock()
-            && let Some(cb) = guard.as_ref()
-        {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let cb = self
+            .active_turns_callback
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        if let Some(cb) = cb {
             cb(count);
         }
     }
@@ -653,64 +1022,106 @@ impl SidecarInner {
         timeout: Duration,
         pending_sub: Option<PendingSubscription>,
     ) -> Result<Value, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let id = format!("cmd-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let payload = serde_json::json!({
             "id": id,
             "method": method,
             "params": params,
         });
-        let mut line = serde_json::to_string(&payload)
-            .map_err(|e| format!("Failed to serialize sidecar command: {e}"))?;
+        let mut line = match serde_json::to_string(&payload) {
+            Ok(s) => s,
+            Err(e) => {
+                self.dispose_pending_sub(pending_sub);
+                return Err(format!("Failed to serialize sidecar command: {e}"));
+            }
+        };
         line.push('\n');
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(
-            id.clone(),
-            PendingRpc {
-                generation: expected_generation,
-                tx,
-                pending_sub,
-            },
-        );
-
         {
-            let mut guard = self.process.lock().await;
+            let Ok(mut pending) = tokio::time::timeout_at(deadline, self.pending.lock()).await
+            else {
+                self.dispose_pending_sub(pending_sub);
+                return Err(format!(
+                    "Sidecar command '{method}' timed out acquiring pending lock"
+                ));
+            };
+            pending.insert(
+                id.clone(),
+                PendingRpc {
+                    generation: expected_generation,
+                    tx,
+                    pending_sub,
+                },
+            );
+        }
+
+        let write_res: Result<(), String> = async {
+            let Ok(mut guard) = tokio::time::timeout_at(deadline, self.process.lock()).await else {
+                return Err(format!("Sidecar command '{method}' timed out acquiring process lock"));
+            };
             let Some(running) = guard.as_mut() else {
-                drop(guard);
-                self.pending.lock().await.remove(&id);
                 return Err("Sidecar is not running".to_string());
             };
             if running.generation != expected_generation {
                 let active_gen = running.generation;
-                drop(guard);
-                self.pending.lock().await.remove(&id);
                 return Err(format!(
                     "Sidecar generation mismatch (expected {expected_generation}, active {active_gen})"
                 ));
             }
-            if let Err(err) = running.stdin.write_all(line.as_bytes()).await {
-                drop(guard);
-                self.pending.lock().await.remove(&id);
-                return Err(format!("Failed to write to sidecar stdin: {err}"));
+            match tokio::time::timeout_at(deadline, running.stdin.write_all(line.as_bytes())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(format!("Failed to write to sidecar stdin: {err}")),
+                Err(_) => return Err(format!("Sidecar command '{method}' timed out writing stdin")),
             }
-            if let Err(err) = running.stdin.flush().await {
-                drop(guard);
-                self.pending.lock().await.remove(&id);
-                return Err(format!("Failed to flush sidecar stdin: {err}"));
+            match tokio::time::timeout_at(deadline, running.stdin.flush()).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(format!("Failed to flush sidecar stdin: {err}")),
+                Err(_) => Err(format!("Sidecar command '{method}' timed out flushing stdin")),
             }
         }
+        .await;
 
-        match tokio::time::timeout(timeout, rx).await {
+        if let Err(err) = write_res {
+            if let Ok(mut pending) = self.pending.try_lock() {
+                if let Some(removed) = pending.remove(&id) {
+                    self.dispose_pending_sub(removed.pending_sub);
+                }
+            } else {
+                let _ = tokio::time::timeout(Duration::from_millis(50), async {
+                    if let Some(removed) = self.pending.lock().await.remove(&id) {
+                        self.dispose_pending_sub(removed.pending_sub);
+                    }
+                })
+                .await;
+            }
+            return Err(err);
+        }
+
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err("Sidecar response channel closed".to_string()),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
+                if let Ok(mut pending) = self.pending.try_lock() {
+                    if let Some(removed) = pending.remove(&id) {
+                        self.dispose_pending_sub(removed.pending_sub);
+                    }
+                } else {
+                    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+                        if let Some(removed) = self.pending.lock().await.remove(&id) {
+                            self.dispose_pending_sub(removed.pending_sub);
+                        }
+                    })
+                    .await;
+                }
                 Err(format!("Sidecar command '{method}' timed out"))
             }
         }
     }
 
     async fn fail_generation_pending(&self, generation: u64, reason: &str) {
+        let is_shutdown = self.shutting_down.load(Ordering::SeqCst);
         let mut map = self.pending.lock().await;
         let stale_ids: Vec<String> = map
             .iter()
@@ -718,7 +1129,46 @@ impl SidecarInner {
             .collect();
         for id in stale_ids {
             if let Some(entry) = map.remove(&id) {
+                if is_shutdown {
+                    // During terminal RunEvent::Exit, dropping a Tauri Channel invokes
+                    // webview.eval("{ end: true }") against the closing main WebView.
+                    std::mem::forget(entry.pending_sub);
+                }
                 let _ = entry.tx.send(Err(reason.to_string()));
+            }
+        }
+    }
+
+    async fn clear_generation_channels(&self, generation: u64) {
+        let is_shutdown = self.shutting_down.load(Ordering::SeqCst);
+        {
+            let mut map = self.channels.lock().await;
+            let stale_keys: Vec<ChannelSubKey> = map
+                .keys()
+                .filter(|k| k.generation == generation)
+                .cloned()
+                .collect();
+            for key in stale_keys {
+                if let Some(ch) = map.remove(&key)
+                    && is_shutdown
+                {
+                    std::mem::forget(ch);
+                }
+            }
+        }
+        {
+            let mut ws_map = self.workspace_channels.lock().await;
+            let stale_ws_keys: Vec<WorkspaceChannelSubKey> = ws_map
+                .keys()
+                .filter(|k| k.generation == generation)
+                .cloned()
+                .collect();
+            for key in stale_ws_keys {
+                if let Some(ch) = ws_map.remove(&key)
+                    && is_shutdown
+                {
+                    std::mem::forget(ch);
+                }
             }
         }
     }
@@ -773,14 +1223,23 @@ impl SidecarInner {
                 None
             }
         };
+        if let Ok(mut pid_guard) = self.active_pid.lock()
+            && pid_guard.is_some_and(|(g, _)| g == generation)
+        {
+            *pid_guard = None;
+        }
         if let Some(mut running) = taken {
             terminate_process_tree(running.pid, &mut running.child, Duration::from_millis(500))
                 .await;
         }
         self.fail_generation_pending(generation, "Sidecar startup aborted")
             .await;
-        self.reset_generation_channels(generation, "sidecar_startup_failed")
-            .await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            self.clear_generation_channels(generation).await;
+        } else {
+            self.reset_generation_channels(generation, "sidecar_startup_failed")
+                .await;
+        }
     }
 
     fn effective_restart_delay(&self, delay: Duration) -> Duration {
@@ -894,7 +1353,11 @@ impl SidecarInner {
             }
         };
         if let Some(wait_dur) = pending_backoff {
-            tokio::time::sleep(wait_dur).await;
+            tokio::select! {
+                biased;
+                _ = self.shutdown_notify.notified() => {}
+                _ = tokio::time::sleep(wait_dur) => {}
+            }
             if let Ok(mut state) = self.restart_state.lock() {
                 state.next_restart_at = None;
             }
@@ -953,6 +1416,10 @@ impl SidecarInner {
             cmd.env("OWNEVERYTHING_PROVIDER_OVERRIDES", serialized);
         }
 
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Sidecar is shutting down".to_string());
+        }
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -974,6 +1441,14 @@ impl SidecarInner {
 
         {
             let mut guard = self.process.lock().await;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                drop(guard);
+                terminate_process_tree(child_pid, &mut child, Duration::from_millis(250)).await;
+                return Err("Sidecar is shutting down".to_string());
+            }
+            if let Ok(mut pid_guard) = self.active_pid.lock() {
+                *pid_guard = Some((generation, child_pid));
+            }
             *guard = Some(RunningSidecar {
                 generation,
                 pid: child_pid,
@@ -1047,15 +1522,42 @@ impl SidecarInner {
             return Err(full_err);
         }
 
-        {
+        let aborted_for_shutdown = {
             let mut guard = self.process.lock().await;
-            let Some(running) = guard.as_mut() else {
-                return Err("Sidecar exited during initialization".to_string());
-            };
-            if running.generation != generation {
-                return Err("Sidecar generation was superseded during initialization".to_string());
+            if self.shutting_down.load(Ordering::SeqCst) {
+                guard
+                    .as_ref()
+                    .is_some_and(|r| r.generation == generation)
+                    .then(|| guard.take())
+                    .flatten()
+            } else {
+                let Some(running) = guard.as_mut() else {
+                    return Err("Sidecar exited during initialization".to_string());
+                };
+                if running.generation != generation {
+                    return Err(
+                        "Sidecar generation was superseded during initialization".to_string()
+                    );
+                }
+                running.initialized = true;
+                None
             }
-            running.initialized = true;
+        };
+        if let Some(mut running) = aborted_for_shutdown {
+            if let Ok(mut pid_guard) = self.active_pid.lock()
+                && pid_guard.is_some_and(|(g, _)| g == generation)
+            {
+                *pid_guard = None;
+            }
+            terminate_process_tree(running.pid, &mut running.child, Duration::from_millis(250))
+                .await;
+            self.fail_generation_pending(generation, "Sidecar shut down")
+                .await;
+            self.clear_generation_channels(generation).await;
+            return Err("Sidecar is shutting down".to_string());
+        }
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Sidecar is shutting down".to_string());
         }
 
         self.emit_status("ready", generation, None, None);
@@ -1160,12 +1662,16 @@ impl SidecarInner {
                 if let Some(entry) = removed {
                     if ok {
                         if let Some(sub) = entry.pending_sub {
-                            self.promote_pending_subscription(my_generation, sub, &result)
-                                .await;
+                            if self.shutting_down.load(Ordering::SeqCst) {
+                                self.dispose_pending_sub(Some(sub));
+                            } else {
+                                self.promote_pending_subscription(my_generation, sub, &result)
+                                    .await;
+                            }
                         }
                         let _ = entry.tx.send(Ok(result));
                     } else {
-                        drop(entry.pending_sub);
+                        self.dispose_pending_sub(entry.pending_sub);
                         let rpc_err = SidecarRpcError {
                             code,
                             message: error.unwrap_or_else(|| {
@@ -1177,12 +1683,26 @@ impl SidecarInner {
                 }
             }
             InboundMessage::StreamDelta { thread_id, payload } => {
-                self.dispatch_channel_notification(my_generation, "stream_delta", thread_id, payload)
+                if !self.shutting_down.load(Ordering::SeqCst) {
+                    self.dispatch_channel_notification(
+                        my_generation,
+                        "stream_delta",
+                        thread_id,
+                        payload,
+                    )
                     .await;
+                }
             }
             InboundMessage::ThreadEvent { thread_id, payload } => {
-                self.dispatch_channel_notification(my_generation, "thread_event", thread_id, payload)
+                if !self.shutting_down.load(Ordering::SeqCst) {
+                    self.dispatch_channel_notification(
+                        my_generation,
+                        "thread_event",
+                        thread_id,
+                        payload,
+                    )
                     .await;
+                }
             }
             InboundMessage::ActiveTurns {
                 count,
@@ -1194,12 +1714,16 @@ impl SidecarInner {
             }
             InboundMessage::Event { event, payload } => match event.as_str() {
                 "stream_delta" | "thread_event" => {
-                    self.dispatch_channel_notification(my_generation, &event, None, payload)
-                        .await;
+                    if !self.shutting_down.load(Ordering::SeqCst) {
+                        self.dispatch_channel_notification(my_generation, &event, None, payload)
+                            .await;
+                    }
                 }
                 "workspace_thread_updated" | "workspace_thread_removed" => {
-                    self.dispatch_workspace_channel_notification(my_generation, &event, payload)
-                        .await;
+                    if !self.shutting_down.load(Ordering::SeqCst) {
+                        self.dispatch_workspace_channel_notification(my_generation, &event, payload)
+                            .await;
+                    }
                 }
                 "active_turns" => {
                     let count = payload
@@ -1257,8 +1781,31 @@ impl SidecarInner {
                     self.revoke_subscriptions(my_generation, &thread_ids, &workspace_ids)
                         .await;
                 }
+                "local_web_process" => {
+                    let parsed = parse_local_web_process_target(my_generation, &payload);
+                    let is_shutting_down = self.shutting_down.load(Ordering::SeqCst);
+                    let exited_pid = payload
+                        .get("exitedPid")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok());
+                    if let Ok(mut guard) = self.local_web_process.lock() {
+                        if let Some(target) = parsed {
+                            *guard = Some(target);
+                        } else if !is_shutting_down
+                            && payload.get("pid").is_none_or(Value::is_null)
+                            && guard.as_ref().is_some_and(|t| {
+                                t.generation == my_generation
+                                    && exited_pid.is_none_or(|ep| ep == t.pid)
+                            })
+                        {
+                            *guard = None;
+                        }
+                    }
+                }
                 _ => {
-                    (self.on_event)(event, payload);
+                    if !self.shutting_down.load(Ordering::SeqCst) {
+                        (self.on_event)(event, payload);
+                    }
                 }
             },
         }
@@ -1270,7 +1817,10 @@ impl SidecarInner {
         sub: PendingSubscription,
         result: &Value,
     ) {
-        if self.active_generation.load(Ordering::SeqCst) != expected_generation {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.active_generation.load(Ordering::SeqCst) != expected_generation
+        {
+            self.dispose_pending_sub(Some(sub));
             return;
         }
         let confirmed_sub_id = result
@@ -1288,11 +1838,21 @@ impl SidecarInner {
                 channel,
             } => {
                 if generation != expected_generation {
+                    self.dispose_channel(channel);
                     return;
                 }
                 let final_sub_id = confirmed_sub_id.unwrap_or(subscription_id);
                 let mut map = self.channels.lock().await;
-                map.retain(|k, _| !(k.generation == generation && k.thread_id == thread_id));
+                let replaced_keys: Vec<ChannelSubKey> = map
+                    .keys()
+                    .filter(|k| k.generation == generation && k.thread_id == thread_id)
+                    .cloned()
+                    .collect();
+                for k in replaced_keys {
+                    if let Some(old_ch) = map.remove(&k) {
+                        self.dispose_channel(old_ch);
+                    }
+                }
                 map.insert(
                     ChannelSubKey {
                         generation,
@@ -1309,14 +1869,24 @@ impl SidecarInner {
                 channel,
             } => {
                 if generation != expected_generation {
+                    self.dispose_channel(channel);
                     return;
                 }
                 let final_sub_id = confirmed_sub_id.unwrap_or(subscription_id);
                 let mut map = self.workspace_channels.lock().await;
-                map.retain(|k, _| {
-                    !(k.generation == generation
-                        && k.workspace_connection_id == workspace_connection_id)
-                });
+                let replaced_keys: Vec<WorkspaceChannelSubKey> = map
+                    .keys()
+                    .filter(|k| {
+                        k.generation == generation
+                            && k.workspace_connection_id == workspace_connection_id
+                    })
+                    .cloned()
+                    .collect();
+                for k in replaced_keys {
+                    if let Some(old_ch) = map.remove(&k) {
+                        self.dispose_channel(old_ch);
+                    }
+                }
                 map.insert(
                     WorkspaceChannelSubKey {
                         generation,
@@ -1340,6 +1910,7 @@ impl SidecarInner {
         {
             return;
         }
+        let is_shutdown = self.shutting_down.load(Ordering::SeqCst);
         let revoked_pending: Vec<(PendingRpc, &'static str)> = {
             let mut pending = self.pending.lock().await;
             let matched_ids: Vec<(String, &'static str)> = pending
@@ -1373,7 +1944,7 @@ impl SidecarInner {
                 .collect()
         };
         for (entry, code) in revoked_pending {
-            drop(entry.pending_sub);
+            self.dispose_pending_sub(entry.pending_sub);
             let rpc_err = SidecarRpcError {
                 code: Some(code.to_string()),
                 message: "Subscription revoked before authorization".to_string(),
@@ -1391,13 +1962,17 @@ impl SidecarInner {
                 .collect();
             for key in revoked_keys {
                 if let Some(ch) = map.remove(&key) {
-                    let _ = ch.send(serde_json::json!({
-                        "type": "subscription_reset",
-                        "reason": "principal_revoked",
-                        "generation": generation,
-                        "subscriptionId": key.subscription_id,
-                        "threadId": key.thread_id,
-                    }));
+                    if is_shutdown || self.shutting_down.load(Ordering::SeqCst) {
+                        std::mem::forget(ch);
+                    } else {
+                        let _ = ch.send(serde_json::json!({
+                            "type": "subscription_reset",
+                            "reason": "principal_revoked",
+                            "generation": generation,
+                            "subscriptionId": key.subscription_id,
+                            "threadId": key.thread_id,
+                        }));
+                    }
                 }
             }
         }
@@ -1415,13 +1990,17 @@ impl SidecarInner {
                 .collect();
             for key in revoked_ws_keys {
                 if let Some(ch) = ws_map.remove(&key) {
-                    let _ = ch.send(serde_json::json!({
-                        "type": "subscription_reset",
-                        "reason": "principal_revoked",
-                        "generation": generation,
-                        "subscriptionId": key.subscription_id,
-                        "workspaceConnectionId": key.workspace_connection_id,
-                    }));
+                    if is_shutdown || self.shutting_down.load(Ordering::SeqCst) {
+                        std::mem::forget(ch);
+                    } else {
+                        let _ = ch.send(serde_json::json!({
+                            "type": "subscription_reset",
+                            "reason": "principal_revoked",
+                            "generation": generation,
+                            "subscriptionId": key.subscription_id,
+                            "workspaceConnectionId": key.workspace_connection_id,
+                        }));
+                    }
                 }
             }
         }
@@ -1433,7 +2012,9 @@ impl SidecarInner {
         kind: &str,
         payload: Value,
     ) {
-        if self.active_generation.load(Ordering::SeqCst) != generation {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.active_generation.load(Ordering::SeqCst) != generation
+        {
             return;
         }
         let ws_conn_id = payload
@@ -1465,6 +2046,9 @@ impl SidecarInner {
 
         let mut failed_keys = Vec::new();
         for (key, channel) in targets {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
             let mut obj = payload.as_object().cloned().unwrap_or_default();
             obj.insert("type".to_string(), Value::String(kind.to_string()));
             obj.insert(
@@ -1480,7 +2064,7 @@ impl SidecarInner {
             }
         }
 
-        if !failed_keys.is_empty() {
+        if !failed_keys.is_empty() && !self.shutting_down.load(Ordering::SeqCst) {
             let mut map = self.workspace_channels.lock().await;
             for key in failed_keys {
                 map.remove(&key);
@@ -1495,7 +2079,9 @@ impl SidecarInner {
         explicit_thread_id: Option<String>,
         payload: Value,
     ) {
-        if self.active_generation.load(Ordering::SeqCst) != generation {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.active_generation.load(Ordering::SeqCst) != generation
+        {
             return;
         }
         let thread_id = explicit_thread_id.or_else(|| {
@@ -1549,15 +2135,14 @@ impl SidecarInner {
         } else {
             "Sidecar process exited unexpectedly"
         };
-        let channel_reset_reason = if is_shutdown {
-            "sidecar_shutdown"
-        } else {
-            "sidecar_restarted"
-        };
         self.fail_generation_pending(exited_generation, pending_reason)
             .await;
-        self.reset_generation_channels(exited_generation, channel_reset_reason)
-            .await;
+        if is_shutdown {
+            self.clear_generation_channels(exited_generation).await;
+        } else {
+            self.reset_generation_channels(exited_generation, "sidecar_restarted")
+                .await;
+        }
 
         let taken = {
             let mut guard = self.process.lock().await;
@@ -1570,6 +2155,11 @@ impl SidecarInner {
                 None
             }
         };
+        if let Ok(mut pid_guard) = self.active_pid.lock()
+            && pid_guard.is_some_and(|(g, _)| g == exited_generation)
+        {
+            *pid_guard = None;
+        }
 
         let was_initialized = if let Some(mut running) = taken {
             let initialized = running.initialized;
@@ -1688,6 +2278,7 @@ impl SidecarSupervisor {
                 active_generation: AtomicU64::new(0),
                 active_turns: Arc::new(AtomicUsize::new(0)),
                 shutting_down: AtomicBool::new(false),
+                shutdown_notify: tokio::sync::Notify::new(),
                 degraded: AtomicBool::new(false),
                 restart_state: std::sync::Mutex::new(RestartState::default()),
                 startup_lock: Mutex::new(()),
@@ -1695,6 +2286,8 @@ impl SidecarSupervisor {
                 channels: Arc::new(Mutex::new(HashMap::new())),
                 workspace_channels: Arc::new(Mutex::new(HashMap::new())),
                 process: Arc::new(Mutex::new(None)),
+                active_pid: std::sync::Mutex::new(None),
+                local_web_process: std::sync::Mutex::new(None),
                 on_event,
                 ready_timeout: SIDECAR_READY_TIMEOUT,
                 initialize_timeout: SIDECAR_INITIALIZE_TIMEOUT,
@@ -1890,19 +2483,29 @@ impl SidecarSupervisor {
         &self,
         method: &str,
         mut params: Value,
-        on_event: Option<tauri::ipc::Channel<Value>>,
+        mut on_event: Option<tauri::ipc::Channel<Value>>,
     ) -> Result<Value, String> {
-        self.inner.ensure_started().await?;
+        if let Err(err) = self.inner.ensure_started().await {
+            if let Some(ch) = on_event.take() {
+                self.inner.dispose_channel(ch);
+            }
+            return Err(err);
+        }
         let generation = self.inner.active_generation.load(Ordering::SeqCst);
 
         let pending_sub = if method == "thread.subscribe" {
-            let thread_id = params
+            let Some(thread_id) = params
                 .get("threadId")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "thread.subscribe requires non-empty threadId".to_string())?
-                .to_string();
+                .map(ToString::to_string)
+            else {
+                if let Some(ch) = on_event.take() {
+                    self.inner.dispose_channel(ch);
+                }
+                return Err("thread.subscribe requires non-empty threadId".to_string());
+            };
 
             let subscription_id = match params
                 .get("subscriptionId")
@@ -1939,7 +2542,7 @@ impl SidecarSupervisor {
                             ..
                         }) if pending_tid == &thread_id
                     ) {
-                        entry.pending_sub = None;
+                        self.inner.dispose_pending_sub(entry.pending_sub.take());
                     }
                 }
             }
@@ -1951,15 +2554,18 @@ impl SidecarSupervisor {
                 channel,
             })
         } else if method == "workspace.subscribe" {
-            let workspace_connection_id = params
+            let Some(workspace_connection_id) = params
                 .get("workspaceConnectionId")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    "workspace.subscribe requires non-empty workspaceConnectionId".to_string()
-                })?
-                .to_string();
+                .map(ToString::to_string)
+            else {
+                if let Some(ch) = on_event.take() {
+                    self.inner.dispose_channel(ch);
+                }
+                return Err("workspace.subscribe requires non-empty workspaceConnectionId".to_string());
+            };
 
             let subscription_id = match params
                 .get("subscriptionId")
@@ -1996,7 +2602,7 @@ impl SidecarSupervisor {
                             ..
                         }) if pending_ws_id == &workspace_connection_id
                     ) {
-                        entry.pending_sub = None;
+                        self.inner.dispose_pending_sub(entry.pending_sub.take());
                     }
                 }
             }
@@ -2023,18 +2629,27 @@ impl SidecarSupervisor {
 
             {
                 let mut map = self.inner.channels.lock().await;
-                map.retain(|k, _| {
-                    if k.generation != generation {
-                        return true;
+                let remove_keys: Vec<ChannelSubKey> = map
+                    .keys()
+                    .filter(|k| {
+                        if k.generation != generation {
+                            return false;
+                        }
+                        if let Some(ref sid) = sub_id {
+                            return &k.subscription_id == sid;
+                        }
+                        if let Some(ref tid) = thread_id {
+                            return &k.thread_id == tid;
+                        }
+                        false
+                    })
+                    .cloned()
+                    .collect();
+                for k in remove_keys {
+                    if let Some(ch) = map.remove(&k) {
+                        self.inner.dispose_channel(ch);
                     }
-                    if let Some(ref sid) = sub_id {
-                        return &k.subscription_id != sid;
-                    }
-                    if let Some(ref tid) = thread_id {
-                        return &k.thread_id != tid;
-                    }
-                    true
-                });
+                }
             }
             {
                 let mut pending = self.inner.pending.lock().await;
@@ -2059,7 +2674,7 @@ impl SidecarSupervisor {
                         _ => false,
                     };
                     if matches {
-                        entry.pending_sub = None;
+                        self.inner.dispose_pending_sub(entry.pending_sub.take());
                     }
                 }
             }
@@ -2080,18 +2695,27 @@ impl SidecarSupervisor {
 
             {
                 let mut map = self.inner.workspace_channels.lock().await;
-                map.retain(|k, _| {
-                    if k.generation != generation {
-                        return true;
+                let remove_keys: Vec<WorkspaceChannelSubKey> = map
+                    .keys()
+                    .filter(|k| {
+                        if k.generation != generation {
+                            return false;
+                        }
+                        if let Some(ref sid) = sub_id {
+                            return &k.subscription_id == sid;
+                        }
+                        if let Some(ref wsid) = workspace_connection_id {
+                            return &k.workspace_connection_id == wsid;
+                        }
+                        false
+                    })
+                    .cloned()
+                    .collect();
+                for k in remove_keys {
+                    if let Some(ch) = map.remove(&k) {
+                        self.inner.dispose_channel(ch);
                     }
-                    if let Some(ref sid) = sub_id {
-                        return &k.subscription_id != sid;
-                    }
-                    if let Some(ref wsid) = workspace_connection_id {
-                        return &k.workspace_connection_id != wsid;
-                    }
-                    true
-                });
+                }
             }
             {
                 let mut pending = self.inner.pending.lock().await;
@@ -2116,7 +2740,7 @@ impl SidecarSupervisor {
                         _ => false,
                     };
                     if matches {
-                        entry.pending_sub = None;
+                        self.inner.dispose_pending_sub(entry.pending_sub.take());
                     }
                 }
             }
@@ -2136,42 +2760,193 @@ impl SidecarSupervisor {
             .await
     }
 
+    pub fn begin_shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
+        self.inner.shutdown_notify.notify_waiters();
+    }
+
+    pub async fn send_command_if_initialized(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let active_gen = {
+            let Ok(guard) = tokio::time::timeout_at(deadline, self.inner.process.lock()).await else {
+                return Err(format!("Sidecar command '{method}' timed out acquiring process lock"));
+            };
+            match guard.as_ref() {
+                Some(running) if running.initialized => running.generation,
+                _ => return Err("Sidecar is not running or not initialized".to_string()),
+            }
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("Sidecar command '{method}' timed out"));
+        }
+        self.inner
+            .write_command_for_generation(active_gen, method, params, remaining)
+            .await
+    }
+
     pub async fn is_running(&self) -> bool {
         self.inner.process.lock().await.is_some()
     }
 
     pub async fn shutdown(&self) {
+        self.shutdown_with_timeout(SIDECAR_SHUTDOWN_TIMEOUT).await;
+    }
+
+    pub async fn shutdown_with_timeout(&self, total_timeout: Duration) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
+        self.inner.shutdown_notify.notify_waiters();
         let active_gen = self.inner.active_generation.load(Ordering::SeqCst);
-        let has_proc = self.inner.process.lock().await.is_some();
-        if has_proc {
-            let _ = self
-                .inner
-                .write_command_for_generation(
-                    active_gen,
-                    "shutdown",
-                    serde_json::json!({}),
-                    Duration::from_secs(5),
-                )
-                .await;
-            let taken = self.inner.process.lock().await.take();
-            if let Some(mut running) = taken {
-                terminate_process_tree(
-                    running.pid,
-                    &mut running.child,
-                    Duration::from_millis(1500),
-                )
-                .await;
+        let deadline = tokio::time::Instant::now() + total_timeout;
+
+        let mut proc_gen_seen: Option<u64> = None;
+        let mut graceful_rpc_ok = false;
+
+        let initial_proc_info =
+            match tokio::time::timeout_at(deadline, self.inner.process.lock()).await {
+                Ok(guard) => guard.as_ref().map(|r| (r.generation, r.initialized)),
+                Err(_) => None,
+            };
+
+        if let Some((proc_gen, initialized)) = initial_proc_info {
+            proc_gen_seen = Some(proc_gen);
+            if initialized {
+                // Reserve headroom for SIGKILL/reap + detached web cleanup so a stalled
+                // "shutdown" RPC cannot starve forced termination inside `total_timeout`.
+                let kill_reserve = (total_timeout / 2).min(Duration::from_millis(500));
+                let rpc_budget = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .saturating_sub(kill_reserve)
+                    .min(Duration::from_secs(3));
+                if !rpc_budget.is_zero() {
+                    graceful_rpc_ok = self
+                        .inner
+                        .write_command_for_generation(
+                            proc_gen,
+                            "shutdown",
+                            serde_json::json!({}),
+                            rpc_budget,
+                        )
+                        .await
+                        .is_ok();
+                }
             }
         }
-        self.inner
-            .fail_generation_pending(active_gen, "Sidecar shut down")
+
+        let taken_res = tokio::time::timeout_at(deadline, self.inner.process.lock()).await;
+        match taken_res {
+            Ok(mut guard) => {
+                if let Some(mut running) = guard.take() {
+                    drop(guard);
+                    proc_gen_seen.get_or_insert(running.generation);
+                    if let Ok(mut pid_guard) = self.inner.active_pid.lock()
+                        && pid_guard.is_some_and(|(g, _)| g == running.generation)
+                    {
+                        *pid_guard = None;
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let kill_grace = remaining
+                        .saturating_sub(Duration::from_millis(150))
+                        .min(Duration::from_millis(1200));
+                    // Always allow a short wait to reap the SIGKILLed child so it never stays a zombie.
+                    let reap_wait = remaining
+                        .min(Duration::from_millis(150))
+                        .max(Duration::from_millis(100));
+                    terminate_process_tree_with_reap(
+                        running.pid,
+                        &mut running.child,
+                        kill_grace,
+                        reap_wait,
+                    )
+                    .await;
+                }
+            }
+            Err(_) => {
+                // Process mutex stalled beyond shutdown deadline: force-kill via active_pid fallback.
+                if let Ok(mut pid_guard) = self.inner.active_pid.lock()
+                    && let Some((_, Some(pid))) = pid_guard.take()
+                {
+                    send_signal_to_process_group(pid, 9);
+                }
+            }
+        }
+
+        // Coordinate with any in-flight `ensure_started()` holding `startup_lock`: now that any
+        // running process has been killed (unblocking ready/initialize waits) and `shutdown_notify`
+        // has woken backoff sleeps, wait briefly for `startup_lock` to drain and kill any late child.
+        let startup_wait = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(250));
+        if !startup_wait.is_zero()
+            && tokio::time::timeout(startup_wait, self.inner.startup_lock.lock())
+                .await
+                .is_ok()
+            && let Ok(mut guard) = self.inner.process.try_lock()
+            && let Some(mut late_running) = guard.take()
+        {
+            drop(guard);
+            proc_gen_seen.get_or_insert(late_running.generation);
+            terminate_process_tree_with_reap(
+                late_running.pid,
+                &mut late_running.child,
+                Duration::ZERO,
+                Duration::from_millis(100),
+            )
             .await;
-        self.inner
-            .reset_generation_channels(active_gen, "sidecar_shutdown")
+        }
+
+        // Check `local_web_process` even if `graceful_rpc_ok` returned true, retaining it until dead.
+        let tracked_web = self
+            .inner
+            .local_web_process
+            .lock()
+            .ok()
+            .and_then(|guard| *guard);
+        if let Some(web_target) = tracked_web {
+            let web_deadline =
+                deadline.max(tokio::time::Instant::now() + Duration::from_millis(200));
+            let web_grace = if graceful_rpc_ok {
+                Duration::ZERO
+            } else {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .saturating_sub(Duration::from_millis(150))
+                    .min(Duration::from_millis(300))
+            };
+            let dead = terminate_local_web_target(web_target, web_grace, web_deadline).await;
+            if dead
+                && let Ok(mut guard) = self.inner.local_web_process.lock()
+                && guard.as_ref().is_some_and(|t| t.pid == web_target.pid)
+            {
+                *guard = None;
+            }
+        }
+
+        let cleanup_budget = Duration::from_millis(250);
+        if let Some(proc_gen) = proc_gen_seen
+            && proc_gen != active_gen
+        {
+            let _ = tokio::time::timeout(cleanup_budget, async {
+                self.inner
+                    .fail_generation_pending(proc_gen, "Sidecar shut down")
+                    .await;
+                self.inner.clear_generation_channels(proc_gen).await;
+            })
             .await;
+        }
+        let _ = tokio::time::timeout(cleanup_budget, async {
+            self.inner
+                .fail_generation_pending(active_gen, "Sidecar shut down")
+                .await;
+            self.inner.clear_generation_channels(active_gen).await;
+        })
+        .await;
         self.inner.update_active_turns(0);
-        self.inner.emit_status("stopped", active_gen, None, None);
     }
 }
 
@@ -2975,6 +3750,7 @@ if (fs.existsSync({ready_flag})) {{
                 active_generation: std::sync::atomic::AtomicU64::new(0),
                 active_turns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
+                shutdown_notify: tokio::sync::Notify::new(),
                 degraded: std::sync::atomic::AtomicBool::new(false),
                 restart_state: std::sync::Mutex::new(super::RestartState::default()),
                 startup_lock: tokio::sync::Mutex::new(()),
@@ -2982,6 +3758,8 @@ if (fs.existsSync({ready_flag})) {{
                 channels: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 workspace_channels: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 process: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+                active_pid: std::sync::Mutex::new(None),
+                local_web_process: std::sync::Mutex::new(None),
                 on_event: std::sync::Arc::new(|_, _| {}),
                 ready_timeout: Duration::from_millis(80),
                 initialize_timeout: Duration::from_secs(5),
@@ -3667,7 +4445,7 @@ rl.on("line", (line) => {
         assert_eq!(ws1_msgs.lock().unwrap().len(), 2);
         assert!(sup.inner.workspace_channels.lock().await.is_empty());
 
-        // Second workspace subscription gets subscription_reset on shutdown
+        // Second workspace subscription clears channels on terminal shutdown without JS-eval resets
         let ws2_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let ws2_cb = Arc::clone(&ws2_msgs);
         let ws2_ch = tauri::ipc::Channel::new(move |body| {
@@ -3691,14 +4469,12 @@ rl.on("line", (line) => {
         sup.shutdown().await;
         assert!(sup.inner.workspace_channels.lock().await.is_empty());
         assert!(
-            ws2_msgs
+            !ws2_msgs
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|m| m["type"] == "subscription_reset"
-                    && m["reason"] == "sidecar_shutdown"
-                    && m["workspaceConnectionId"] == "ws-beta"),
-            "expected sidecar_shutdown reset on workspace channel, got: {:?}",
+                .any(|m| m["type"] == "subscription_reset"),
+            "terminal shutdown must clear channels without sending JS-eval reset frames, got: {:?}",
             *ws2_msgs.lock().unwrap()
         );
 
@@ -4336,5 +5112,776 @@ rl.on("line", (line) => {{
 
         sup.shutdown().await;
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_suppresses_callbacks_and_bounds_unresponsive_sidecar() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("shutdown-bounded");
+        let script = base.join("unresponsive-sidecar.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+process.on("SIGTERM", () => {});
+process.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }) + "\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    return;
+  }
+  if (msg.method === "thread.list") {
+    process.stdout.write(JSON.stringify({
+      type: "event",
+      event: "active_turns",
+      payload: { activeTurnsCount: 2 }
+    }) + "\n");
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { items: [] } }) + "\n");
+    return;
+  }
+  // Deliberately ignore "shutdown" and SIGTERM to test bounded SIGKILL fallback.
+});
+"#,
+        )
+        .unwrap();
+
+        let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let turns_seen: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let turns_cb = Arc::clone(&turns_seen);
+
+        let sup = SidecarSupervisor::new(
+            script,
+            Arc::new(move |ev, payload| {
+                events_cb.lock().unwrap().push((ev, payload));
+            }),
+        );
+        sup.set_active_turns_callback(Arc::new(move |count| {
+            turns_cb.lock().unwrap().push(count);
+        }));
+
+        sup.send_thread_rpc("thread.list", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(sup.active_turns(), 2);
+        assert!(turns_seen.lock().unwrap().contains(&2));
+
+        events.lock().unwrap().clear();
+        turns_seen.lock().unwrap().clear();
+
+        let started = Instant::now();
+        sup.shutdown_with_timeout(Duration::from_millis(150)).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded shutdown took too long: {elapsed:?}"
+        );
+        assert!(!sup.is_running().await);
+        assert_eq!(sup.active_turns(), 0);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "shutdown must suppress on_event callbacks (e.g., sidecar_status stopped / sidecar_exited), got: {:?}",
+            *events.lock().unwrap()
+        );
+        assert!(
+            turns_seen.lock().unwrap().is_empty(),
+            "shutdown must suppress active_turns_callback, got: {:?}",
+            *turns_seen.lock().unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_skips_rpc_when_sidecar_is_uninitialized() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("shutdown-uninit");
+        let script = base.join("slow-init-sidecar.mjs");
+        let methods_log = base.join("methods.log");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import fs from "node:fs";
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({{ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }}) + "\n");
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  fs.appendFileSync({log_path}, msg.method + "\n");
+  // Deliberately hang initialize so sidecar stays uninitialized.
+}});
+"#,
+                log_path = serde_json::to_string(&methods_log.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let sup = Arc::new(SidecarSupervisor::new(script, Arc::new(|_, _| {})));
+        let sup_bg = Arc::clone(&sup);
+        let start_task = tokio::spawn(async move { sup_bg.inner.ensure_started().await });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_deadline {
+            let logged_now = fs::read_to_string(&methods_log).unwrap_or_default();
+            if sup.is_running().await && logged_now.lines().any(|line| line == "initialize") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sup.is_running().await);
+        let pre_shutdown_log = fs::read_to_string(&methods_log).unwrap_or_default();
+        assert!(
+            pre_shutdown_log.lines().any(|line| line == "initialize"),
+            "sidecar must have received initialize before shutdown test runs; log: {pre_shutdown_log}"
+        );
+
+        let started = Instant::now();
+        sup.shutdown_with_timeout(Duration::from_secs(2)).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "uninitialized shutdown should skip shutdown RPC and exit quickly, took {elapsed:?}"
+        );
+        assert!(!sup.is_running().await);
+        let init_res = start_task.await.unwrap();
+        assert!(init_res.is_err());
+
+        let logged = fs::read_to_string(&methods_log).unwrap_or_default();
+        assert!(
+            !logged.lines().any(|line| line == "shutdown"),
+            "shutdown RPC must be skipped when sidecar is not initialized; logged: {logged}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_kills_detached_local_web_server_when_sidecar_is_sigkilled() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("detached-web-sigkill");
+        let script = base.join("detached-web-sidecar.mjs");
+        let pids_file = base.join("pids.json");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import fs from "node:fs";
+import readline from "node:readline";
+import {{ spawn }} from "node:child_process";
+
+process.on("SIGTERM", () => {{}});
+process.stdout.write(JSON.stringify({{ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }}) + "\n");
+
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    return;
+  }}
+  if (msg.method === "spawn_detached_web") {{
+    const webChild = spawn(
+      process.execPath,
+      ["-e", "process.on('SIGTERM', () => {{}}); setInterval(() => {{}}, 1000);"],
+      {{ detached: true, stdio: "ignore" }}
+    );
+    webChild.unref();
+    fs.writeFileSync({pids_path}, JSON.stringify({{ sidecarPid: process.pid, webPid: webChild.pid }}));
+    process.stdout.write(JSON.stringify({{
+      type: "event",
+      event: "local_web_process",
+      payload: {{ pid: webChild.pid, pgid: webChild.pid }}
+    }}) + "\n");
+    process.stdout.write(JSON.stringify({{
+      type: "response",
+      id: msg.id,
+      ok: true,
+      result: {{ webPid: webChild.pid }}
+    }}) + "\n");
+    return;
+  }}
+  // Ignore "shutdown" RPC so Rust must fall back to SIGKILL for both sidecar and detached web server.
+}});
+"#,
+                pids_path = serde_json::to_string(&pids_file.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let sup = SidecarSupervisor::new(script, Arc::new(|_, _| {}));
+        sup.send_command("spawn_detached_web", serde_json::json!({}))
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && sup.inner.local_web_process.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sup.inner.local_web_process.lock().unwrap().is_some());
+
+        let pids: Value = serde_json::from_str(&fs::read_to_string(&pids_file).unwrap()).unwrap();
+        let sidecar_pid = pids["sidecarPid"].as_u64().unwrap() as u32;
+        let web_pid = pids["webPid"].as_u64().unwrap() as u32;
+        assert!(super::is_unix_pid_alive(sidecar_pid));
+        assert!(super::is_unix_pid_alive(web_pid));
+
+        let started = Instant::now();
+        sup.shutdown_with_timeout(Duration::from_millis(500)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!sup.is_running().await);
+        assert!(
+            !super::is_unix_pid_alive(sidecar_pid),
+            "sidecar pid {sidecar_pid} must be terminated"
+        );
+        assert!(
+            !super::is_unix_pid_alive(web_pid),
+            "detached local web pid {web_pid} must be terminated when sidecar is SIGKILLed"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_command_if_initialized_never_spawns_and_begin_shutdown_blocks_ensure_started() {
+        let base = temp_dir("if-init-no-spawn");
+        let script = base.join("marker-sidecar.mjs");
+        let spawned_marker = base.join("spawned.flag");
+        fs::write(
+            &script,
+            format!(
+                "import fs from 'node:fs'; fs.writeFileSync({}, '1');",
+                serde_json::to_string(&spawned_marker.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let sup = SidecarSupervisor::new(script, Arc::new(|_, _| {}));
+        let err = sup
+            .send_command_if_initialized(
+                "stop_local_workspace",
+                serde_json::json!({}),
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("not running or not initialized"));
+        assert!(!spawned_marker.exists(), "must never spawn sidecar");
+
+        sup.begin_shutdown();
+        let start_err = sup.inner.ensure_started().await.unwrap_err();
+        assert!(start_err.contains("shutting down"));
+        assert!(!spawned_marker.exists(), "begin_shutdown must block ensure_started");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_invalid_local_web_process_targets_and_verifies_identity() {
+        use std::process::{Command, Stdio};
+
+        // pid <= 1, pgid <= 1, and pgid != pid must all be rejected so kill(-1, sig) is impossible.
+        assert!(super::parse_local_web_process_target(
+            1,
+            &serde_json::json!({ "pid": 0, "pgid": 0 })
+        )
+        .is_none());
+        assert!(super::parse_local_web_process_target(
+            1,
+            &serde_json::json!({ "pid": 1, "pgid": 1 })
+        )
+        .is_none());
+        assert!(super::parse_local_web_process_target(
+            1,
+            &serde_json::json!({ "pid": 12345, "pgid": 1 })
+        )
+        .is_none());
+        assert!(super::parse_local_web_process_target(
+            1,
+            &serde_json::json!({ "pid": 12345, "pgid": 99999 })
+        )
+        .is_none());
+        assert!(super::parse_local_web_process_target(
+            1,
+            &serde_json::json!({ "pid": 12345, "pgid": null })
+        )
+        .is_none());
+
+        let valid = super::parse_local_web_process_target(
+            2,
+            &serde_json::json!({ "pid": 12345, "pgid": 12345 }),
+        )
+        .expect("valid detached target");
+        assert_eq!(valid.pid, 12345);
+        assert_eq!(valid.pgid, Some(12345));
+
+        // Non-node process (sleep) must fail identity verification even with matching PGID.
+        let pid_out = Command::new("/bin/sh")
+            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        let sleep_pid: u32 = String::from_utf8_lossy(&pid_out.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(super::is_unix_pid_alive(sleep_pid));
+        assert!(!super::verify_local_web_process_identity(
+            sleep_pid,
+            Some(sleep_pid)
+        ));
+        super::signal_local_web_target(
+            super::LocalWebProcessTarget {
+                generation: 1,
+                pid: sleep_pid,
+                pgid: Some(sleep_pid),
+            },
+            9,
+        );
+        assert!(
+            super::is_unix_pid_alive(sleep_pid),
+            "signal_local_web_target must refuse to signal non-node process"
+        );
+        // Clean up sleep_pid directly.
+        unsafe {
+            let _ = super::kill(sleep_pid as std::ffi::c_int, 9);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_local_web_target_bounds_stalled_ps_within_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let base = temp_dir("stalled-ps");
+        let mock_ps = base.join("ps");
+        let ps_pid_file = base.join("ps.pid");
+        fs::write(
+            &mock_ps,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                ps_pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_ps, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sleep_out = Command::new("/bin/sh")
+            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        let sleep_pid: u32 = String::from_utf8_lossy(&sleep_out.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(super::is_unix_pid_alive(sleep_pid));
+
+        let target = super::LocalWebProcessTarget {
+            generation: 1,
+            pid: sleep_pid,
+            pgid: Some(sleep_pid),
+        };
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        let dead = super::terminate_local_web_target_with_ps(
+            target,
+            Duration::from_millis(50),
+            deadline,
+            mock_ps.to_str().unwrap(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(!dead, "stalled ps verification must fail closed");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stalled ps check must abort by deadline, took {elapsed:?}"
+        );
+        assert!(
+            super::is_unix_pid_alive(sleep_pid),
+            "target process must not be signalled when ps verification timed out"
+        );
+        if let Ok(ps_pid_raw) = fs::read_to_string(&ps_pid_file)
+            && let Ok(ps_pid) = ps_pid_raw.trim().parse::<u32>()
+        {
+            assert!(
+                !super::is_unix_pid_alive(ps_pid),
+                "stalled ps child {ps_pid} must be killed on timeout"
+            );
+        }
+
+        unsafe {
+            let _ = super::kill(sleep_pid as std::ffi::c_int, 9);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_suppresses_revocation_reset_and_terminally_disposes_channels() {
+        use std::process::Stdio;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::oneshot;
+
+        struct DropDetector(Arc<AtomicBool>);
+        impl Drop for DropDetector {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn tracked_channel(
+            sent: Arc<Mutex<Vec<Value>>>,
+            dropped: Arc<AtomicBool>,
+        ) -> tauri::ipc::Channel<Value> {
+            let detector = DropDetector(dropped);
+            tauri::ipc::Channel::new(move |body| {
+                let _keep = &detector;
+                if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                    && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                {
+                    sent.lock().unwrap().push(val);
+                }
+                Ok(())
+            })
+        }
+
+        let sup = SidecarSupervisor::new(PathBuf::from("/nonexistent"), Arc::new(|_, _| {}));
+        let inner = &sup.inner;
+        inner.active_generation.store(1, Ordering::SeqCst);
+        inner.shutting_down.store(true, Ordering::SeqCst);
+
+        // 1. Active thread & workspace channels revoked during shutdown must suppress
+        //    `subscription_reset` and dispose channels terminally (never run Channel::drop).
+        let sent_active = Arc::new(Mutex::new(Vec::new()));
+        let dropped_thread = Arc::new(AtomicBool::new(false));
+        let dropped_ws = Arc::new(AtomicBool::new(false));
+        {
+            let mut chs = inner.channels.lock().await;
+            chs.insert(
+                super::ChannelSubKey {
+                    generation: 1,
+                    subscription_id: "sub-t1".to_string(),
+                    thread_id: "t1".to_string(),
+                },
+                tracked_channel(Arc::clone(&sent_active), Arc::clone(&dropped_thread)),
+            );
+        }
+        {
+            let mut ws_chs = inner.workspace_channels.lock().await;
+            ws_chs.insert(
+                super::WorkspaceChannelSubKey {
+                    generation: 1,
+                    subscription_id: "sub-w1".to_string(),
+                    workspace_connection_id: "w1".to_string(),
+                },
+                tracked_channel(Arc::clone(&sent_active), Arc::clone(&dropped_ws)),
+            );
+        }
+
+        inner
+            .revoke_subscriptions(1, &["t1".to_string()], &["w1".to_string()])
+            .await;
+        assert!(inner.channels.lock().await.is_empty());
+        assert!(inner.workspace_channels.lock().await.is_empty());
+        assert!(
+            sent_active.lock().unwrap().is_empty(),
+            "subscription_reset must be suppressed during shutdown, got {:?}",
+            *sent_active.lock().unwrap()
+        );
+        assert!(
+            !dropped_thread.load(Ordering::SeqCst),
+            "thread channel must be disposed terminally during shutdown"
+        );
+        assert!(
+            !dropped_ws.load(Ordering::SeqCst),
+            "workspace channel must be disposed terminally during shutdown"
+        );
+
+        // 2. Failed subscription response during shutdown must dispose pending_sub terminally.
+        let sent_fail = Arc::new(Mutex::new(Vec::new()));
+        let dropped_fail = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = inner.pending.lock().await;
+            pending.insert(
+                "cmd-fail".to_string(),
+                super::PendingRpc {
+                    generation: 1,
+                    tx,
+                    pending_sub: Some(super::PendingSubscription::Thread {
+                        generation: 1,
+                        thread_id: "t-fail".to_string(),
+                        subscription_id: "sub-fail".to_string(),
+                        channel: tracked_channel(Arc::clone(&sent_fail), Arc::clone(&dropped_fail)),
+                    }),
+                },
+            );
+        }
+        let ready_slot = Arc::new(std::sync::Mutex::new(None));
+        inner
+            .handle_inbound_message(
+                1,
+                super::InboundMessage::Response {
+                    id: "cmd-fail".to_string(),
+                    ok: false,
+                    result: Value::Null,
+                    error: Some("denied".to_string()),
+                    code: None,
+                },
+                &ready_slot,
+            )
+            .await;
+        assert!(rx.await.unwrap().is_err());
+        assert!(
+            !dropped_fail.load(Ordering::SeqCst),
+            "failed pending_sub channel must be disposed terminally during shutdown"
+        );
+
+        // 3. Pending command timeout during shutdown must dispose pending_sub terminally.
+        let sent_timeout = Arc::new(Mutex::new(Vec::new()));
+        let dropped_timeout = Arc::new(AtomicBool::new(false));
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "cat >/dev/null; sleep 5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child = child;
+        let stdin = child.stdin.take().unwrap();
+        let pid = child.id();
+        {
+            let mut proc_guard = inner.process.lock().await;
+            *proc_guard = Some(super::RunningSidecar {
+                generation: 1,
+                pid,
+                stdin,
+                child,
+                initialized: true,
+            });
+        }
+        let timeout_res = inner
+            .write_command_for_generation_with_sub(
+                1,
+                "thread.subscribe",
+                serde_json::json!({ "threadId": "t-timeout" }),
+                Duration::from_millis(60),
+                Some(super::PendingSubscription::Thread {
+                    generation: 1,
+                    thread_id: "t-timeout".to_string(),
+                    subscription_id: "sub-timeout".to_string(),
+                    channel: tracked_channel(
+                        Arc::clone(&sent_timeout),
+                        Arc::clone(&dropped_timeout),
+                    ),
+                }),
+            )
+            .await;
+        assert!(timeout_res.is_err());
+        assert!(inner.pending.lock().await.is_empty());
+        assert!(
+            !dropped_timeout.load(Ordering::SeqCst),
+            "timed-out pending_sub channel must be disposed terminally during shutdown"
+        );
+
+        // 4. Inbound local_web_process: null during shutdown must NOT clear tracked target,
+        // and clean up the synthetic PID via RAII guard before SidecarSupervisor drops.
+        struct ClearWebTargetGuard<'a>(&'a super::SidecarInner);
+        impl Drop for ClearWebTargetGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.0.local_web_process.lock() {
+                    *guard = None;
+                }
+            }
+        }
+        let _clear_web_guard = ClearWebTargetGuard(inner);
+        {
+            let mut guard = inner.local_web_process.lock().unwrap();
+            *guard = Some(super::LocalWebProcessTarget {
+                generation: 1,
+                pid: 42424,
+                pgid: Some(42424),
+            });
+        }
+        inner
+            .handle_inbound_message(
+                1,
+                super::InboundMessage::Event {
+                    event: "local_web_process".to_string(),
+                    payload: serde_json::json!({ "pid": null }),
+                },
+                &ready_slot,
+            )
+            .await;
+        assert!(
+            inner.local_web_process.lock().unwrap().is_some(),
+            "local_web_process target must be retained during shutdown when null event arrives"
+        );
+        drop(_clear_web_guard);
+
+        // 5. Pending lock contention timeout during shutdown must dispose pending_sub terminally.
+        let dropped_pending_lock = Arc::new(AtomicBool::new(false));
+        let pending_guard = inner.pending.lock().await;
+        let lock_timeout_res = inner
+            .write_command_for_generation_with_sub(
+                1,
+                "thread.subscribe",
+                serde_json::json!({ "threadId": "t-lock" }),
+                Duration::from_millis(40),
+                Some(super::PendingSubscription::Thread {
+                    generation: 1,
+                    thread_id: "t-lock".to_string(),
+                    subscription_id: "sub-lock".to_string(),
+                    channel: tracked_channel(
+                        Arc::clone(&sent_timeout),
+                        Arc::clone(&dropped_pending_lock),
+                    ),
+                }),
+            )
+            .await;
+        drop(pending_guard);
+        assert!(lock_timeout_res.is_err());
+        assert!(
+            !dropped_pending_lock.load(Ordering::SeqCst),
+            "pending_sub must be disposed terminally when pending lock acquisition times out during shutdown"
+        );
+
+        // 6. Calling send_thread_rpc after begin_shutdown() must dispose on_event terminally.
+        let dropped_early = Arc::new(AtomicBool::new(false));
+        sup.begin_shutdown();
+        let early_err = sup
+            .send_thread_rpc(
+                "thread.subscribe",
+                serde_json::json!({ "threadId": "t-early" }),
+                Some(tracked_channel(
+                    Arc::clone(&sent_timeout),
+                    Arc::clone(&dropped_early),
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert!(early_err.contains("shutting down"));
+        assert!(
+            !dropped_early.load(Ordering::SeqCst),
+            "on_event channel passed to send_thread_rpc after begin_shutdown must be disposed terminally"
+        );
+
+        if let Some(mut running) = inner.process.lock().await.take() {
+            let _ = running.child.start_kill();
+            let _ = running.child.wait().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_local_web_process_exit_event_does_not_clear_newer_target() {
+        use std::sync::atomic::Ordering;
+
+        struct ClearWebTargetGuard<'a>(&'a super::SidecarInner);
+        impl Drop for ClearWebTargetGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.0.local_web_process.lock() {
+                    *guard = None;
+                }
+            }
+        }
+
+        let sup = SidecarSupervisor::new(PathBuf::from("/nonexistent"), Arc::new(|_, _| {}));
+        let inner = &sup.inner;
+        let _clear_web_guard = ClearWebTargetGuard(inner);
+        inner.active_generation.store(1, Ordering::SeqCst);
+        let ready_slot = Arc::new(std::sync::Mutex::new(None));
+
+        let old_pid = 41111_u32;
+        let new_pid = 42222_u32;
+
+        inner
+            .handle_inbound_message(
+                1,
+                super::InboundMessage::Event {
+                    event: "local_web_process".to_string(),
+                    payload: serde_json::json!({ "pid": new_pid, "pgid": new_pid }),
+                },
+                &ready_slot,
+            )
+            .await;
+        assert_eq!(
+            inner.local_web_process.lock().unwrap().map(|t| t.pid),
+            Some(new_pid)
+        );
+
+        // Stale exit notification for old_pid must NOT clear the newer target.
+        inner
+            .handle_inbound_message(
+                1,
+                super::InboundMessage::Event {
+                    event: "local_web_process".to_string(),
+                    payload: serde_json::json!({
+                        "pid": null,
+                        "pgid": null,
+                        "exitedPid": old_pid
+                    }),
+                },
+                &ready_slot,
+            )
+            .await;
+        assert_eq!(
+            inner.local_web_process.lock().unwrap().map(|t| t.pid),
+            Some(new_pid),
+            "exitedPid={old_pid} must not clear newer tracked target {new_pid}"
+        );
+
+        // Matching exitedPid for new_pid clears it cleanly.
+        inner
+            .handle_inbound_message(
+                1,
+                super::InboundMessage::Event {
+                    event: "local_web_process".to_string(),
+                    payload: serde_json::json!({
+                        "pid": null,
+                        "pgid": null,
+                        "exitedPid": new_pid
+                    }),
+                },
+                &ready_slot,
+            )
+            .await;
+        assert!(inner.local_web_process.lock().unwrap().is_none());
     }
 }
