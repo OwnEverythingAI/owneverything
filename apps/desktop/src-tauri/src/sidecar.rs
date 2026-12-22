@@ -3761,7 +3761,7 @@ if (fs.existsSync({ready_flag})) {{
                 active_pid: std::sync::Mutex::new(None),
                 local_web_process: std::sync::Mutex::new(None),
                 on_event: std::sync::Arc::new(|_, _| {}),
-                ready_timeout: Duration::from_millis(80),
+                ready_timeout: Duration::from_millis(400),
                 initialize_timeout: Duration::from_secs(5),
                 restart_backoff_override: std::sync::Mutex::new(Some(Duration::from_millis(20))),
             }),
