@@ -1328,7 +1328,7 @@ export class ByokApiDriver implements ProviderDriver {
       {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "owneverything-byok", version: "0.8.2" },
+        clientInfo: { name: "owneverything-byok", version: "0.9.0" },
       },
       signal,
     );

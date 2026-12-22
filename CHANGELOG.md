@@ -11,6 +11,52 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.9.0] - 2026-12-22
+
+### Added
+
+- **Workspace approval policy and delegated trust (ADR 0095).** Added the
+  two-list workspace approval policy (`extraChecks` and `trustGrants`),
+  five governance categories, deterministic six-layer evaluation, durable
+  execution authorizations, veto windows, reject-and-redraft flows, and
+  ongoing trust grants with desktop alignment.
+- **Desktop lazy compose, permission pill, and per-turn model/effort selection
+  (ADR 0096).** Added durable `compose_drafts`, atomic `thread.createAndSend`,
+  orthogonal `LocalApprovalMode` (`standard` | `accept-edits` | `full-access`),
+  remembered non-`full-access` composer defaults, redesigned provider/model/effort
+  picker, and cached live model discovery.
+- **Desktop multi-repo workspace registry, subthreads, and GitHub App sync
+  (ADR 0097).** Added workspace-scoped repository registry (`workspace_repositories`
+  and `local_repository_checkouts`), 0-or-1 primary plus host-mediated reference
+  repositories, immutable `environment_revision_id`, workspace-scoped folder
+  grants, 1-level subthreads with optional Lead orchestration, and optional
+  Workspace GitHub App integration.
+- **Named workspace environments and project defaults (ADR 0098).** Added
+  reusable named `workspace_environments` (built-in Business data only,
+  auto-available single-repo environments, and saved custom profiles), inline
+  environment picking, per-project default environments, and fail-closed
+  automation environment grant evaluation.
+- **Provider-native macOS CLI isolation, tiered Desktop secret storage, and
+  explicit legacy Keychain recovery (ADR 0099).** Eliminated macOS
+  `"Keychain Not Found"` modals and unsigned-build Login Keychain password
+  prompts via provider-native CLI isolation (`agy`, `gemini`, `codex`, `claude`),
+  lazy startup CLI discovery, 3-tier macOS secret storage (`0600` local file
+  vault for dev/unsigned builds, versioned `com.owneverything.desktop.v2` OS
+  Keychain for signed releases, and macOS Data Protection Keychain for entitled
+  releases), anti-downgrade backend pinning, non-orphaning `local_installation_id`,
+  and read-only legacy Keychain import.
+- **Configurable 30-day sliding workspace browser sessions (ADR 0100).**
+  Extended default workspace Better Auth sessions from 24 hours to a 30-day
+  sliding window (`updateAge: 24h`) with fail-closed
+  `OWNEVERYTHING_SESSION_TTL_SECONDS` (`900`–`7_776_000`) while keeping
+  `cookieCache: { enabled: false }` for immediate Postgres-backed revocation.
+
+### Fixed
+
+- **Desktop quit-spin deadlock and bounded service shutdown.** Bounded
+  PostgreSQL 17 and sidecar shutdown timeouts on macOS exit and improved
+  reconnect/reload handling across paired workspaces.
+
 ## [0.8.2] - 2026-12-18
 
 ### Added
