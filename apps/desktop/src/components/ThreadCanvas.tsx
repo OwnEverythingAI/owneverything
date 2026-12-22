@@ -24,6 +24,7 @@ import {
   type CreateAndSendResult,
   type DelegationBatch,
   type DraftEnvironmentSelection,
+  type DraftLinkedRecord,
   type DriverCapabilities,
   type DriverHealth,
   type EnvironmentKind,
@@ -32,6 +33,8 @@ import {
   type LocalApprovalMode,
   type OperationState,
   type OptimisticUserMessage,
+  type ProjectDefaultDismissal,
+  type ProjectDefaultEnvironment,
   type ProviderModelDiscoveryEntry,
   type QueuedInput,
   type RememberedComposerDefaults,
@@ -63,15 +66,61 @@ import {
 } from "./Sidebar.tsx";
 import { buildTimelineProjection, type TimelineToolStep } from "./timeline.ts";
 
+function SparkIcon({ size = 13 }: { readonly size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M8 2.5 9.2 6.8 13.5 8 9.2 9.2 8 13.5 6.8 9.2 2.5 8l4.3-1.2z" />
+    </svg>
+  );
+}
+
+function CloseIcon({ size = 12 }: { readonly size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m4.5 4.5 7 7M11.5 4.5l-7 7" />
+    </svg>
+  );
+}
+
 export interface ThreadCanvasProps {
   readonly workspaceName: string;
   readonly workspaceId: string;
   readonly composeMode?: "draft" | "thread";
   readonly thread: ThreadSummary | null;
+  readonly threads?: readonly ThreadSummary[];
   readonly parentThread?: ThreadSummary | null;
   readonly childThreads?: readonly ThreadSummary[];
   readonly workspaceRepositories?: readonly WorkspaceRepositoryWithCheckout[];
   readonly workspaceEnvironments?: readonly WorkspaceEnvironment[];
+  readonly projectDefaultEnvironments?: readonly ProjectDefaultEnvironment[];
+  readonly projectDefaultDismissals?: readonly ProjectDefaultDismissal[];
+  readonly onSetProjectDefault?: (
+    projectRecordId: string,
+    environmentId: string | null,
+  ) => Promise<unknown>;
+  readonly onDismissProjectDefaultOffer?: (
+    projectRecordId: string,
+  ) => Promise<unknown>;
   readonly onCreateEnvironment?: (params: {
     readonly name: string;
     readonly description?: string | null;
@@ -164,6 +213,7 @@ export interface ThreadCanvasProps {
     readonly localApprovalMode: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
     readonly environmentSelection?: DraftEnvironmentSelection | null;
+    readonly linkedRecords?: readonly DraftLinkedRecord[];
     readonly confirmEscalation?: boolean;
   }) => Promise<void>;
   readonly onUpdateDraftComposer?: (
@@ -179,10 +229,15 @@ export interface ThreadCanvasProps {
         | "useWorktree"
         | "localApprovalMode"
         | "environmentSelection"
+        | "linkedRecords"
+        | "fromProjectDefault"
       >
     >,
   ) => void;
-  readonly onConfirmDraftEscalation?: (draftId: string) => void;
+  readonly onConfirmDraftEscalation?: (
+    draftId: string,
+    confirmed?: boolean,
+  ) => void;
   readonly onRetryOptimisticSend?: (clientRequestId: string) => Promise<void>;
   readonly onDismissOptimisticSend?: (clientRequestId: string) => void;
   readonly onUpdateRememberedDefaults?: (
@@ -2039,10 +2094,15 @@ export function ThreadCanvas({
   workspaceId,
   composeMode = "thread",
   thread,
+  threads = [],
   parentThread = null,
   childThreads = [],
   workspaceRepositories = [],
   workspaceEnvironments = [],
+  projectDefaultEnvironments = [],
+  projectDefaultDismissals = [],
+  onSetProjectDefault,
+  onDismissProjectDefaultOffer,
   onCreateEnvironment,
   panelHasChanges = false,
   panelRepoCount = 0,
@@ -2202,6 +2262,7 @@ export function ThreadCanvas({
     readonly localApprovalMode: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
     readonly environmentSelection?: DraftEnvironmentSelection | null;
+    readonly linkedRecords?: readonly DraftLinkedRecord[];
   } | null>(null);
   const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
   const [fullAccessBusy, setFullAccessBusy] = useState(false);
@@ -2219,6 +2280,17 @@ export function ThreadCanvas({
   const [attachError, setAttachError] = useState<string | null>(null);
   const [permError, setPermError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [offerEnv, setOfferEnv] = useState<WorkspaceEnvironment | null>(null);
+  const [savedOfferState, setSavedOfferState] = useState<{
+    readonly projectRecordId: string;
+    readonly projectLabel: string;
+    readonly envName: string;
+    readonly previousDefaultEnvId: string | null;
+  } | null>(null);
+  const [localDismissedProjects, setLocalDismissedProjects] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const savedOfferTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatRef = useRef<HTMLDivElement | null>(null);
   const compRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -2247,7 +2319,26 @@ export function ThreadCanvas({
     setDraftFullAccessConfirmed(false);
     setDraftSubmitConfirmOpen(false);
     setPendingDraftSubmit(null);
-  }, [thread?.id, workspaceId]);
+    setOfferEnv(null);
+    setSavedOfferState(null);
+    if (savedOfferTimerRef.current !== null) {
+      clearTimeout(savedOfferTimerRef.current);
+      savedOfferTimerRef.current = null;
+    }
+  }, [thread?.id, workspaceId, draftComposer?.draftId]);
+
+  useEffect(() => {
+    setLocalDismissedProjects({});
+  }, [workspaceId]);
+
+  useEffect(() => {
+    return () => {
+      if (savedOfferTimerRef.current !== null) {
+        clearTimeout(savedOfferTimerRef.current);
+        savedOfferTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!topbarMenuOpen) return;
@@ -2810,15 +2901,257 @@ export function ThreadCanvas({
 
   const currentDraftId =
     draftComposer?.draftId ?? `__local_draft__:${workspaceId}`;
+  const activeProject = useMemo<{
+    readonly recordId: string;
+    readonly label: string;
+  } | null>(() => {
+    const sourceRecords = thread
+      ? [...(thread.explicitRecords ?? []), ...records]
+      : (draftComposer?.linkedRecords ?? []);
+    const projRec = sourceRecords.find(
+      (rec) =>
+        rec.entity === "project" &&
+        (rec.linkRole === "primary" || rec.linkRole === "linked"),
+    );
+    return projRec
+      ? { recordId: projRec.recordId, label: projRec.label }
+      : null;
+  }, [thread, records, draftComposer?.linkedRecords]);
+
+  useEffect(() => {
+    setOfferEnv(null);
+    setSavedOfferState(null);
+  }, [activeProject?.recordId]);
+
+  const currentProjectDefault = useMemo(() => {
+    if (!activeProject) return null;
+    return (
+      projectDefaultEnvironments.find(
+        (d) => d.projectRecordId === activeProject.recordId,
+      ) ?? null
+    );
+  }, [activeProject, projectDefaultEnvironments]);
+
+  const isProjectOfferDismissed = useMemo(() => {
+    if (!activeProject) return false;
+    const dismissalKey = `${workspaceId}::${activeProject.recordId}`;
+    if (localDismissedProjects[dismissalKey]) return true;
+    return projectDefaultDismissals.some(
+      (d) => d.projectRecordId === activeProject.recordId,
+    );
+  }, [activeProject, localDismissedProjects, projectDefaultDismissals, workspaceId]);
+
+  const priorDefaultEnv = useMemo(() => {
+    if (!currentProjectDefault) return null;
+    return (
+      effectiveEnvironments.find(
+        (e) => e.id === currentProjectDefault.environmentId,
+      ) ?? null
+    );
+  }, [currentProjectDefault, effectiveEnvironments]);
+
+  const suggestedProjectEnv = useMemo<WorkspaceEnvironment | null>(() => {
+    if (
+      thread ||
+      !activeProject ||
+      effectiveEnvKind !== "workspace-only" ||
+      currentProjectDefault
+    ) {
+      return null;
+    }
+    const matching = threads
+      .filter((t) => {
+        if (t.archivedAt || t.environmentKind === "workspace-only") return false;
+        const explicit = t.explicitRecords ?? [];
+        return explicit.some(
+          (rec) =>
+            rec.entity === "project" &&
+            rec.recordId === activeProject.recordId &&
+            (rec.linkRole === "primary" || rec.linkRole === "linked"),
+        );
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    for (const candidate of matching) {
+      const envId =
+        typeof candidate.environmentConfig["environmentId"] === "string" &&
+        candidate.environmentConfig["environmentId"].trim()
+          ? candidate.environmentConfig["environmentId"].trim()
+          : null;
+      if (envId && envId !== BUILTIN_WORKSPACE_ONLY_ENV_ID) {
+        const hit = effectiveEnvironments.find((e) => e.id === envId);
+        if (hit) return hit;
+      }
+      const primary = resolvePrimaryRepositoryForThread(
+        candidate,
+        activeWorkspaceRepos,
+      );
+      if (primary) {
+        const repoEnv = effectiveEnvironments.find(
+          (e) => e.id === `repo:${primary.repository.id}`,
+        );
+        if (repoEnv) return repoEnv;
+      }
+    }
+    return null;
+  }, [
+    thread,
+    activeProject,
+    effectiveEnvKind,
+    currentProjectDefault,
+    threads,
+    effectiveEnvironments,
+    activeWorkspaceRepos,
+  ]);
+
+  const effectiveEnvId =
+    activeNamedEnvironment?.id ?? explicitEnvironmentId ?? null;
+
+  const isFromProjectDefault = Boolean(
+    !thread &&
+      activeProject &&
+      effectiveEnvKind !== "workspace-only" &&
+      currentProjectDefault &&
+      draftComposer?.fromProjectDefault === true &&
+      effectiveEnvId !== null &&
+      currentProjectDefault.environmentId === effectiveEnvId,
+  );
+
+  const isProjectDefaultConsented = Boolean(
+    !thread &&
+      activeProject &&
+      effectiveEnvKind !== "workspace-only" &&
+      effectiveApprovalMode !== "full-access" &&
+      currentProjectDefault &&
+      draftComposer?.fromProjectDefault === true &&
+      effectiveEnvId !== null &&
+      currentProjectDefault.environmentId === effectiveEnvId,
+  );
+
   const isDraftEscalationConfirmed = Boolean(
     draftEscalationConfirmedById[currentDraftId] ||
-      localConfirmedDraftIds[currentDraftId],
+      localConfirmedDraftIds[currentDraftId] ||
+      isProjectDefaultConsented,
   );
   function markDraftEscalationConfirmed(draftId = currentDraftId) {
-    onConfirmDraftEscalation?.(draftId);
+    onConfirmDraftEscalation?.(draftId, true);
     setLocalConfirmedDraftIds((prev) =>
       prev[draftId] ? prev : { ...prev, [draftId]: true },
     );
+  }
+  function clearDraftEscalationConfirmed(draftId = currentDraftId) {
+    onConfirmDraftEscalation?.(draftId, false);
+    setLocalConfirmedDraftIds((prev) => {
+      if (!prev[draftId]) return prev;
+      const next = { ...prev };
+      delete next[draftId];
+      return next;
+    });
+  }
+
+  function maybeOfferProjectDefault(
+    nextEnv: WorkspaceEnvironment,
+    previousEnvId: string | null,
+  ) {
+    if (!activeProject) return;
+    if (
+      nextEnv.id === BUILTIN_WORKSPACE_ONLY_ENV_ID ||
+      nextEnv.runtimeKind === "scratch" ||
+      currentProjectDefault?.environmentId === nextEnv.id
+    ) {
+      setOfferEnv(null);
+      return;
+    }
+    if (isProjectOfferDismissed || previousEnvId === nextEnv.id) {
+      return;
+    }
+    setSavedOfferState(null);
+    setOfferEnv(nextEnv);
+  }
+
+  async function handleRememberProjectDefault() {
+    if (!activeProject || !offerEnv) return;
+    const prevDefaultId = currentProjectDefault?.environmentId ?? null;
+    const envToSave = offerEnv;
+    setOfferEnv(null);
+    try {
+      await onSetProjectDefault?.(activeProject.recordId, envToSave.id);
+      if (!thread) {
+        onUpdateDraftComposer?.({ fromProjectDefault: true });
+      }
+      setSavedOfferState({
+        projectRecordId: activeProject.recordId,
+        projectLabel: activeProject.label,
+        envName: envToSave.name,
+        previousDefaultEnvId: prevDefaultId,
+      });
+      if (savedOfferTimerRef.current !== null) {
+        clearTimeout(savedOfferTimerRef.current);
+      }
+      savedOfferTimerRef.current = setTimeout(() => {
+        savedOfferTimerRef.current = null;
+        setSavedOfferState(null);
+      }, 5000);
+    } catch (err) {
+      setPermError(formatIpcError(err, "Failed to save project default"));
+    }
+  }
+
+  async function handleUndoProjectDefault() {
+    if (!savedOfferState) return;
+    const undoTarget = savedOfferState;
+    setSavedOfferState(null);
+    if (savedOfferTimerRef.current !== null) {
+      clearTimeout(savedOfferTimerRef.current);
+      savedOfferTimerRef.current = null;
+    }
+    try {
+      await onSetProjectDefault?.(
+        undoTarget.projectRecordId,
+        undoTarget.previousDefaultEnvId,
+      );
+      if (!thread) {
+        const currentEnvId =
+          activeNamedEnvironment?.id ?? explicitEnvironmentId ?? null;
+        onUpdateDraftComposer?.({
+          fromProjectDefault: Boolean(
+            undoTarget.previousDefaultEnvId &&
+              currentEnvId &&
+              undoTarget.previousDefaultEnvId === currentEnvId,
+          ),
+        });
+      }
+    } catch (err) {
+      setPermError(formatIpcError(err, "Failed to undo project default"));
+    }
+  }
+
+  function handleDismissProjectOffer() {
+    if (!activeProject) return;
+    const dismissalKey = `${workspaceId}::${activeProject.recordId}`;
+    setOfferEnv(null);
+    setLocalDismissedProjects((prev) => ({
+      ...prev,
+      [dismissalKey]: true,
+    }));
+    void onDismissProjectDefaultOffer?.(activeProject.recordId)?.catch(
+      () => {},
+    );
+  }
+
+  async function handleDay1AddFolderOrRepo() {
+    setPermError(null);
+    try {
+      const added = onAddLocalRepo
+        ? await onAddLocalRepo()
+        : await onAddGrantedFolder();
+      if (added) {
+        setPopMenu("env");
+      }
+    } catch (err) {
+      setPermError(
+        formatIpcError(err, "Failed to add local folder or repo"),
+      );
+    }
   }
 
   async function executeDraftCreateAndSend(submitPayload: {
@@ -2833,6 +3166,7 @@ export function ThreadCanvas({
     readonly localApprovalMode: LocalApprovalMode;
     readonly environmentConfig?: Record<string, unknown>;
     readonly environmentSelection?: DraftEnvironmentSelection | null;
+    readonly linkedRecords?: readonly DraftLinkedRecord[];
     readonly confirmEscalation: boolean;
   }) {
     if (!onCreateAndSend) return;
@@ -2852,6 +3186,9 @@ export function ThreadCanvas({
         : {}),
       ...(submitPayload.environmentSelection !== undefined
         ? { environmentSelection: submitPayload.environmentSelection }
+        : {}),
+      ...(submitPayload.linkedRecords && submitPayload.linkedRecords.length > 0
+        ? { linkedRecords: submitPayload.linkedRecords }
         : {}),
       ...(submitPayload.confirmEscalation ? { confirmEscalation: true } : {}),
     });
@@ -2950,6 +3287,10 @@ export function ThreadCanvas({
           ...(effectiveDraftSelection !== null
             ? { environmentSelection: effectiveDraftSelection }
             : {}),
+          ...(draftComposer?.linkedRecords &&
+          draftComposer.linkedRecords.length > 0
+            ? { linkedRecords: draftComposer.linkedRecords }
+            : {}),
         });
         setDraftSubmitConfirmOpen(true);
         return;
@@ -2972,6 +3313,10 @@ export function ThreadCanvas({
           ...(envConfig ? { environmentConfig: envConfig } : {}),
           ...(effectiveDraftSelection !== null
             ? { environmentSelection: effectiveDraftSelection }
+            : {}),
+          ...(draftComposer?.linkedRecords &&
+          draftComposer.linkedRecords.length > 0
+            ? { linkedRecords: draftComposer.linkedRecords }
             : {}),
           confirmEscalation: resolved.capabilityProfile !== "business",
         });
@@ -3247,6 +3592,7 @@ export function ThreadCanvas({
     env: WorkspaceEnvironment,
     overrides?: { readonly useWorktree?: boolean },
   ) {
+    const previousEnvId = activeNamedEnvironment?.id ?? explicitEnvironmentId;
     setPermError(null);
     setPopMenu(null);
     if (env.runtimeKind === "scratch" || env.id === BUILTIN_WORKSPACE_ONLY_ENV_ID) {
@@ -3264,9 +3610,12 @@ export function ThreadCanvas({
           useWorktree: false,
           localApprovalMode: "standard",
           environmentSelection: wsSelection,
+          fromProjectDefault: false,
         });
         setDraftWorktreeConfig({});
         setDraftFullAccessConfirmed(false);
+        clearDraftEscalationConfirmed();
+        setOfferEnv(null);
         return;
       }
       if (
@@ -3285,6 +3634,7 @@ export function ThreadCanvas({
           environmentSelection: wsSelection,
           confirmEscalation: false,
         });
+        setOfferEnv(null);
       } catch (err) {
         setPermError(formatIpcError(err, "Failed to switch environment"));
       } finally {
@@ -3375,6 +3725,7 @@ export function ThreadCanvas({
         useWorktree: useWt,
         localApprovalMode: resolved.localApprovalMode,
         environmentSelection: nextSelection,
+        fromProjectDefault: false,
         ...(compatibleProvider !== activeProvider.id
           ? { providerId: compatibleProvider, model: null, effort: null }
           : {}),
@@ -3386,21 +3737,25 @@ export function ThreadCanvas({
       }
       setDraftWorktreeConfig({});
       setDraftFullAccessConfirmed(false);
-      markDraftEscalationConfirmed();
-      void onUpdateRememberedDefaults?.({
-        environmentKind: nextEnvKind,
-        folderPath: isZeroPrimary ? null : primaryCheckoutPath,
-        preferWorktree: useWt,
-        localApprovalMode:
-          resolved.localApprovalMode === "accept-edits"
-            ? "accept-edits"
-            : "standard",
-        autoAcceptEditsOptIn: resolved.localApprovalMode === "accept-edits",
-        environmentSelection: nextSelection,
-        ...(compatibleProvider !== activeProvider.id
-          ? { providerId: compatibleProvider, model: null, effort: null }
-          : {}),
-      });
+      clearDraftEscalationConfirmed();
+      if (activeProject === null) {
+        void onUpdateRememberedDefaults?.({
+          environmentKind: nextEnvKind,
+          folderPath: isZeroPrimary ? null : primaryCheckoutPath,
+          preferWorktree: useWt,
+          localApprovalMode:
+            resolved.localApprovalMode === "accept-edits"
+              ? "accept-edits"
+              : "standard",
+          autoAcceptEditsOptIn: resolved.localApprovalMode === "accept-edits",
+          environmentSelection: nextSelection,
+          ...(compatibleProvider !== activeProvider.id
+            ? { providerId: compatibleProvider, model: null, effort: null }
+            : {}),
+        });
+      } else {
+        maybeOfferProjectDefault(env, previousEnvId);
+      }
       return;
     }
 
@@ -3458,6 +3813,7 @@ export function ThreadCanvas({
         environmentSelection: nextSelection,
         confirmEscalation: false,
       });
+      maybeOfferProjectDefault(env, previousEnvId);
     } catch (err) {
       setPermError(formatIpcError(err, "Failed to update environment"));
     } finally {
@@ -3875,6 +4231,7 @@ export function ThreadCanvas({
         useWorktree: selection.environmentKind === "git-worktree",
         localApprovalMode: selection.localApprovalMode,
         environmentSelection: selection.environmentSelection,
+        fromProjectDefault: false,
         ...(chosenProviderId !== activeProvider.id
           ? { providerId: chosenProviderId, model: null, effort: null }
           : {}),
@@ -3893,27 +4250,38 @@ export function ThreadCanvas({
       } else {
         setDraftWorktreeConfig({});
       }
-      if (selection.capabilityProfile !== "business") {
-        markDraftEscalationConfirmed();
-      }
+      clearDraftEscalationConfirmed();
       if (selection.localApprovalMode === "full-access") {
         setDraftFullAccessConfirmed(true);
       } else {
         setDraftFullAccessConfirmed(false);
-        void onUpdateRememberedDefaults?.({
-          environmentKind: selection.environmentKind,
-          folderPath:
-            selection.environmentKind === "workspace-only"
-              ? null
-              : selectedPrimaryPath,
-          preferWorktree: selection.environmentKind === "git-worktree",
-          localApprovalMode: selection.localApprovalMode,
-          autoAcceptEditsOptIn: selection.localApprovalMode === "accept-edits",
-          environmentSelection: selection.environmentSelection,
-          ...(chosenProviderId !== activeProvider.id
-            ? { providerId: chosenProviderId, model: null, effort: null }
-            : {}),
-        });
+        if (activeProject === null) {
+          void onUpdateRememberedDefaults?.({
+            environmentKind: selection.environmentKind,
+            folderPath:
+              selection.environmentKind === "workspace-only"
+                ? null
+                : selectedPrimaryPath,
+            preferWorktree: selection.environmentKind === "git-worktree",
+            localApprovalMode: selection.localApprovalMode,
+            autoAcceptEditsOptIn: selection.localApprovalMode === "accept-edits",
+            environmentSelection: selection.environmentSelection,
+            ...(chosenProviderId !== activeProvider.id
+              ? { providerId: chosenProviderId, model: null, effort: null }
+              : {}),
+          });
+        }
+      }
+      if (activeProject && selection.environmentSelection.environmentId) {
+        const matched = effectiveEnvironments.find(
+          (e) => e.id === selection.environmentSelection.environmentId,
+        );
+        if (matched) {
+          maybeOfferProjectDefault(
+            matched,
+            activeNamedEnvironment?.id ?? explicitEnvironmentId,
+          );
+        }
       }
       setEnvModalOpen(false);
       setPendingEscalationConfirm(false);
@@ -3930,6 +4298,17 @@ export function ThreadCanvas({
         environmentSelection: selection.environmentSelection,
         confirmEscalation: confirmed || needsConfirm,
       });
+      if (activeProject && selection.environmentSelection.environmentId) {
+        const matched = effectiveEnvironments.find(
+          (e) => e.id === selection.environmentSelection.environmentId,
+        );
+        if (matched) {
+          maybeOfferProjectDefault(
+            matched,
+            activeNamedEnvironment?.id ?? explicitEnvironmentId,
+          );
+        }
+      }
       setEnvModalOpen(false);
       setPendingEscalationConfirm(false);
     } catch (err) {
@@ -4109,6 +4488,11 @@ export function ThreadCanvas({
                 </>
               )}
               {thread.title}
+            </>
+          ) : activeProject ? (
+            <>
+              <span className="crumb">{activeProject.label} / </span>
+              New thread
             </>
           ) : (
             "New thread"
@@ -4299,48 +4683,75 @@ export function ThreadCanvas({
       !sendError ? (
         <div className="empty">
           {!thread ? (
-            <div className="em">
-              <CockpitIcon
-                name="threads"
-                size={24}
-                strokeWidth={1.1}
-              />
-              <div className="em-t">New thread in {workspaceName}</div>
-              <div>
-                Starts with Business data only — switch environments below
-                anytime.
+            activeProject ? (
+              <div className="em">
+                <CockpitIcon
+                  name="threads"
+                  size={24}
+                  strokeWidth={1.1}
+                />
+                <div className="em-t">New thread in {activeProject.label}</div>
+                <div>
+                  {effectiveDraftEnvKind === "workspace-only" ? (
+                    "Starts with business data only. Pick a repo below when you need code."
+                  ) : (
+                    <>
+                      Ready in{" "}
+                      <b>
+                        {activeNamedEnvironment?.name ??
+                          effectivePrimaryRepo?.repository.name ??
+                          folderName ??
+                          "selected environment"}
+                      </b>
+                      . Send when you’re ready, with no extra setup step.
+                    </>
+                  )}
+                </div>
               </div>
-              <div className="em-c">
-                {rememberedLastUsed && (
+            ) : (
+              <div className="em">
+                <CockpitIcon
+                  name="threads"
+                  size={24}
+                  strokeWidth={1.1}
+                />
+                <div className="em-t">New thread in {workspaceName}</div>
+                <div>
+                  Starts with Business data only — switch environments below
+                  anytime.
+                </div>
+                <div className="em-c">
+                  {rememberedLastUsed && (
+                    <button
+                      type="button"
+                      className={`meta-env-btn lg ${rememberedLastUsed.isSelected ? "sel" : ""}`}
+                      aria-pressed={rememberedLastUsed.isSelected}
+                      onClick={rememberedLastUsed.apply}
+                    >
+                      <CockpitIcon
+                        name={rememberedLastUsed.kind === "git" ? "branch" : "folder"}
+                        size={12}
+                      />
+                      <span>{rememberedLastUsed.label}</span>
+                      <span className="x">last used</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className={`meta-env-btn lg ${rememberedLastUsed.isSelected ? "sel" : ""}`}
-                    aria-pressed={rememberedLastUsed.isSelected}
-                    onClick={rememberedLastUsed.apply}
+                    className="meta-env-btn lg"
+                    onClick={() => setPopMenu("env")}
                   >
-                    <CockpitIcon
-                      name={rememberedLastUsed.kind === "git" ? "branch" : "folder"}
-                      size={12}
-                    />
-                    <span>{rememberedLastUsed.label}</span>
-                    <span className="x">last used</span>
+                    Choose environment…
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="meta-env-btn lg"
-                  onClick={() => setPopMenu("env")}
-                >
-                  Choose environment…
-                </button>
-              </div>
-              {effectiveDraftEnvKind !== "workspace-only" && (
-                <div className="em-n">
-                  You confirm local access once when you send. Full access is
-                  never remembered.
                 </div>
-              )}
-            </div>
+                {effectiveDraftEnvKind !== "workspace-only" && (
+                  <div className="em-n">
+                    You confirm local access once when you send. Full access is
+                    never remembered.
+                  </div>
+                )}
+              </div>
+            )
           ) : (
             <div>
               <CockpitIcon
@@ -4986,6 +5397,61 @@ export function ThreadCanvas({
       )}
 
       <div className="comp" ref={compRef}>
+        {savedOfferState ? (
+          <div className="env-offer saved" role="status">
+            <CockpitIcon name="check" size={13} />
+            <span className="tx">
+              Saved. New <b>{savedOfferState.projectLabel}</b> threads start in{" "}
+              <b>{savedOfferState.envName}</b>.
+            </span>
+            <button
+              type="button"
+              className="lnk"
+              onClick={() => void handleUndoProjectDefault()}
+            >
+              Undo
+            </button>
+          </div>
+        ) : (
+          activeProject &&
+          offerEnv &&
+          offerEnv.id !== currentProjectDefault?.environmentId &&
+          !isProjectOfferDismissed && (
+            <div className="env-offer" role="status">
+              <span className="ic">
+                <SparkIcon size={13} />
+              </span>
+              <span className="tx">
+                {priorDefaultEnv ? (
+                  <>
+                    Use <b>{offerEnv.name}</b> instead of {priorDefaultEnv.name}{" "}
+                    for <b>{activeProject.label}</b>?
+                  </>
+                ) : (
+                  <>
+                    Always use <b>{offerEnv.name}</b> for{" "}
+                    <b>{activeProject.label}</b>?
+                  </>
+                )}
+              </span>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => void handleRememberProjectDefault()}
+              >
+                {priorDefaultEnv ? "Update" : "Remember"}
+              </button>
+              <button
+                type="button"
+                className="x"
+                aria-label="Dismiss"
+                onClick={handleDismissProjectOffer}
+              >
+                <CloseIcon size={12} />
+              </button>
+            </div>
+          )
+        )}
         {activeQueued.length > 0 && (
           <div className="queue-pills" aria-label="Queued follow-ups">
             {activeQueued.map((item, idx) => {
@@ -5533,11 +5999,12 @@ export function ThreadCanvas({
                           folderPath: picked,
                           useWorktree: false,
                           localApprovalMode: "standard",
+                          fromProjectDefault: false,
                           ...(providerChanged
                             ? { providerId: compatibleProvider, model: null, effort: null }
                             : {}),
                         });
-                        markDraftEscalationConfirmed();
+                        clearDraftEscalationConfirmed();
                         if (providerChanged) {
                           setSelectedProviderId(compatibleProvider);
                           setSelectedModel(null);
@@ -5599,6 +6066,7 @@ export function ThreadCanvas({
                               folderPath: folder,
                               useWorktree: false,
                               localApprovalMode: "standard",
+                              fromProjectDefault: false,
                               ...(providerChanged
                                 ? {
                                     providerId: compatibleProvider,
@@ -5607,7 +6075,7 @@ export function ThreadCanvas({
                                   }
                                 : {}),
                             });
-                            markDraftEscalationConfirmed();
+                            clearDraftEscalationConfirmed();
                             if (providerChanged) {
                               setSelectedProviderId(compatibleProvider);
                               setSelectedModel(null);
@@ -5801,6 +6269,30 @@ export function ThreadCanvas({
                 </span>
               </span>
             )}
+
+            {isFromProjectDefault && (
+              <span
+                className="from-default"
+                title="Pre-selected from the project default"
+              >
+                <CockpitIcon name="check" size={11} />
+                Project default
+              </span>
+            )}
+
+            {suggestedProjectEnv && (
+              <button
+                type="button"
+                className="sugg-chip"
+                title="Suggested from repos already used in this project"
+                onClick={() =>
+                  void applyNamedEnvironmentSelection(suggestedProjectEnv)
+                }
+              >
+                <SparkIcon size={11} />
+                <b>{suggestedProjectEnv.name}</b> · used in this project
+              </button>
+            )}
           </div>
 
           {popMenu === "env" && (
@@ -5929,35 +6421,67 @@ export function ThreadCanvas({
               )}
 
               <div className="pdiv" />
-              <button
-                type="button"
-                className="pi"
-                role="menuitem"
-                onClick={() => {
-                  setPopMenu(null);
-                  openEnvironmentModal({ forceAttach: true });
-                }}
-              >
-                <span style={{ color: "var(--muted)", flex: "none" }}>
-                  <CockpitIcon name="plus" size={13} />
-                </span>
-                <span className="nm">Customize / New environment…</span>
-              </button>
-              {onOpenReposSettings && (
+              {customEnvironments.length === 0 &&
+              repoEnvironments.length === 0 ? (
                 <button
                   type="button"
                   className="pi"
                   role="menuitem"
                   onClick={() => {
-                    setPopMenu(null);
-                    onOpenReposSettings();
+                    void handleDay1AddFolderOrRepo();
                   }}
                 >
                   <span style={{ color: "var(--muted)", flex: "none" }}>
-                    <CockpitIcon name="settings" size={13} />
+                    <CockpitIcon name="plus" size={13} />
                   </span>
-                  <span className="nm">Manage repos &amp; environments…</span>
+                  <span className="nm">Add local folder or repo…</span>
                 </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="pi"
+                    role="menuitem"
+                    onClick={() => {
+                      void handleDay1AddFolderOrRepo();
+                    }}
+                  >
+                    <span style={{ color: "var(--muted)", flex: "none" }}>
+                      <CockpitIcon name="plus" size={13} />
+                    </span>
+                    <span className="nm">Add local folder or repo…</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="pi"
+                    role="menuitem"
+                    onClick={() => {
+                      setPopMenu(null);
+                      openEnvironmentModal({ forceAttach: true });
+                    }}
+                  >
+                    <span style={{ color: "var(--muted)", flex: "none" }}>
+                      <CockpitIcon name="plus" size={13} />
+                    </span>
+                    <span className="nm">Customize / New environment…</span>
+                  </button>
+                  {onOpenReposSettings && (
+                    <button
+                      type="button"
+                      className="pi"
+                      role="menuitem"
+                      onClick={() => {
+                        setPopMenu(null);
+                        onOpenReposSettings();
+                      }}
+                    >
+                      <span style={{ color: "var(--muted)", flex: "none" }}>
+                        <CockpitIcon name="settings" size={13} />
+                      </span>
+                      <span className="nm">Manage repos &amp; environments…</span>
+                    </button>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -6970,9 +7494,11 @@ export function ThreadCanvas({
                       useWorktree: false,
                       localApprovalMode: "standard",
                       environmentSelection: null,
+                      fromProjectDefault: false,
                     });
                     setDraftWorktreeConfig({});
                     setDraftFullAccessConfirmed(false);
+                    clearDraftEscalationConfirmed();
                     setDraftSubmitConfirmOpen(false);
                     setPendingDraftSubmit(null);
                   }}

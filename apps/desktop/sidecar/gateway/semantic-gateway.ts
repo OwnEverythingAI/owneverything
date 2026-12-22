@@ -114,6 +114,7 @@ export interface GatewaySessionBinding {
   readonly referenceRoots?: readonly ReferenceRepoRoot[] | undefined;
   readonly getGrantedFolders?: (() => readonly string[]) | undefined;
   readonly grantedFolders?: readonly string[] | undefined;
+  readonly referenceOnly?: boolean | undefined;
 }
 
 export interface IssuedGatewaySession {
@@ -193,6 +194,7 @@ interface ActiveSessionState {
   readonly upstreamClient?: WorkspaceClient | undefined;
   readonly referenceRoots: readonly ReferenceRepoRoot[];
   readonly getGrantedFolders: () => readonly string[];
+  readonly referenceOnly: boolean;
   revoked: boolean;
 }
 
@@ -798,7 +800,8 @@ export class SemanticMcpGateway {
       binding.referenceRoots && binding.referenceRoots.length > 0,
     );
     const allowOfflineReferenceOnly =
-      hasReferenceRoots && conn?.status === "offline";
+      (hasReferenceRoots || Boolean(binding.referenceOnly)) &&
+      conn?.status === "offline";
     if (
       !conn ||
       (conn.status !== "connected" && !allowOfflineReferenceOnly) ||
@@ -853,6 +856,7 @@ export class SemanticMcpGateway {
       referenceRoots: pinnedReferenceRoots,
       getGrantedFolders:
         binding.getGrantedFolders ?? (() => fallbackGrantedFolders),
+      referenceOnly: Boolean(binding.referenceOnly),
       revoked: false,
     };
     this.#sessions.set(sessionId, state);
@@ -1262,7 +1266,8 @@ export class SemanticMcpGateway {
 
     const conn = this.#registry.getConnection(matched.workspaceConnectionId);
     const allowOfflineReferenceOnly =
-      matched.referenceRoots.length > 0 && conn?.status === "offline";
+      (matched.referenceRoots.length > 0 || matched.referenceOnly) &&
+      conn?.status === "offline";
     if (
       !conn ||
       (conn.status !== "connected" && !allowOfflineReferenceOnly) ||
@@ -1564,7 +1569,8 @@ export class SemanticMcpGateway {
     }
     const conn = this.#registry.getConnection(session.workspaceConnectionId);
     const allowOfflineReferenceOnly =
-      session.referenceRoots.length > 0 && conn?.status === "offline";
+      (session.referenceRoots.length > 0 || session.referenceOnly) &&
+      conn?.status === "offline";
     if (
       !conn ||
       conn.status === "revoked" ||
@@ -1866,6 +1872,16 @@ export class SemanticMcpGateway {
   ): Promise<{ tools: Array<Record<string, unknown>> }> {
     const activeTurnId = capturedTurnId;
     this.#requireValidSessionForLocalTools(session, activeTurnId);
+
+    if (session.referenceOnly) {
+      if (
+        session.referenceRoots.length > 0 &&
+        session.executionPolicy.workspaceAuthority.read === "allow"
+      ) {
+        return { tools: getReferenceToolDescriptors() };
+      }
+      return { tools: [] };
+    }
 
     const filteredTools: Array<Record<string, unknown>> = [];
     try {
@@ -2258,6 +2274,19 @@ export class SemanticMcpGateway {
         }
       }
       return result;
+    }
+
+    if (session.referenceOnly) {
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `DENIED: Tool "${toolName}" is not permitted in reference-only gateway sessions`,
+          },
+        ],
+      };
     }
 
     const { conn, client } = this.#requireValidSessionForUpstream(
@@ -3399,12 +3428,15 @@ export class SemanticMcpGateway {
     conn: WorkspaceConnectionRecord,
     scheduleId: string,
   ): Promise<void> {
-    await this.#store.invalidateDeviceExecutionGrants(conn.id, scheduleId);
+    await this.#store.invalidateDeviceExecutionGrantsForScheduleMutation({
+      workspaceId: conn.id,
+      scheduleId,
+    });
     if (conn.installationId && conn.installationId !== conn.id) {
-      await this.#store.invalidateDeviceExecutionGrants(
-        conn.installationId,
+      await this.#store.invalidateDeviceExecutionGrantsForScheduleMutation({
+        workspaceId: conn.installationId,
         scheduleId,
-      );
+      });
     }
   }
 }

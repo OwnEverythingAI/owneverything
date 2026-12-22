@@ -7,6 +7,7 @@ import type {
 import type {
   CapabilityProfile,
   DraftEnvironmentSelection,
+  DraftLinkedRecord,
   DriverCapabilities,
   DriverHealth,
   EnvironmentKind,
@@ -22,9 +23,12 @@ export {
   ATTENTION_EVENT_KINDS,
   LOCAL_APPROVAL_MODE_RANK,
   clampLocalApprovalMode,
+  deriveAutomationCommandSpecs,
   deriveTitleFallback,
   resolveEffectiveLocalApprovalMode,
   type AttentionEventKind,
+  type AutomationCommandSpec,
+  type AutomationScheduleCommandSource,
   type ByokProviderId,
   type CapabilityProfile,
   type ChildOutcomeSummary,
@@ -42,10 +46,12 @@ export {
   type DesktopGitHubSyncThreadPrResult,
   BUILTIN_WORKSPACE_ONLY_ENV_ID,
   type EnvironmentRuntimeKind,
+  type ProjectDefaultDismissal,
   type ProjectDefaultEnvironment,
   type WorkspaceEnvironment,
   type WorkspaceEnvironmentSource,
   type DraftEnvironmentSelection,
+  type DraftLinkedRecord,
   type DriverAuthStatus,
   type DriverCapabilities,
   type DriverDiscoveryStatus,
@@ -92,6 +98,7 @@ export {
   type RepoRootRole,
   type RepositoryKind,
   type RiskTier,
+  type ScheduleDeviceAuthEvaluation,
   type ScopedGrantedFolder,
   type SendTurnResult,
   type SpawnChildThreadSpec,
@@ -267,6 +274,8 @@ export interface PairedRunSummary {
   readonly error: string | null;
   readonly threadId?: string | null;
   readonly scheduleId?: string | null;
+  readonly environmentId?: string | null;
+  readonly environmentName?: string | null;
   readonly scheduledRun?: ScheduledJobRun;
   readonly agentRun?: AgentRun;
 }
@@ -549,6 +558,7 @@ export interface OptimisticRetryContext {
   readonly environmentKind?: EnvironmentKind;
   readonly environmentConfig?: Record<string, unknown>;
   readonly environmentSelection?: DraftEnvironmentSelection | null;
+  readonly linkedRecords?: readonly DraftLinkedRecord[];
   readonly confirmEscalation?: boolean;
   readonly originKind?: string;
   readonly originRef?: string | null;

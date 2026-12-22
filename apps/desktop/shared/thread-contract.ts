@@ -325,6 +325,171 @@ export interface ProjectDefaultEnvironment {
   readonly updatedAt: string;
 }
 
+export interface ProjectDefaultDismissal {
+  readonly workspaceConnectionId: string;
+  readonly memberId: string;
+  readonly projectRecordId: string;
+  readonly dismissedAt: string;
+}
+
+export interface AutomationCommandSpec {
+  readonly commandIdentity: string;
+  readonly scriptPath?: string;
+  readonly workingDir?: string;
+}
+
+export interface AutomationScheduleCommandSource {
+  readonly mode: string;
+  readonly scriptConfig?: {
+    readonly commandId?: string | null;
+    readonly scriptPath?: string | null;
+    readonly workingDir?: string | null;
+    readonly steps?: readonly {
+      readonly kind: string;
+      readonly spec: Readonly<Record<string, unknown>>;
+    }[] | null;
+  } | null;
+}
+
+export function deriveAutomationCommandSpecs(
+  schedule: AutomationScheduleCommandSource,
+  providerOverrides: Readonly<Record<string, string>> = {},
+): AutomationCommandSpec[] {
+  const cfg = schedule.scriptConfig;
+  const defaultWorkingDir =
+    typeof cfg?.workingDir === "string" && cfg.workingDir.trim()
+      ? cfg.workingDir.trim()
+      : undefined;
+
+  if (schedule.mode === "agent") {
+    const preset = cfg?.commandId?.trim() || "claude";
+    const resolved = providerOverrides[preset]?.trim() || preset;
+    return [
+      {
+        commandIdentity: resolved,
+        ...(defaultWorkingDir ? { workingDir: defaultWorkingDir } : {}),
+      },
+    ];
+  }
+
+  const steps = Array.isArray(cfg?.steps) ? cfg.steps : null;
+  if (steps && steps.length > 0) {
+    const seen = new Set<string>();
+    const out: AutomationCommandSpec[] = [];
+    for (const step of steps) {
+      const stepWorkingDir =
+        typeof step.spec["workingDir"] === "string" &&
+        step.spec["workingDir"].trim()
+          ? step.spec["workingDir"].trim()
+          : defaultWorkingDir;
+      if (step.kind === "cli") {
+        const rawPreset =
+          typeof step.spec["preset"] === "string" && step.spec["preset"].trim()
+            ? step.spec["preset"].trim()
+            : "claude";
+        const resolved = providerOverrides[rawPreset]?.trim() || rawPreset;
+        const key = `cmd:${resolved}::${stepWorkingDir ?? ""}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({
+            commandIdentity: resolved,
+            ...(stepWorkingDir ? { workingDir: stepWorkingDir } : {}),
+          });
+        }
+      } else if (step.kind === "script") {
+        const cmd =
+          typeof step.spec["command"] === "string" &&
+          step.spec["command"].trim()
+            ? step.spec["command"].trim()
+            : null;
+        const scriptPath =
+          typeof step.spec["scriptPath"] === "string" &&
+          step.spec["scriptPath"].trim()
+            ? step.spec["scriptPath"].trim()
+            : null;
+        if (cmd) {
+          const key = `cmd:${cmd}::${scriptPath ?? ""}::${stepWorkingDir ?? ""}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            out.push({
+              commandIdentity: cmd,
+              ...(scriptPath ? { scriptPath } : {}),
+              ...(stepWorkingDir ? { workingDir: stepWorkingDir } : {}),
+            });
+          }
+        } else if (scriptPath) {
+          const key = `script:${scriptPath}::${stepWorkingDir ?? ""}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            out.push({
+              commandIdentity: scriptPath,
+              scriptPath,
+              ...(stepWorkingDir ? { workingDir: stepWorkingDir } : {}),
+            });
+          }
+        }
+      }
+    }
+    if (out.length === 0) {
+      return [
+        {
+          commandIdentity: "pipeline:action",
+          ...(defaultWorkingDir ? { workingDir: defaultWorkingDir } : {}),
+        },
+      ];
+    }
+    return out;
+  }
+
+  const cmdId = cfg?.commandId?.trim();
+  const scriptPath = cfg?.scriptPath?.trim();
+  if (cmdId) {
+    return [
+      {
+        commandIdentity: cmdId,
+        ...(scriptPath ? { scriptPath } : {}),
+        ...(defaultWorkingDir ? { workingDir: defaultWorkingDir } : {}),
+      },
+    ];
+  }
+  if (scriptPath) {
+    return [
+      {
+        commandIdentity: scriptPath,
+        scriptPath,
+        ...(defaultWorkingDir ? { workingDir: defaultWorkingDir } : {}),
+      },
+    ];
+  }
+  return [
+    {
+      commandIdentity: "script",
+      ...(defaultWorkingDir ? { workingDir: defaultWorkingDir } : {}),
+    },
+  ];
+}
+
+export interface ScheduleDeviceAuthEvaluation {
+  readonly scheduleId: string;
+  readonly authorized: boolean;
+  readonly failClosedReason:
+    | "archived"
+    | "checkout_missing"
+    | "scope_violation"
+    | "mixed_environments"
+    | null;
+  readonly boundEnvironmentId: string | null;
+  readonly matchedGrantIds: readonly string[];
+}
+
+export interface DraftLinkedRecord {
+  readonly module: string;
+  readonly entity: string;
+  readonly recordId: string;
+  readonly label: string;
+  readonly linkRole: "primary" | "linked";
+}
+
 export interface DraftEnvironmentSelection {
   readonly mode: "workspace" | "repos";
   readonly environmentId?: string | null;
@@ -833,6 +998,8 @@ export interface ComposeDraftState {
   readonly useWorktree: boolean;
   readonly localApprovalMode: LocalApprovalMode;
   readonly environmentSelection?: DraftEnvironmentSelection | null;
+  readonly linkedRecords?: readonly DraftLinkedRecord[] | null;
+  readonly fromProjectDefault?: boolean;
   readonly updatedAt: string;
 }
 
@@ -869,6 +1036,7 @@ export interface CreateAndSendInput {
   readonly environmentKind?: EnvironmentKind;
   readonly environmentConfig?: Record<string, unknown>;
   readonly environmentSelection?: DraftEnvironmentSelection | null;
+  readonly linkedRecords?: readonly DraftLinkedRecord[];
   readonly confirmEscalation?: boolean;
   readonly originKind?: string;
   readonly originRef?: string | null;
@@ -1398,6 +1566,8 @@ export interface ThreadRpcContractMap {
       readonly useWorktree?: boolean;
       readonly localApprovalMode?: LocalApprovalMode;
       readonly environmentSelection?: DraftEnvironmentSelection | null;
+      readonly linkedRecords?: readonly DraftLinkedRecord[] | null;
+      readonly fromProjectDefault?: boolean;
     };
     readonly result: { readonly draft: ComposeDraftState };
   };
@@ -1516,6 +1686,24 @@ export interface ThreadRpcContractMap {
     };
     readonly result: {
       readonly default: ProjectDefaultEnvironment | null;
+    };
+  };
+  "env.projectDefaultDismissal.list": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+    };
+    readonly result: {
+      readonly dismissals: readonly ProjectDefaultDismissal[];
+    };
+  };
+  "env.projectDefaultDismissal.set": {
+    readonly params: {
+      readonly workspaceConnectionId: string;
+      readonly projectRecordId: string;
+      readonly dismissed: boolean;
+    };
+    readonly result: {
+      readonly dismissal: ProjectDefaultDismissal | null;
     };
   };
   "repo.registerLocal": {
@@ -1812,5 +2000,21 @@ export interface ThreadRpcContractMap {
       readonly limit?: number;
     };
     readonly result: DesktopGitHubStatusResult;
+  };
+  "deviceGrant.evaluate": {
+    readonly params: {
+      readonly workspaceId: string;
+      readonly memberId?: string;
+      readonly schedules: readonly (AutomationScheduleCommandSource & {
+        readonly id: string;
+        readonly version?: number | string | null;
+      })[];
+      readonly providerOverrides?: Readonly<Record<string, string>>;
+    };
+    readonly result: {
+      readonly evaluations: Readonly<
+        Record<string, ScheduleDeviceAuthEvaluation>
+      >;
+    };
   };
 }

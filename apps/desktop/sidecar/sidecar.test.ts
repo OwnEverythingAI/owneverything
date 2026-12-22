@@ -15,6 +15,7 @@ import {
 } from "./policy.ts";
 import { ProcessLedger } from "./process-ledger.ts";
 import { FakeDriver } from "./providers/fake-driver.ts";
+import { CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS } from "./providers/claude-driver.ts";
 import {
   PairedRunner,
   isForbiddenPipelineAction,
@@ -9555,6 +9556,3291 @@ describe("Wave 2 Track D: Sidecar approval veto, runNow, and version-skew tolera
       for (const s of activeSockets) s.destroy();
       wsServer.closeAllConnections?.();
       await new Promise<void>((r) => wsServer.close(() => r()));
+    }
+  });
+});
+
+describe("PairedRunner & deviceGrant.grant environment enforcement", () => {
+  it("runs builtin:workspace-only & 0-primary in isolated scratch cwd with referenceOnly gateway, and rejects raw scripts or writable workingDir", async () => {
+    const baseDir = fs.realpathSync(makeTempDir("oe-env-scratch-"));
+    const appDataDir = path.join(baseDir, "appdata");
+    const tempRoot = path.join(baseDir, "runner-tmp");
+    const grantDir = path.join(baseDir, "grants");
+    const refRepoDir = path.join(grantDir, "docs-ref");
+    const decoyDir = path.join(grantDir, "decoy");
+    const binDir = path.join(baseDir, "bin");
+    fs.mkdirSync(appDataDir, { recursive: true });
+    fs.mkdirSync(tempRoot, { recursive: true });
+    fs.mkdirSync(refRepoDir, { recursive: true });
+    fs.mkdirSync(decoyDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(refRepoDir, "GUIDE.md"), "Readonly reference guide\n");
+
+    const rawScript = path.join(decoyDir, "raw.mjs");
+    fs.writeFileSync(rawScript, "console.log('should-not-run');\n");
+
+    // CLI stub that checks cwd, calls gateway tools/list + oe_ref_read_file + actions_search if OWNEVERYTHING_MCP_CONFIG is set
+    const cliStub = path.join(binDir, "claude-stub.mjs");
+    fs.writeFileSync(
+      cliStub,
+      `
+import fs from "node:fs";
+const out = { cwd: fs.realpathSync(process.cwd()) };
+const cfgPath = process.env.OWNEVERYTHING_MCP_CONFIG;
+if (cfgPath) {
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  const srv = cfg.mcpServers.owneverything;
+  const callMcp = async (id, method, params) => {
+    const res = await fetch(srv.url, {
+      method: "POST",
+      headers: { ...srv.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    return res.json();
+  };
+  const listed = await callMcp("1", "tools/list", {});
+  out.tools = (listed.result?.tools ?? []).map((t) => t.name);
+  const readRes = await callMcp("2", "tools/call", {
+    name: "oe_ref_read_file",
+    arguments: { repoTagOrId: "docs", relativePath: "GUIDE.md" },
+  });
+  out.refContent = readRes.result?.structuredContent?.content ?? "";
+  const deniedRes = await callMcp("3", "tools/call", {
+    name: "actions_search",
+    arguments: {},
+  });
+  out.deniedText = deniedRes.result?.content?.[0]?.text ?? "";
+  out.deniedIsError = Boolean(deniedRes.result?.isError);
+}
+process.stdout.write(JSON.stringify(out));
+`,
+    );
+
+    const sockets = new Set<Socket>();
+    const reportedSchedules: Array<Record<string, unknown>> = [];
+    const reportedAgents: Array<Record<string, unknown>> = [];
+    const upstreamMcpCalls: string[] = [];
+
+    type QueuedJobMode =
+      | "builtin_cli"
+      | "builtin_raw_script"
+      | "zero_primary_cli"
+      | "zero_primary_with_workdir"
+      | "none";
+    let queuedJob: QueuedJobMode = "builtin_cli";
+    let queuedAgentMode: "zero_primary_agent" | "none" = "none";
+    let runCounter = 0;
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        upstreamMcpCalls.push(req.url);
+        let rawMcp = "";
+        req.on("data", (c) => {
+          rawMcp += c;
+        });
+        req.on("end", () => {
+          const rpc = JSON.parse(rawMcp) as { id?: unknown; method?: string };
+          res.writeHead(200, { "Content-Type": "application/json" });
+          if (rpc.method === "tools/list") {
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  tools: [
+                    {
+                      name: "actions_search",
+                      description: "Search",
+                      inputSchema: { type: "object" },
+                    },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ actions: [] }) }],
+                structuredContent: { actions: [] },
+              },
+            }),
+          );
+        });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => {
+          raw += c;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action: string;
+            input: Record<string, unknown>;
+          };
+          const reply = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          if (body.action === "workspace.member.whoami") {
+            reply({ memberId: "mem-s1", role: "owner", organizationId: "org-s1" });
+            return;
+          }
+          if (body.action === "workspace.approval.list") {
+            reply({ rows: [], nextAfter: null });
+            return;
+          }
+          if (body.action === "automations.schedule.list") {
+            reply({ schedules: [] });
+            return;
+          }
+          if (body.action === "automations.schedule.claimPaired") {
+            if (queuedJob === "none") {
+              reply({ runs: [] });
+              return;
+            }
+            const mode = queuedJob;
+            queuedJob = "none";
+            runCounter += 1;
+            const runId = `00000000-0000-4000-8000-00000000010${runCounter}`;
+            const nowIso = new Date().toISOString();
+            const isScript = mode === "builtin_raw_script";
+            const scheduleId =
+              mode === "builtin_cli" || mode === "builtin_raw_script"
+                ? "sched-builtin"
+                : "sched-zero-primary";
+            reply({
+              runs: [
+                {
+                  run: {
+                    id: runId,
+                    scheduleId,
+                    leaseToken: `lease-${runId}`,
+                    mode: isScript ? "script" : "agent",
+                  },
+                  job: {
+                    id: scheduleId,
+                    name: `Job ${mode}`,
+                    mode: isScript ? "script" : "agent",
+                    version: 1,
+                    threadMode: "fresh",
+                    prompt: "Inspect safely",
+                    scriptConfig:
+                      mode === "builtin_cli"
+                        ? { commandId: "claude", workingDir: "", timeoutMs: 5000 }
+                        : mode === "builtin_raw_script"
+                          ? { scriptPath: rawScript, workingDir: decoyDir, timeoutMs: 5000 }
+                          : mode === "zero_primary_cli"
+                            ? { commandId: "claude", workingDir: "", timeoutMs: 5000 }
+                            : { commandId: "claude", workingDir: decoyDir, timeoutMs: 5000 },
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                },
+              ],
+            });
+            return;
+          }
+          if (body.action === "automations.schedule.reportPaired") {
+            reportedSchedules.push(body.input);
+            reply({
+              id: body.input["runId"],
+              status: body.input["exitCode"] === 0 ? "succeeded" : "failed",
+            });
+            return;
+          }
+          if (body.action === "agents.paired.claimRun") {
+            if (queuedAgentMode === "none") {
+              reply({ claim: null });
+              return;
+            }
+            queuedAgentMode = "none";
+            const runId = "00000000-0000-4000-8000-000000000201";
+            const nowIso = new Date().toISOString();
+            reply({
+              runToken: "oe_run_zero_primary",
+              leaseToken: "lease-agent-zp",
+              claim: {
+                run: {
+                  id: runId,
+                  organizationId: "org-s1",
+                  agentId: "agent:zp",
+                  runnerKind: "cli",
+                  triggerKind: "manual",
+                  status: "running",
+                  attempt: 1,
+                  promptContext: "Read ref docs",
+                  version: 1,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                request: {
+                  runId,
+                  organizationId: "org-s1",
+                  agentId: "agent:zp",
+                  attempt: 1,
+                  runnerKind: "cli",
+                  trigger: { kind: "manual" },
+                  instructions: "Read docs",
+                  promptContext: "Read ref docs",
+                  allowedActions: [],
+                  permissions: [],
+                  autonomyPolicy: {
+                    read: "auto",
+                    internal_write: "auto",
+                    external_effect: "deny",
+                    admin: "deny",
+                    actionOverrides: {},
+                  },
+                  budgetRemainingMicroUsd: null,
+                  rateLimits: {
+                    maxConcurrentRuns: 1,
+                    maxRunsPerHour: 10,
+                    maxActionsPerRun: 10,
+                    maxActionsPerHour: 100,
+                  },
+                  memoryScopes: ["workspace"],
+                  deadlineAt: nowIso,
+                  cliPreset: "claude",
+                  cliWorkingDir: "",
+                  cliTimeoutMs: 5000,
+                },
+              },
+            });
+            return;
+          }
+          if (body.action === "agents.paired.reportRun") {
+            reportedAgents.push(body.input);
+            reply({ ok: true });
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+      grantedFolders: [grantDir],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-s1", memberId: "mem-s1", path: grantDir },
+      ],
+    });
+    const gateway = new SemanticMcpGateway({ registry, store });
+    await gateway.start();
+
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      gateway,
+      connectionRegistry: registry,
+      tempRoot,
+      minBackoffMs: 60,
+      maxBackoffMs: 150,
+      cliCommands: {
+        claude: { command: process.execPath, args: [cliStub] },
+      },
+      resolveDeviceGrant: async (req) => {
+        const conn = registry.getConnection(req.workspaceId);
+        if (!conn) return null;
+        return store.findActiveDeviceExecutionGrant({
+          workspaceId: conn.installationId || conn.id,
+          memberId: conn.memberId,
+          scheduleId: req.scheduleId,
+          commandIdentity: req.commandIdentity,
+          workingDir: req.workingDir,
+          configVersion: req.configVersion,
+        });
+      },
+    });
+
+    try {
+      const wsCfg = [
+        { id: "ws-s1", name: "Scratch WS", baseUrl, token: "oe_user_s1" },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      const conn = registry.getConnection("ws-s1")!;
+      const wsIdForGrant = conn.installationId || conn.id;
+
+      // Register reference repo & create 0-primary read-only custom env
+      const refReg = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-s1",
+        memberId: "mem-s1",
+        kind: "git",
+        name: "docs-ref",
+        shortTag: "docs",
+        canonicalPath: refRepoDir,
+        grantRef: grantDir,
+        validationState: "valid",
+      });
+      const zeroPrimaryEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-s1",
+        memberId: "mem-s1",
+        name: "Docs Read-Only",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: null,
+        referenceRepositoryIds: [refReg.repository.id],
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "standard",
+      });
+
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-builtin-cli",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-s1",
+        scheduleId: "sched-builtin",
+        commandIdentity: process.execPath,
+        workingDir: "",
+        configVersion: "1",
+        environmentId: "builtin:workspace-only",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-zp-cli",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-s1",
+        scheduleId: "sched-zero-primary",
+        commandIdentity: process.execPath,
+        workingDir: "",
+        configVersion: "1",
+        environmentId: zeroPrimaryEnv.id,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-zp-agent",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-s1",
+        scheduleId: "agent-run:00000000-0000-4000-8000-000000000201",
+        commandIdentity: process.execPath,
+        workingDir: "",
+        configVersion: "1",
+        environmentId: zeroPrimaryEnv.id,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+
+      // 1. builtin:workspace-only CLI runs in isolated per-run scratch cwd inside tempRoot
+      await runner.syncWorkspaces(wsCfg, [grantDir], [
+        { workspaceConnectionId: "ws-s1", memberId: "mem-s1", path: grantDir },
+      ]);
+      await waitUntil(() => reportedSchedules.length === 1);
+      assert.equal(reportedSchedules[0]!["exitCode"], 0);
+      const builtinOut = JSON.parse(String(reportedSchedules[0]!["stdout"])) as {
+        cwd: string;
+      };
+      assert.ok(builtinOut.cwd.startsWith(tempRoot));
+      await waitUntil(() => !fs.existsSync(builtinOut.cwd));
+
+      // 2. builtin:workspace-only rejects raw script execution with explicit workingDir
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-builtin-script",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-s1",
+        scheduleId: "sched-builtin",
+        commandIdentity: process.execPath,
+        workingDir: decoyDir,
+        configVersion: "1",
+        environmentId: "builtin:workspace-only",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      queuedJob = "builtin_raw_script";
+      await runner.wakeWorkspace("ws-s1");
+      await waitUntil(() => reportedSchedules.length === 2);
+      assert.equal(reportedSchedules[1]!["exitCode"], 1);
+      assert.match(String(reportedSchedules[1]!["error"]), /ENVIRONMENT_SCOPE_VIOLATION|does not permit/i);
+
+      // 3. 0-primary CLI runs in isolated scratch cwd AND mounts referenceRoots via referenceOnly gateway session
+      queuedJob = "zero_primary_cli";
+      await runner.wakeWorkspace("ws-s1");
+      await waitUntil(() => reportedSchedules.length === 3);
+      assert.equal(reportedSchedules[2]!["exitCode"], 0);
+      const zpOut = JSON.parse(String(reportedSchedules[2]!["stdout"])) as {
+        cwd: string;
+        tools: string[];
+        refContent: string;
+        deniedIsError: boolean;
+        deniedText: string;
+      };
+      assert.ok(zpOut.cwd.startsWith(tempRoot));
+      await waitUntil(() => !fs.existsSync(zpOut.cwd));
+      assert.deepEqual(zpOut.tools, [
+        "oe_ref_list_files",
+        "oe_ref_read_file",
+        "oe_ref_search",
+      ]);
+      assert.match(zpOut.refContent, /Readonly reference guide/);
+      assert.equal(zpOut.deniedIsError, true);
+      assert.match(zpOut.deniedText, /DENIED/);
+      assert.equal(upstreamMcpCalls.length, 0);
+
+      // 4. 0-primary rejects explicit writable workingDir
+      queuedJob = "zero_primary_with_workdir";
+      await runner.wakeWorkspace("ws-s1");
+      await waitUntil(() => reportedSchedules.length === 4);
+      assert.equal(reportedSchedules[3]!["exitCode"], 1);
+      assert.match(String(reportedSchedules[3]!["error"]), /ENVIRONMENT_SCOPE_VIOLATION|does not permit/i);
+
+      // 5. agent-run:${run.id} with 0-primary env enforces scratch cwd + referenceRoots
+      queuedAgentMode = "zero_primary_agent";
+      await runner.wakeWorkspace("ws-s1");
+      await waitUntil(() => reportedAgents.length === 1);
+      assert.equal(reportedAgents[0]!["status"], "completed");
+      const zpAgentOut = JSON.parse(String(reportedAgents[0]!["summary"])) as {
+        cwd: string;
+        refContent: string;
+      };
+      assert.ok(zpAgentOut.cwd.startsWith(tempRoot));
+      assert.match(zpAgentOut.refContent, /Readonly reference guide/);
+    } finally {
+      await runner.close();
+      await gateway.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("enforces repo:<id> & custom primary envs (grants, grant pins, out-of-scope rejection, accept-edits cap, authority tightening, legacy NULL compatibility, and fail-closed on archive/pipeline/resume)", async () => {
+    const baseDir = fs.realpathSync(makeTempDir("oe-env-repo-"));
+    const appDataDir = path.join(baseDir, "appdata");
+    const grantParent = path.join(baseDir, "grant-parent");
+    const decoyParent = path.join(baseDir, "decoy-parent");
+    const primaryRepoDir = path.join(grantParent, "core-repo");
+    const refRepoDir = path.join(grantParent, "cloud-ref");
+    const outsideRepoDir = path.join(grantParent, "other-repo");
+    const binDir = path.join(baseDir, "bin");
+    for (const d of [
+      appDataDir,
+      primaryRepoDir,
+      refRepoDir,
+      outsideRepoDir,
+      path.join(decoyParent, "core-repo"),
+      binDir,
+    ]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.writeFileSync(path.join(primaryRepoDir, "README.md"), "# core\n");
+    fs.writeFileSync(path.join(refRepoDir, "SPEC.md"), "cloud spec\n");
+    const legacyScript = path.join(outsideRepoDir, "legacy.mjs");
+    fs.writeFileSync(legacyScript, 'process.stdout.write("legacy-ok");\n');
+
+    const cliStub = path.join(binDir, "claude-stub.mjs");
+    fs.writeFileSync(
+      cliStub,
+      `
+import fs from "node:fs";
+process.stdout.write(JSON.stringify({ cwd: fs.realpathSync(process.cwd()) }));
+`,
+    );
+
+    const sockets = new Set<Socket>();
+    const reportedSchedules: Array<Record<string, unknown>> = [];
+    const reportedAgents: Array<Record<string, unknown>> = [];
+    const actionStepCalls: string[] = [];
+    const claimResumeCalls: string[] = [];
+    let approvalStatus: "pending" | "approved" = "pending";
+    let storedCheckpoint: Record<string, unknown> | null = null;
+    const checkpointApprovalId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    type RunMode =
+      | "custom_primary_cap"
+      | "out_of_scope_workdir"
+      | "legacy_null_env"
+      | "archived_env_pipeline_action_first"
+      | "checkpoint_to_archive"
+      | "none";
+    let nextScheduleMode: RunMode = "custom_primary_cap";
+    let nextAgentMode: "agent_repo_cap" | "agent_archived_env" | "none" = "none";
+    let runSeq = 0;
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => {
+          raw += c;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action: string;
+            input: Record<string, unknown>;
+          };
+          const reply = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              reply({ memberId: "mem-r1", role: "owner", organizationId: "org-r1" });
+              return;
+            case "workspace.approval.list":
+              reply({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              reply({ schedules: [] });
+              return;
+            case "workspace.approval.requestCheckpoint":
+              storedCheckpoint = body.input["checkpoint"] as Record<string, unknown>;
+              approvalStatus = "pending";
+              reply({
+                status: "pending_approval",
+                approvalId: checkpointApprovalId,
+                version: 1,
+              });
+              return;
+            case "workspace.approval.get":
+              reply({
+                id: checkpointApprovalId,
+                agentId: "desktop",
+                runId: null,
+                action: "runner.step.checkpoint",
+                riskTier: "external_effect",
+                input: {},
+                reason: "Approve",
+                status: approvalStatus,
+                version: approvalStatus === "approved" ? 2 : 1,
+                requestedAt: new Date().toISOString(),
+                checkpoint: storedCheckpoint,
+                checkpointState:
+                  approvalStatus === "approved"
+                    ? "ready_to_resume"
+                    : "awaiting_approval",
+              });
+              return;
+            case "workspace.approval.claimResume":
+              claimResumeCalls.push(String(body.input["id"] ?? ""));
+              reply({
+                approvalId: checkpointApprovalId,
+                version: 3,
+                checkpoint: storedCheckpoint,
+              });
+              return;
+            case "crm.note.create":
+              actionStepCalls.push(String(body.input?.["note"] ?? "called"));
+              reply({ ok: true });
+              return;
+            case "automations.schedule.claimPaired": {
+              if (nextScheduleMode === "none") {
+                reply({ runs: [] });
+                return;
+              }
+              const mode = nextScheduleMode;
+              nextScheduleMode = "none";
+              runSeq += 1;
+              const runId = `00000000-0000-4000-8000-00000000030${runSeq}`;
+              const nowIso = new Date().toISOString();
+
+              if (mode === "custom_primary_cap") {
+                reply({
+                  runs: [
+                    {
+                      run: {
+                        id: runId,
+                        scheduleId: "sched-custom",
+                        leaseToken: `lease-${runId}`,
+                        mode: "agent",
+                      },
+                      job: {
+                        id: "sched-custom",
+                        name: "Custom Primary Cap",
+                        mode: "agent",
+                        version: 1,
+                        threadMode: "fresh",
+                        prompt: "Build feature",
+                        scriptConfig: {
+                          commandId: "claude",
+                          workingDir: primaryRepoDir,
+                          timeoutMs: 5000,
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              if (mode === "out_of_scope_workdir") {
+                reply({
+                  runs: [
+                    {
+                      run: {
+                        id: runId,
+                        scheduleId: "sched-custom",
+                        leaseToken: `lease-${runId}`,
+                        mode: "agent",
+                      },
+                      job: {
+                        id: "sched-custom",
+                        name: "Out Of Scope",
+                        mode: "agent",
+                        version: 1,
+                        threadMode: "fresh",
+                        prompt: "Escape attempt",
+                        scriptConfig: {
+                          commandId: "claude",
+                          workingDir: outsideRepoDir,
+                          timeoutMs: 5000,
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              if (mode === "legacy_null_env") {
+                reply({
+                  runs: [
+                    {
+                      run: {
+                        id: runId,
+                        scheduleId: "sched-legacy",
+                        leaseToken: `lease-${runId}`,
+                        mode: "script",
+                      },
+                      job: {
+                        id: "sched-legacy",
+                        name: "Legacy Script",
+                        mode: "script",
+                        version: 1,
+                        threadMode: "fresh",
+                        prompt: "Legacy",
+                        scriptConfig: {
+                          scriptPath: legacyScript,
+                          workingDir: outsideRepoDir,
+                          timeoutMs: 5000,
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              if (mode === "archived_env_pipeline_action_first") {
+                reply({
+                  runs: [
+                    {
+                      run: {
+                        id: runId,
+                        scheduleId: "sched-archived-pipe",
+                        leaseToken: `lease-${runId}`,
+                        mode: "script",
+                      },
+                      job: {
+                        id: "sched-archived-pipe",
+                        name: "Action First Archived Env",
+                        mode: "script",
+                        version: 1,
+                        threadMode: "fresh",
+                        scriptConfig: {
+                          workingDir: primaryRepoDir,
+                          steps: [
+                            {
+                              title: "First Action",
+                              kind: "action",
+                              spec: {
+                                action: "crm.note.create",
+                                input: { note: "must-not-run" },
+                              },
+                            },
+                            {
+                              title: "Second CLI",
+                              kind: "cli",
+                              spec: { preset: "claude", prompt: "hi" },
+                            },
+                          ],
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              if (mode === "checkpoint_to_archive") {
+                reply({
+                  runs: [
+                    {
+                      run: {
+                        id: runId,
+                        scheduleId: "sched-checkpoint-arch",
+                        leaseToken: `lease-${runId}`,
+                        mode: "script",
+                      },
+                      job: {
+                        id: "sched-checkpoint-arch",
+                        name: "Checkpoint Archive",
+                        mode: "script",
+                        version: 1,
+                        threadMode: "fresh",
+                        scriptConfig: {
+                          workingDir: primaryRepoDir,
+                          steps: [
+                            {
+                              title: "Gated CLI",
+                              kind: "cli",
+                              requiresApproval: true,
+                              spec: { preset: "claude", prompt: "step 1" },
+                            },
+                          ],
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              reply({ runs: [] });
+              return;
+            }
+            case "automations.schedule.reportPaired":
+              reportedSchedules.push(body.input);
+              reply({
+                id: body.input["runId"],
+                status: body.input["pausedForApproval"]
+                  ? "paused_approval"
+                  : body.input["exitCode"] === 0
+                    ? "succeeded"
+                    : "failed",
+              });
+              return;
+            case "agents.paired.claimRun": {
+              if (nextAgentMode === "none") {
+                reply({ claim: null });
+                return;
+              }
+              const am = nextAgentMode;
+              nextAgentMode = "none";
+              const runId =
+                am === "agent_repo_cap"
+                  ? "00000000-0000-4000-8000-000000000401"
+                  : "00000000-0000-4000-8000-000000000402";
+              const nowIso = new Date().toISOString();
+              reply({
+                runToken: "oe_run_repo_test",
+                leaseToken: `lease-${runId}`,
+                claim: {
+                  run: {
+                    id: runId,
+                    organizationId: "org-r1",
+                    agentId: "agent:repo",
+                    runnerKind: "cli",
+                    triggerKind: "manual",
+                    status: "running",
+                    attempt: 1,
+                    promptContext: "Work on repo",
+                    version: 1,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                  request: {
+                    runId,
+                    organizationId: "org-r1",
+                    agentId: "agent:repo",
+                    attempt: 1,
+                    runnerKind: "cli",
+                    trigger: { kind: "manual" },
+                    instructions: "Run",
+                    promptContext: "Work on repo",
+                    allowedActions: [],
+                    permissions: [],
+                    autonomyPolicy: {
+                      read: "auto",
+                      internal_write: "auto",
+                      external_effect: "deny",
+                      admin: "deny",
+                      actionOverrides: {},
+                    },
+                    budgetRemainingMicroUsd: null,
+                    rateLimits: {
+                      maxConcurrentRuns: 2,
+                      maxRunsPerHour: 10,
+                      maxActionsPerRun: 10,
+                      maxActionsPerHour: 100,
+                    },
+                    memoryScopes: ["workspace"],
+                    deadlineAt: nowIso,
+                    cliPreset: "claude",
+                    cliWorkingDir: primaryRepoDir,
+                    cliTimeoutMs: 5000,
+                  },
+                },
+              });
+              return;
+            }
+            case "agents.paired.reportRun":
+              reportedAgents.push(body.input);
+              reply({ ok: true });
+              return;
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+      grantedFolders: [grantParent],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-r1", memberId: "mem-r1", path: grantParent },
+      ],
+    });
+    const gateway = new SemanticMcpGateway({ registry, store });
+    await gateway.start();
+
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      gateway,
+      connectionRegistry: registry,
+      minBackoffMs: 60,
+      maxBackoffMs: 150,
+      cliCommands: {
+        claude: { command: process.execPath, args: [cliStub] },
+      },
+      resolveDeviceGrant: async (req) => {
+        const conn = registry.getConnection(req.workspaceId);
+        if (!conn) return null;
+        return store.findActiveDeviceExecutionGrant({
+          workspaceId: conn.installationId || conn.id,
+          memberId: conn.memberId,
+          scheduleId: req.scheduleId,
+          commandIdentity: req.commandIdentity,
+          workingDir: req.workingDir,
+          configVersion: req.configVersion,
+        });
+      },
+    });
+
+    try {
+      const wsCfg = [
+        { id: "ws-r1", name: "Repo WS", baseUrl, token: "oe_user_r1" },
+      ];
+      await registry.syncPairedWorkspaces(wsCfg);
+      const conn = registry.getConnection("ws-r1")!;
+      const wsIdForGrant = conn.installationId || conn.id;
+
+      // Hydrate grant pins via ThreadHost boot
+      await host.reconcileOnBoot();
+
+      const primReg = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-r1",
+        memberId: "mem-r1",
+        kind: "folder",
+        name: "core-repo",
+        shortTag: "core",
+        canonicalPath: primaryRepoDir,
+        grantRef: grantParent,
+        validationState: "valid",
+      });
+      const refReg = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-r1",
+        memberId: "mem-r1",
+        kind: "folder",
+        name: "cloud-ref",
+        shortTag: "cloud",
+        canonicalPath: refRepoDir,
+        grantRef: grantParent,
+        validationState: "valid",
+      });
+
+      // Custom env with maxLocalApprovalMode: 'full-access' + authority override (tightens internal_write, attempts to loosen external_effect)
+      const fullCapEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-r1",
+        memberId: "mem-r1",
+        name: "Core + Cloud Ref",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: primReg.repository.id,
+        referenceRepositoryIds: [refReg.repository.id],
+        defaultLocalApprovalMode: "accept-edits",
+        maxLocalApprovalMode: "full-access",
+        workspaceAuthorityOverride: {
+          internal_write: "confirm",
+          external_effect: "allow",
+        },
+      });
+
+      // Custom env that will be archived before execution
+      const archivedEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-r1",
+        memberId: "mem-r1",
+        name: "Soon Archived",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: primReg.repository.id,
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "standard",
+      });
+      await store.archiveWorkspaceEnvironment({
+        workspaceConnectionId: "ws-r1",
+        memberId: "mem-r1",
+        environmentId: archivedEnv.id,
+        archived: true,
+      });
+
+      // Custom env for checkpoint pause -> archive while paused -> resume fail-closed
+      const cpEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-r1",
+        memberId: "mem-r1",
+        name: "Checkpoint Env",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: primReg.repository.id,
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "standard",
+      });
+
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-custom",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-r1",
+        scheduleId: "sched-custom",
+        commandIdentity: process.execPath,
+        workingDir: primaryRepoDir,
+        configVersion: "1",
+        environmentId: fullCapEnv.id,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-legacy-null",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-r1",
+        scheduleId: "sched-legacy",
+        commandIdentity: process.execPath,
+        workingDir: outsideRepoDir,
+        configVersion: "1",
+        environmentId: null,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-archived-pipe",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-r1",
+        scheduleId: "sched-archived-pipe",
+        commandIdentity: process.execPath,
+        workingDir: primaryRepoDir,
+        configVersion: "1",
+        environmentId: archivedEnv.id,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-cp-arch",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-r1",
+        scheduleId: "sched-checkpoint-arch",
+        commandIdentity: process.execPath,
+        workingDir: primaryRepoDir,
+        configVersion: "1",
+        environmentId: cpEnv.id,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-agent-repo-ok",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-r1",
+        scheduleId: "agent-run:00000000-0000-4000-8000-000000000401",
+        commandIdentity: process.execPath,
+        workingDir: primaryRepoDir,
+        configVersion: "1",
+        environmentId: `repo:${primReg.repository.id}`,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+      await store.upsertDeviceExecutionGrant({
+        id: "dg-agent-archived",
+        workspaceId: wsIdForGrant,
+        memberId: "mem-r1",
+        scheduleId: "agent-run:00000000-0000-4000-8000-000000000402",
+        commandIdentity: process.execPath,
+        workingDir: primaryRepoDir,
+        configVersion: "1",
+        environmentId: archivedEnv.id,
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+
+      // 1. Custom env caps unattended approval at accept-edits (never full-access) & tightens authority strictly
+      await runner.syncWorkspaces(wsCfg, [grantParent], [
+        { workspaceConnectionId: "ws-r1", memberId: "mem-r1", path: grantParent },
+      ]);
+      await waitUntil(() => reportedSchedules.length === 1);
+      assert.equal(reportedSchedules[0]!["exitCode"], 0);
+      const customThreadId = resolveScheduledProjectionThreadId({
+        workspaceId: "ws-r1",
+        memberId: "mem-r1",
+        runId: String(reportedSchedules[0]!["runId"]),
+        scheduleId: "sched-custom",
+        threadMode: "fresh",
+      });
+      const customThread = await store.getThread(customThreadId);
+      assert.equal(customThread?.executionPolicy.localApprovalMode, "accept-edits");
+      assert.equal(customThread?.executionPolicy.workspaceAuthority.internal_write, "confirm");
+      assert.equal(customThread?.executionPolicy.workspaceAuthority.external_effect, "deny");
+
+      // 2. Out-of-scope workingDir outside primary checkout fails closed with ENVIRONMENT_SCOPE_VIOLATION
+      nextScheduleMode = "out_of_scope_workdir";
+      await runner.wakeWorkspace("ws-r1");
+      await waitUntil(() => reportedSchedules.length === 2);
+      assert.equal(reportedSchedules[1]!["exitCode"], 1);
+      assert.match(String(reportedSchedules[1]!["error"]), /outside bound environment/i);
+
+      // 3. Legacy grant with environment_id IS NULL remains backward-compatible
+      nextScheduleMode = "legacy_null_env";
+      await runner.wakeWorkspace("ws-r1");
+      await waitUntil(() => reportedSchedules.length === 3);
+      assert.equal(reportedSchedules[2]!["exitCode"], 0);
+      assert.equal(reportedSchedules[2]!["stdout"], "legacy-ok");
+
+      // 4. Pipeline with action step FIRST fails closed BEFORE executing the action step when env is archived
+      nextScheduleMode = "archived_env_pipeline_action_first";
+      await runner.wakeWorkspace("ws-r1");
+      await waitUntil(() => reportedSchedules.length === 4);
+      assert.equal(reportedSchedules[3]!["exitCode"], 1);
+      assert.match(String(reportedSchedules[3]!["error"]), /archived or deleted/i);
+      assert.deepEqual(actionStepCalls, []);
+
+      // 5. Checkpoint pause -> archive bound env while paused -> approve -> resume fails closed BEFORE claimResume
+      nextScheduleMode = "checkpoint_to_archive";
+      await runner.wakeWorkspace("ws-r1");
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      await store.archiveWorkspaceEnvironment({
+        workspaceConnectionId: "ws-r1",
+        memberId: "mem-r1",
+        environmentId: cpEnv.id,
+        archived: true,
+      });
+      approvalStatus = "approved";
+      await runner.wakeWorkspace("ws-r1");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          reportedSchedules.some((r) => r["exitCode"] === 1 && /archived or deleted/i.test(String(r["error"]))),
+      );
+      assert.deepEqual(claimResumeCalls, []);
+
+      // 6. agent-run:${run.id} enforces repo:<id> (accept-edits cap) and fails closed on archived env
+      nextAgentMode = "agent_repo_cap";
+      await runner.wakeWorkspace("ws-r1");
+      await waitUntil(() => reportedAgents.length === 1);
+      assert.equal(reportedAgents[0]!["status"], "completed");
+      const agentThread = await store.getThread("paired-agent:00000000-0000-4000-8000-000000000401");
+      assert.equal(agentThread?.executionPolicy.localApprovalMode, "accept-edits");
+
+      nextAgentMode = "agent_archived_env";
+      await runner.wakeWorkspace("ws-r1");
+      await waitUntil(() => reportedAgents.length === 2);
+      assert.equal(reportedAgents[1]!["status"], "failed");
+      assert.match(String(reportedAgents[1]!["errorMessage"]), /archived or deleted/i);
+
+      // 7. Hydrated principal_grant_pins catch symlink-swapped granted parent on repo-bound run
+      fs.rmSync(grantParent, { recursive: true, force: true });
+      fs.symlinkSync(decoyParent, grantParent);
+      nextScheduleMode = "custom_primary_cap";
+      const countBeforePinFail = reportedSchedules.length;
+      await runner.wakeWorkspace("ws-r1");
+      await waitUntil(() => reportedSchedules.length === countBeforePinFail + 1);
+      assert.equal(reportedSchedules[countBeforePinFail]!["exitCode"], 1);
+      assert.match(
+        String(reportedSchedules[countBeforePinFail]!["error"]),
+        /must be a non-symlink directory|SYMLINK_ESCAPE|ROOT_CHANGED|WORKING_DIR_NOT_GRANTED/,
+      );
+    } finally {
+      await runner.close();
+      await gateway.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("sidecar deviceGrant.grant resolves scriptPath deterministically, enforces replaceForSchedule, and validates environmentId scopes", async () => {
+    const baseDir = fs.realpathSync(makeTempDir("oe-sidecar-dg-"));
+    const grantDir = path.join(baseDir, "grants");
+    const repoDir = path.join(grantDir, "app-repo");
+    const refDir = path.join(grantDir, "ref-repo");
+    const outsideDir = path.join(grantDir, "outside-repo");
+    for (const d of [repoDir, refDir, outsideDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    const scriptMjs = path.join(repoDir, "task.mjs");
+    fs.writeFileSync(scriptMjs, "console.log('ok');\n");
+    const nativeScript = path.join(repoDir, "run-bin");
+    fs.writeFileSync(nativeScript, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+
+    const indexPath = path.join(
+      path.dirname(new URL(import.meta.url).pathname),
+      "index.ts",
+    );
+    const activeSockets = new Set<Socket>();
+    const wsServer = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              memberId: "mem-dg",
+              role: "owner",
+              organizationId: "org-dg",
+              tokenId: "tok-dg",
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    wsServer.on("connection", (s) => {
+      activeSockets.add(s);
+      s.on("close", () => activeSockets.delete(s));
+    });
+    await new Promise<void>((r) => wsServer.listen(0, "127.0.0.1", r));
+    const wsBaseUrl = `http://127.0.0.1:${(wsServer.address() as { port: number }).port}`;
+
+    const child = spawn(process.execPath, [indexPath], {
+      cwd: os.tmpdir(),
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const messages: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+    const sendRpc = async (id: string, method: string, params: unknown) => {
+      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      await waitUntil(() =>
+        messages.some((m) => m["type"] === "response" && m["id"] === id),
+      );
+      return messages.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+
+    try {
+      await waitUntil(() => messages.some((m) => m["type"] === "ready"));
+      const initRes = await sendRpc("dg-init", "initialize", {
+        protocolVersion: 1,
+        generation: 1,
+        appDataDir: baseDir,
+        grantedFolders: [grantDir],
+        scopedGrantedFolders: [
+          { workspaceConnectionId: "ws-dg", memberId: "mem-dg", path: grantDir },
+        ],
+        workspaces: [
+          {
+            id: "ws-dg",
+            name: "DG WS",
+            baseUrl: wsBaseUrl,
+            token: "oe_user_dg",
+          },
+        ],
+      });
+      assert.equal(initRes["ok"], true);
+
+      const regRepo = await sendRpc("dg-reg-1", "repo.registerLocal", {
+        workspaceConnectionId: "ws-dg",
+        folderPath: repoDir,
+      });
+      const repoId = (regRepo["result"] as { repository: { id: string } }).repository.id;
+
+      const regRef = await sendRpc("dg-reg-2", "repo.registerLocal", {
+        workspaceConnectionId: "ws-dg",
+        folderPath: refDir,
+      });
+      const refRepoId = (regRef["result"] as { repository: { id: string } }).repository.id;
+
+      const zpCreate = await sendRpc("dg-env-zp", "env.create", {
+        workspaceConnectionId: "ws-dg",
+        name: "Zero Primary RO",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: null,
+        referenceRepositoryIds: [refRepoId],
+      });
+      const zpEnvId = (zpCreate["result"] as { environment: { id: string } }).environment.id;
+
+      // 1. .mjs scriptPath resolves commandIdentity to process.execPath
+      const grantMjs = await sendRpc("dg-grant-mjs", "deviceGrant.grant", {
+        workspaceId: "ws-dg",
+        scheduleId: "sched-1",
+        commandIdentity: scriptMjs,
+        scriptPath: scriptMjs,
+        workingDir: "",
+        configVersion: "1",
+        environmentId: `repo:${repoId}`,
+      });
+      assert.equal(grantMjs["ok"], true);
+      const mjsGrant = (grantMjs["result"] as { grant: { commandIdentity: string; workingDir: string; environmentId: string } }).grant;
+      assert.equal(mjsGrant.commandIdentity, process.execPath);
+      assert.equal(mjsGrant.workingDir, repoDir);
+      assert.equal(mjsGrant.environmentId, `repo:${repoId}`);
+
+      // 2. Native executable scriptPath resolves via realpathSync, and replaceForSchedule invalidates prior grant
+      const grantBin = await sendRpc("dg-grant-bin", "deviceGrant.grant", {
+        workspaceId: "ws-dg",
+        scheduleId: "sched-1",
+        commandIdentity: nativeScript,
+        scriptPath: nativeScript,
+        workingDir: repoDir,
+        configVersion: "1",
+        environmentId: `repo:${repoId}`,
+        replaceForSchedule: true,
+      });
+      assert.equal(grantBin["ok"], true);
+      const binGrant = (grantBin["result"] as { grant: { id: string; commandIdentity: string } }).grant;
+      assert.equal(binGrant.commandIdentity, fs.realpathSync(nativeScript));
+
+      const listedGrants = await sendRpc("dg-list", "deviceGrant.list", {
+        workspaceId: "ws-dg",
+      });
+      const grantsArr = (listedGrants["result"] as { grants: Array<{ id: string; status: string }> }).grants;
+      const activeGrants = grantsArr.filter((g) => g.status === "active");
+      assert.equal(activeGrants.length, 1);
+      assert.equal(activeGrants[0]!.id, binGrant.id);
+
+      // 3. builtin:workspace-only & 0-primary normalize workingDir to ""
+      const grantBuiltin = await sendRpc("dg-grant-builtin", "deviceGrant.grant", {
+        workspaceId: "ws-dg",
+        scheduleId: "sched-2",
+        commandIdentity: "claude",
+        workingDir: outsideDir,
+        configVersion: "1",
+        environmentId: "builtin:workspace-only",
+      });
+      assert.equal(grantBuiltin["ok"], true);
+      assert.equal(
+        (grantBuiltin["result"] as { grant: { workingDir: string } }).grant.workingDir,
+        "",
+      );
+
+      const grantZp = await sendRpc("dg-grant-zp", "deviceGrant.grant", {
+        workspaceId: "ws-dg",
+        scheduleId: "sched-3",
+        commandIdentity: "claude",
+        workingDir: outsideDir,
+        configVersion: "1",
+        environmentId: zpEnvId,
+      });
+      assert.equal(grantZp["ok"], true);
+      assert.equal(
+        (grantZp["result"] as { grant: { workingDir: string } }).grant.workingDir,
+        "",
+      );
+
+      // 4. Out-of-scope workingDir for repo-bound env is rejected
+      const grantOutOfScope = await sendRpc("dg-grant-oos", "deviceGrant.grant", {
+        workspaceId: "ws-dg",
+        scheduleId: "sched-4",
+        commandIdentity: "claude",
+        workingDir: outsideDir,
+        configVersion: "1",
+        environmentId: `repo:${repoId}`,
+      });
+      assert.equal(grantOutOfScope["ok"], false);
+      assert.equal(grantOutOfScope["code"], "ENVIRONMENT_SCOPE_VIOLATION");
+
+      // 5. Dismissal RPCs round-trip via sidecar NDJSON
+      const disSet = await sendRpc("dg-dis-set", "env.projectDefaultDismissal.set", {
+        workspaceConnectionId: "ws-dg",
+        projectRecordId: "proj-sidecar",
+        dismissed: true,
+      });
+      assert.equal(disSet["ok"], true);
+      const disList = await sendRpc("dg-dis-list", "env.projectDefaultDismissal.list", {
+        workspaceConnectionId: "ws-dg",
+      });
+      assert.equal(disList["ok"], true);
+      assert.equal(
+        (disList["result"] as { dismissals: Array<{ projectRecordId: string }> }).dismissals[0]?.projectRecordId,
+        "proj-sidecar",
+      );
+
+      await sendRpc("dg-sd", "shutdown", {});
+    } finally {
+      child.kill("SIGKILL");
+      for (const s of activeSockets) s.destroy();
+      wsServer.closeAllConnections?.();
+      await new Promise<void>((r) => wsServer.close(() => r()));
+    }
+  });
+
+  it("Astra/Challenger sidecar regressions: unattended CLI confinement flags, mid-pipeline action revalidation + narrowed authority denial, grant lookup error & paused boundEnvironmentId fail-closed, and batchSpecs rollback + PRINCIPAL_MISMATCH", async () => {
+    const baseDir = fs.realpathSync(makeTempDir("oe-astra-chal-"));
+    const appDataDir = path.join(baseDir, "appdata");
+    const tempRoot = path.join(baseDir, "runner-tmp");
+    const grantDir = path.join(baseDir, "grants");
+    const repoDir = path.join(grantDir, "core-repo");
+    const refDir = path.join(grantDir, "ref-repo");
+    const outsideDir = path.join(baseDir, "outside");
+    const binDir = path.join(baseDir, "bin");
+    for (const d of [appDataDir, tempRoot, repoDir, refDir, outsideDir, binDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.writeFileSync(path.join(refDir, "DOC.md"), "ref doc\n");
+
+    // Executable CLI stubs (no custom args in cliCommands) so buildCliArgs generates real confinement flags
+    const echoScriptBody = `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ argv: process.argv.slice(2) }));\n`;
+    const cliBins: Record<"claude" | "codex" | "gemini" | "ollama" | "openclaw", string> = {
+      claude: path.join(binDir, "claude-bin"),
+      codex: path.join(binDir, "codex-bin"),
+      gemini: path.join(binDir, "gemini-bin"),
+      ollama: path.join(binDir, "ollama-bin"),
+      openclaw: path.join(binDir, "openclaw-bin"),
+    };
+    for (const binPath of Object.values(cliBins)) {
+      fs.writeFileSync(binPath, echoScriptBody, { mode: 0o755 });
+    }
+    const step1RevokeTrigger = path.join(repoDir, "step1.mjs");
+    fs.writeFileSync(step1RevokeTrigger, 'process.stdout.write("step1-done");\n');
+
+    const sockets = new Set<Socket>();
+    const reportedSchedules: Array<Record<string, unknown>> = [];
+    const actionCalls: string[] = [];
+    const claimResumeCalls: string[] = [];
+    let approvalStatus: "pending" | "approved" = "pending";
+    let storedCheckpoint: Record<string, unknown> | null = null;
+    const cpApprovalId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    type NextJob =
+      | { readonly kind: "cli"; readonly scheduleId: string; readonly preset: string; readonly workingDir: string }
+      | { readonly kind: "pipe_authority" }
+      | { readonly kind: "pipe_mid_revoke" }
+      | { readonly kind: "pipe_cp_revoke" }
+      | { readonly kind: "pipe_cp_legacy" }
+      | { readonly kind: "lookup_error" }
+      | null;
+    let nextJob: NextJob = null;
+    let runCounter = 0;
+    let onStep1Reported: (() => void) | null = null;
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => {
+          raw += c;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action: string;
+            input: Record<string, unknown>;
+          };
+          const reply = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              reply({ memberId: "mem-ac", role: "owner", organizationId: "org-ac" });
+              return;
+            case "workspace.approval.list":
+              reply({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              reply({ schedules: [] });
+              return;
+            case "agents.paired.claimRun":
+              reply({ claim: null });
+              return;
+            case "workspace.approval.requestCheckpoint":
+              storedCheckpoint = body.input["checkpoint"] as Record<string, unknown>;
+              approvalStatus = "pending";
+              reply({ status: "pending_approval", approvalId: cpApprovalId, version: 1 });
+              return;
+            case "workspace.approval.get":
+              reply({
+                id: cpApprovalId,
+                agentId: "desktop",
+                runId: null,
+                action: "runner.step.checkpoint",
+                riskTier: "external_effect",
+                input: {},
+                reason: "Approve",
+                status: approvalStatus,
+                version: approvalStatus === "approved" ? 2 : 1,
+                requestedAt: new Date().toISOString(),
+                checkpoint: storedCheckpoint,
+                checkpointState:
+                  approvalStatus === "approved" ? "ready_to_resume" : "awaiting_approval",
+              });
+              return;
+            case "workspace.approval.claimResume":
+              claimResumeCalls.push(String(body.input["id"] ?? ""));
+              reply({ approvalId: cpApprovalId, version: 3, checkpoint: storedCheckpoint });
+              return;
+            case "crm.deal.search":
+              actionCalls.push("crm.deal.search");
+              onStep1Reported?.();
+              reply({ deals: [] });
+              return;
+            case "crm.note.create":
+              actionCalls.push("crm.note.create");
+              reply({ ok: true });
+              return;
+            case "automations.schedule.claimPaired": {
+              if (!nextJob) {
+                reply({ runs: [] });
+                return;
+              }
+              const jobSpec = nextJob;
+              nextJob = null;
+              runCounter += 1;
+              const runId = `00000000-0000-4000-8000-0000000007${String(runCounter).padStart(2, "0")}`;
+              const nowIso = new Date().toISOString();
+              if (jobSpec.kind === "cli") {
+                reply({
+                  runs: [
+                    {
+                      run: {
+                        id: runId,
+                        scheduleId: jobSpec.scheduleId,
+                        leaseToken: `lease-${runId}`,
+                        mode: "agent",
+                      },
+                      job: {
+                        id: jobSpec.scheduleId,
+                        name: `CLI ${jobSpec.preset}`,
+                        mode: "agent",
+                        version: 1,
+                        threadMode: "fresh",
+                        prompt: "Inspect",
+                        scriptConfig: {
+                          commandId: jobSpec.preset,
+                          workingDir: jobSpec.workingDir,
+                          timeoutMs: 5000,
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              if (jobSpec.kind === "pipe_authority") {
+                reply({
+                  runs: [
+                    {
+                      run: { id: runId, scheduleId: "sched-pipe-auth", leaseToken: `lease-${runId}`, mode: "script" },
+                      job: {
+                        id: "sched-pipe-auth",
+                        name: "Narrowed Authority Pipe",
+                        mode: "script",
+                        version: 1,
+                        threadMode: "fresh",
+                        scriptConfig: {
+                          workingDir: repoDir,
+                          steps: [
+                            { title: "Read Deals", kind: "action", spec: { action: "crm.deal.search", input: {} } },
+                            { title: "Write Note", kind: "action", spec: { action: "crm.note.create", input: { note: "denied" } } },
+                          ],
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              if (jobSpec.kind === "pipe_mid_revoke") {
+                reply({
+                  runs: [
+                    {
+                      run: { id: runId, scheduleId: "sched-pipe-mid", leaseToken: `lease-${runId}`, mode: "script" },
+                      job: {
+                        id: "sched-pipe-mid",
+                        name: "Mid-Pipeline Revoke",
+                        mode: "script",
+                        version: 1,
+                        threadMode: "fresh",
+                        scriptConfig: {
+                          workingDir: repoDir,
+                          steps: [
+                            { title: "Search Step", kind: "action", spec: { action: "crm.deal.search", input: {} } },
+                            { title: "Second Action", kind: "action", spec: { action: "crm.note.create", input: { note: "revoked" } } },
+                          ],
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              if (jobSpec.kind === "pipe_cp_revoke") {
+                reply({
+                  runs: [
+                    {
+                      run: { id: runId, scheduleId: "sched-cp-rev", leaseToken: `lease-${runId}`, mode: "script" },
+                      job: {
+                        id: "sched-cp-rev",
+                        name: "Checkpoint Grant Revoke",
+                        mode: "script",
+                        version: 1,
+                        threadMode: "fresh",
+                        scriptConfig: {
+                          workingDir: repoDir,
+                          steps: [
+                            { title: "Gated CLI", kind: "cli", requiresApproval: true, spec: { preset: "claude", prompt: "go" } },
+                          ],
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              if (jobSpec.kind === "pipe_cp_legacy") {
+                reply({
+                  runs: [
+                    {
+                      run: { id: runId, scheduleId: "sched-cp-legacy", leaseToken: `lease-${runId}`, mode: "script" },
+                      job: {
+                        id: "sched-cp-legacy",
+                        name: "Legacy Null Env Checkpoint",
+                        mode: "script",
+                        version: 1,
+                        threadMode: "fresh",
+                        scriptConfig: {
+                          workingDir: repoDir,
+                          steps: [
+                            { title: "Gated CLI", kind: "cli", requiresApproval: true, spec: { preset: "claude", prompt: "go" } },
+                          ],
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              if (jobSpec.kind === "lookup_error") {
+                reply({
+                  runs: [
+                    {
+                      run: { id: runId, scheduleId: "sched-lookup-err", leaseToken: `lease-${runId}`, mode: "agent" },
+                      job: {
+                        id: "sched-lookup-err",
+                        name: "Lookup Error",
+                        mode: "agent",
+                        version: 1,
+                        threadMode: "fresh",
+                        prompt: "go",
+                        scriptConfig: { commandId: "claude", workingDir: "", timeoutMs: 5000 },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              reply({ runs: [] });
+              return;
+            }
+            case "automations.schedule.reportPaired":
+              reportedSchedules.push(body.input);
+              reply({
+                id: body.input["runId"],
+                status: body.input["pausedForApproval"]
+                  ? "paused_approval"
+                  : body.input["exitCode"] === 0
+                    ? "succeeded"
+                    : "failed",
+              });
+              return;
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      if (req.method === "POST" && (req.url ?? "").startsWith("/api/mcp")) {
+        let raw = "";
+        req.on("data", (c) => {
+          raw += c;
+        });
+        req.on("end", () => {
+          const rpc = JSON.parse(raw) as { id?: unknown; method?: string };
+          if (rpc.method === "tools/list") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  tools: [
+                    {
+                      name: "crm_deal_search",
+                      _meta: {
+                        "owneverything/action": {
+                          canonicalName: "crm.deal.search",
+                          riskTier: "read",
+                          mutation: false,
+                          destructive: false,
+                          external: false,
+                        },
+                      },
+                    },
+                    {
+                      name: "crm_note_create",
+                      _meta: {
+                        "owneverything/action": {
+                          canonicalName: "crm.note.create",
+                          riskTier: "internal_write",
+                          mutation: true,
+                          destructive: false,
+                          external: false,
+                        },
+                      },
+                    },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+      grantedFolders: [grantDir],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-ac", memberId: "mem-ac", path: grantDir },
+      ],
+    });
+    const gateway = new SemanticMcpGateway({ registry, store });
+    await gateway.start();
+
+    let throwOnGrantLookup = false;
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      gateway,
+      connectionRegistry: registry,
+      tempRoot,
+      minBackoffMs: 40,
+      maxBackoffMs: 100,
+      cliCommands: {
+        claude: { command: cliBins.claude },
+        codex: { command: cliBins.codex },
+        gemini: { command: cliBins.gemini },
+        ollama: { command: cliBins.ollama },
+        openclaw: { command: cliBins.openclaw },
+      },
+      resolveDeviceGrant: async (req) => {
+        if (throwOnGrantLookup) {
+          throw new Error("DB_READ_FAILED");
+        }
+        const conn = registry.getConnection(req.workspaceId);
+        if (!conn) return null;
+        return store.findActiveDeviceExecutionGrant({
+          workspaceId: conn.installationId || conn.id,
+          memberId: conn.memberId,
+          scheduleId: req.scheduleId,
+          commandIdentity: req.commandIdentity,
+          workingDir: req.workingDir,
+          configVersion: req.configVersion,
+        });
+      },
+    });
+
+    try {
+      const wsCfg = [{ id: "ws-ac", name: "Astra WS", baseUrl, token: "oe_user_ac" }];
+      await registry.syncPairedWorkspaces(wsCfg);
+      const conn = registry.getConnection("ws-ac")!;
+      const wsIdForGrant = conn.installationId || conn.id;
+
+      const repoReg = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-ac",
+        memberId: "mem-ac",
+        kind: "git",
+        name: "core-repo",
+        shortTag: "core",
+        canonicalPath: repoDir,
+        grantRef: grantDir,
+        validationState: "valid",
+      });
+      const refReg = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-ac",
+        memberId: "mem-ac",
+        kind: "folder",
+        name: "ref-repo",
+        shortTag: "ref",
+        canonicalPath: refDir,
+        grantRef: grantDir,
+        validationState: "valid",
+      });
+
+      const zpEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-ac",
+        memberId: "mem-ac",
+        name: "Zero Primary RO",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: null,
+        referenceRepositoryIds: [refReg.repository.id],
+      });
+      const stdRepoEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-ac",
+        memberId: "mem-ac",
+        name: "Standard Repo",
+        runtimeKind: "git-worktree",
+        primaryRepositoryId: repoReg.repository.id,
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "standard",
+      });
+      const editsRepoEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-ac",
+        memberId: "mem-ac",
+        name: "Accept Edits Repo",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: repoReg.repository.id,
+        defaultLocalApprovalMode: "accept-edits",
+        maxLocalApprovalMode: "accept-edits",
+      });
+      const narrowedAuthEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-ac",
+        memberId: "mem-ac",
+        name: "Read-Only Authority Pipe",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: repoReg.repository.id,
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "standard",
+        workspaceAuthorityOverride: { internal_write: "confirm" },
+      });
+
+      const seedGrant = (
+        id: string,
+        scheduleId: string,
+        preset: keyof typeof cliBins | string,
+        workingDir: string,
+        environmentId: string | null,
+      ) =>
+        store.upsertDeviceExecutionGrant({
+          id,
+          workspaceId: wsIdForGrant,
+          memberId: "mem-ac",
+          scheduleId,
+          commandIdentity: preset in cliBins ? cliBins[preset as keyof typeof cliBins] : preset,
+          workingDir,
+          configVersion: "1",
+          environmentId,
+          status: "active",
+          grantedAt: new Date().toISOString(),
+          invalidatedAt: null,
+        });
+
+      await seedGrant("dg-cl-biz", "sched-cl-biz", "claude", "", "builtin:workspace-only");
+      await seedGrant("dg-cl-zp", "sched-cl-zp", "claude", "", zpEnv.id);
+      await seedGrant("dg-cl-std", "sched-cl-std", "claude", repoDir, stdRepoEnv.id);
+      await seedGrant("dg-cl-edits", "sched-cl-edits", "claude", repoDir, editsRepoEnv.id);
+      await seedGrant("dg-cx-std", "sched-cx-std", "codex", repoDir, stdRepoEnv.id);
+      await seedGrant("dg-cx-edits", "sched-cx-edits", "codex", repoDir, editsRepoEnv.id);
+      await seedGrant("dg-gm-std", "sched-gm-std", "gemini", repoDir, stdRepoEnv.id);
+      await seedGrant("dg-ol-edits", "sched-ol-edits", "ollama", repoDir, editsRepoEnv.id);
+      await seedGrant("dg-oc-edits", "sched-oc-edits", "openclaw", repoDir, editsRepoEnv.id);
+      await seedGrant("dg-pipe-auth", "sched-pipe-auth", "claude", repoDir, narrowedAuthEnv.id);
+      await seedGrant("dg-pipe-mid", "sched-pipe-mid", "claude", repoDir, editsRepoEnv.id);
+      await seedGrant("dg-cp-rev", "sched-cp-rev", "claude", repoDir, editsRepoEnv.id);
+      await seedGrant("dg-cp-legacy", "sched-cp-legacy", "claude", repoDir, null);
+
+      await runner.syncWorkspaces(wsCfg, [grantDir], [
+        { workspaceConnectionId: "ws-ac", memberId: "mem-ac", path: grantDir },
+      ]);
+
+      const runOne = async (job: NonNullable<NextJob>) => {
+        const before = reportedSchedules.length;
+        nextJob = job;
+        await runner.wakeWorkspace("ws-ac");
+        await waitUntil(() => reportedSchedules.length === before + 1);
+        return reportedSchedules[before]!;
+      };
+
+      // 1a. claude business -> --tools "" + all local tools disallowed
+      const rBiz = await runOne({ kind: "cli", scheduleId: "sched-cl-biz", preset: "claude", workingDir: "" });
+      assert.equal(rBiz["exitCode"], 0);
+      const argvBiz = (JSON.parse(String(rBiz["stdout"])) as { argv: string[] }).argv;
+      assert.ok(argvBiz.includes("--setting-sources"));
+      assert.equal(argvBiz[argvBiz.indexOf("--tools") + 1], "");
+      assert.match(argvBiz[argvBiz.indexOf("--disallowedTools") + 1]!, /\bBash\b/);
+      assert.match(argvBiz[argvBiz.indexOf("--disallowedTools") + 1]!, /\bEdit\b/);
+      assert.match(argvBiz[argvBiz.indexOf("--disallowedTools") + 1]!, /\bWrite\b/);
+
+      // 1b. claude folder-read (0-primary) -> --tools Read,Glob,Grep + --strict-mcp-config
+      const rZp = await runOne({ kind: "cli", scheduleId: "sched-cl-zp", preset: "claude", workingDir: "" });
+      assert.equal(rZp["exitCode"], 0);
+      const argvZp = (JSON.parse(String(rZp["stdout"])) as { argv: string[] }).argv;
+      assert.ok(argvZp.includes("--strict-mcp-config"));
+      assert.equal(argvZp[argvZp.indexOf("--tools") + 1], "Read,Glob,Grep");
+      assert.match(argvZp[argvZp.indexOf("--disallowedTools") + 1]!, /\bBash\b/);
+      assert.match(argvZp[argvZp.indexOf("--disallowedTools") + 1]!, /\bEdit\b/);
+      assert.match(argvZp[argvZp.indexOf("--disallowedTools") + 1]!, /\bWrite\b/);
+
+      // 1c. claude standard (repo) vs accept-edits (repo)
+      const rClStd = await runOne({ kind: "cli", scheduleId: "sched-cl-std", preset: "claude", workingDir: repoDir });
+      const argvClStd = (JSON.parse(String(rClStd["stdout"])) as { argv: string[] }).argv;
+      assert.equal(argvClStd[argvClStd.indexOf("--permission-mode") + 1], "default");
+      assert.match(argvClStd[argvClStd.indexOf("--disallowedTools") + 1]!, /\bBash\b/);
+
+      const rClEdits = await runOne({ kind: "cli", scheduleId: "sched-cl-edits", preset: "claude", workingDir: repoDir });
+      const argvClEdits = (JSON.parse(String(rClEdits["stdout"])) as { argv: string[] }).argv;
+      assert.equal(argvClEdits[argvClEdits.indexOf("--permission-mode") + 1], "acceptEdits");
+
+      // 1d. codex --sandbox read-only vs workspace-write, gemini --sandbox
+      const rCxStd = await runOne({ kind: "cli", scheduleId: "sched-cx-std", preset: "codex", workingDir: repoDir });
+      const argvCxStd = (JSON.parse(String(rCxStd["stdout"])) as { argv: string[] }).argv;
+      assert.equal(argvCxStd[argvCxStd.indexOf("--sandbox") + 1], "read-only");
+
+      const rCxEdits = await runOne({ kind: "cli", scheduleId: "sched-cx-edits", preset: "codex", workingDir: repoDir });
+      const argvCxEdits = (JSON.parse(String(rCxEdits["stdout"])) as { argv: string[] }).argv;
+      assert.equal(argvCxEdits[argvCxEdits.indexOf("--sandbox") + 1], "workspace-write");
+
+      const rGmStd = await runOne({ kind: "cli", scheduleId: "sched-gm-std", preset: "gemini", workingDir: repoDir });
+      const argvGmStd = (JSON.parse(String(rGmStd["stdout"])) as { argv: string[] }).argv;
+      assert.ok(argvGmStd.includes("--sandbox"));
+
+      // 1e. ollama & openclaw fail closed on bound environments
+      const rOllama = await runOne({ kind: "cli", scheduleId: "sched-ol-edits", preset: "ollama", workingDir: repoDir });
+      assert.equal(rOllama["exitCode"], 1);
+      assert.match(String(rOllama["error"]), /cannot enforce unattended environment confinement/);
+
+      const rOpenclaw = await runOne({ kind: "cli", scheduleId: "sched-oc-edits", preset: "openclaw", workingDir: repoDir });
+      assert.equal(rOpenclaw["exitCode"], 1);
+      assert.match(String(rOpenclaw["error"]), /cannot enforce unattended environment confinement/);
+
+      // 2a. Pipeline action step denied by narrowed workspaceAuthorityOverride (internal_write: "confirm")
+      actionCalls.length = 0;
+      const rAuthPipe = await runOne({ kind: "pipe_authority" });
+      assert.equal(rAuthPipe["exitCode"], 1);
+      assert.match(String(rAuthPipe["error"]), /blocked by environment .* authority policy/);
+      assert.deepEqual(actionCalls, ["crm.deal.search"]);
+
+      // 2b. Mid-pipeline grant revocation before step 2 action fails closed without running step 2 action
+      actionCalls.length = 0;
+      onStep1Reported = () => {
+        void store.invalidateDeviceExecutionGrants(
+          wsIdForGrant,
+          "sched-pipe-mid",
+          "mem-ac",
+        );
+      };
+      const rMidRev = await runOne({ kind: "pipe_mid_revoke" });
+      onStep1Reported = null;
+      assert.equal(rMidRev["exitCode"], 1);
+      assert.match(String(rMidRev["error"]), /missing or revoked before action step/);
+      assert.deepEqual(actionCalls, ["crm.deal.search"]);
+
+      // 3a. Grant lookup error fails closed (never returns null to bypass validation)
+      throwOnGrantLookup = true;
+      const rLookupErr = await runOne({ kind: "lookup_error" });
+      throwOnGrantLookup = false;
+      assert.equal(rLookupErr["exitCode"], 1);
+      assert.match(String(rLookupErr["error"]), /DB_READ_FAILED/);
+
+      // 3b. Checkpoint resume fails closed on boundEnvironmentId when grant revoked while paused (before claimResume)
+      nextJob = { kind: "pipe_cp_revoke" };
+      await runner.wakeWorkspace("ws-ac");
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+      await store.invalidateDeviceExecutionGrants(
+        wsIdForGrant,
+        "sched-cp-rev",
+        "mem-ac",
+      );
+      approvalStatus = "approved";
+      const beforeFailReport = reportedSchedules.length;
+      await runner.wakeWorkspace("ws-ac");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          reportedSchedules.length > beforeFailReport &&
+          reportedSchedules.some((r) => /bound environment .* is missing or revoked/i.test(String(r["error"] ?? ""))),
+      );
+      assert.deepEqual(claimResumeCalls, []);
+
+      // 3c. Legacy null environmentId checkpoint persists explicit boundEnvironmentId: null and fails closed if rebound while paused
+      approvalStatus = "pending";
+      storedCheckpoint = null;
+      claimResumeCalls.length = 0;
+      nextJob = { kind: "pipe_cp_legacy" };
+      await runner.wakeWorkspace("ws-ac");
+      await waitUntil(() => runner.pausedCheckpointCount === 1);
+
+      const legacyResumeCtx = (storedCheckpoint as Record<string, unknown> | null)?.["resumeContext"] as
+        | Record<string, unknown>
+        | undefined;
+      assert.ok(legacyResumeCtx, "Expected storedCheckpoint.resumeContext");
+      assert.equal(Object.hasOwn(legacyResumeCtx, "boundEnvironmentId"), true);
+      assert.equal(legacyResumeCtx["boundEnvironmentId"], null);
+
+      const localCps = await store.listPausedCheckpoints();
+      const legacyLocalCp = localCps.find((c) => c.scheduleId === "sched-cp-legacy");
+      assert.ok(legacyLocalCp);
+      assert.equal(
+        Object.hasOwn(legacyLocalCp.checkpoint.resumeContext as Record<string, unknown>, "boundEnvironmentId"),
+        true,
+      );
+      assert.equal(
+        (legacyLocalCp.checkpoint.resumeContext as Record<string, unknown>)["boundEnvironmentId"],
+        null,
+      );
+
+      await store.invalidateDeviceExecutionGrants(wsIdForGrant, "sched-cp-legacy", "mem-ac");
+      await seedGrant("dg-cp-rebound", "sched-cp-legacy", "claude", repoDir, editsRepoEnv.id);
+      approvalStatus = "approved";
+      const beforeLegacyFail = reportedSchedules.length;
+      await runner.wakeWorkspace("ws-ac");
+      await waitUntil(
+        () =>
+          runner.pausedCheckpointCount === 0 &&
+          reportedSchedules.length > beforeLegacyFail &&
+          reportedSchedules.some((r) => /Automation grants span multiple environments/i.test(String(r["error"] ?? ""))),
+      );
+      assert.deepEqual(claimResumeCalls, []);
+    } finally {
+      await runner.close();
+      await gateway.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+
+    // 4. Sidecar NDJSON: atomic batchSpecs rollback on invalid step 2 + PRINCIPAL_MISMATCH on mismatched memberId
+    const dgBase = fs.realpathSync(makeTempDir("oe-dg-batch-"));
+    const dgGrant = path.join(dgBase, "grants");
+    const dgRepo = path.join(dgGrant, "repo");
+    const dgOut = path.join(dgGrant, "outside");
+    fs.mkdirSync(dgRepo, { recursive: true });
+    fs.mkdirSync(dgOut, { recursive: true });
+    const goodScript = path.join(dgRepo, "good.mjs");
+    const badScript = path.join(dgOut, "bad.mjs");
+    fs.writeFileSync(goodScript, "console.log('good');\n");
+    fs.writeFileSync(badScript, "console.log('bad');\n");
+
+    const indexPath = path.join(path.dirname(new URL(import.meta.url).pathname), "index.ts");
+    const dgSockets = new Set<Socket>();
+    const dgServer = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: { memberId: "mem-real", role: "owner", organizationId: "org-b" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    dgServer.on("connection", (s) => {
+      dgSockets.add(s);
+      s.on("close", () => dgSockets.delete(s));
+    });
+    await new Promise<void>((r) => dgServer.listen(0, "127.0.0.1", r));
+    const dgUrl = `http://127.0.0.1:${(dgServer.address() as { port: number }).port}`;
+
+    const child = spawn(process.execPath, [indexPath], {
+      cwd: os.tmpdir(),
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const msgs: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) msgs.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+    const sendRpc = async (id: string, method: string, params: unknown) => {
+      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      await waitUntil(() => msgs.some((m) => m["type"] === "response" && m["id"] === id));
+      return msgs.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+
+    try {
+      await waitUntil(() => msgs.some((m) => m["type"] === "ready"));
+      await sendRpc("b-init", "initialize", {
+        protocolVersion: 1,
+        generation: 1,
+        appDataDir: dgBase,
+        grantedFolders: [dgGrant],
+        scopedGrantedFolders: [{ workspaceConnectionId: "ws-b", memberId: "mem-real", path: dgGrant }],
+        workspaces: [{ id: "ws-b", name: "Batch WS", baseUrl: dgUrl, token: "oe_user_b" }],
+      });
+      const reg = await sendRpc("b-reg", "repo.registerLocal", {
+        workspaceConnectionId: "ws-b",
+        folderPath: dgRepo,
+      });
+      const repoId = (reg["result"] as { repository: { id: string } }).repository.id;
+
+      // Seed initial active grant
+      const seedRes = await sendRpc("b-seed", "deviceGrant.grant", {
+        workspaceId: "ws-b",
+        scheduleId: "sched-batch",
+        commandIdentity: goodScript,
+        scriptPath: goodScript,
+        workingDir: dgRepo,
+        configVersion: "1",
+        environmentId: `repo:${repoId}`,
+      });
+      assert.equal(seedRes["ok"], true);
+      const originalGrantId = (seedRes["result"] as { grant: { id: string } }).grant.id;
+
+      // Attempt atomic batchSpecs with step 2 escaping repo -> fails AND preserves original active grant
+      const badBatch = await sendRpc("b-bad", "deviceGrant.grant", {
+        workspaceId: "ws-b",
+        scheduleId: "sched-batch",
+        commandIdentity: goodScript,
+        workingDir: dgRepo,
+        configVersion: "2",
+        environmentId: `repo:${repoId}`,
+        replaceForSchedule: true,
+        batchSpecs: [
+          { commandIdentity: goodScript, scriptPath: goodScript, workingDir: dgRepo },
+          { commandIdentity: badScript, scriptPath: badScript, workingDir: dgOut },
+        ],
+      });
+      assert.equal(badBatch["ok"], false);
+      assert.equal(badBatch["code"], "ENVIRONMENT_SCOPE_VIOLATION");
+
+      const listAfter = await sendRpc("b-list", "deviceGrant.list", { workspaceId: "ws-b" });
+      const activeIds = (listAfter["result"] as { grants: Array<{ id: string; status: string }> }).grants
+        .filter((g) => g.status === "active")
+        .map((g) => g.id);
+      assert.deepEqual(activeIds, [originalGrantId]);
+
+      // PRINCIPAL_MISMATCH when memberId differs from connection's authenticated member
+      const mismatchRes = await sendRpc("b-mismatch", "deviceGrant.grant", {
+        workspaceId: "ws-b",
+        memberId: "mem-impostor",
+        scheduleId: "sched-batch",
+        commandIdentity: "claude",
+        workingDir: dgRepo,
+        configVersion: "1",
+        environmentId: `repo:${repoId}`,
+      });
+      assert.equal(mismatchRes["ok"], false);
+      assert.equal(mismatchRes["code"], "PRINCIPAL_MISMATCH");
+
+      await sendRpc("b-sd", "shutdown", {});
+    } finally {
+      child.kill("SIGKILL");
+      for (const s of dgSockets) s.destroy();
+      dgServer.closeAllConnections?.();
+      await new Promise<void>((r) => dgServer.close(() => r()));
+    }
+  });
+
+  it("Astra re-review regressions: action riskTier/describe/unknown/confirm enforcement, CLI spec.args confinement, and member/workspace grant scoping", async () => {
+    const baseDir = fs.realpathSync(makeTempDir("oe-astra-r2-"));
+    const appDataDir = path.join(baseDir, "appdata");
+    const tempRoot = path.join(baseDir, "runner-tmp");
+    const grantDir = path.join(baseDir, "grants");
+    const repoDir = path.join(grantDir, "repo-a");
+    const binDir = path.join(baseDir, "bin");
+    for (const d of [appDataDir, tempRoot, repoDir, binDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    const echoScriptBody = `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ argv: process.argv.slice(2) }));\n`;
+    const cliBins: Record<"claude" | "codex" | "gemini" | "ollama" | "openclaw", string> = {
+      claude: path.join(binDir, "claude-bin"),
+      codex: path.join(binDir, "codex-bin"),
+      gemini: path.join(binDir, "gemini-bin"),
+      ollama: path.join(binDir, "ollama-bin"),
+      openclaw: path.join(binDir, "openclaw-bin"),
+    };
+    for (const binPath of Object.values(cliBins)) {
+      fs.writeFileSync(binPath, echoScriptBody, { mode: 0o755 });
+    }
+
+    const sockets = new Set<Socket>();
+    const reportedSchedules: Array<Record<string, unknown>> = [];
+    const actionCalls: string[] = [];
+
+    type R2Job =
+      | { readonly kind: "cli"; readonly scheduleId: string; readonly preset: string; readonly workingDir: string }
+      | { readonly kind: "action_pipe"; readonly scheduleId: string; readonly steps: ReadonlyArray<Record<string, unknown>> }
+      | null;
+    let nextJob: R2Job = null;
+    let runCounter = 0;
+
+    const server = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        let raw = "";
+        req.on("data", (c) => {
+          raw += c;
+        });
+        req.on("end", () => {
+          const rpc = JSON.parse(raw) as { id?: unknown; method?: string };
+          res.writeHead(200, { "Content-Type": "application/json" });
+          if (rpc.method === "tools/list") {
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id ?? "list",
+                result: {
+                  _meta: { "owneverything/catalogVersion": "v1" },
+                  tools: [
+                    {
+                      name: "crm_deal_delete",
+                      _meta: {
+                        "owneverything/action": {
+                          canonicalName: "crm.deal.delete",
+                          riskTier: "destructive",
+                          mutation: true,
+                          destructive: true,
+                          external: false,
+                        },
+                      },
+                    },
+                    {
+                      name: "crm_deal_inspect",
+                      _meta: {
+                        "owneverything/action": {
+                          canonicalName: "crm.deal.inspect",
+                          riskTier: "destructive",
+                          mutation: false,
+                          destructive: true,
+                          external: false,
+                        },
+                      },
+                    },
+                    {
+                      name: "crm_deal_search",
+                      _meta: {
+                        "owneverything/action": {
+                          canonicalName: "crm.deal.search",
+                          riskTier: "read",
+                          mutation: false,
+                          destructive: false,
+                          external: false,
+                        },
+                      },
+                    },
+                    {
+                      name: "messaging_channel_create",
+                      _meta: {
+                        "owneverything/action": {
+                          canonicalName: "messaging.channel.create",
+                          riskTier: "admin",
+                          mutation: true,
+                          destructive: false,
+                          external: false,
+                        },
+                      },
+                    },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id ?? "describe",
+              result: { content: [] },
+            }),
+          );
+        });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => {
+          raw += c;
+        });
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action: string;
+            input: Record<string, unknown>;
+          };
+          const reply = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          switch (body.action) {
+            case "workspace.member.whoami":
+              reply({ memberId: "mem-r2", role: "owner", organizationId: "org-r2" });
+              return;
+            case "workspace.approval.list":
+              reply({ rows: [], nextAfter: null });
+              return;
+            case "automations.schedule.list":
+              reply({ schedules: [] });
+              return;
+            case "agents.paired.claimRun":
+              reply({ claim: null });
+              return;
+            case "crm.deal.delete":
+            case "crm.deal.inspect":
+            case "crm.deal.search":
+            case "messaging.channel.create":
+            case "custom.frobnicate.magic":
+              actionCalls.push(body.action);
+              reply({ ok: true });
+              return;
+            case "automations.schedule.claimPaired": {
+              if (!nextJob) {
+                reply({ runs: [] });
+                return;
+              }
+              const jobSpec = nextJob;
+              nextJob = null;
+              runCounter += 1;
+              const runId = `00000000-0000-4000-8000-0000000008${String(runCounter).padStart(2, "0")}`;
+              const nowIso = new Date().toISOString();
+              if (jobSpec.kind === "cli") {
+                reply({
+                  runs: [
+                    {
+                      run: {
+                        id: runId,
+                        scheduleId: jobSpec.scheduleId,
+                        leaseToken: `lease-${runId}`,
+                        mode: "agent",
+                      },
+                      job: {
+                        id: jobSpec.scheduleId,
+                        name: `CLI Args ${jobSpec.preset}`,
+                        mode: "agent",
+                        version: 1,
+                        threadMode: "fresh",
+                        prompt: "Inspect",
+                        scriptConfig: {
+                          commandId: jobSpec.preset,
+                          workingDir: jobSpec.workingDir,
+                          timeoutMs: 5000,
+                        },
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                    },
+                  ],
+                });
+                return;
+              }
+              reply({
+                runs: [
+                  {
+                    run: {
+                      id: runId,
+                      scheduleId: jobSpec.scheduleId,
+                      leaseToken: `lease-${runId}`,
+                      mode: "script",
+                    },
+                    job: {
+                      id: jobSpec.scheduleId,
+                      name: "Action Security Pipe",
+                      mode: "script",
+                      version: 1,
+                      threadMode: "fresh",
+                      scriptConfig: {
+                        workingDir: repoDir,
+                        steps: jobSpec.steps,
+                      },
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                    },
+                  },
+                ],
+              });
+              return;
+            }
+            case "automations.schedule.reportPaired":
+              reportedSchedules.push(body.input);
+              reply({
+                id: body.input["runId"],
+                status: body.input["exitCode"] === 0 ? "succeeded" : "failed",
+              });
+              return;
+            default:
+              res.writeHead(404);
+              res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+      grantedFolders: [grantDir],
+      scopedGrantedFolders: [
+        { workspaceConnectionId: "ws-r2", memberId: "mem-r2", path: grantDir },
+      ],
+    });
+    const gateway = new SemanticMcpGateway({ registry, store });
+    await gateway.start();
+
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      gateway,
+      connectionRegistry: registry,
+      tempRoot,
+      minBackoffMs: 40,
+      maxBackoffMs: 100,
+      // Explicitly pass spec.args overrides to confirm confinement flags/blocks still enforce
+      cliCommands: {
+        claude: { command: cliBins.claude, args: ["--custom-arg", "cl"] },
+        codex: { command: cliBins.codex, args: ["--custom-arg", "cx"] },
+        gemini: { command: cliBins.gemini, args: ["--custom-arg", "gm"] },
+        ollama: { command: cliBins.ollama, args: ["--custom-arg", "ol"] },
+        openclaw: { command: cliBins.openclaw, args: ["--custom-arg", "oc"] },
+      },
+      resolveDeviceGrant: async (req) => {
+        const conn = registry.getConnection(req.workspaceId);
+        if (!conn) return null;
+        return store.findActiveDeviceExecutionGrant({
+          workspaceId: conn.installationId || conn.id,
+          memberId: conn.memberId,
+          scheduleId: req.scheduleId,
+          commandIdentity: req.commandIdentity,
+          workingDir: req.workingDir,
+          configVersion: req.configVersion,
+        });
+      },
+    });
+
+    try {
+      const wsCfg = [{ id: "ws-r2", name: "Astra R2 WS", baseUrl, token: "oe_user_r2" }];
+      await registry.syncPairedWorkspaces(wsCfg);
+      const conn = registry.getConnection("ws-r2")!;
+      const wsIdForGrant = conn.installationId || conn.id;
+
+      const repoReg = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-r2",
+        memberId: "mem-r2",
+        kind: "git",
+        name: "repo-a",
+        shortTag: "repo-a",
+        canonicalPath: repoDir,
+        grantRef: grantDir,
+        validationState: "valid",
+      });
+
+      const stdRepoEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-r2",
+        memberId: "mem-r2",
+        name: "Std Repo",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: repoReg.repository.id,
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "standard",
+      });
+      const editsRepoEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-r2",
+        memberId: "mem-r2",
+        name: "Edits Repo",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: repoReg.repository.id,
+        defaultLocalApprovalMode: "accept-edits",
+        maxLocalApprovalMode: "accept-edits",
+      });
+      const confirmReadEnv = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-r2",
+        memberId: "mem-r2",
+        name: "Confirm Read Env",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: repoReg.repository.id,
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "standard",
+        workspaceAuthorityOverride: { read: "confirm" },
+      });
+
+      const seedGrant = (
+        id: string,
+        scheduleId: string,
+        preset: keyof typeof cliBins | string,
+        environmentId: string | null,
+      ) =>
+        store.upsertDeviceExecutionGrant({
+          id,
+          workspaceId: wsIdForGrant,
+          memberId: "mem-r2",
+          scheduleId,
+          commandIdentity: preset in cliBins ? cliBins[preset as keyof typeof cliBins] : preset,
+          workingDir: repoDir,
+          configVersion: "1",
+          environmentId,
+          status: "active",
+          grantedAt: new Date().toISOString(),
+          invalidatedAt: null,
+        });
+
+      const mixSentinelPath = path.join(repoDir, "mix-sentinel.txt");
+      const mixScriptPath = path.join(repoDir, "mix-step0.mjs");
+      fs.writeFileSync(
+        mixScriptPath,
+        `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(mixSentinelPath)}, "executed");\n`,
+      );
+
+      await seedGrant("dg-r2-cl", "sched-r2-cl", "claude", editsRepoEnv.id);
+      await seedGrant("dg-r2-cx", "sched-r2-cx", "codex", stdRepoEnv.id);
+      await seedGrant("dg-r2-gm", "sched-r2-gm", "gemini", editsRepoEnv.id);
+      await seedGrant("dg-r2-ol", "sched-r2-ol", "ollama", editsRepoEnv.id);
+      await seedGrant("dg-r2-oc", "sched-r2-oc", "openclaw", editsRepoEnv.id);
+      await seedGrant("dg-r2-act1", "sched-r2-act1", "claude", editsRepoEnv.id);
+      await seedGrant("dg-r2-act2", "sched-r2-act2", "claude", editsRepoEnv.id);
+      await seedGrant("dg-r2-act3", "sched-r2-act3", "claude", editsRepoEnv.id);
+      await seedGrant("dg-r2-act4", "sched-r2-act4", "claude", confirmReadEnv.id);
+      await seedGrant("dg-r2-act5", "sched-r2-act5", "claude", editsRepoEnv.id);
+      await seedGrant("dg-r2-mix-1", "sched-r2-mixed", mixScriptPath, editsRepoEnv.id);
+      await seedGrant("dg-r2-mix-2", "sched-r2-mixed", "codex", stdRepoEnv.id);
+      await seedGrant("dg-r2-mixn-1", "sched-r2-mixed-null", mixScriptPath, null);
+      await seedGrant("dg-r2-mixn-2", "sched-r2-mixed-null", "codex", `repo:${repoReg.repository.id}`);
+
+      await runner.syncWorkspaces(wsCfg, [grantDir], [
+        { workspaceConnectionId: "ws-r2", memberId: "mem-r2", path: grantDir },
+      ]);
+
+      const runOne = async (job: NonNullable<R2Job>) => {
+        const before = reportedSchedules.length;
+        nextJob = job;
+        await runner.wakeWorkspace("ws-r2");
+        await waitUntil(() => reportedSchedules.length === before + 1);
+        return reportedSchedules[before]!;
+      };
+
+      // 1a. Pipeline action ignores caller-supplied riskTier: "read" on destructive action
+      actionCalls.length = 0;
+      const rSpoof = await runOne({
+        kind: "action_pipe",
+        scheduleId: "sched-r2-act1",
+        steps: [
+          {
+            title: "Spoofed RiskTier",
+            kind: "action",
+            spec: { action: "crm.deal.delete", riskTier: "read", input: {} },
+          },
+        ],
+      });
+      assert.equal(rSpoof["exitCode"], 1);
+      assert.match(String(rSpoof["error"]), /\(destructive\) is blocked by environment/);
+      assert.deepEqual(actionCalls, []);
+
+      // 1b. actions.describe returning "destructive" elevates read-sounding action & blocks
+      const rDesc = await runOne({
+        kind: "action_pipe",
+        scheduleId: "sched-r2-act2",
+        steps: [
+          {
+            title: "Describe Destructive",
+            kind: "action",
+            spec: { action: "crm.deal.inspect", input: {} },
+          },
+        ],
+      });
+      assert.equal(rDesc["exitCode"], 1);
+      assert.match(String(rDesc["error"]), /\(destructive\) is blocked by environment/);
+      assert.deepEqual(actionCalls, []);
+
+      // 1c. Unknown action fails closed with POLICY_DENIED
+      const rUnk = await runOne({
+        kind: "action_pipe",
+        scheduleId: "sched-r2-act3",
+        steps: [
+          {
+            title: "Unknown Action",
+            kind: "action",
+            spec: { action: "custom.frobnicate.magic", input: {} },
+          },
+        ],
+      });
+      assert.equal(rUnk["exitCode"], 1);
+      assert.match(String(rUnk["error"]), /lacks authoritative MCP risk classification/);
+      assert.deepEqual(actionCalls, []);
+
+      // 1d. decision === "confirm" even on "read" is rejected in unattended pipeline action
+      const rConfirmRead = await runOne({
+        kind: "action_pipe",
+        scheduleId: "sched-r2-act4",
+        steps: [
+          {
+            title: "Confirm Read",
+            kind: "action",
+            spec: { action: "crm.deal.search", input: {} },
+          },
+        ],
+      });
+      assert.equal(rConfirmRead["exitCode"], 1);
+      assert.match(String(rConfirmRead["error"]), /\(read\) is blocked by environment .* \(confirm\)/);
+      assert.deepEqual(actionCalls, []);
+
+      // 1e. MCP tools/list riskTier "admin" overrides static "internal_write" hint ("create") & blocks
+      const rAdminCreate = await runOne({
+        kind: "action_pipe",
+        scheduleId: "sched-r2-act5",
+        steps: [
+          {
+            title: "Admin Create",
+            kind: "action",
+            spec: { action: "messaging.channel.create", input: {} },
+          },
+        ],
+      });
+      assert.equal(rAdminCreate["exitCode"], 1);
+      assert.match(String(rAdminCreate["error"]), /\(admin\) is blocked by environment/);
+      assert.deepEqual(actionCalls, []);
+
+      // 1f. Mixed-environment pipeline fails closed at pipeline entry before executing step 0 or spawning any child
+      for (const mixedScheduleId of ["sched-r2-mixed", "sched-r2-mixed-null"]) {
+        actionCalls.length = 0;
+        const rMixed = await runOne({
+          kind: "action_pipe",
+          scheduleId: mixedScheduleId,
+          steps: [
+            {
+              title: "Sentinel Script",
+              kind: "script",
+              spec: { scriptPath: mixScriptPath, workingDir: repoDir },
+            },
+            {
+              title: "Step 2 Action",
+              kind: "action",
+              spec: { action: "crm.deal.search", input: {} },
+            },
+          ],
+        });
+        assert.equal(rMixed["exitCode"], 1);
+        assert.match(
+          String(rMixed["error"]),
+          /Automation grants span multiple environments/,
+        );
+        assert.equal(
+          fs.existsSync(mixSentinelPath),
+          false,
+          `Step 0 script must never execute for ${mixedScheduleId}`,
+        );
+        assert.deepEqual(actionCalls, []);
+      }
+
+      // 2. CLI confinement with spec.args overrides present
+      const rCl = await runOne({ kind: "cli", scheduleId: "sched-r2-cl", preset: "claude", workingDir: repoDir });
+      assert.equal(rCl["exitCode"], 0);
+      const argvCl = (JSON.parse(String(rCl["stdout"])) as { argv: string[] }).argv;
+      assert.ok(argvCl.includes("--custom-arg"));
+      assert.equal(argvCl[argvCl.indexOf("--permission-mode") + 1], "acceptEdits");
+      assert.equal(
+        argvCl[argvCl.indexOf("--disallowedTools") + 1],
+        CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS.join(","),
+      );
+
+      const rCx = await runOne({ kind: "cli", scheduleId: "sched-r2-cx", preset: "codex", workingDir: repoDir });
+      assert.equal(rCx["exitCode"], 0);
+      const argvCx = (JSON.parse(String(rCx["stdout"])) as { argv: string[] }).argv;
+      assert.ok(argvCx.includes("--custom-arg"));
+      assert.equal(argvCx[argvCx.indexOf("--sandbox") + 1], "read-only");
+
+      const rGm = await runOne({ kind: "cli", scheduleId: "sched-r2-gm", preset: "gemini", workingDir: repoDir });
+      assert.equal(rGm["exitCode"], 0);
+      const argvGm = (JSON.parse(String(rGm["stdout"])) as { argv: string[] }).argv;
+      assert.ok(argvGm.includes("--custom-arg"));
+      assert.ok(argvGm.includes("--sandbox"));
+
+      const rOl = await runOne({ kind: "cli", scheduleId: "sched-r2-ol", preset: "ollama", workingDir: repoDir });
+      assert.equal(rOl["exitCode"], 1);
+      assert.match(String(rOl["error"]), /cannot enforce unattended environment confinement/);
+
+      const rOc = await runOne({ kind: "cli", scheduleId: "sched-r2-oc", preset: "openclaw", workingDir: repoDir });
+      assert.equal(rOc["exitCode"], 1);
+      assert.match(String(rOc["error"]), /cannot enforce unattended environment confinement/);
+
+      // Conflicting grant ID upsert across members/workspaces is rejected cleanly
+      await assert.rejects(
+        () =>
+          store.upsertDeviceExecutionGrant({
+            id: "dg-r2-cl",
+            workspaceId: wsIdForGrant,
+            memberId: "mem-impostor",
+            scheduleId: "sched-r2-cl",
+            commandIdentity: cliBins.claude,
+            workingDir: repoDir,
+            configVersion: "1",
+            environmentId: editsRepoEnv.id,
+            status: "active",
+            grantedAt: new Date().toISOString(),
+            invalidatedAt: null,
+          }),
+        /belongs to a different workspace or member/,
+      );
+    } finally {
+      await runner.close();
+      await gateway.close();
+      await host.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+
+    // 3. Sidecar NDJSON: deviceGrant.list omits other member grants & deviceGrant.revoke enforces ownership
+    const ndBase = fs.realpathSync(makeTempDir("oe-dg-r2-nd-"));
+    const ndGrant = path.join(ndBase, "grants");
+    fs.mkdirSync(ndGrant, { recursive: true });
+    const seedStore = await ThreadStore.open({ dbPath: path.join(ndBase, "threads.db") });
+    await seedStore.upsertDeviceExecutionGrant({
+      id: "dg-other-mem",
+      workspaceId: "ws-own",
+      memberId: "mem-other",
+      scheduleId: "sched-other",
+      commandIdentity: "claude",
+      workingDir: "",
+      configVersion: "1",
+      environmentId: "builtin:workspace-only",
+      status: "active",
+      grantedAt: new Date().toISOString(),
+      invalidatedAt: null,
+    });
+    await seedStore.upsertDeviceExecutionGrant({
+      id: "dg-other-ws",
+      workspaceId: "ws-foreign",
+      memberId: "mem-own",
+      scheduleId: "sched-foreign",
+      commandIdentity: "claude",
+      workingDir: "",
+      configVersion: "1",
+      environmentId: "builtin:workspace-only",
+      status: "active",
+      grantedAt: new Date().toISOString(),
+      invalidatedAt: null,
+    });
+    await seedStore.upsertDeviceExecutionGrant({
+      id: "dg-own",
+      workspaceId: "ws-own",
+      memberId: "mem-own",
+      scheduleId: "sched-own",
+      commandIdentity: "claude",
+      workingDir: "",
+      configVersion: "1",
+      environmentId: "builtin:workspace-only",
+      status: "active",
+      grantedAt: new Date().toISOString(),
+      invalidatedAt: null,
+    });
+    await seedStore.upsertDeviceExecutionGrant({
+      id: "dg-offline-ws",
+      workspaceId: "ws-offline",
+      memberId: "mem-own",
+      scheduleId: "sched-offline",
+      commandIdentity: "claude",
+      workingDir: "",
+      configVersion: "1",
+      environmentId: "builtin:workspace-only",
+      status: "active",
+      grantedAt: new Date().toISOString(),
+      invalidatedAt: null,
+    });
+    await seedStore.close();
+
+    const indexPath = path.join(path.dirname(new URL(import.meta.url).pathname), "index.ts");
+    const ndSockets = new Set<Socket>();
+    const ndServer = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        if (req.headers.authorization === "Bearer oe_user_offline") {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Unauthorized" }));
+          return;
+        }
+        const memberId =
+          req.headers.authorization === "Bearer oe_user_second" ? "mem-second" : "mem-own";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: { memberId, role: "owner", organizationId: "org-own" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    ndServer.on("connection", (s) => {
+      ndSockets.add(s);
+      s.on("close", () => ndSockets.delete(s));
+    });
+    await new Promise<void>((r) => ndServer.listen(0, "127.0.0.1", r));
+    const ndUrl = `http://127.0.0.1:${(ndServer.address() as { port: number }).port}`;
+
+    const child = spawn(process.execPath, [indexPath], {
+      cwd: os.tmpdir(),
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const msgs: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) msgs.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+    const sendRpc = async (id: string, method: string, params: unknown) => {
+      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      await waitUntil(() => msgs.some((m) => m["type"] === "response" && m["id"] === id));
+      return msgs.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+
+    try {
+      await waitUntil(() => msgs.some((m) => m["type"] === "ready"));
+      await sendRpc("r-init", "initialize", {
+        protocolVersion: 1,
+        generation: 1,
+        appDataDir: ndBase,
+        grantedFolders: [ndGrant],
+        scopedGrantedFolders: [
+          { workspaceConnectionId: "ws-own", memberId: "mem-own", path: ndGrant },
+          { workspaceConnectionId: "ws-second", memberId: "mem-second", path: ndGrant },
+        ],
+        workspaces: [
+          { id: "ws-own", name: "Own WS", baseUrl: ndUrl, token: "oe_user_own" },
+          { id: "ws-second", name: "Second WS", baseUrl: ndUrl, token: "oe_user_second" },
+          { id: "ws-offline", name: "Offline WS", baseUrl: ndUrl, token: "oe_user_offline" },
+        ],
+      });
+
+      // deviceGrant.list({}) (omitted workspaceId) returns [] even when multiple workspaces are connected
+      const listMultiOmitted = await sendRpc("r-list-omitted", "deviceGrant.list", {});
+      assert.equal(listMultiOmitted["ok"], true);
+      assert.deepEqual((listMultiOmitted["result"] as { grants: unknown[] }).grants, []);
+
+      const listNoMember = await sendRpc("r-list1", "deviceGrant.list", { workspaceId: "ws-own" });
+      assert.equal(listNoMember["ok"], true);
+      const listIds = ((listNoMember["result"] as { grants: Array<{ id: string }> }).grants).map((g) => g.id);
+      assert.deepEqual(listIds, ["dg-own"]);
+
+      const listMismatch = await sendRpc("r-list-mis", "deviceGrant.list", {
+        workspaceId: "ws-own",
+        memberId: "mem-other",
+      });
+      assert.equal(listMismatch["ok"], false);
+      assert.equal(listMismatch["code"], "PRINCIPAL_MISMATCH");
+
+      const revOtherMem = await sendRpc("r-rev-mem", "deviceGrant.revoke", { grantId: "dg-other-mem" });
+      assert.equal(revOtherMem["ok"], false);
+      assert.equal(revOtherMem["code"], "PRINCIPAL_MISMATCH");
+
+      const revOtherMemScoped = await sendRpc("r-rev-mem-scoped", "deviceGrant.revoke", {
+        grantId: "dg-other-mem",
+        workspaceId: "ws-own",
+      });
+      assert.equal(revOtherMemScoped["ok"], false);
+      assert.equal(revOtherMemScoped["code"], "PRINCIPAL_MISMATCH");
+
+      const revOtherWs = await sendRpc("r-rev-ws", "deviceGrant.revoke", { grantId: "dg-other-ws" });
+      assert.equal(revOtherWs["ok"], false);
+      assert.equal(revOtherWs["code"], "PRINCIPAL_MISMATCH");
+
+      const revMissing = await sendRpc("r-rev-miss", "deviceGrant.revoke", { grantId: "dg-does-not-exist" });
+      assert.equal(revMissing["ok"], false);
+      assert.equal(revMissing["code"], "GRANT_NOT_FOUND");
+
+      // Disconnected or unauthenticated workspace fails closed with WORKSPACE_NOT_CONNECTED on grant/revoke
+      for (const [label, method, params] of [
+        [
+          "grant-dis",
+          "deviceGrant.grant",
+          {
+            workspaceId: "ws-disconnected",
+            scheduleId: "sched-dis",
+            commandIdentity: "claude",
+            workingDir: "",
+            configVersion: "1",
+            environmentId: "builtin:workspace-only",
+          },
+        ],
+        [
+          "grant-off",
+          "deviceGrant.grant",
+          {
+            workspaceId: "ws-offline",
+            scheduleId: "sched-offline",
+            commandIdentity: "claude",
+            workingDir: "",
+            configVersion: "1",
+            environmentId: "builtin:workspace-only",
+          },
+        ],
+        ["rev-id-dis", "deviceGrant.revoke", { grantId: "dg-own", workspaceId: "ws-disconnected" }],
+        ["rev-id-off", "deviceGrant.revoke", { grantId: "dg-offline-ws" }],
+        ["rev-sched-dis", "deviceGrant.revoke", { workspaceId: "ws-disconnected", scheduleId: "sched-dis" }],
+        ["rev-sched-off", "deviceGrant.revoke", { workspaceId: "ws-offline", scheduleId: "sched-offline" }],
+      ] as const) {
+        const res = await sendRpc(`r-${label}`, method, params);
+        assert.equal(res["ok"], false, `Expected failure for ${label}`);
+        assert.equal(res["code"], "WORKSPACE_NOT_CONNECTED", `Expected WORKSPACE_NOT_CONNECTED for ${label}`);
+      }
+
+      // Disconnected workspace returns empty grants on deviceGrant.list and unauthorized on deviceGrant.evaluate
+      const listDisconn = await sendRpc("r-list-dis", "deviceGrant.list", { workspaceId: "ws-disconnected" });
+      assert.equal(listDisconn["ok"], true);
+      assert.deepEqual((listDisconn["result"] as { grants: unknown[] }).grants, []);
+
+      const evalDisconn = await sendRpc("r-eval-dis", "deviceGrant.evaluate", {
+        workspaceId: "ws-disconnected",
+        schedules: [{ id: "sched-dis", mode: "agent", version: 1, scriptConfig: { commandId: "claude" } }],
+      });
+      assert.equal(evalDisconn["ok"], true);
+      const disResult = (evalDisconn["result"] as {
+        evaluations: Record<string, { authorized: boolean; failClosedReason: string | null; matchedGrantIds: string[] }>;
+      }).evaluations["sched-dis"]!;
+      assert.equal(disResult.authorized, false);
+      assert.equal(disResult.failClosedReason, null);
+      assert.deepEqual(disResult.matchedGrantIds, []);
+
+      // Prepare repositories and environments for deviceGrant.evaluate checks
+      const evalRepoOk = path.join(ndGrant, "eval-repo-ok");
+      const evalRepoMiss = path.join(ndGrant, "eval-repo-miss");
+      const evalOutside = path.join(ndGrant, "eval-outside");
+      fs.mkdirSync(evalRepoOk, { recursive: true });
+      fs.mkdirSync(evalRepoMiss, { recursive: true });
+      fs.mkdirSync(evalOutside, { recursive: true });
+
+      const regOkRes = await sendRpc("r-reg-ok", "repo.registerLocal", {
+        workspaceConnectionId: "ws-own",
+        folderPath: evalRepoOk,
+      });
+      const repoOkId = (regOkRes["result"] as { repository: { id: string } }).repository.id;
+
+      const regMissRes = await sendRpc("r-reg-miss", "repo.registerLocal", {
+        workspaceConnectionId: "ws-own",
+        folderPath: evalRepoMiss,
+      });
+      const repoMissId = (regMissRes["result"] as { repository: { id: string } }).repository.id;
+
+      const envOkRes = await sendRpc("r-env-ok", "env.create", {
+        workspaceConnectionId: "ws-own",
+        name: "Eval Active Env",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: repoOkId,
+      });
+      const envOkId = (envOkRes["result"] as { environment: { id: string } }).environment.id;
+
+      const envArchRes = await sendRpc("r-env-arch", "env.create", {
+        workspaceConnectionId: "ws-own",
+        name: "Eval Archive Env",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: repoOkId,
+      });
+      const envArchId = (envArchRes["result"] as { environment: { id: string } }).environment.id;
+
+      const envMissRes = await sendRpc("r-env-miss", "env.create", {
+        workspaceConnectionId: "ws-own",
+        name: "Eval Missing Checkout Env",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: repoMissId,
+      });
+      const envMissId = (envMissRes["result"] as { environment: { id: string } }).environment.id;
+
+      const gEvalOk = await sendRpc("r-g-ok", "deviceGrant.grant", {
+        workspaceId: "ws-own",
+        scheduleId: "sched-eval-ok",
+        commandIdentity: "claude",
+        workingDir: evalRepoOk,
+        configVersion: "1",
+        environmentId: envOkId,
+      });
+      assert.equal(gEvalOk["ok"], true);
+      const okGrantId = (gEvalOk["result"] as { grant: { id: string } }).grant.id;
+
+      const gEvalArch = await sendRpc("r-g-arch", "deviceGrant.grant", {
+        workspaceId: "ws-own",
+        scheduleId: "sched-eval-arch",
+        commandIdentity: "claude",
+        workingDir: evalRepoOk,
+        configVersion: "1",
+        environmentId: envArchId,
+      });
+      assert.equal(gEvalArch["ok"], true);
+      await sendRpc("r-do-arch", "env.archive", {
+        workspaceConnectionId: "ws-own",
+        environmentId: envArchId,
+        archived: true,
+      });
+
+      const gEvalMiss = await sendRpc("r-g-miss", "deviceGrant.grant", {
+        workspaceId: "ws-own",
+        scheduleId: "sched-eval-miss",
+        commandIdentity: "claude",
+        workingDir: evalRepoMiss,
+        configVersion: "1",
+        environmentId: envMissId,
+      });
+      assert.equal(gEvalMiss["ok"], true);
+      fs.rmSync(evalRepoMiss, { recursive: true, force: true });
+
+      const gEvalScope = await sendRpc("r-g-scope", "deviceGrant.grant", {
+        workspaceId: "ws-own",
+        scheduleId: "sched-eval-scope",
+        commandIdentity: "claude",
+        workingDir: evalRepoOk,
+        configVersion: "1",
+        environmentId: envOkId,
+      });
+      assert.equal(gEvalScope["ok"], true);
+
+      const gEvalMix1 = await sendRpc("r-g-mix1", "deviceGrant.grant", {
+        workspaceId: "ws-own",
+        scheduleId: "sched-eval-mixed",
+        commandIdentity: "claude",
+        workingDir: evalRepoOk,
+        configVersion: "1",
+        environmentId: envOkId,
+      });
+      assert.equal(gEvalMix1["ok"], true);
+      const gEvalMix2 = await sendRpc("r-g-mix2", "deviceGrant.grant", {
+        workspaceId: "ws-own",
+        scheduleId: "sched-eval-mixed",
+        commandIdentity: "codex",
+        workingDir: "",
+        configVersion: "1",
+        environmentId: "builtin:workspace-only",
+      });
+      assert.equal(gEvalMix2["ok"], true);
+
+      // Relative non-JS script ("scripts/run.sh") inside evalRepoOk resolves against validated workingDir (not process.cwd())
+      const relShDir = path.join(evalRepoOk, "scripts");
+      fs.mkdirSync(relShDir, { recursive: true });
+      const relShAbs = path.join(relShDir, "run.sh");
+      fs.writeFileSync(relShAbs, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+      const gEvalRelSh = await sendRpc("r-g-relsh", "deviceGrant.grant", {
+        workspaceId: "ws-own",
+        scheduleId: "sched-eval-relsh",
+        commandIdentity: relShAbs,
+        scriptPath: "scripts/run.sh",
+        workingDir: evalRepoOk,
+        configVersion: "1",
+        environmentId: envOkId,
+      });
+      assert.equal(gEvalRelSh["ok"], true);
+      const relShGrantId = (gEvalRelSh["result"] as { grant: { id: string } }).grant.id;
+
+      // Extra active grant on same (scheduleId, configVersion) using another environmentId triggers mixed_environments
+      const gExtraMix1 = await sendRpc("r-g-emix-1", "deviceGrant.grant", {
+        workspaceId: "ws-own",
+        scheduleId: "sched-eval-extra-mixed",
+        commandIdentity: "claude",
+        workingDir: evalRepoOk,
+        configVersion: "1",
+        environmentId: envOkId,
+      });
+      assert.equal(gExtraMix1["ok"], true);
+      const extraMixId1 = (gExtraMix1["result"] as { grant: { id: string } }).grant.id;
+
+      const gExtraMix2 = await sendRpc("r-g-emix-2", "deviceGrant.grant", {
+        workspaceId: "ws-own",
+        scheduleId: "sched-eval-extra-mixed",
+        commandIdentity: "codex",
+        workingDir: "",
+        configVersion: "1",
+        environmentId: "builtin:workspace-only",
+      });
+      assert.equal(gExtraMix2["ok"], true);
+      const extraMixId2 = (gExtraMix2["result"] as { grant: { id: string } }).grant.id;
+
+      const evalMismatch = await sendRpc("r-eval-mis", "deviceGrant.evaluate", {
+        workspaceId: "ws-own",
+        memberId: "mem-other",
+        schedules: [],
+      });
+      assert.equal(evalMismatch["ok"], false);
+      assert.equal(evalMismatch["code"], "PRINCIPAL_MISMATCH");
+
+      const evalRes = await sendRpc("r-eval", "deviceGrant.evaluate", {
+        workspaceId: "ws-own",
+        schedules: [
+          {
+            id: "sched-eval-ok",
+            mode: "agent",
+            version: 1,
+            scriptConfig: { commandId: "claude", workingDir: evalRepoOk },
+          },
+          {
+            id: "sched-eval-arch",
+            mode: "agent",
+            version: 1,
+            scriptConfig: { commandId: "claude", workingDir: evalRepoOk },
+          },
+          {
+            id: "sched-eval-miss",
+            mode: "agent",
+            version: 1,
+            scriptConfig: { commandId: "claude", workingDir: evalRepoMiss },
+          },
+          {
+            id: "sched-eval-scope",
+            mode: "agent",
+            version: 1,
+            scriptConfig: { commandId: "claude", workingDir: evalOutside },
+          },
+          {
+            id: "sched-eval-mixed",
+            mode: "script",
+            version: 1,
+            scriptConfig: {
+              workingDir: evalRepoOk,
+              steps: [
+                { kind: "cli", spec: { preset: "claude", workingDir: evalRepoOk } },
+                { kind: "cli", spec: { preset: "codex", workingDir: "" } },
+              ],
+            },
+          },
+          {
+            id: "sched-eval-relsh",
+            mode: "script",
+            version: 1,
+            scriptConfig: {
+              workingDir: evalRepoOk,
+              scriptPath: "scripts/run.sh",
+              timeoutMs: 5000,
+            },
+          },
+          {
+            id: "sched-eval-extra-mixed",
+            mode: "agent",
+            version: 1,
+            scriptConfig: { commandId: "claude", workingDir: evalRepoOk },
+          },
+        ],
+      });
+      assert.equal(evalRes["ok"], true);
+      const evaluations = (evalRes["result"] as {
+        evaluations: Record<
+          string,
+          {
+            authorized: boolean;
+            failClosedReason: string | null;
+            boundEnvironmentId: string | null;
+            matchedGrantIds: string[];
+          }
+        >;
+      }).evaluations;
+
+      assert.deepEqual(evaluations["sched-eval-ok"], {
+        scheduleId: "sched-eval-ok",
+        authorized: true,
+        failClosedReason: null,
+        boundEnvironmentId: envOkId,
+        matchedGrantIds: [okGrantId],
+      });
+      assert.deepEqual(evaluations["sched-eval-relsh"], {
+        scheduleId: "sched-eval-relsh",
+        authorized: true,
+        failClosedReason: null,
+        boundEnvironmentId: envOkId,
+        matchedGrantIds: [relShGrantId],
+      });
+      assert.equal(evaluations["sched-eval-extra-mixed"]?.authorized, false);
+      assert.equal(evaluations["sched-eval-extra-mixed"]?.failClosedReason, "mixed_environments");
+      assert.equal(evaluations["sched-eval-extra-mixed"]?.boundEnvironmentId, null);
+      assert.deepEqual(
+        [...(evaluations["sched-eval-extra-mixed"]?.matchedGrantIds ?? [])].sort(),
+        [extraMixId1, extraMixId2].sort(),
+      );
+      assert.equal(evaluations["sched-eval-arch"]?.authorized, false);
+      assert.equal(evaluations["sched-eval-arch"]?.failClosedReason, "archived");
+      assert.equal(evaluations["sched-eval-arch"]?.boundEnvironmentId, envArchId);
+      assert.equal(evaluations["sched-eval-miss"]?.authorized, false);
+      assert.equal(evaluations["sched-eval-miss"]?.failClosedReason, "checkout_missing");
+      assert.equal(evaluations["sched-eval-miss"]?.boundEnvironmentId, envMissId);
+      assert.equal(evaluations["sched-eval-scope"]?.authorized, false);
+      assert.equal(evaluations["sched-eval-scope"]?.failClosedReason, "scope_violation");
+      assert.equal(evaluations["sched-eval-scope"]?.boundEnvironmentId, envOkId);
+      assert.equal(evaluations["sched-eval-mixed"]?.authorized, false);
+      assert.equal(evaluations["sched-eval-mixed"]?.failClosedReason, "mixed_environments");
+      assert.equal(evaluations["sched-eval-mixed"]?.boundEnvironmentId, null);
+
+      await sendRpc("r-sd", "shutdown", {});
+    } finally {
+      child.kill("SIGKILL");
+      for (const s of ndSockets) s.destroy();
+      ndServer.closeAllConnections?.();
+      await new Promise<void>((r) => ndServer.close(() => r()));
+    }
+
+    // Separate un-paired sidecar process: deviceGrant.list with missing workspaceId returns []
+    const unpBase = fs.realpathSync(makeTempDir("oe-dg-r2-unpaired-"));
+    const unpChild = spawn(process.execPath, [indexPath], {
+      cwd: os.tmpdir(),
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const unpMsgs: Array<Record<string, unknown>> = [];
+    let unpBuf = "";
+    unpChild.stdout.on("data", (chunk: Buffer) => {
+      unpBuf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = unpBuf.indexOf("\n")) !== -1) {
+        const line = unpBuf.slice(0, idx).trim();
+        unpBuf = unpBuf.slice(idx + 1);
+        if (line) unpMsgs.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+    const sendUnp = async (id: string, method: string, params: unknown) => {
+      unpChild.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      await waitUntil(() => unpMsgs.some((m) => m["type"] === "response" && m["id"] === id));
+      return unpMsgs.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+    try {
+      await waitUntil(() => unpMsgs.some((m) => m["type"] === "ready"));
+      await sendUnp("u-init", "initialize", {
+        protocolVersion: 1,
+        generation: 1,
+        appDataDir: unpBase,
+        grantedFolders: [],
+        workspaces: [],
+      });
+      const missingWsList = await sendUnp("u-list", "deviceGrant.list", {});
+      assert.equal(missingWsList["ok"], true);
+      assert.deepEqual((missingWsList["result"] as { grants: unknown[] }).grants, []);
+      await sendUnp("u-sd", "shutdown", {});
+    } finally {
+      unpChild.kill("SIGKILL");
     }
   });
 });

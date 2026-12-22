@@ -9,6 +9,8 @@ import type { MigrateLocalToCloudParams } from "./cloud-migration.ts";
 import type { StartLocalWorkspaceParams } from "./local-runtime.ts";
 import type {
   AttentionEventKind,
+  AutomationCommandSpec,
+  AutomationScheduleCommandSource,
   ByokProviderId,
   CapabilityProfile,
   ChildOutcomeSummary,
@@ -26,7 +28,9 @@ import type {
   DesktopGitHubStatusResult,
   DesktopGitHubSyncThreadPrResult,
   DraftEnvironmentSelection,
+  DraftLinkedRecord,
   EnvironmentRuntimeKind,
+  ProjectDefaultDismissal,
   ProjectDefaultEnvironment,
   WorkspaceEnvironment,
   WorkspaceEnvironmentSource,
@@ -75,6 +79,7 @@ import type {
   RepoRootRole,
   RepositoryKind,
   RiskTier,
+  ScheduleDeviceAuthEvaluation,
   ScopedGrantedFolder,
   SendTurnResult,
   SpawnChildThreadSpec,
@@ -136,11 +141,14 @@ export {
   BUILTIN_WORKSPACE_ONLY_ENV_ID,
   LOCAL_APPROVAL_MODE_RANK,
   clampLocalApprovalMode,
+  deriveAutomationCommandSpecs,
   deriveTitleFallback,
   resolveEffectiveLocalApprovalMode,
 } from "../shared/thread-contract.ts";
 export type {
   AttentionEventKind,
+  AutomationCommandSpec,
+  AutomationScheduleCommandSource,
   ByokProviderId,
   CapabilityProfile,
   ChildOutcomeSummary,
@@ -158,7 +166,9 @@ export type {
   DesktopGitHubStatusResult,
   DesktopGitHubSyncThreadPrResult,
   DraftEnvironmentSelection,
+  DraftLinkedRecord,
   EnvironmentRuntimeKind,
+  ProjectDefaultDismissal,
   ProjectDefaultEnvironment,
   WorkspaceEnvironment,
   WorkspaceEnvironmentSource,
@@ -207,6 +217,7 @@ export type {
   RepoRootRole,
   RepositoryKind,
   RiskTier,
+  ScheduleDeviceAuthEvaluation,
   ScopedGrantedFolder,
   SendTurnResult,
   SpawnChildThreadSpec,
@@ -367,6 +378,8 @@ export interface PairedRunSummary {
   readonly agentRun?: AgentRun;
   readonly threadId?: string | null;
   readonly scheduleId?: string | null;
+  readonly environmentId?: string | null;
+  readonly environmentName?: string | null;
 }
 
 export interface PausedCheckpointEntry {
@@ -845,6 +858,8 @@ export type SidecarCommand =
         readonly useWorktree?: boolean;
         readonly localApprovalMode?: LocalApprovalMode;
         readonly environmentSelection?: DraftEnvironmentSelection | null;
+        readonly linkedRecords?: readonly DraftLinkedRecord[] | null;
+        readonly fromProjectDefault?: boolean;
       };
     }
   | {
@@ -924,6 +939,16 @@ export type SidecarCommand =
       readonly id: string;
       readonly method: "env.projectDefault.set";
       readonly params: ThreadRpcContractMap["env.projectDefault.set"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "env.projectDefaultDismissal.list";
+      readonly params: ThreadRpcContractMap["env.projectDefaultDismissal.list"]["params"];
+    }
+  | {
+      readonly id: string;
+      readonly method: "env.projectDefaultDismissal.set";
+      readonly params: ThreadRpcContractMap["env.projectDefaultDismissal.set"]["params"];
     }
   | {
       readonly id: string;
@@ -1143,6 +1168,11 @@ export type SidecarCommand =
       readonly params: {
         readonly credentials: Partial<Record<ByokProviderId, string | null>>;
       };
+    }
+  | {
+      readonly id: string;
+      readonly method: "deviceGrant.evaluate";
+      readonly params: ThreadRpcContractMap["deviceGrant.evaluate"]["params"];
     }
   | {
       readonly id: string;

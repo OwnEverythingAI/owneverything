@@ -82,12 +82,14 @@ import type {
   DelegationBatch,
   DelegationBatchChildStatus,
   DraftEnvironmentSelection,
+  DraftLinkedRecord,
   EnvironmentRuntimeKind,
   GhProbeResult,
   GhRepoEntry,
   InteractionDecision,
   LocalRepositoryCheckout,
   MessageContentBlock,
+  ProjectDefaultDismissal,
   ProjectDefaultEnvironment,
   ProviderSession,
   QueuedInput,
@@ -4898,6 +4900,18 @@ export class ThreadHost {
       "clientRequestId",
     );
 
+    const validatedLinkedRecords =
+      params.linkedRecords !== undefined
+        ? this.#validateDraftLinkedRecords(params.linkedRecords)?.map((rec) => ({
+            workspaceId: conn.installationId || params.workspaceConnectionId,
+            module: rec.module,
+            entity: rec.entity,
+            recordId: rec.recordId,
+            label: rec.label,
+            linkRole: rec.linkRole,
+          }))
+        : undefined;
+
     const dedupeKey = `${params.workspaceConnectionId}:${conn.memberId}:${clientRequestId}`;
     const prev = this.#createAndSendChains.get(dedupeKey) ?? Promise.resolve();
     const next = prev
@@ -4908,6 +4922,9 @@ export class ThreadHost {
           conn,
           clientRequestId,
           parentThreadId: null,
+          ...(validatedLinkedRecords && validatedLinkedRecords.length > 0
+            ? { linkedRecords: validatedLinkedRecords }
+            : {}),
           clearComposeDraft: true,
           updateComposerDefaults: true,
         }),
@@ -6277,6 +6294,58 @@ export class ThreadHost {
     return { draft };
   }
 
+  #validateDraftLinkedRecords(raw: unknown): DraftLinkedRecord[] {
+    if (!Array.isArray(raw)) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "linkedRecords must be an array",
+      );
+    }
+    if (raw.length > 20) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "Too many linkedRecords (max 20)",
+      );
+    }
+    const out: DraftLinkedRecord[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new SidecarRpcError(
+          "INVALID_ARGUMENT",
+          "Each linkedRecord must be an object",
+        );
+      }
+      const obj = item as Record<string, unknown>;
+      const module =
+        typeof obj["module"] === "string" ? obj["module"].trim() : "";
+      const entity =
+        typeof obj["entity"] === "string" ? obj["entity"].trim() : "";
+      const recordId =
+        typeof obj["recordId"] === "string" ? obj["recordId"].trim() : "";
+      const label =
+        typeof obj["label"] === "string" ? obj["label"].trim() : "";
+      const linkRole = obj["linkRole"];
+      if (
+        !module ||
+        module.length > 80 ||
+        !entity ||
+        entity.length > 80 ||
+        !recordId ||
+        recordId.length > 200 ||
+        !label ||
+        label.length > 300 ||
+        (linkRole !== "primary" && linkRole !== "linked")
+      ) {
+        throw new SidecarRpcError(
+          "INVALID_ARGUMENT",
+          "linkedRecord requires valid module, entity, recordId, label, and linkRole ('primary' | 'linked')",
+        );
+      }
+      out.push({ module, entity, recordId, label, linkRole });
+    }
+    return out;
+  }
+
   async setComposeDraft(params: {
     readonly workspaceConnectionId: string;
     readonly draftId: string;
@@ -6290,12 +6359,29 @@ export class ThreadHost {
     readonly useWorktree?: boolean;
     readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentSelection?: DraftEnvironmentSelection | null;
+    readonly linkedRecords?: readonly DraftLinkedRecord[] | null;
+    readonly fromProjectDefault?: boolean;
   }): Promise<{ readonly draft: ComposeDraftState }> {
     await this.#ensureGrantPinsHydrated();
     const conn = await this.#requireActiveDraftConnection(
       params.workspaceConnectionId,
     );
     const safeDraftId = assertSafePathSegment(params.draftId, "draftId");
+    if (
+      params.fromProjectDefault !== undefined &&
+      typeof params.fromProjectDefault !== "boolean"
+    ) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "fromProjectDefault must be a boolean",
+      );
+    }
+    const validatedLinkedRecords =
+      params.linkedRecords === undefined
+        ? undefined
+        : params.linkedRecords === null
+          ? null
+          : this.#validateDraftLinkedRecords(params.linkedRecords);
     let resolvedEnvKind = params.environmentKind;
     let resolvedFolderPath = params.folderPath;
     let resolvedUseWorktree = params.useWorktree;
@@ -6371,6 +6457,12 @@ export class ThreadHost {
         : {}),
       ...(params.environmentSelection !== undefined
         ? { environmentSelection: params.environmentSelection }
+        : {}),
+      ...(validatedLinkedRecords !== undefined
+        ? { linkedRecords: validatedLinkedRecords }
+        : {}),
+      ...(params.fromProjectDefault !== undefined
+        ? { fromProjectDefault: params.fromProjectDefault }
         : {}),
     });
     return { draft };
@@ -7841,6 +7933,52 @@ export class ThreadHost {
       environmentId: normalizedEnvId,
     });
     return { default: defaultEnvironment };
+  }
+
+  async listProjectDefaultDismissals(params: {
+    readonly workspaceConnectionId: string;
+  }): Promise<{ readonly dismissals: readonly ProjectDefaultDismissal[] }> {
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const dismissals = await this.#store.listProjectDefaultDismissals(
+      params.workspaceConnectionId,
+      conn.memberId,
+    );
+    return { dismissals };
+  }
+
+  async setProjectDefaultDismissal(params: {
+    readonly workspaceConnectionId: string;
+    readonly projectRecordId: string;
+    readonly dismissed: boolean;
+  }): Promise<{ readonly dismissal: ProjectDefaultDismissal | null }> {
+    const conn = await this.#requireActiveDraftConnection(
+      params.workspaceConnectionId,
+    );
+    const projectRecordId =
+      typeof params.projectRecordId === "string"
+        ? params.projectRecordId.trim()
+        : "";
+    if (!projectRecordId || projectRecordId.length > 200) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "projectRecordId must be a non-empty string up to 200 characters",
+      );
+    }
+    if (typeof params.dismissed !== "boolean") {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "dismissed must be a boolean",
+      );
+    }
+    const dismissal = await this.#store.setProjectDefaultDismissal({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: conn.memberId,
+      projectRecordId,
+      dismissed: params.dismissed,
+    });
+    return { dismissal };
   }
 
   async listRepositories(params: {

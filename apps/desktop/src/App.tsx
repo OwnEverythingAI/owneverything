@@ -435,6 +435,22 @@ export function App() {
   const activeThread = activeThreadId
     ? (state.threadsById[activeThreadId] ?? null)
     : null;
+  const activeDraftProject = useMemo(() => {
+    if (composeMode !== "draft" || activeThreadId !== null) return null;
+    const draftRecs =
+      state.draftComposerByWorkspace[activeWorkspaceId]?.linkedRecords ?? [];
+    const proj = draftRecs.find(
+      (r) =>
+        r.entity === "project" &&
+        (r.linkRole === "primary" || r.linkRole === "linked"),
+    );
+    return proj ? { recordId: proj.recordId, label: proj.label } : null;
+  }, [
+    composeMode,
+    activeThreadId,
+    state.draftComposerByWorkspace,
+    activeWorkspaceId,
+  ]);
 
   const parentThread = useMemo(() => {
     if (!activeThread?.parentThreadId) return null;
@@ -530,6 +546,13 @@ export function App() {
     }
     void cockpitStore.loadGitHubStatus(activeWorkspaceId).catch(() => {});
   }, [inTauri, state.activeInlineView, subNavIndex, activeWorkspaceId]);
+
+  useEffect(() => {
+    if (!inTauri || state.activeInlineView !== "automations") return;
+    void cockpitStore
+      .loadWorkspaceEnvironments(activeWorkspaceId, { includeArchived: true })
+      .catch(() => {});
+  }, [inTauri, state.activeInlineView, activeWorkspaceId]);
 
   useEffect(() => {
     if (
@@ -840,6 +863,31 @@ export function App() {
               viewStateByThread={state.viewStateByThread}
               recordsByThread={state.recordsByThread}
               workspaceRepositories={state.workspaceRepositories}
+              workspaceEnvironments={state.workspaceEnvironments}
+              projectDefaultEnvironments={state.projectDefaultEnvironments}
+              activeDraftProject={activeDraftProject}
+              onCreateProjectThread={(projectRecordId, projectLabel) => {
+                setFocusComposerNonce((n) => n + 1);
+                void cockpitStore.startProjectThreadDraft({
+                  workspaceConnectionId: activeWorkspaceId,
+                  projectRecordId,
+                  projectLabel,
+                });
+              }}
+              onSetProjectDefault={(projectRecordId, environmentId) =>
+                cockpitStore.setProjectDefaultEnvironment({
+                  workspaceConnectionId: activeWorkspaceId,
+                  projectRecordId,
+                  environmentId,
+                })
+              }
+              onOpenProjectRecord={(projectRecordId) => {
+                void cockpitStore.openWorkspaceRoute(activeWorkspaceId, {
+                  module: "projects",
+                  recordType: "project",
+                  recordId: projectRecordId,
+                });
+              }}
               groupMode={state.sidebarGroupMode}
               onChangeGroupMode={(mode) => cockpitStore.setSidebarGroupMode(mode)}
               onOpenReposSettings={() => {
@@ -878,6 +926,7 @@ export function App() {
             workspaceId={activeWorkspaceId}
             composeMode={composeMode}
             thread={activeThread}
+            threads={activeThreads}
             parentThread={parentThread}
             childThreads={childThreads}
             workspaceRepositories={state.workspaceRepositories}
@@ -950,6 +999,22 @@ export function App() {
             }}
             onAddLocalRepo={handleAddLocalRepo}
             workspaceEnvironments={state.workspaceEnvironments}
+            projectDefaultEnvironments={state.projectDefaultEnvironments}
+            projectDefaultDismissals={state.projectDefaultDismissals}
+            onSetProjectDefault={(projectRecordId, environmentId) =>
+              cockpitStore.setProjectDefaultEnvironment({
+                workspaceConnectionId: activeWorkspaceId,
+                projectRecordId,
+                environmentId,
+              })
+            }
+            onDismissProjectDefaultOffer={(projectRecordId) =>
+              cockpitStore.setProjectDefaultDismissal({
+                workspaceConnectionId: activeWorkspaceId,
+                projectRecordId,
+                dismissed: true,
+              })
+            }
             onCreateEnvironment={(params) =>
               cockpitStore.createWorkspaceEnvironment({
                 workspaceConnectionId: activeWorkspaceId,
@@ -1115,8 +1180,8 @@ export function App() {
             onUpdateDraftComposer={(patch) => {
               cockpitStore.updateDraftComposer(activeWorkspaceId, patch);
             }}
-            onConfirmDraftEscalation={(draftId) => {
-              cockpitStore.confirmDraftEscalation(draftId, true);
+            onConfirmDraftEscalation={(draftId, confirmed = true) => {
+              cockpitStore.confirmDraftEscalation(draftId, confirmed);
             }}
             onUpdateRememberedDefaults={(patch) =>
               cockpitStore.updateRememberedDefaults(activeWorkspaceId, patch)
@@ -1547,10 +1612,30 @@ export function App() {
       ) : state.activeInlineView === "automations" ? (
         <AutomationsView
           workspaceName={activeWorkspaceOption.name}
+          activeMemberId={activeMemberId}
           automations={state.automations}
           runs={state.runs}
           subNavIndex={subNavIndex}
           operationsByKey={state.operationsByKey}
+          workspaceEnvironments={
+            state.allWorkspaceEnvironments.length > 0
+              ? state.allWorkspaceEnvironments
+              : state.workspaceEnvironments
+          }
+          workspaceRepositories={state.workspaceRepositories}
+          deviceGrants={state.deviceGrants}
+          scheduleAuthEvaluations={state.automationAuthByScheduleId}
+          providerOverrides={state.providerOverrides}
+          onAuthorizeAutomation={(params) =>
+            cockpitStore.authorizeAutomationEnvironment(params)
+          }
+          onRevokeAutomationGrant={(grantId) =>
+            cockpitStore.revokeDeviceExecution(grantId)
+          }
+          onOpenReposSettings={() => {
+            setSubNavIndex(1);
+            cockpitStore.setInlineView("settings");
+          }}
           onRefresh={() =>
             void cockpitStore.refreshOperationalLists(activeWorkspaceId)
           }
@@ -1595,6 +1680,7 @@ export function App() {
             sidecarStatus={state.sidecarStatus}
             activeWorkspaceId={activeWorkspaceId}
             activeWorkspaceName={activeWorkspaceOption.name}
+            activeMemberId={activeMemberId}
             workspaces={workspacesList}
             connections={Object.values(state.connectionsById)}
             providers={providers}
@@ -1604,6 +1690,16 @@ export function App() {
             grantedFolders={state.grantedFolders}
             workspaceRepositories={state.workspaceRepositories}
             workspaceEnvironments={state.workspaceEnvironments}
+            projectDefaultEnvironments={state.projectDefaultEnvironments}
+            threads={activeThreads}
+            recordsByThread={state.recordsByThread}
+            onSetProjectDefault={(projectRecordId, environmentId) =>
+              cockpitStore.setProjectDefaultEnvironment({
+                workspaceConnectionId: activeWorkspaceId,
+                projectRecordId,
+                environmentId,
+              })
+            }
             rememberedDefaults={state.defaultsByWorkspace[activeWorkspaceId] ?? null}
             ghProbeResult={state.ghProbeResult}
             githubStatus={state.githubAppStatus}
