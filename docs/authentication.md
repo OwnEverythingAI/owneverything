@@ -180,7 +180,10 @@ bucket; this is safe against bypass but can throttle unrelated users. Apply
 proxy request size/rate limits to `/api/auth/*` and business endpoints, including
 `/api/mcp` (remote agents, [ADR 0039](adr/0039-remote-agent-credentials.md)), as well.
 Business action bodies are limited to 64 KiB by the app. Auth cookies are
-HttpOnly, SameSite and Secure on HTTPS origins; sessions are checked in Postgres.
+HttpOnly, SameSite and Secure on HTTPS origins; sessions are checked in Postgres
+(`cookieCache: { enabled: false }`), default to a 30-day sliding window (renewed
+every 24 hours while used), and can be tuned between 15 minutes and 90 days via
+`OWNEVERYTHING_SESSION_TTL_SECONDS` ([ADR 0100](adr/0100-configurable-30-day-sliding-workspace-sessions.md)).
 
 Never cache authenticated HTML, server-function responses or auth/action API
 responses at a CDN. Configure a backup/restore policy, auth-table expiry cleanup,

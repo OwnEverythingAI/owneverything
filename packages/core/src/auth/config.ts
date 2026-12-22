@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+export const DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24 * 30;
+export const DEFAULT_SESSION_UPDATE_AGE_SECONDS = 60 * 60 * 24;
+export const MIN_SESSION_TTL_SECONDS = 60 * 15;
+export const MAX_SESSION_TTL_SECONDS = 60 * 60 * 24 * 90;
+
 const secureUrl = z.url().refine((value) => {
   const u = new URL(value);
   return (
@@ -19,6 +24,12 @@ export const AuthConfig = z
     ),
     secret: z.string().min(32),
     organizationId: z.string().min(1),
+    sessionTtlSeconds: z
+      .number()
+      .int()
+      .min(MIN_SESSION_TTL_SECONDS)
+      .max(MAX_SESSION_TTL_SECONDS)
+      .optional(),
     oidc: z
       .object({
         discoveryUrl: secureUrl,
@@ -57,6 +68,26 @@ export const AuthConfig = z
   });
 export type AuthConfig = z.infer<typeof AuthConfig>;
 
+export function resolveSessionConfig(config: Pick<AuthConfig, "sessionTtlSeconds">): {
+  readonly expiresIn: number;
+  readonly updateAge: number;
+} {
+  const expiresIn = config.sessionTtlSeconds ?? DEFAULT_SESSION_TTL_SECONDS;
+  const updateAge = Math.min(
+    DEFAULT_SESSION_UPDATE_AGE_SECONDS,
+    Math.max(60, Math.floor(expiresIn / 4)),
+  );
+  return { expiresIn, updateAge };
+}
+
+function parseOptionalSessionTtl(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) return Number.NaN;
+  return Number.parseInt(trimmed, 10);
+}
+
 /** No mode means an explicit, non-persistent preview. Partial configuration fails closed. */
 export function readAuthConfig(env: NodeJS.ProcessEnv): AuthConfig | null {
   const keys = [
@@ -73,11 +104,15 @@ export function readAuthConfig(env: NodeJS.ProcessEnv): AuthConfig | null {
     ?.trim()
     .replace(/\/$/, "");
   const consoleSignIn = env["OWNEVERYTHING_CLOUD_CONSOLE_SSO"] === "1";
+  const sessionTtlSeconds = parseOptionalSessionTtl(
+    env["OWNEVERYTHING_SESSION_TTL_SECONDS"],
+  );
   const result = AuthConfig.safeParse({
     mode: env["OWNEVERYTHING_AUTH_MODE"],
     baseURL: env["OWNEVERYTHING_PUBLIC_URL"],
     secret: env["OWNEVERYTHING_AUTH_SECRET"],
     organizationId: env["OWNEVERYTHING_ORGANIZATION_ID"],
+    ...(sessionTtlSeconds !== undefined ? { sessionTtlSeconds } : {}),
     ...(env["OWNEVERYTHING_AUTH_MODE"] !== "local"
       ? {
           oidc: {
