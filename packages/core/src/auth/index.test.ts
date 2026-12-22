@@ -11,6 +11,8 @@ import { personalMcpTokens } from "../workspace/personal-token-schema.ts";
 import { setMembership } from "./admin.ts";
 import {
   AccessError,
+  DEFAULT_SESSION_TTL_SECONDS,
+  DEFAULT_SESSION_UPDATE_AGE_SECONDS,
   createAuth,
   requirePrincipal,
   requirePrincipalOrPersonalToken,
@@ -31,6 +33,35 @@ before(async () => {
 
 after(async () => {
   await closeDb?.();
+});
+
+test("createAuth configures 30-day default and custom sliding session TTLs with cookieCache disabled", () => {
+  const fakeDb = {} as Db;
+  const defaultAuth = createAuth(fakeDb, {
+    mode: "local",
+    baseURL: "http://127.0.0.1:3000",
+    secret: "test-secret-not-for-production-".repeat(2),
+    organizationId: "org-session-default",
+  });
+  assert.equal(
+    defaultAuth.options.session?.expiresIn,
+    DEFAULT_SESSION_TTL_SECONDS,
+  );
+  assert.equal(
+    defaultAuth.options.session?.updateAge,
+    DEFAULT_SESSION_UPDATE_AGE_SECONDS,
+  );
+  assert.equal(defaultAuth.options.session?.cookieCache?.enabled, false);
+
+  const shortAuth = createAuth(fakeDb, {
+    mode: "local",
+    baseURL: "http://127.0.0.1:3000",
+    secret: "test-secret-not-for-production-".repeat(2),
+    organizationId: "org-session-short",
+    sessionTtlSeconds: 3600,
+  });
+  assert.equal(shortAuth.options.session?.expiresIn, 3600);
+  assert.equal(shortAuth.options.session?.updateAge, 900);
 });
 
 test("requirePrincipalOrPersonalToken fails closed without session or valid oe_user_ token", async () => {

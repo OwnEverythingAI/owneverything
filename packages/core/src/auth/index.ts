@@ -6,14 +6,22 @@ import { filterPermissionsByEnabledApps } from "@owneverything/contracts";
 import type { Db } from "../db/index.ts";
 import { listEnabledAppIds } from "../workspace/apps.ts";
 import { authSchema, memberships } from "./schema.ts";
-import { AuthConfig } from "./config.ts";
+import { AuthConfig, resolveSessionConfig } from "./config.ts";
 import type { Principal } from "../actions/registry.ts";
 import { createHash } from "node:crypto";
 import { authenticatePersonalToken } from "../workspace/personal-tokens.ts";
 import { consoleSignIn } from "./console-sign-in.ts";
 import { desktopHandoff } from "./desktop-handoff.ts";
 
-export { AuthConfig, readAuthConfig } from "./config.ts";
+export {
+  AuthConfig,
+  DEFAULT_SESSION_TTL_SECONDS,
+  DEFAULT_SESSION_UPDATE_AGE_SECONDS,
+  MAX_SESSION_TTL_SECONDS,
+  MIN_SESSION_TTL_SECONDS,
+  readAuthConfig,
+  resolveSessionConfig,
+} from "./config.ts";
 export { memberships, user, session, account } from "./schema.ts";
 export {
   DESKTOP_HANDOFF_TTL_SECONDS,
@@ -30,6 +38,7 @@ export function createAuth(
   options: { provisioning?: boolean } = {},
 ) {
   const config = AuthConfig.parse(input);
+  const sessionConfig = resolveSessionConfig(config);
   const policyVersion = createHash("sha256")
     .update(
       JSON.stringify([
@@ -62,8 +71,8 @@ export function createAuth(
       storeStateStrategy: "database",
     },
     session: {
-      expiresIn: 60 * 60 * 24,
-      updateAge: 60 * 60,
+      expiresIn: sessionConfig.expiresIn,
+      updateAge: sessionConfig.updateAge,
       cookieCache: { enabled: false },
       additionalFields: {
         policyVersion: {

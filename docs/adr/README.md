@@ -49,6 +49,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0019 | [First-owner setup in the browser](0019-first-owner-browser-setup.md) | Browser bootstrap flow for the first workspace owner. |
 | 0038 | [Publish platform source packages to npm](0038-publish-source-packages-to-npm.md) | Public `@owneverything/*` npm publishing with tarball verification. |
 | 0088 | [Hosting-console sign-in and billing link](0088-hosting-console-sign-in.md) | Opt-in, token-based owner sign-in from a hosting console, and a link back to its billing page. |
+| 0100 | [Configurable 30-day sliding workspace browser sessions](0100-configurable-30-day-sliding-workspace-sessions.md) | 30-day default sliding browser session lifetime with `OWNEVERYTHING_SESSION_TTL_SECONDS` bounds (15m–90d) and live Postgres revocation (supersedes ADR 0008's one-day expiry clause). |
 
 ## Modules & Core Workflows
 
