@@ -2610,7 +2610,7 @@ describe("M2B + M3C Multi-Repo & Explicit Subthreads Shell", () => {
     );
     assert.match(
       canvasSource,
-      /Codex's OS sandbox prevents writes outside your primary repo\/worktree \(with temp-dir and Full-access escalation caveats\)\./,
+      /Codex's OS sandbox prevents writes outside your writable repos\/worktrees and protects attached \.git directories \(with temp-dir and Full-access escalation caveats\)\./,
     );
     assert.match(
       canvasSource,

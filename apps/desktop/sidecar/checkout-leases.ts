@@ -82,6 +82,23 @@ export class CheckoutLeaseManager {
     return false;
   }
 
+  /**
+   * Non-blocking atomic acquisition: immediately returns a release callback if
+   * no active lease or earlier waiter conflicts with `rawPaths`, or `null` if
+   * any conflicting operation is currently in progress or queued.
+   */
+  tryAcquire(rawPaths: readonly string[]): (() => void) | null {
+    const normalized = normalizeLeasePaths(rawPaths);
+    if (normalized.length === 0) {
+      return () => {};
+    }
+    if (!this.#canGrantImmediately(normalized)) {
+      return null;
+    }
+    const leaseId = this.#nextId++;
+    return this.#activateLease(leaseId, normalized);
+  }
+
   acquire(
     rawPaths: readonly string[],
     signal?: AbortSignal,

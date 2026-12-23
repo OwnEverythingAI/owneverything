@@ -9092,4 +9092,523 @@ rl.on("line", async (line) => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("enforces ADR 0101 review regressions: reference isolation, nested .git writableRoots, fail-fast Git lease, spawnBatch environmentId, bundle transitions/reuse/recovery, cross-thread ownership, consent invalidation, and clone-scoped removal", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "oe-adr0101-rev-"));
+    const appDataDir = path.join(tmp, "app-data");
+    const parentDir = path.join(tmp, "stack-parent");
+    const repoZWeb = path.join(parentDir, "z-web");
+    const repoAApi = path.join(parentDir, "a-api");
+    const repoRef = path.join(tmp, "ref-only");
+    const clone1 = path.join(tmp, "clone-1");
+    const clone2 = path.join(tmp, "clone-2");
+    fs.mkdirSync(appDataDir, { recursive: true });
+    fs.mkdirSync(parentDir, { recursive: true });
+
+    const initGitRepo = (dir: string, remote?: string) => {
+      fs.mkdirSync(dir, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: dir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir });
+      fs.writeFileSync(path.join(dir, "README.md"), `# ${path.basename(dir)}\n`);
+      execFileSync("git", ["add", "README.md"], { cwd: dir });
+      execFileSync("git", ["commit", "-m", "initial"], { cwd: dir });
+      if (remote) {
+        execFileSync("git", ["remote", "add", "origin", remote], { cwd: dir });
+      }
+    };
+
+    initGitRepo(repoZWeb);
+    initGitRepo(repoAApi);
+    initGitRepo(repoRef);
+    initGitRepo(clone1, "https://github.com/acme/shared-service.git");
+    initGitRepo(clone2, "https://github.com/acme/shared-service.git");
+
+    const startedSessions: Array<{
+      readonly threadId: string;
+      readonly cwd: string;
+      readonly writableRoots?: readonly string[];
+      readonly readableRoots?: readonly string[];
+    }> = [];
+    const driver = new FakeDriver({
+      id: "multi-prov",
+      maxWritableRoots: 10,
+      supportsAdditionalWritableRoots: true,
+    });
+    (driver.capabilities as { supportsReferenceRepos?: boolean }).supportsReferenceRepos = true;
+    const origStart = driver.startOrResumeSession.bind(driver);
+    driver.startOrResumeSession = async (p, emit) => {
+      startedSessions.push({
+        threadId: p.threadId,
+        cwd: p.cwd,
+        ...(p.writableRoots ? { writableRoots: p.writableRoots } : {}),
+        ...(p.readableRoots ? { readableRoots: p.readableRoots } : {}),
+      });
+      return origStart(p, emit);
+    };
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(tmp, "threads.sqlite"),
+    });
+    let host: ThreadHost | null = null;
+    try {
+      await store.upsertConnection({
+        id: "local",
+        kind: "local",
+        name: "Local",
+        baseUrl: "http://127.0.0.1:0",
+        installationId: "local",
+        memberId: "local-owner",
+        memberRole: "owner",
+        status: "connected",
+        generation: 1,
+        updatedAt: new Date().toISOString(),
+      });
+      host = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [driver],
+        defaultProviderId: "multi-prov",
+        grantedFolders: [tmp],
+      });
+      await host.reconcileOnBoot();
+
+      const regParent = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: parentDir,
+      });
+      const regZWeb = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoZWeb,
+      });
+      const regAApi = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoAApi,
+      });
+      const regRef = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoRef,
+      });
+      const regClone2 = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: clone2,
+      });
+      const regClone1 = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: clone1,
+      });
+      assert.equal(regClone1.repository!.id, regClone2.repository!.id);
+
+      // 1. GPT P0-1 & P0-2: Direct parent-folder + reference repo passes parent + nested rw roots
+      //    in writableRoots (for Codex nested .git protection) and NEVER leaks reference paths into readableRoots!
+      const parentThread = await host.createAndSend({
+        clientRequestId: "cr-parent-ref",
+        workspaceConnectionId: "local",
+        text: "[chunks:parent ok]",
+        environmentKind: "granted-folder",
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regParent.repository!.id,
+          writableRepositoryIds: [regParent.repository!.id],
+          referenceRepositoryIds: [regRef.repository!.id],
+          worktree: false,
+        },
+        confirmEscalation: true,
+      });
+      await waitUntil(
+        async () =>
+          (await host!.getThreadSnapshot(parentThread.thread.id)).turns[0]
+            ?.status === "completed",
+      );
+      const parentSession = startedSessions.find(
+        (s) => s.threadId === parentThread.thread.id,
+      );
+      assert.ok(parentSession);
+      assert.equal(parentSession!.readableRoots, undefined);
+      assert.ok(parentSession!.writableRoots?.includes(fs.realpathSync(parentDir)));
+      assert.ok(parentSession!.writableRoots?.includes(fs.realpathSync(repoZWeb)));
+      assert.ok(parentSession!.writableRoots?.includes(fs.realpathSync(repoAApi)));
+
+      // 2. Opus P0-1 + GPT P0-6: Active turn holding direct-checkout lease causes gitRevertFile/gitStage to FAIL FAST with CONFLICT
+      const leaseThread = await host.createThread({
+        workspaceConnectionId: "local",
+        title: "Lease test",
+        environmentKind: "granted-folder",
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regZWeb.repository!.id,
+          writableRepositoryIds: [regZWeb.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: false,
+        },
+        confirmEscalation: true,
+      });
+      fs.writeFileSync(path.join(repoZWeb, "README.md"), "# dirty before turn\n");
+      const heldTurn = await host.sendTurn({
+        threadId: leaseThread.thread.id,
+        text: "[script:permission]",
+      });
+      await waitUntil(
+        async () =>
+          (await host!.getThreadSnapshot(leaseThread.thread.id)).turns.find(
+            (t) => t.id === heldTurn.turnId,
+          )?.status === "waiting_interaction",
+      );
+      await assert.rejects(
+        () =>
+          host!.gitRevertFile({
+            threadId: leaseThread.thread.id,
+            environmentRevisionId:
+              leaseThread.thread.activeEnvironmentRevisionId ?? undefined,
+            filePath: "README.md",
+          }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "CONFLICT",
+      );
+      await assert.rejects(
+        () =>
+          host!.gitStage({
+            threadId: leaseThread.thread.id,
+            environmentRevisionId:
+              leaseThread.thread.activeEnvironmentRevisionId ?? undefined,
+            filePaths: ["README.md"],
+          }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "CONFLICT",
+      );
+      // Finish the paused turn, then gitRevertFile succeeds cleanly
+      const snapWaiting = await host.getThreadSnapshot(leaseThread.thread.id);
+      const pendingInter = snapWaiting.interactions.find(
+        (i) => i.status === "pending",
+      )!;
+      await host.resolveInteraction({
+        threadId: leaseThread.thread.id,
+        interactionId: pendingInter.id,
+        decision: "approve",
+      });
+      await waitUntil(
+        async () =>
+          (await host!.getThreadSnapshot(leaseThread.thread.id)).turns.find(
+            (t) => t.id === heldTurn.turnId,
+          )?.status === "completed",
+      );
+      const reverted = await host.gitRevertFile({
+        threadId: leaseThread.thread.id,
+        filePath: "README.md",
+      });
+      assert.equal(reverted.reverted, true);
+
+      // 3. Opus P1-1 + GPT P1-12: spawnBatch with named environmentId succeeds without double-normalization error
+      const batchEnv = await host.createWorkspaceEnvironment({
+        workspaceConnectionId: "local",
+        name: "Batch Stack",
+        runtimeKind: "git-worktree",
+        primaryRepositoryId: regZWeb.repository!.id,
+        writableRepositoryIds: [regZWeb.repository!.id, regAApi.repository!.id],
+        referenceRepositoryIds: [regRef.repository!.id],
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "accept-edits",
+      });
+      const leadParent = await host.createThread({
+        workspaceConnectionId: "local",
+        title: "Batch Parent",
+      });
+      const batchRes = await host.spawnBatch({
+        parentThreadId: leadParent.thread.id,
+        idempotencyKey: "batch-env-id-1",
+        confirmEscalation: true,
+        specs: [
+          {
+            clientRequestId: "child-env-1",
+            title: "Env batch child",
+            prompt: "[chunks:batch env child ok]",
+            environmentId: batchEnv.environment.id,
+          },
+        ],
+      });
+      assert.equal(batchRes.children.length, 1);
+      assert.equal(batchRes.children[0]!.thread.environmentKind, "git-worktree");
+      await waitUntil(
+        async () =>
+          (await host!.getThreadSnapshot(batchRes.children[0]!.thread.id))
+            .turns[0]?.status === "completed",
+      );
+
+      // 4. Opus P1-3 + GPT P1-17: Bundle reuse with primary 'z-web' sorting alphabetically AFTER 'a-api'
+      //    preserves 'z-web' as primary, and removing last reference does not resurrect it on later edit.
+      const bundleThread = await host.createThread({
+        workspaceConnectionId: "local",
+        title: "Order and transition bundle",
+        environmentKind: "git-worktree",
+        localApprovalMode: "standard",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regZWeb.repository!.id,
+          writableRepositoryIds: [regZWeb.repository!.id, regAApi.repository!.id],
+          referenceRepositoryIds: [regRef.repository!.id],
+          worktree: true,
+        },
+        confirmEscalation: true,
+      });
+      const origBundleId = String(bundleThread.thread.environmentConfig["worktreeBundleId"]);
+      assert.ok(origBundleId);
+      // Bundle activation is atomic inside createThread (already 'active'!)
+      const createdBundle = await store.getManagedWorktreeBundle(origBundleId);
+      assert.equal(createdBundle?.status, "active");
+
+      // Remove last reference repo
+      const removedRef = await host.updateEnvironment({
+        threadId: bundleThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        localApprovalMode: "standard",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regZWeb.repository!.id,
+          writableRepositoryIds: [regZWeb.repository!.id, regAApi.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: true,
+        },
+        confirmEscalation: false,
+      });
+      assert.equal(
+        removedRef.thread.environmentRoots?.find((r) => r.role === "primary")?.repositoryId,
+        regZWeb.repository!.id,
+      );
+      assert.equal(
+        removedRef.thread.environmentRoots?.filter((r) => r.role === "reference").length,
+        0,
+      );
+      // Permission-only update reuses the same bundle, keeps z-web as primary, and does NOT resurrect ref!
+      const permUpdated = await host.updateEnvironment({
+        threadId: bundleThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        localApprovalMode: "accept-edits",
+        environmentConfig: removedRef.thread.environmentConfig,
+        confirmEscalation: true,
+      });
+      assert.equal(permUpdated.thread.environmentConfig["worktreeBundleId"], origBundleId);
+      assert.equal(
+        permUpdated.thread.environmentRoots?.find((r) => r.role === "primary")?.repositoryId,
+        regZWeb.repository!.id,
+      );
+      assert.equal(
+        permUpdated.thread.environmentRoots?.filter((r) => r.role === "reference").length,
+        0,
+      );
+
+      // 5. Opus P1-5: bundle -> direct -> bundle reuses retained dirty bundle preserving uncommitted file!
+      const zMember = (await store.getManagedWorktreeBundle(origBundleId))!.members.find(
+        (m) => m.repositoryId === regZWeb.repository!.id,
+      )!;
+      fs.writeFileSync(path.join(zMember.worktreePath, "wip.txt"), "keep my edits\n");
+      const toDirect = await host.updateEnvironment({
+        threadId: bundleThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        localApprovalMode: "standard",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regZWeb.repository!.id,
+          writableRepositoryIds: [regZWeb.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: false,
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(toDirect.thread.environmentKind, "granted-folder");
+      const backToBundle = await host.updateEnvironment({
+        threadId: bundleThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        localApprovalMode: "standard",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regZWeb.repository!.id,
+          writableRepositoryIds: [regZWeb.repository!.id, regAApi.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: true,
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(backToBundle.thread.environmentConfig["worktreeBundleId"], origBundleId);
+      assert.equal(fs.readFileSync(path.join(zMember.worktreePath, "wip.txt"), "utf8"), "keep my edits\n");
+
+      // 6. Opus P1-4 + GPT P1-18: {z-web, a-api} bundle -> {z-web} single worktree succeeds cleanly (no WORKTREE_REMOVED, no stale bundle keys)
+      const toSingleWt = await host.updateEnvironment({
+        threadId: bundleThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        localApprovalMode: "standard",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regZWeb.repository!.id,
+          writableRepositoryIds: [regZWeb.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: true,
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(toSingleWt.thread.environmentKind, "git-worktree");
+      assert.equal(toSingleWt.thread.environmentConfig["worktreeBundleId"], undefined);
+      assert.equal(toSingleWt.thread.environmentConfig["worktreeBundleDir"], undefined);
+      const singleWtPath = String(toSingleWt.thread.environmentConfig["cwd"]);
+      assert.ok(fs.existsSync(singleWtPath));
+
+      // {z-web} single -> {z-web, a-api} bundle -> {z-web} single reuses single worktree cleanly with zero stale bundle keys
+      await host.updateEnvironment({
+        threadId: bundleThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        localApprovalMode: "standard",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regZWeb.repository!.id,
+          writableRepositoryIds: [regZWeb.repository!.id, regAApi.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: true,
+        },
+        confirmEscalation: true,
+      });
+      const backToSingleWt = await host.updateEnvironment({
+        threadId: bundleThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        localApprovalMode: "standard",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regZWeb.repository!.id,
+          writableRepositoryIds: [regZWeb.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: true,
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(backToSingleWt.thread.environmentConfig["cwd"], singleWtPath);
+      assert.equal(backToSingleWt.thread.environmentConfig["worktreeBundleId"], undefined);
+      assert.equal(backToSingleWt.thread.environmentConfig["worktreeBundleDir"], undefined);
+
+      // 7. GPT P0-11: Cross-thread bundle forgery is stripped; archiving forged thread NEVER removes another thread's bundle!
+      const forgedThread = await host.createThread({
+        workspaceConnectionId: "local",
+        title: "Forged thread",
+        environmentKind: "git-worktree",
+        localApprovalMode: "standard",
+        environmentConfig: {
+          cwd: repoZWeb,
+          repoDir: repoZWeb,
+          worktreeBundleId: origBundleId,
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(forgedThread.thread.environmentConfig["worktreeBundleId"], undefined);
+      await host.archiveThread(forgedThread.thread.id, true, { removeWorktree: true });
+      const stillActiveBundle = await store.getManagedWorktreeBundle(origBundleId);
+      assert.equal(stillActiveBundle?.status, "active");
+
+      // 8. Opus P1-7 + GPT P0-10 & Opus P1-6 + GPT P1-16:
+      //    a) Referenced 'provisioning' bundle is promoted to 'active' on boot (never deleted!)
+      //    b) Partial removal retry succeeds even after one member was already removed & bundle stuck in 'removing'
+      await store.updateManagedWorktreeBundleStatus({
+        bundleId: origBundleId,
+        status: "provisioning",
+      });
+      await host.reconcileOnBoot();
+      assert.equal((await store.getManagedWorktreeBundle(origBundleId))?.status, "active");
+
+      // Manually remove member z-web on disk & in Git, mark bundle 'removing', reconcile on boot -> 'failed', then retry removeWorktree!
+      execFileSync("git", ["worktree", "remove", "--force", zMember.worktreePath], {
+        cwd: repoZWeb,
+      });
+      await store.updateManagedWorktreeBundleStatus({
+        bundleId: origBundleId,
+        status: "removing",
+      });
+      await host.reconcileOnBoot();
+      assert.equal((await store.getManagedWorktreeBundle(origBundleId))?.status, "failed");
+      await host.removeWorktree({
+        threadId: bundleThread.thread.id,
+        bundleId: origBundleId,
+        force: true,
+      });
+      assert.equal((await store.getManagedWorktreeBundle(origBundleId))?.status, "removed");
+
+      // 9. GPT P0-3: Editing a saved environment widens authority -> transactionally invalidates remembered project default!
+      const singleSavedEnv = await host.createWorkspaceEnvironment({
+        workspaceConnectionId: "local",
+        name: "Single Env",
+        runtimeKind: "local-folder",
+        primaryRepositoryId: regZWeb.repository!.id,
+        writableRepositoryIds: [regZWeb.repository!.id],
+        referenceRepositoryIds: [],
+        defaultLocalApprovalMode: "accept-edits",
+        maxLocalApprovalMode: "accept-edits",
+      });
+      const setDef = await host.setProjectDefaultEnvironment({
+        workspaceConnectionId: "local",
+        projectRecordId: "proj_alpha",
+        environmentId: singleSavedEnv.environment.id,
+      });
+      assert.ok(setDef.default?.consentedAuthorityFingerprint);
+      assert.equal(
+        setDef.default?.consentedAuthorityFingerprint,
+        setDef.default?.currentAuthorityFingerprint,
+      );
+      await host.updateWorkspaceEnvironment({
+        workspaceConnectionId: "local",
+        environmentId: singleSavedEnv.environment.id,
+        writableRepositoryIds: [regZWeb.repository!.id, regAApi.repository!.id],
+      });
+      const defsAfterEdit = await host.listProjectDefaultEnvironments({
+        workspaceConnectionId: "local",
+      });
+      assert.equal(
+        defsAfterEdit.defaults.some((d) => d.projectRecordId === "proj_alpha"),
+        false,
+      );
+
+      // 10. GPT P1-20: Removing clone 1 does NOT retire active session on clone 2!
+      const clone2Thread = await host.createAndSend({
+        clientRequestId: "cr-clone2",
+        workspaceConnectionId: "local",
+        text: "[chunks:clone2 alive]",
+        environmentKind: "granted-folder",
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regClone2.repository!.id,
+          writableRepositoryIds: [regClone2.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: false,
+        },
+        confirmEscalation: true,
+      });
+      await waitUntil(
+        async () =>
+          (await host!.getThreadSnapshot(clone2Thread.thread.id)).turns[0]
+            ?.status === "completed",
+      );
+      assert.equal(
+        clone2Thread.thread.environmentRoots?.[0]?.checkoutId,
+        regClone2.checkout!.id,
+      );
+      const clone2SessionsBefore = await store.listProviderSessions(
+        clone2Thread.thread.id,
+      );
+      assert.ok(clone2SessionsBefore.some((s) => s.status === "active"));
+      await host.removeRepositoryCheckout({
+        workspaceConnectionId: "local",
+        checkoutId: regClone1.checkout!.id,
+      });
+      const clone2SessionsAfter = await store.listProviderSessions(
+        clone2Thread.thread.id,
+      );
+      assert.ok(clone2SessionsAfter.some((s) => s.status === "active"));
+    } finally {
+      await host?.close();
+      await store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

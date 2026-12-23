@@ -3058,4 +3058,83 @@ rl.on("line", (line) => {
     );
     assert.equal(gemDarwinData.geminiForceFileStorage, "true");
   });
+
+  it("allows coordinated worktree bundles (members inside cwd) without additionalDirectories while rejecting scattered external roots", async () => {
+    const base = makeTempDir("oe-acp-bundle-");
+    const binDir = path.join(base, "bin");
+    const appDataDir = path.join(base, "app-data");
+    const bundleDir = path.join(base, "bundle");
+    const memberA = path.join(bundleDir, "repo-a");
+    const memberB = path.join(bundleDir, "repo-b");
+    const externalRepo = path.join(base, "external-repo");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(appDataDir, { recursive: true });
+    fs.mkdirSync(memberA, { recursive: true });
+    fs.mkdirSync(memberB, { recursive: true });
+    fs.mkdirSync(externalRepo, { recursive: true });
+
+    const minimalAcpScript = `
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: false },
+              agentInfo: { name: "agy", version: "1.6.2" }
+            }
+          }) + "\\n");
+        } else if (msg.method === "session/new") {
+          process.stdout.write(JSON.stringify({
+            id: msg.id,
+            result: { sessionId: "sess-bundle-1" }
+          }) + "\\n");
+        }
+      });
+    `;
+    writeMockAgyBinary(binDir, minimalAcpScript, { name: "agy", versionOutput: "1.6.2" });
+
+    const driver = new GeminiAcpDriver({ kind: "agy" });
+    // 1. Worktree bundle: members strictly inside cwd -> succeeds without additionalDirectories!
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-bundle-ok",
+        threadId: "th-bundle-ok",
+        capabilityProfile: "code-execution",
+        localApprovalMode: "accept-edits",
+        environmentKind: "git-worktree",
+        cwd: bundleDir,
+        writableRoots: [memberA, memberB],
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      () => {},
+    );
+    await handle.close();
+
+    // 2. Scattered external root outside cwd -> fails closed with MULTI_ROOT_REQUIRES_WORKTREE!
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "ps-scattered-fail",
+            threadId: "th-scattered-fail",
+            capabilityProfile: "code-execution",
+            localApprovalMode: "accept-edits",
+            environmentKind: "granted-folder",
+            cwd: memberA,
+            writableRoots: [memberA, externalRepo],
+            appDataDir,
+            resolvedPath: binDir,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string }).code === "MULTI_ROOT_REQUIRES_WORKTREE",
+    );
+  });
 });

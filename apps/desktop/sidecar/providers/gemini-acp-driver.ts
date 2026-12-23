@@ -833,7 +833,7 @@ function signalProcessGroup(
 }
 
 export class GeminiAcpDriver implements ProviderDriver {
-  readonly capabilities: DriverCapabilities;
+  #capabilities: DriverCapabilities;
   readonly #kind: GeminiAcpBackendKind;
   readonly #processLedger?: ProcessLedger | undefined;
   readonly #sessionPool?: SessionPool | undefined;
@@ -855,7 +855,7 @@ export class GeminiAcpDriver implements ProviderDriver {
   constructor(options: GeminiAcpDriverOptions = {}) {
     const kind: GeminiAcpBackendKind = options.kind ?? "agy";
     this.#kind = kind;
-    this.capabilities = {
+    this.#capabilities = {
       id: kind,
       displayName: kind === "agy" ? "Antigravity (agy)" : "Gemini CLI",
       // Fail-closed per ADR 0092 & ADR 0099:
@@ -913,6 +913,25 @@ export class GeminiAcpDriver implements ProviderDriver {
       options.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
     this.#inactivityTimeoutMs =
       options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
+  }
+
+  get capabilities(): DriverCapabilities {
+    return this.#capabilities;
+  }
+
+  #syncAdditionalDirectoriesCapability(supported: boolean): void {
+    const nextMax = supported ? 10 : 1;
+    if (
+      this.#capabilities.supportsAdditionalWritableRoots === supported &&
+      this.#capabilities.maxWritableRoots === nextMax
+    ) {
+      return;
+    }
+    this.#capabilities = {
+      ...this.#capabilities,
+      supportsAdditionalWritableRoots: supported,
+      maxWritableRoots: nextMax,
+    };
   }
 
   getUsageSnapshot(): ProviderUsageSnapshot | null {
@@ -1312,7 +1331,7 @@ export class GeminiAcpDriver implements ProviderDriver {
         }, timeoutMs);
 
         (async () => {
-          await connection.initialize({
+          const initRes = await connection.initialize({
             protocolVersion: PROTOCOL_VERSION,
             clientInfo: { name: "owneverything-desktop", version: "0.9.0" },
             clientCapabilities: {
@@ -1320,6 +1339,18 @@ export class GeminiAcpDriver implements ProviderDriver {
               terminal: false,
             },
           });
+          const advertisedAdditionalDirs = Boolean(
+            (
+              initRes.agentCapabilities as
+                | {
+                    readonly sessionCapabilities?: {
+                      readonly additionalDirectories?: unknown;
+                    };
+                  }
+                | undefined
+            )?.sessionCapabilities?.additionalDirectories,
+          );
+          this.#syncAdditionalDirectoriesCapability(advertisedAdditionalDirs);
           const created = await connection.newSession({
             cwd: tempScratchCwd,
             mcpServers: [],
@@ -2426,13 +2457,18 @@ export class GeminiAcpDriver implements ProviderDriver {
               ]
             : [];
 
-        const extraAcpDirs = (params.writableRoots ?? [])
-          .filter(
-            (r) =>
-              typeof r === "string" &&
-              r.trim().length > 0 &&
-              path.resolve(r) !== path.resolve(params.cwd),
-          );
+        const resolvedCwd = path.resolve(params.cwd);
+        const extraAcpDirs = Array.from(
+          new Set([
+            ...(params.writableRoots ?? []),
+            ...(params.readableRoots ?? []),
+          ]),
+        ).filter(
+          (r) =>
+            typeof r === "string" &&
+            r.trim().length > 0 &&
+            !isPathContainedWithin(path.resolve(r), resolvedCwd),
+        );
         const supportsAdditionalDirs = Boolean(
           (
             initRes.agentCapabilities as
@@ -2444,6 +2480,7 @@ export class GeminiAcpDriver implements ProviderDriver {
               | undefined
           )?.sessionCapabilities?.additionalDirectories,
         );
+        this.#syncAdditionalDirectoriesCapability(supportsAdditionalDirs);
         if (extraAcpDirs.length > 0 && !supportsAdditionalDirs) {
           throw makeDriverError(
             "MULTI_ROOT_REQUIRES_WORKTREE",

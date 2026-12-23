@@ -1,3 +1,4 @@
+import { isPathContainedWithin } from "./policy.ts";
 import {
   BUILTIN_WORKSPACE_ONLY_ENV_ID,
   LOCAL_APPROVAL_MODE_RANK,
@@ -231,6 +232,7 @@ export function validateWorkspaceEnvironmentInput(params: {
   readonly maxLocalApprovalMode?: unknown;
   readonly workspaceAuthorityOverride?: unknown;
   readonly activeRepositories: ReadonlyMap<string, WorkspaceRepository>;
+  readonly activeRepositoryPaths?: ReadonlyMap<string, readonly string[]>;
   readonly folderNestedGitRepoCounts?: ReadonlyMap<string, number>;
 }): ValidatedWorkspaceEnvironmentInput {
   if (typeof params.name !== "string") {
@@ -321,6 +323,11 @@ export function validateWorkspaceEnvironmentInput(params: {
           "INVALID_ENVIRONMENT",
           "primaryRepositoryId must be included in writableRepositoryIds",
         );
+      }
+      if (writableRepositoryIds[0] !== primaryRepositoryId) {
+        const idx = writableRepositoryIds.indexOf(primaryRepositoryId);
+        writableRepositoryIds.splice(idx, 1);
+        writableRepositoryIds.unshift(primaryRepositoryId);
       }
     } else if (writableRepositoryIds.length > 0) {
       primaryRepositoryId = writableRepositoryIds[0]!;
@@ -452,6 +459,50 @@ export function validateWorkspaceEnvironmentInput(params: {
     }
   }
 
+  // Reject overlapping paths (e.g. a parent folder combined with one of its own child repos)
+  // at save time so users cannot save an environment that will always fail at use time.
+  if (params.activeRepositoryPaths && runtimeKind !== "scratch") {
+    const writablePathEntries: Array<{ readonly repoId: string; readonly p: string }> = [];
+    for (const wid of writableRepositoryIds) {
+      for (const p of params.activeRepositoryPaths.get(wid) ?? []) {
+        writablePathEntries.push({ repoId: wid, p });
+      }
+    }
+    for (let i = 0; i < writablePathEntries.length; i += 1) {
+      for (let j = i + 1; j < writablePathEntries.length; j += 1) {
+        const a = writablePathEntries[i]!;
+        const b = writablePathEntries[j]!;
+        if (a.repoId === b.repoId) continue;
+        if (
+          a.p === b.p ||
+          isPathContainedWithin(a.p, b.p) ||
+          isPathContainedWithin(b.p, a.p)
+        ) {
+          throw new EnvironmentValidationError(
+            "INVALID_ENVIRONMENT",
+            "Writable repositories cannot overlap on disk (for example, attaching both a parent folder and one of its nested child repositories)",
+          );
+        }
+      }
+    }
+    for (const refId of referenceRepositoryIds) {
+      for (const refPath of params.activeRepositoryPaths.get(refId) ?? []) {
+        for (const w of writablePathEntries) {
+          if (
+            refPath === w.p ||
+            isPathContainedWithin(refPath, w.p) ||
+            isPathContainedWithin(w.p, refPath)
+          ) {
+            throw new EnvironmentValidationError(
+              "INVALID_ENVIRONMENT",
+              "Reference repositories cannot overlap writable repositories or folders on disk",
+            );
+          }
+        }
+      }
+    }
+  }
+
   const isReadOnlyOnly =
     runtimeKind === "scratch" ||
     (runtimeKind === "local-folder" && writableRepositoryIds.length === 0);
@@ -554,12 +605,20 @@ export function isAutomationSupportedEnvironment(
     };
   }
   if (env.runtimeKind === "git-worktree" && writableIds.length === 1) {
-    const repo = activeRepositories?.get(writableIds[0]!);
-    if (repo && repo.kind === "folder") {
-      return {
-        supported: false,
-        reason: `Environment '${env.name}' uses coordinated multi-repo worktrees for folder '${repo.name}'. Unattended automations only support single-repository, read-only, or business-data-only environments.`,
-      };
+    if (activeRepositories) {
+      const repo = activeRepositories.get(writableIds[0]!);
+      if (!repo) {
+        return {
+          supported: false,
+          reason: `Environment '${env.name}' references an unavailable repository ('${writableIds[0]!}'). Unattended automations fail closed when repository metadata cannot be verified.`,
+        };
+      }
+      if (repo.kind === "folder") {
+        return {
+          supported: false,
+          reason: `Environment '${env.name}' uses coordinated multi-repo worktrees for folder '${repo.name}'. Unattended automations only support single-repository, read-only, or business-data-only environments.`,
+        };
+      }
     }
   }
   return { supported: true };
@@ -732,6 +791,16 @@ export function assertThreadSelectionCompatibleWithEnvironment(params: {
     throw new EnvironmentValidationError(
       "INVALID_ENVIRONMENT",
       `Environment '${env.name}' requires its configured local repositories`,
+    );
+  }
+  if (
+    env.source === "custom" &&
+    env.runtimeKind === "git-worktree" &&
+    environmentKind !== "git-worktree"
+  ) {
+    throw new EnvironmentValidationError(
+      "INVALID_ENVIRONMENT",
+      `Environment '${env.name}' requires isolated Git worktrees and cannot silently run against direct checkouts`,
     );
   }
   if ((env.primaryRepositoryId ?? null) !== (primaryRepositoryId ?? null)) {

@@ -1339,6 +1339,21 @@ export function createCockpitStore(
     return out;
   };
 
+  const omitThreadPrefixedKeys = <V>(
+    rec: Readonly<Record<string, V>>,
+    threadIds: ReadonlySet<string>,
+  ): Record<string, V> => {
+    const out: Record<string, V> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const sepIdx = k.indexOf(":");
+      const baseTid = sepIdx === -1 ? k : k.slice(0, sepIdx);
+      if (!threadIds.has(k) && !threadIds.has(baseTid)) {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
   const revokePrincipalAccess = (opts: {
     readonly threadIds?: readonly string[];
     readonly workspaceId?: string;
@@ -1582,10 +1597,10 @@ export function createCockpitStore(
           : omitKeys(prev.contextRailOpenByThread, affectedThreadIds),
         gitStatusByThread: clearAll
           ? {}
-          : omitKeys(prev.gitStatusByThread, affectedThreadIds),
+          : omitThreadPrefixedKeys(prev.gitStatusByThread, affectedThreadIds),
         gitDiffByThread: clearAll
           ? {}
-          : omitKeys(prev.gitDiffByThread, affectedThreadIds),
+          : omitThreadPrefixedKeys(prev.gitDiffByThread, affectedThreadIds),
         deviceGrants: clearAll
           ? []
           : opts.workspaceId
@@ -5815,11 +5830,12 @@ export function createCockpitStore(
               (e.repository.kind === "folder" &&
                 (e.nestedRepositoryIds?.length ?? 0) > 0),
           );
-          const useWt = Boolean(
+          const wantsWorktree =
             writableEntries.length > 0 &&
-              worktreeEligible &&
-              resolvedEnv.runtimeKind === "git-worktree",
-          );
+            resolvedEnv.runtimeKind === "git-worktree";
+          // Never silently downgrade an isolated git-worktree environment into
+          // direct writable access when discovery currently reports 0 nested repos.
+          const useWt = wantsWorktree;
           environmentKind = useWt ? "git-worktree" : "granted-folder";
           folderPath = isZeroPrimary ? null : primaryCheckoutPath;
           useWorktree = useWt;
@@ -5840,7 +5856,23 @@ export function createCockpitStore(
             worktree: useWt,
             referenceRepositoryIds: [...resolvedEnv.referenceRepositoryIds],
           };
-          fromProjectDefault = true;
+          const defaultConsentStillValid = (() => {
+            if (!defaultEntry) return false;
+            if (wantsWorktree && !worktreeEligible) return false;
+            if (
+              defaultEntry.consentedAuthorityFingerprint !== undefined ||
+              defaultEntry.currentAuthorityFingerprint !== undefined
+            ) {
+              return Boolean(
+                defaultEntry.consentedAuthorityFingerprint &&
+                  defaultEntry.currentAuthorityFingerprint &&
+                  defaultEntry.consentedAuthorityFingerprint ===
+                    defaultEntry.currentAuthorityFingerprint,
+              );
+            }
+            return true;
+          })();
+          fromProjectDefault = defaultConsentStillValid;
         }
       }
 
@@ -9135,6 +9167,41 @@ export function createCockpitStore(
             .loadWorkspaceEnvironments(wsId, { includeArchived: true })
             .catch(() => []);
           await actions.loadProjectDefaultEnvironments(wsId).catch(() => []);
+          // Invalidate remembered draft escalation confirmation & project-default
+          // auto-consent on any open compose draft bound to the edited environment.
+          setState((prev) => {
+            let changed = false;
+            const nextConfirmed = { ...prev.draftEscalationConfirmedById };
+            const nextDraftsByWs = { ...prev.draftComposerByWorkspace };
+            for (const [draftWsId, draft] of Object.entries(nextDraftsByWs)) {
+              if (
+                draft?.environmentSelection?.environmentId ===
+                params.environmentId
+              ) {
+                if (draft.draftId in nextConfirmed) {
+                  delete nextConfirmed[draft.draftId];
+                  changed = true;
+                }
+                if (draft.fromProjectDefault) {
+                  nextDraftsByWs[draftWsId] = {
+                    ...draft,
+                    fromProjectDefault: false,
+                  };
+                  changed = true;
+                }
+              }
+            }
+            if (!changed) return prev;
+            return {
+              ...prev,
+              draftEscalationConfirmedById: nextConfirmed,
+              draftComposerByWorkspace: nextDraftsByWs,
+              ...(prev.activeWorkspaceId &&
+              nextDraftsByWs[prev.activeWorkspaceId]
+                ? { draftComposer: nextDraftsByWs[prev.activeWorkspaceId]! }
+                : {}),
+            };
+          });
           return res.environment;
         },
         ...(wsId ? [{ workspaceId: wsId }] : []),
@@ -9165,6 +9232,41 @@ export function createCockpitStore(
             .loadWorkspaceEnvironments(wsId, { includeArchived: true })
             .catch(() => []);
           await actions.loadProjectDefaultEnvironments(wsId).catch(() => []);
+          // Invalidate remembered draft escalation confirmation & project-default
+          // auto-consent on any open compose draft bound to the edited environment.
+          setState((prev) => {
+            let changed = false;
+            const nextConfirmed = { ...prev.draftEscalationConfirmedById };
+            const nextDraftsByWs = { ...prev.draftComposerByWorkspace };
+            for (const [draftWsId, draft] of Object.entries(nextDraftsByWs)) {
+              if (
+                draft?.environmentSelection?.environmentId ===
+                params.environmentId
+              ) {
+                if (draft.draftId in nextConfirmed) {
+                  delete nextConfirmed[draft.draftId];
+                  changed = true;
+                }
+                if (draft.fromProjectDefault) {
+                  nextDraftsByWs[draftWsId] = {
+                    ...draft,
+                    fromProjectDefault: false,
+                  };
+                  changed = true;
+                }
+              }
+            }
+            if (!changed) return prev;
+            return {
+              ...prev,
+              draftEscalationConfirmedById: nextConfirmed,
+              draftComposerByWorkspace: nextDraftsByWs,
+              ...(prev.activeWorkspaceId &&
+              nextDraftsByWs[prev.activeWorkspaceId]
+                ? { draftComposer: nextDraftsByWs[prev.activeWorkspaceId]! }
+                : {}),
+            };
+          });
           return res.environment;
         },
         ...(wsId ? [{ workspaceId: wsId }] : []),
@@ -9806,26 +9908,35 @@ export function createCockpitStore(
             return res;
           }
           setState((prev) => {
+            const latestThread = prev.threadsById[params.threadId];
+            if (!latestThread) return prev;
             const currentRevId =
-              prev.threadsById[params.threadId]?.activeEnvironmentRevisionId ??
-              null;
-            if (expectedRevId && currentRevId && currentRevId !== expectedRevId) {
+              latestThread.activeEnvironmentRevisionId ?? null;
+            if (expectedRevId !== currentRevId) {
               return prev;
             }
             const nextPrs = { ...prev.githubPrsByThreadRepo };
             if (params.rootId) {
+              // For root-scoped requests, store strictly under revision+root and root
+              // keys so sibling clones sharing a repoId never overwrite each other.
+              if (expectedRevId) {
+                nextPrs[
+                  `${params.threadId}:${expectedRevId}:${params.rootId}`
+                ] = res.pullRequests;
+              }
               nextPrs[`${params.threadId}:${params.rootId}`] = res.pullRequests;
-            }
-            if (res.repositoryId) {
-              nextPrs[`${params.threadId}:${res.repositoryId}`] =
-                res.pullRequests;
-            }
-            if (
-              params.repositoryId &&
-              params.repositoryId !== res.repositoryId
-            ) {
-              nextPrs[`${params.threadId}:${params.repositoryId}`] =
-                res.pullRequests;
+            } else {
+              if (res.repositoryId) {
+                nextPrs[`${params.threadId}:${res.repositoryId}`] =
+                  res.pullRequests;
+              }
+              if (
+                params.repositoryId &&
+                params.repositoryId !== res.repositoryId
+              ) {
+                nextPrs[`${params.threadId}:${params.repositoryId}`] =
+                  res.pullRequests;
+              }
             }
             return {
               ...prev,
@@ -10362,6 +10473,8 @@ export function createCockpitStore(
         target?.environmentRevisionId ??
         thread?.activeEnvironmentRevisionId ??
         null;
+      const wsId = thread?.workspaceConnectionId;
+      const revToken = getThreadRevocationToken(threadId, wsId);
       const storageKey = buildGitTargetKey(threadId, target?.rootId);
       const opKey = target?.rootId
         ? `git:thread:${threadId}:${target.rootId}`
@@ -10388,15 +10501,17 @@ export function createCockpitStore(
                 : {}),
             }),
           ]);
+          if (isThreadRevokedSince(threadId, revToken, wsId)) {
+            return { status, diff };
+          }
           setState((prev) => {
             const latestThread = prev.threadsById[threadId];
+            if (!latestThread) {
+              return prev;
+            }
             const currentRevId =
-              latestThread?.activeEnvironmentRevisionId ?? null;
-            if (
-              expectedRevId &&
-              currentRevId &&
-              currentRevId !== expectedRevId
-            ) {
+              latestThread.activeEnvironmentRevisionId ?? null;
+            if (currentRevId !== expectedRevId) {
               // Drop stale async response from a previous environment revision
               return prev;
             }

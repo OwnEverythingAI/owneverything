@@ -11,12 +11,16 @@ export const MAX_ENVIRONMENT_MANIFEST_BYTES = 4096;
 const RESUMED_CONTEXT_PREFIX = "[Resumed conversation context]";
 
 export function sanitizeManifestValue(raw: string, maxLen = 160): string {
-  const cleaned = raw
-    // Strip control chars, newlines, and closing tag-like sequences
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\[\/?Environment Context\]/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  let cleaned = raw
+    // Strip control chars and newlines
+    .replace(/[\u0000-\u001f\u007f]+/g, " ");
+  // Loop delimiter stripping until fixed point so nested tags cannot reconstruct the marker.
+  let prev: string;
+  do {
+    prev = cleaned;
+    cleaned = cleaned.replace(/\[\/?Environment Context\]/gi, "");
+  } while (cleaned !== prev);
+  cleaned = cleaned.replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxLen) return cleaned;
   return `${cleaned.slice(0, maxLen - 1)}…`;
 }
@@ -97,45 +101,64 @@ export function buildThreadEnvironmentManifest(
     }
   }
 
-  const writableRoots = params.roots.filter(
+  const attachedRoots = params.roots.filter(
     (r) => r.role === "primary" || r.role === "writable",
   );
+  const writableRoots = attachedRoots.filter((r) => r.access === "rw");
+  const readOnlyAttachedRoots = attachedRoots.filter((r) => r.access === "ro");
   const nestedRoots = params.roots.filter((r) => r.role === "nested");
   const refRoots = params.roots.filter((r) => r.role === "reference");
 
   const agentInstructionFiles: string[] = [];
+  const formatAttachedRootLine = (root: ThreadEnvironmentRoot): string => {
+    const repo = root.repositoryId
+      ? params.repositoriesById?.get(root.repositoryId)
+      : undefined;
+    const label = sanitizeManifestValue(
+      repo?.name ?? path.basename(root.resolvedRootPath) ?? "root",
+      80,
+    );
+    const kindTag = root.worktreePath
+      ? "git worktree"
+      : root.repoRootPath
+        ? "git repo"
+        : "folder";
+    const branchSuffix = root.worktreeBranch
+      ? ` [branch: ${sanitizeManifestValue(root.worktreeBranch, 80)}]`
+      : "";
+    const agentsMd = detectAgentsMdRelativePath(root.resolvedRootPath);
+    if (agentsMd) {
+      agentInstructionFiles.push(agentsMd);
+    }
+    return `- ${label} (${kindTag}): ${sanitizeManifestValue(root.resolvedRootPath, 240)}${branchSuffix}`;
+  };
+
   if (writableRoots.length > 0) {
     lines.push("");
     lines.push("Writable roots:");
     for (const root of writableRoots) {
-      const repo = root.repositoryId
-        ? params.repositoriesById?.get(root.repositoryId)
-        : undefined;
-      const label = sanitizeManifestValue(
-        repo?.name ?? path.basename(root.resolvedRootPath) ?? "root",
-        80,
-      );
-      const kindTag = root.worktreePath
-        ? "git worktree"
-        : root.repoRootPath
-          ? "git repo"
-          : "folder";
-      const branchSuffix = root.worktreeBranch
-        ? ` [branch: ${sanitizeManifestValue(root.worktreeBranch, 80)}]`
-        : "";
-      lines.push(
-        `- ${label} (${kindTag}): ${sanitizeManifestValue(root.resolvedRootPath, 240)}${branchSuffix}`,
-      );
-      const agentsMd = detectAgentsMdRelativePath(root.resolvedRootPath);
-      if (agentsMd) {
-        agentInstructionFiles.push(agentsMd);
-      }
+      lines.push(formatAttachedRootLine(root));
+    }
+  }
+
+  if (readOnlyAttachedRoots.length > 0) {
+    lines.push("");
+    lines.push("Read-only attached directories:");
+    for (const root of readOnlyAttachedRoots) {
+      lines.push(formatAttachedRootLine(root));
     }
   }
 
   if (nestedRoots.length > 0) {
+    const allNestedReadOnly =
+      params.capabilityProfile === "folder-read" ||
+      nestedRoots.every((r) => r.access === "ro");
     lines.push("");
-    lines.push("Nested Git repositories inside working directory:");
+    lines.push(
+      allNestedReadOnly
+        ? "Nested Git repositories inside working directory (read-only):"
+        : "Nested Git repositories inside working directory:",
+    );
     for (const root of nestedRoots) {
       const repo = root.repositoryId
         ? params.repositoriesById?.get(root.repositoryId)
@@ -190,7 +213,11 @@ export function buildThreadEnvironmentManifest(
     }
   }
 
-  if (writableRoots.length > 0 || nestedRoots.length > 0) {
+  if (
+    writableRoots.length > 0 ||
+    readOnlyAttachedRoots.length > 0 ||
+    nestedRoots.length > 0
+  ) {
     lines.push("");
     lines.push(
       "Run git commands inside the specific repository directory you intend to inspect or modify.",
@@ -229,6 +256,11 @@ export function combinePromptWithEnvironmentManifest(
     return prompt;
   }
   if (prompt.startsWith(RESUMED_CONTEXT_PREFIX)) {
+    const currentMsgMarker = "\n\n[Current message]\n";
+    const markerIdx = prompt.indexOf(currentMsgMarker);
+    if (markerIdx !== -1) {
+      return `${prompt.slice(0, markerIdx)}\n\n${manifest}${prompt.slice(markerIdx)}`;
+    }
     const firstBreak = prompt.indexOf("\n\n");
     if (firstBreak !== -1) {
       return `${prompt.slice(0, firstBreak)}\n\n${manifest}\n\n${prompt.slice(firstBreak + 2)}`;
@@ -236,4 +268,35 @@ export function combinePromptWithEnvironmentManifest(
     return `${prompt}\n\n${manifest}`;
   }
   return `${manifest}\n\n${prompt}`;
+}
+
+/**
+ * Composes fallback conversation history, lead coordinator instructions,
+ * execution environment manifest, and the current user message while strictly
+ * preserving `[Resumed conversation context]` at byte 0 whenever present.
+ */
+export function composePromptWithContextBlocks(params: {
+  readonly prompt: string;
+  readonly fallbackHistorySummary?: string | null;
+  readonly leadPrefix?: string | null;
+  readonly environmentManifest?: string | null;
+}): string {
+  const contextBlocks = [params.leadPrefix, params.environmentManifest].filter(
+    (b): b is string => typeof b === "string" && b.trim().length > 0,
+  );
+  if (params.fallbackHistorySummary) {
+    const middle =
+      contextBlocks.length > 0 ? `\n\n${contextBlocks.join("\n\n")}` : "";
+    return `${RESUMED_CONTEXT_PREFIX}\n${params.fallbackHistorySummary}${middle}\n\n[Current message]\n${params.prompt}`;
+  }
+  if (contextBlocks.length === 0) {
+    return params.prompt;
+  }
+  if (params.leadPrefix && params.leadPrefix.trim().length > 0) {
+    return `${contextBlocks.join("\n\n")}\n\n[User message]\n${params.prompt}`;
+  }
+  return combinePromptWithEnvironmentManifest(
+    params.prompt,
+    params.environmentManifest,
+  );
 }

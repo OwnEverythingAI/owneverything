@@ -17,9 +17,12 @@ import {
   inspectGitRepository,
   listRepositoryWorktrees,
   runGitCommand,
+  verifyWorktreeDotGitPointer,
 } from "./worktree.ts";
 
 export const MAX_DISCOVERED_CHILDREN_PER_PARENT = 25;
+export const MAX_SCANNED_ENTRIES_PER_PARENT = 256;
+export const MAX_GIT_PROBES_PER_PARENT = 64;
 
 const IGNORED_PARENT_CHILD_NAMES = new Set([
   "node_modules",
@@ -50,6 +53,7 @@ export interface DiscoverNestedGitReposResult {
   readonly skippedLinkedWorktrees: readonly string[];
   readonly skippedEscapingGit: readonly string[];
   readonly truncated: boolean;
+  readonly stale?: boolean;
 }
 
 export interface NormalizedGitRemote {
@@ -733,6 +737,8 @@ export async function discoverNestedGitRepositories(params: {
   const skippedLinkedWorktrees: string[] = [];
   const skippedEscapingGit: string[] = [];
   let truncated = false;
+  let scannedEntries = 0;
+  let gitProbeCount = 0;
   const now = new Date().toISOString();
 
   for (const entry of dirEntries) {
@@ -744,8 +750,14 @@ export async function discoverNestedGitRepositories(params: {
         skippedLinkedWorktrees,
         skippedEscapingGit,
         truncated: false,
+        stale: true,
       };
     }
+    if (scannedEntries >= MAX_SCANNED_ENTRIES_PER_PARENT) {
+      truncated = true;
+      break;
+    }
+    scannedEntries += 1;
     if (isIgnoredParentChildDirName(entry.name)) continue;
     if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
 
@@ -775,22 +787,41 @@ export async function discoverNestedGitRepositories(params: {
       continue;
     }
     if (dotGitStat.isFile()) {
-      // Distinguish linked worktrees (valid pointer inside granted folders or to a real repo)
-      // from escaping/malformed .git pointer files.
+      // Distinguish genuine linked worktrees (canonical gitdir pointing inside a
+      // granted source repository's .git/worktrees with valid reverse backlink)
+      // from escaping or malformed .git pointer files.
+      let classifiedAsLinkedWorktree = false;
       try {
         const content = fs.readFileSync(dotGitPath, "utf8").trim();
         const match = /^gitdir:\s*(.+)$/i.exec(content);
         if (match && match[1]) {
-          const resolvedGitDir = path.resolve(realChildPath, match[1].trim());
-          if (resolvedGitDir.includes(`${path.sep}.git${path.sep}worktrees${path.sep}`)) {
-            skippedLinkedWorktrees.push(realChildPath);
-          } else {
-            skippedEscapingGit.push(realChildPath);
+          const realGitDir = fs.realpathSync(
+            path.resolve(realChildPath, match[1].trim()),
+          );
+          const worktreesDir = path.dirname(realGitDir);
+          const commonGitDir = path.dirname(worktreesDir);
+          const sourceRepoCandidate = path.dirname(commonGitDir);
+          if (
+            path.basename(worktreesDir) === "worktrees" &&
+            path.basename(commonGitDir) === ".git"
+          ) {
+            // Verify source repo is granted and pointer backlink is valid.
+            assertGrantedWorkingDir(sourceRepoCandidate, params.grantedFolders);
+            const ptr = verifyWorktreeDotGitPointer(
+              realChildPath,
+              sourceRepoCandidate,
+            );
+            if (ptr.ok) {
+              classifiedAsLinkedWorktree = true;
+            }
           }
-        } else {
-          skippedEscapingGit.push(realChildPath);
         }
       } catch {
+        classifiedAsLinkedWorktree = false;
+      }
+      if (classifiedAsLinkedWorktree) {
+        skippedLinkedWorktrees.push(realChildPath);
+      } else {
         skippedEscapingGit.push(realChildPath);
       }
       continue;
@@ -804,7 +835,10 @@ export async function discoverNestedGitRepositories(params: {
       continue;
     }
 
-    if (discovered.length >= MAX_DISCOVERED_CHILDREN_PER_PARENT) {
+    if (
+      discovered.length >= MAX_DISCOVERED_CHILDREN_PER_PARENT ||
+      gitProbeCount >= MAX_GIT_PROBES_PER_PARENT
+    ) {
       truncated = true;
       break;
     }
@@ -817,6 +851,7 @@ export async function discoverNestedGitRepositories(params: {
       continue;
     }
 
+    gitProbeCount += 1;
     const probe = await inspectGitRepository(
       realChildPath,
       params.grantedFolders,
@@ -874,6 +909,7 @@ export async function discoverNestedGitRepositories(params: {
         skippedLinkedWorktrees,
         skippedEscapingGit,
         truncated: false,
+        stale: true,
       };
     }
 
@@ -887,6 +923,52 @@ export async function discoverNestedGitRepositories(params: {
     const activeWorktreeCount = worktrees.filter(
       (w) => w.realPath !== realChildPath,
     ).length;
+
+    // Final recheck right before committing DB state (guards against grant
+    // revocation, parent folder swap, or concurrent exclusion during async probes).
+    if (!parentIdentityStillValid()) {
+      return {
+        parentCanonicalPath: realParentPath,
+        discovered: [],
+        skippedExcluded,
+        skippedLinkedWorktrees,
+        skippedEscapingGit,
+        truncated: false,
+        stale: true,
+      };
+    }
+    const latestExclusions = await params.store
+      .listParentFolderExclusions({
+        workspaceConnectionId: params.workspaceConnectionId,
+        memberId: params.memberId,
+        parentCanonicalPath: realParentPath,
+      })
+      .catch(() => []);
+    if (latestExclusions.some((e) => e.childCanonicalPath === realChildPath)) {
+      skippedExcluded.push(realChildPath);
+      continue;
+    }
+    const latestTombstone = await params.store.hasCheckoutTombstoneOrArchivedRepo({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: params.memberId,
+      canonicalPath: realChildPath,
+      normalizedRemoteUrl: selectedRemote?.normalized ?? null,
+    });
+    if (latestTombstone.hasDeletedCheckout || latestTombstone.hasArchivedRepo) {
+      skippedExcluded.push(realChildPath);
+      continue;
+    }
+    if (!parentIdentityStillValid()) {
+      return {
+        parentCanonicalPath: realParentPath,
+        discovered: [],
+        skippedExcluded,
+        skippedLinkedWorktrees,
+        skippedEscapingGit,
+        truncated: false,
+        stale: true,
+      };
+    }
 
     const dirName = path.basename(realChildPath) || "Repository";
     const name =

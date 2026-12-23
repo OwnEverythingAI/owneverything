@@ -665,5 +665,80 @@ describe("CodePanel & ADR 0092 / ADR 0101 capability gate", () => {
       />,
     );
     assert.doesNotMatch(localModeHtml, /PR #214/);
+
+    // Root-scoped empty PR cache is authoritative (never leaks clone A's PRs into clone B)
+    // and mismatched branch PRs do not fall back onto another branch.
+    const multiCloneThread = makeThread({
+      id: "th_clones",
+      activeEnvironmentRevisionId: "rev_clones_1",
+      executionPolicy: {
+        ...makeThread().executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+      environmentKind: "granted-folder",
+      environmentConfig: { cwd: "/clone-b", isGitRepo: true, repositoryId: "wrep_shared" },
+      environmentRoots: [
+        {
+          id: "root_clone_b",
+          revisionId: "rev_clones_1",
+          threadId: "th_clones",
+          repositoryId: "wrep_shared",
+          checkoutId: "chk_b",
+          role: "primary",
+          access: "rw",
+          resolvedRootPath: "/clone-b",
+          repoRootPath: "/clone-b",
+          worktreePath: null,
+          worktreeBranch: "feat/clone-b",
+          baseRef: null,
+          managedWorktree: false,
+          worktreeRemovedAt: null,
+        },
+      ],
+    });
+    const cloneBEmptyHtml = renderToStaticMarkup(
+      <CodePanel
+        thread={multiCloneThread}
+        gitStatus={{
+          isGitRepo: true,
+          repoRoot: "/clone-b",
+          worktreePath: null,
+          branch: "feat/clone-b",
+          headSha: "abcdef1234567",
+          isDetached: false,
+          isWorktree: false,
+          truncated: false,
+          files: [],
+        }}
+        githubAppStatus={connectedStatus}
+        githubPrsByThreadRepo={{
+          "th_clones:rev_clones_1:root_clone_b": [],
+          "th_clones:wrep_shared": prMap["th_code_1:wrep_1"]!,
+        }}
+      />,
+    );
+    assert.doesNotMatch(cloneBEmptyHtml, /PR #214/);
+
+    const wrongBranchHtml = renderToStaticMarkup(
+      <CodePanel
+        thread={multiCloneThread}
+        gitStatus={{
+          isGitRepo: true,
+          repoRoot: "/clone-b",
+          worktreePath: null,
+          branch: "feat/other-branch",
+          headSha: "abcdef1234567",
+          isDetached: false,
+          isWorktree: false,
+          truncated: false,
+          files: [],
+        }}
+        githubAppStatus={connectedStatus}
+        githubPrsByThreadRepo={{
+          "th_clones:rev_clones_1:root_clone_b": prMap["th_code_1:wrep_1"]!,
+        }}
+      />,
+    );
+    assert.doesNotMatch(wrongBranchHtml, /PR #214/);
   });
 });

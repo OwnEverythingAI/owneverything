@@ -1372,10 +1372,26 @@ function mapThreadRecord(row: Record<string, unknown>): ThreadRecord {
 }
 
 function normalizeRepoRootRole(raw: unknown): RepoRootRole {
-  if (raw === "writable" || raw === "nested" || raw === "reference") {
+  if (
+    raw === "primary" ||
+    raw === "writable" ||
+    raw === "nested" ||
+    raw === "reference"
+  ) {
     return raw;
   }
-  return "primary";
+  throw new Error(
+    `Invalid persisted thread_environment_roots role '${String(raw)}'`,
+  );
+}
+
+function normalizeRepoRootAccess(raw: unknown): RepoRootAccess {
+  if (raw === "ro" || raw === "rw") {
+    return raw;
+  }
+  throw new Error(
+    `Invalid persisted thread_environment_roots access '${String(raw)}'`,
+  );
 }
 
 const ROOT_ROLE_ORDER_SQL =
@@ -1393,7 +1409,7 @@ function mapThreadEnvironmentRoot(
     checkoutId:
       row["checkout_id"] != null ? String(row["checkout_id"]) : null,
     role: normalizeRepoRootRole(row["role"]),
-    access: (row["access"] === "ro" ? "ro" : "rw") as RepoRootAccess,
+    access: normalizeRepoRootAccess(row["access"]),
     resolvedRootPath: String(row["resolved_root_path"]),
     repoRootPath:
       row["repo_root_path"] != null ? String(row["repo_root_path"]) : null,
@@ -1535,6 +1551,10 @@ function mapProjectDefaultEnvironment(
     memberId: String(row["member_id"] ?? ""),
     projectRecordId: String(row["project_record_id"]),
     environmentId: String(row["environment_id"]),
+    consentedAuthorityFingerprint:
+      row["consented_authority_fingerprint"] != null
+        ? String(row["consented_authority_fingerprint"])
+        : null,
     updatedAt: String(row["updated_at"]),
   };
 }
@@ -2562,13 +2582,35 @@ class SqliteWorkerEngine {
             `);
           }
 
-          const fkViolations = this.#db
-            .prepare("PRAGMA foreign_key_check")
-            .all() as Array<Record<string, unknown>>;
-          if (fkViolations.length > 0) {
-            throw new Error(
-              `SQLite migration v20 foreign_key_check failed with ${fkViolations.length} violation(s)`,
+          const projDefaultCols = new Set(
+            (
+              this.#db
+                .prepare("PRAGMA table_info('project_default_environments')")
+                .all() as Array<{ name: string }>
+            ).map((c) => String(c.name)),
+          );
+          if (!projDefaultCols.has("consented_authority_fingerprint")) {
+            this.#db.exec(
+              "ALTER TABLE project_default_environments ADD COLUMN consented_authority_fingerprint TEXT",
             );
+          }
+
+          const v20Tables = [
+            "thread_environment_roots",
+            "thread_environment_revisions",
+            "managed_worktree_bundles",
+            "managed_worktree_members",
+            "parent_folder_exclusions",
+          ];
+          for (const tbl of v20Tables) {
+            const fkViolations = this.#db
+              .prepare(`PRAGMA foreign_key_check('${tbl}')`)
+              .all() as Array<Record<string, unknown>>;
+            if (fkViolations.length > 0) {
+              throw new Error(
+                `SQLite migration v20 foreign_key_check('${tbl}') failed with ${fkViolations.length} violation(s)`,
+              );
+            }
           }
         } else {
           this.#db.exec(migration.sql);
@@ -2774,6 +2816,16 @@ class SqliteWorkerEngine {
       )
       .run(revisionId, params.primaryRepositoryId, params.threadId);
 
+    if (params.worktreeBundleId) {
+      this.#db
+        .prepare(
+          `UPDATE managed_worktree_bundles
+           SET status = 'active'
+           WHERE id = ? AND thread_id = ? AND status = 'provisioning'`,
+        )
+        .run(params.worktreeBundleId, params.threadId);
+    }
+
     const revRow = this.#db
       .prepare("SELECT * FROM thread_environment_revisions WHERE id = ?")
       .get(revisionId) as Record<string, unknown>;
@@ -2850,6 +2902,18 @@ class SqliteWorkerEngine {
       row["active_environment_revision_id"] != null
         ? String(row["active_environment_revision_id"])
         : null;
+    const activeRevisionRow = activeEnvironmentRevisionId
+      ? (this.#db
+          .prepare(
+            "SELECT selection_json FROM thread_environment_revisions WHERE id = ?",
+          )
+          .get(activeEnvironmentRevisionId) as
+          | { selection_json: string | null }
+          | undefined)
+      : undefined;
+    const activeEnvironmentSelection = parseDraftEnvironmentSelection(
+      activeRevisionRow?.selection_json ?? null,
+    );
     const environmentRoots = activeEnvironmentRevisionId
       ? (
           this.#db
@@ -2979,6 +3043,9 @@ class SqliteWorkerEngine {
         normalizeResolutionState(row["resolution_state"]),
       ),
       activeEnvironmentRevisionId,
+      ...(activeEnvironmentSelection !== null
+        ? { activeEnvironmentSelection }
+        : {}),
       environmentRoots,
       explicitRecords,
       aggregatedWaitingCount:
@@ -4520,11 +4587,21 @@ class SqliteWorkerEngine {
                    AND t.workspace_connection_id = ?
                    AND (tw.member_id = ? OR (? = '' AND tw.member_id IS NULL))
                    AND (
-                     t.primary_repository_id = ?
-                     OR EXISTS (
-                       SELECT 1 FROM thread_environment_roots r
-                       WHERE r.thread_id = t.id
-                         AND (r.checkout_id = ? OR (? != '' AND r.repository_id = ?))
+                     (
+                       t.active_environment_revision_id IS NOT NULL
+                       AND EXISTS (
+                         SELECT 1 FROM thread_environment_roots r
+                         WHERE r.revision_id = t.active_environment_revision_id
+                           AND (
+                             r.checkout_id = ?
+                             OR (r.checkout_id IS NULL AND ? != '' AND r.repository_id = ?)
+                           )
+                       )
+                     )
+                     OR (
+                       t.active_environment_revision_id IS NULL
+                       AND ? != ''
+                       AND t.primary_repository_id = ?
                      )
                    )
                )
@@ -4535,8 +4612,9 @@ class SqliteWorkerEngine {
               workspaceConnectionId,
               memberId,
               memberId,
-              repositoryId,
               checkoutId,
+              repositoryId,
+              repositoryId,
               repositoryId,
               repositoryId,
             );
@@ -9234,6 +9312,17 @@ class SqliteWorkerEngine {
               p.workspaceConnectionId,
               p.memberId,
             );
+          if (
+            (p as { readonly invalidateProjectDefaults?: boolean })
+              .invalidateProjectDefaults === true
+          ) {
+            this.#db
+              .prepare(
+                `DELETE FROM project_default_environments
+                 WHERE workspace_connection_id = ? AND member_id = ? AND environment_id = ?`,
+              )
+              .run(p.workspaceConnectionId, p.memberId, p.environmentId);
+          }
           const updated = this.#db
             .prepare("SELECT * FROM workspace_environments WHERE id = ?")
             .get(p.environmentId) as Record<string, unknown>;
@@ -9282,6 +9371,17 @@ class SqliteWorkerEngine {
               )
               .run(p.workspaceConnectionId, p.memberId, p.environmentId);
           }
+          if (
+            (p as { readonly invalidateProjectDefaults?: boolean })
+              .invalidateProjectDefaults === true
+          ) {
+            this.#db
+              .prepare(
+                `DELETE FROM project_default_environments
+                 WHERE workspace_connection_id = ? AND member_id = ? AND environment_id = ?`,
+              )
+              .run(p.workspaceConnectionId, p.memberId, p.environmentId);
+          }
           const updated = this.#db
             .prepare("SELECT * FROM workspace_environments WHERE id = ?")
             .get(p.environmentId) as Record<string, unknown>;
@@ -9310,6 +9410,7 @@ class SqliteWorkerEngine {
           readonly memberId: string;
           readonly projectRecordId: string;
           readonly environmentId: string | null;
+          readonly consentedAuthorityFingerprint?: string | null;
         };
         const ts = nowIso();
         return this.#withTx(() => {
@@ -9322,19 +9423,27 @@ class SqliteWorkerEngine {
               .run(p.workspaceConnectionId, p.memberId, p.projectRecordId);
             return null;
           }
+          const fingerprint =
+            typeof p.consentedAuthorityFingerprint === "string" &&
+            p.consentedAuthorityFingerprint.trim()
+              ? p.consentedAuthorityFingerprint.trim()
+              : null;
           this.#db
             .prepare(
               `INSERT INTO project_default_environments
-               (workspace_connection_id, member_id, project_record_id, environment_id, updated_at)
-               VALUES (?, ?, ?, ?, ?)
+               (workspace_connection_id, member_id, project_record_id, environment_id, consented_authority_fingerprint, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(workspace_connection_id, member_id, project_record_id)
-               DO UPDATE SET environment_id = excluded.environment_id, updated_at = excluded.updated_at`,
+               DO UPDATE SET environment_id = excluded.environment_id,
+                             consented_authority_fingerprint = excluded.consented_authority_fingerprint,
+                             updated_at = excluded.updated_at`,
             )
             .run(
               p.workspaceConnectionId,
               p.memberId,
               p.projectRecordId,
               p.environmentId,
+              fingerprint,
               ts,
             );
           const row = this.#db
@@ -9481,8 +9590,18 @@ class SqliteWorkerEngine {
              LIMIT 1`,
           )
           .get(workspaceConnectionId, memberId, canonicalPath);
-        const archivedForRemote =
+        const activeForRemote =
           normalizedRemoteUrl !== null
+            ? this.#db
+                .prepare(
+                  `SELECT 1 FROM workspace_repositories
+                   WHERE workspace_connection_id = ? AND normalized_remote_url = ? AND archived_at IS NULL
+                   LIMIT 1`,
+                )
+                .get(workspaceConnectionId, normalizedRemoteUrl)
+            : undefined;
+        const archivedForRemote =
+          normalizedRemoteUrl !== null && !activeForRemote
             ? this.#db
                 .prepare(
                   `SELECT 1 FROM workspace_repositories
@@ -9734,6 +9853,16 @@ class SqliteWorkerEngine {
           )
           .all(bundleId) as Array<Record<string, unknown>>;
         return mapManagedWorktreeBundle(bundleRow, memberRows);
+      }
+
+      case "is_managed_worktree_bundle_referenced": {
+        const bundleId = String(params["bundleId"]);
+        const row = this.#db
+          .prepare(
+            "SELECT 1 FROM thread_environment_revisions WHERE worktree_bundle_id = ? LIMIT 1",
+          )
+          .get(bundleId);
+        return Boolean(row);
       }
 
       case "list_managed_worktree_bundles": {

@@ -487,5 +487,60 @@ describe("ADR 0098 named workspace environments helpers", () => {
     );
     assert.equal(diff.isEscalation, true);
     assert.ok(diff.reasons.some((r) => r.includes("/tmp/b")));
+
+    // Primary is normalized to index 0 of writableRepositoryIds
+    const normalizedOrder = validateWorkspaceEnvironmentInput({
+      name: "Ordered stack",
+      runtimeKind: "git-worktree",
+      primaryRepositoryId: repoB.id,
+      writableRepositoryIds: [repoA.id, repoB.id],
+      activeRepositories,
+    });
+    assert.deepEqual(normalizedOrder.writableRepositoryIds, [repoB.id, repoA.id]);
+
+    // Overlapping parent folder + child repo paths are rejected on save
+    assert.throws(
+      () =>
+        validateWorkspaceEnvironmentInput({
+          name: "Overlap",
+          runtimeKind: "local-folder",
+          writableRepositoryIds: [parentFolder.id, repoA.id],
+          activeRepositories,
+          activeRepositoryPaths: new Map([
+            [parentFolder.id, ["/workspace"]],
+            [repoA.id, ["/workspace/repo-a"]],
+          ]),
+        }),
+      (err: unknown) =>
+        err instanceof EnvironmentValidationError &&
+        err.code === "INVALID_ENVIRONMENT",
+    );
+
+    // Automation gate fails closed when writable repository is unknown/missing
+    const unknownRepoEnv = {
+      ...singleEnv,
+      primaryRepositoryId: "repo_deleted_missing",
+      writableRepositoryIds: ["repo_deleted_missing"],
+    };
+    assert.equal(
+      isAutomationSupportedEnvironment(unknownRepoEnv, activeRepositories)
+        .supported,
+      false,
+    );
+
+    // Custom git-worktree environment cannot silently downgrade to direct checkout
+    assert.throws(
+      () =>
+        assertThreadSelectionCompatibleWithEnvironment({
+          env: singleEnv,
+          environmentKind: "granted-folder",
+          primaryRepositoryId: repoA.id,
+          writableRepositoryIds: [repoA.id],
+          referenceRepositoryIds: [],
+        }),
+      (err: unknown) =>
+        err instanceof EnvironmentValidationError &&
+        err.code === "INVALID_ENVIRONMENT",
+    );
   });
 });

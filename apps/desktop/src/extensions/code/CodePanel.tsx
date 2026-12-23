@@ -388,10 +388,28 @@ export function CodePanel({
   const activeOnInspectWorktree = activeChangeSet?.onInspectWorktree;
   const activeOnRemoveWorktree = activeChangeSet?.onRemoveWorktree;
 
-  // Cancel any open confirmation modal if the user switches changeSet/thread/revision
+  const [worktreeInspectedTarget, setWorktreeInspectedTarget] = useState<{
+    readonly threadId: string;
+    readonly environmentRevisionId: string | null;
+    readonly rootId: string | null;
+  } | null>(null);
+  const worktreeInspectSeqRef = useRef(0);
+
+  const resetWorktreeModalState = () => {
+    worktreeInspectSeqRef.current += 1;
+    setWorktreeModalContext(null);
+    setWorktreeInspection(null);
+    setWorktreeInspectedTarget(null);
+    setWorktreeLoading(false);
+    setWorktreeError(null);
+    setForceRemoveConfirmed(false);
+  };
+
+  // Cancel any open confirmation modal & drop pending inspection results if
+  // the user switches changeSet/thread/revision.
   useEffect(() => {
     setRevertTarget(null);
-    setWorktreeModalContext(null);
+    resetWorktreeModalState();
   }, [activeChangeSet?.key, activeThread.id, activeRevisionId]);
 
   const onRefreshRef = useRef(activeOnRefresh);
@@ -435,6 +453,8 @@ export function CodePanel({
   }, [
     eligible,
     worktreeRemovedAt,
+    activeChangeSet?.key,
+    activeRevisionId,
     activeThread.id,
     activeThread.status,
     activeThread.lastSeq,
@@ -488,29 +508,41 @@ export function CodePanel({
           r.matchedLocalRepositoryId === activeChangeSet.repositoryId,
       ) ?? null)
     : null;
-  const prLookupCandidates: readonly string[] = [
-    ...(activeRootId ? [buildChangeSetKey(activeThread.id, activeRootId)] : []),
-    buildChangeSetKey(activeThread.id, activeChangeSet.repositoryId),
-    ...(matchedGitHubRepo &&
-    matchedGitHubRepo.id !== activeChangeSet.repositoryId
-      ? [buildChangeSetKey(activeThread.id, matchedGitHubRepo.id)]
-      : []),
-  ];
   const rawPrBadges: readonly DesktopGitHubPrBadge[] = githubSyncActive &&
     githubPrsByThreadRepo
     ? (() => {
-        for (const candidate of prLookupCandidates) {
-          const hit = githubPrsByThreadRepo[candidate];
-          if (hit && hit.length > 0) return hit;
+        if (activeRootId) {
+          // For root-aware views, check revision+root and root keys first and treat
+          // an existing empty array as authoritative (never leaking another clone's PRs).
+          if (activeRevisionId) {
+            const revRootKey = `${activeThread.id}:${activeRevisionId}:${activeRootId}`;
+            if (revRootKey in githubPrsByThreadRepo) {
+              return githubPrsByThreadRepo[revRootKey] ?? [];
+            }
+          }
+          const rootKey = buildChangeSetKey(activeThread.id, activeRootId);
+          if (rootKey in githubPrsByThreadRepo) {
+            return githubPrsByThreadRepo[rootKey] ?? [];
+          }
+        }
+        const fallbackCandidates: readonly string[] = [
+          buildChangeSetKey(activeThread.id, activeChangeSet.repositoryId),
+          ...(matchedGitHubRepo &&
+          matchedGitHubRepo.id !== activeChangeSet.repositoryId
+            ? [buildChangeSetKey(activeThread.id, matchedGitHubRepo.id)]
+            : []),
+        ];
+        for (const candidate of fallbackCandidates) {
+          if (candidate in githubPrsByThreadRepo) {
+            return githubPrsByThreadRepo[candidate] ?? [];
+          }
         }
         return [];
       })()
     : [];
-  const activePrBadges = branch
+  const visiblePrBadges = branch
     ? rawPrBadges.filter((pr) => pr.headRef === branch)
     : rawPrBadges;
-  const visiblePrBadges =
-    activePrBadges.length > 0 ? activePrBadges : rawPrBadges;
 
   async function handleSyncPr() {
     if (!onSyncThreadGitHubPr || !branch || prSyncBusy) return;
@@ -533,21 +565,34 @@ export function CodePanel({
 
   async function openWorktreeModal() {
     if (!activeOnInspectWorktree) return;
-    setWorktreeModalContext({
+    const seq = ++worktreeInspectSeqRef.current;
+    const target = {
       threadId: activeThread.id,
       environmentRevisionId: activeRevisionId,
       rootId: activeRootId,
-    });
+    };
+    setWorktreeModalContext(target);
+    setWorktreeInspection(null);
+    setWorktreeInspectedTarget(null);
     setWorktreeLoading(true);
     setWorktreeError(null);
     setForceRemoveConfirmed(false);
     try {
       const inspected = await activeOnInspectWorktree();
+      if (worktreeInspectSeqRef.current !== seq) {
+        return;
+      }
       setWorktreeInspection(inspected);
+      setWorktreeInspectedTarget(target);
     } catch (err) {
+      if (worktreeInspectSeqRef.current !== seq) {
+        return;
+      }
       setWorktreeError(formatIpcError(err, "Failed to inspect worktree"));
     } finally {
-      setWorktreeLoading(false);
+      if (worktreeInspectSeqRef.current === seq) {
+        setWorktreeLoading(false);
+      }
     }
   }
 
@@ -572,16 +617,26 @@ export function CodePanel({
     }
   }
 
+  const inspectionMatchesActiveTarget = Boolean(
+    worktreeInspection &&
+      worktreeModalContext &&
+      worktreeInspectedTarget &&
+      worktreeModalContext.threadId === activeThread.id &&
+      worktreeModalContext.environmentRevisionId === activeRevisionId &&
+      worktreeModalContext.rootId === activeRootId &&
+      worktreeInspectedTarget.threadId === worktreeModalContext.threadId &&
+      worktreeInspectedTarget.environmentRevisionId ===
+        worktreeModalContext.environmentRevisionId &&
+      worktreeInspectedTarget.rootId === worktreeModalContext.rootId,
+  );
+
   async function handleRemoveWorktree() {
-    if (!activeOnRemoveWorktree || !worktreeInspection || !worktreeModalContext) {
-      return;
-    }
     if (
-      worktreeModalContext.threadId !== activeThread.id ||
-      worktreeModalContext.environmentRevisionId !== activeRevisionId ||
-      worktreeModalContext.rootId !== activeRootId
+      !activeOnRemoveWorktree ||
+      !worktreeInspection ||
+      !inspectionMatchesActiveTarget
     ) {
-      setWorktreeModalContext(null);
+      resetWorktreeModalState();
       return;
     }
     const requiresForce = !worktreeInspection.safeToRemove;
@@ -590,7 +645,7 @@ export function CodePanel({
     setWorktreeError(null);
     try {
       await activeOnRemoveWorktree(requiresForce);
-      setWorktreeModalContext(null);
+      resetWorktreeModalState();
     } catch (err) {
       setWorktreeError(formatIpcError(err, "Failed to remove worktree"));
     } finally {
@@ -1042,7 +1097,7 @@ export function CodePanel({
               <button
                 type="button"
                 className="btn"
-                onClick={() => setWorktreeModalContext(null)}
+                onClick={resetWorktreeModalState}
               >
                 Close
               </button>
@@ -1150,16 +1205,17 @@ export function CodePanel({
                 type="button"
                 className="btn"
                 disabled={worktreeLoading}
-                onClick={() => setWorktreeModalContext(null)}
+                onClick={resetWorktreeModalState}
               >
                 Keep worktree
               </button>
-              {worktreeInspection?.owned && (
+              {worktreeInspection?.owned && inspectionMatchesActiveTarget && (
                 <button
                   type="button"
                   className="btn danger"
                   disabled={
                     worktreeLoading ||
+                    !inspectionMatchesActiveTarget ||
                     (!worktreeInspection.safeToRemove && !forceRemoveConfirmed)
                   }
                   onClick={() => void handleRemoveWorktree()}

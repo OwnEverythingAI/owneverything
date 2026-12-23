@@ -1544,6 +1544,7 @@ export class ThreadStore {
     readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
     readonly maxLocalApprovalMode?: LocalApprovalMode;
     readonly workspaceAuthorityOverride?: WorkspaceAuthorityPolicy | null;
+    readonly invalidateProjectDefaults?: boolean;
   }): Promise<WorkspaceEnvironment | null> {
     return this.#call("update_workspace_environment", params);
   }
@@ -1572,6 +1573,7 @@ export class ThreadStore {
     readonly memberId: string;
     readonly projectRecordId: string;
     readonly environmentId: string | null;
+    readonly consentedAuthorityFingerprint?: string | null;
   }): Promise<ProjectDefaultEnvironment | null> {
     return this.#call("set_project_default_environment", params);
   }
@@ -1686,6 +1688,10 @@ export class ThreadStore {
     bundleId: string,
   ): Promise<ManagedWorktreeBundle | null> {
     return this.#call("get_managed_worktree_bundle", { bundleId });
+  }
+
+  isManagedWorktreeBundleReferenced(bundleId: string): Promise<boolean> {
+    return this.#call("is_managed_worktree_bundle_referenced", { bundleId });
   }
 
   listManagedWorktreeBundles(params?: {

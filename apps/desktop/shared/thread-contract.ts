@@ -336,6 +336,8 @@ export interface ProjectDefaultEnvironment {
   readonly memberId: string;
   readonly projectRecordId: string;
   readonly environmentId: string;
+  readonly consentedAuthorityFingerprint?: string | null;
+  readonly currentAuthorityFingerprint?: string | null;
   readonly updatedAt: string;
 }
 
@@ -1008,6 +1010,7 @@ export interface ThreadSummary {
   readonly resolutionState?: ThreadResolutionState;
   readonly childOutcome?: ChildOutcomeSummary | null;
   readonly activeEnvironmentRevisionId?: string | null;
+  readonly activeEnvironmentSelection?: DraftEnvironmentSelection | null;
   readonly environmentRoots?: readonly ThreadEnvironmentRoot[];
   readonly explicitRecords?: readonly ThreadRecord[];
   readonly aggregatedWaitingCount?: number;

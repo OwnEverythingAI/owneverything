@@ -201,26 +201,60 @@ export function resolveWritableRepositoriesForThread(
   if (thread.environmentKind === "workspace-only") return [];
   if (thread.environmentConfig["zeroPrimary"] === true) return [];
   const ids: string[] = [];
-  if (thread.environmentRoots && thread.environmentRoots.length > 0) {
-    for (const r of thread.environmentRoots) {
-      if (
-        (r.role === "primary" || r.role === "writable") &&
-        r.repositoryId
-      ) {
-        ids.push(r.repositoryId);
+  const selection = thread.activeEnvironmentSelection;
+  const isWorktreeBundle =
+    typeof thread.environmentConfig["worktreeBundleId"] === "string" &&
+    thread.environmentConfig["worktreeBundleId"].trim().length > 0;
+  // Prefer the committed revision's logical selection snapshot when available
+  // (critical for parent-folder worktree bundles, whose execution roots are
+  // expanded child Git repos rather than the selected parent folder).
+  if (selection?.mode === "repos") {
+    if (
+      Array.isArray(selection.writableRepositoryIds) &&
+      selection.writableRepositoryIds.length > 0
+    ) {
+      for (const id of selection.writableRepositoryIds) {
+        if (typeof id === "string" && id.trim()) ids.push(id.trim());
       }
+    } else if (selection.primaryRepositoryId) {
+      ids.push(selection.primaryRepositoryId);
     }
-  } else if (Array.isArray(thread.environmentConfig["writableRepositoryIds"])) {
-    for (const id of thread.environmentConfig["writableRepositoryIds"]) {
-      if (typeof id === "string" && id.trim()) ids.push(id.trim());
+  } else if (isWorktreeBundle) {
+    if (Array.isArray(thread.environmentConfig["writableRepositoryIds"])) {
+      for (const id of thread.environmentConfig["writableRepositoryIds"]) {
+        if (typeof id === "string" && id.trim()) ids.push(id.trim());
+      }
+    } else if (
+      typeof thread.environmentConfig["repositoryId"] === "string" &&
+      thread.environmentConfig["repositoryId"].trim()
+    ) {
+      ids.push(thread.environmentConfig["repositoryId"].trim());
     }
   }
-  const primary = resolvePrimaryRepositoryForThread(
-    thread,
-    workspaceRepositories,
-  );
-  if (primary && !ids.includes(primary.repository.id)) {
-    ids.unshift(primary.repository.id);
+  if (ids.length === 0) {
+    if (thread.environmentRoots && thread.environmentRoots.length > 0) {
+      for (const r of thread.environmentRoots) {
+        if (
+          (r.role === "primary" || r.role === "writable") &&
+          r.repositoryId
+        ) {
+          ids.push(r.repositoryId);
+        }
+      }
+    } else if (Array.isArray(thread.environmentConfig["writableRepositoryIds"])) {
+      for (const id of thread.environmentConfig["writableRepositoryIds"]) {
+        if (typeof id === "string" && id.trim()) ids.push(id.trim());
+      }
+    }
+  }
+  if (ids.length === 0) {
+    const primary = resolvePrimaryRepositoryForThread(
+      thread,
+      workspaceRepositories,
+    );
+    if (primary) {
+      ids.push(primary.repository.id);
+    }
   }
   const seen = new Set<string>();
   const out: WorkspaceRepositoryWithCheckout[] = [];

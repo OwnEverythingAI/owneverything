@@ -932,37 +932,77 @@ export class DesktopGitHubClient {
       };
     }
 
-    const matchedRepo = status.repositories.find((item) => {
-      if (requestedGitHubRepoId) {
-        if (item.id === requestedGitHubRepoId) {
-          return true;
-        }
-      }
-      if (threadCtx?.repositoryId) {
-        if (item.matchedLocalRepositoryId === threadCtx.repositoryId) {
-          return true;
-        }
-      }
-      if (requestedRepoId) {
-        if (
-          item.id === requestedRepoId ||
-          item.matchedLocalRepositoryId === requestedRepoId
-        ) {
-          return true;
-        }
-      }
-      if (
-        threadCtx?.externalRepoFullName &&
+    // Resolve the external GitHub repository strictly from the authorized local
+    // root first (never letting an unrelated repo earlier in status.repositories win).
+    let matchedRepo = null as (typeof status.repositories)[number] | null;
+    if (threadCtx) {
+      const localMatched = threadCtx.repositoryId
+        ? status.repositories.filter(
+            (item) => item.matchedLocalRepositoryId === threadCtx.repositoryId,
+          )
+        : [];
+      const fullNameMatched =
+        localMatched.length === 0 &&
+        threadCtx.externalRepoFullName &&
         (!threadCtx.scmHost ||
           threadCtx.scmHost.trim().toLowerCase() === "github.com")
-      ) {
-        return (
-          item.fullName.toLowerCase() ===
-          threadCtx.externalRepoFullName.toLowerCase()
+          ? status.repositories.filter(
+              (item) =>
+                item.fullName.toLowerCase() ===
+                threadCtx.externalRepoFullName!.toLowerCase(),
+            )
+          : [];
+      const authorizedCandidates =
+        localMatched.length > 0 ? localMatched : fullNameMatched;
+
+      if (requestedGitHubRepoId) {
+        const explicitMatch = authorizedCandidates.find(
+          (item) => item.id === requestedGitHubRepoId,
         );
+        if (!explicitMatch) {
+          return {
+            workspaceConnectionId,
+            threadId,
+            repositoryId: requestedRepoId,
+            headRef,
+            syncedCount: 0,
+            pullRequests: [],
+            available: true,
+            message:
+              "Requested GitHub repository does not match the thread's authorized local repository.",
+          };
+        }
+        matchedRepo = explicitMatch;
+      } else if (authorizedCandidates.length === 1) {
+        matchedRepo = authorizedCandidates[0]!;
+      } else if (authorizedCandidates.length > 1) {
+        return {
+          workspaceConnectionId,
+          threadId,
+          repositoryId: requestedRepoId,
+          headRef,
+          syncedCount: 0,
+          pullRequests: [],
+          available: true,
+          message:
+            "Multiple GitHub repositories match this local repository; specify githubRepositoryId.",
+        };
       }
-      return false;
-    });
+    } else {
+      if (requestedGitHubRepoId) {
+        matchedRepo =
+          status.repositories.find(
+            (item) => item.id === requestedGitHubRepoId,
+          ) ?? null;
+      } else if (requestedRepoId) {
+        matchedRepo =
+          status.repositories.find(
+            (item) =>
+              item.matchedLocalRepositoryId === requestedRepoId ||
+              item.id === requestedRepoId,
+          ) ?? null;
+      }
+    }
 
     if (!matchedRepo || !matchedRepo.enabled || !matchedRepo.installationId) {
       return {

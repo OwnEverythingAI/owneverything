@@ -864,7 +864,13 @@ export async function evaluateClaudeCanUseTool(params: {
     if (res.input?.["scope"] === "session") {
       if (
         CLAUDE_FOLDER_WRITE_TOOLS.has(toolName) &&
-        isWriteFolderToolContained(toolName, input, options, cwd)
+        isWriteFolderToolContained(
+          toolName,
+          input,
+          options,
+          cwd,
+          allowedWriteRoots,
+        )
       ) {
         params.sessionApprovedEditTools?.add(toolName);
       }
@@ -2407,12 +2413,18 @@ export class ClaudeCodeDriver implements ProviderDriver {
         hasMcpServer,
       );
 
+      const resolvedCwd = path.resolve(params.cwd);
       const extraClaudeDirs = Array.from(
         new Set([
           ...(params.writableRoots ?? []),
           ...(params.readableRoots ?? []),
         ]),
-      ).filter((dir) => dir && dir !== params.cwd);
+      ).filter(
+        (dir) =>
+          typeof dir === "string" &&
+          dir.trim().length > 0 &&
+          !isPathContainedWithin(path.resolve(dir), resolvedCwd),
+      );
 
       const sdkOptions: ClaudeSdkOptions = {
         cwd: params.cwd,

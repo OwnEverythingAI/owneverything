@@ -11,7 +11,7 @@
     "build:local-web": "pnpm --filter @owneverything/web build && node ../web/scripts/build-migrate.mjs && node -e \"import('node:fs').then(fs => { fs.rmSync('dist-local-web', { recursive: true, force: true }); fs.mkdirSync('dist-local-web', { recursive: true }); fs.cpSync('../web/.output', 'dist-local-web/.output', { recursive: true, dereference: true }); fs.cpSync('../web/.output-migrate', 'dist-local-web/.output-migrate', { recursive: true, dereference: true }); })\"",
     "fetch:node": "node scripts/fetch-node-runtime.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --import tsx --test 'sidecar/**/*.test.ts' 'src/**/*.test.ts' 'scripts/*.test.mjs'"
+    "test": "node --import tsx --test 'sidecar/**/*.test.ts' 'src/**/*.test.ts' 'src/**/*.test.tsx' 'scripts/*.test.mjs'"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.29.0",

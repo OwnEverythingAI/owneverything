@@ -13,6 +13,7 @@ import { ContextRail } from "./components/ContextRail.tsx";
 import {
   Sidebar,
   buildSidebarSections,
+  resolveWritableRepositoriesForThread,
   type SidebarWorkspaceOption,
 } from "./components/Sidebar.tsx";
 import {
@@ -24,6 +25,7 @@ import {
   correlateBatchChildrenToSuggestions,
   parseAssistantCoordinatorSegments,
   resolveStartedChildrenForSuggestions,
+  resolveSubthreadItemPlan,
   type ThreadCanvasProps,
 } from "./components/ThreadCanvas.tsx";
 import { createCockpitStore, type CockpitTransport } from "./store/cockpitStore.ts";
@@ -2725,5 +2727,154 @@ describe("M4B: Coordinator Lead UI, Brief, ADR 0096 Gate & Resolve/Reopen Lifecy
     assert.match(cardHtml, /1 started · 1 remaining/);
     assert.match(cardHtml, /Prompt X/);
     assert.match(cardHtml, /Start 1 subthread/);
+  });
+
+  it("rejects mixed git+folder worktree downgrade, resolves environmentId preview/spec consistently, and preserves logical parent-folder bundle selection", () => {
+    const gitRepoA = makeM4BRepo("repo_a", "core", "core", "/tmp/core");
+    const plainFolderB: WorkspaceRepositoryWithCheckout = {
+      ...makeM4BRepo("repo_plain", "docs", "docs", "/tmp/docs"),
+      repository: {
+        ...makeM4BRepo("repo_plain", "docs", "docs", "/tmp/docs").repository,
+        kind: "folder",
+        normalizedRemoteUrl: null,
+        scmHost: null,
+        externalRepoFullName: null,
+      },
+    };
+    const parentFolder: WorkspaceRepositoryWithCheckout = {
+      ...makeM4BRepo("repo_parent", "Stack", "stack", "/tmp/stack"),
+      repository: {
+        ...makeM4BRepo("repo_parent", "Stack", "stack", "/tmp/stack").repository,
+        kind: "folder",
+        normalizedRemoteUrl: null,
+        scmHost: null,
+        externalRepoFullName: null,
+      },
+      nestedRepositoryIds: ["repo_a"],
+    };
+    const localEnv = {
+      id: "env_local_stack",
+      workspaceConnectionId: "ws_m4b",
+      memberId: "mem_1",
+      source: "custom" as const,
+      name: "Direct Stack",
+      description: null,
+      runtimeKind: "local-folder" as const,
+      primaryRepositoryId: "repo_a",
+      writableRepositoryIds: ["repo_a"],
+      referenceRepositoryIds: ["repo_plain"],
+      defaultLocalApprovalMode: "standard" as const,
+      maxLocalApprovalMode: "accept-edits" as const,
+      archivedAt: null,
+      createdAt: "2026-12-23T00:00:00.000Z",
+      updatedAt: "2026-12-23T00:00:00.000Z",
+    };
+
+    // 1. Mixed [Git A, plain folder B] with useWorktree:true + accept-edits MUST NOT silently downgrade
+    const mixedPlan = resolveSubthreadItemPlan({
+      item: {
+        id: "mixed-wt",
+        title: "Mixed worktree",
+        description: "Edit both targets",
+        prompt: "Edit both",
+        repositoryId: "repo_a",
+        writableRepositoryIds: ["repo_a", "repo_plain"],
+        useWorktree: true,
+        localApprovalMode: "accept-edits",
+      },
+      index: 0,
+      workspaceRepositories: [gitRepoA, plainFolderB],
+      workspaceEnvironments: [localEnv],
+      safeBatchPrefix: "test",
+    });
+    assert.ok(mixedPlan.invalidReason);
+    assert.equal(mixedPlan.spec, null);
+
+    // 2. Named environmentId resolves name + writable + ref labels and omits useWorktree when unset
+    const envPlan = resolveSubthreadItemPlan({
+      item: {
+        id: "env-child",
+        title: "Named env child",
+        description: "Inspect named stack",
+        prompt: "Inspect stack",
+        environmentId: "env_local_stack",
+      },
+      index: 1,
+      workspaceRepositories: [gitRepoA, plainFolderB],
+      workspaceEnvironments: [localEnv],
+      safeBatchPrefix: "test",
+    });
+    assert.equal(envPlan.invalidReason, null);
+    assert.equal(envPlan.environmentName, "Direct Stack");
+    assert.deepEqual(envPlan.writableLabels, ["core"]);
+    assert.deepEqual(envPlan.referenceTags, ["docs"]);
+    assert.equal(envPlan.isWorktree, false);
+    assert.equal(envPlan.spec?.environmentId, "env_local_stack");
+    assert.equal("useWorktree" in (envPlan.spec ?? {}), false);
+
+    // 3. Conflicting environmentId + explicit repositoryId is invalid
+    const conflictPlan = resolveSubthreadItemPlan({
+      item: {
+        id: "conflict-child",
+        title: "Conflict",
+        description: "Conflicting fields",
+        prompt: "Bad",
+        environmentId: "env_local_stack",
+        repositoryId: "repo_plain",
+      },
+      index: 2,
+      workspaceRepositories: [gitRepoA, plainFolderB],
+      workspaceEnvironments: [localEnv],
+      safeBatchPrefix: "test",
+    });
+    assert.ok(conflictPlan.invalidReason);
+    assert.equal(conflictPlan.spec, null);
+
+    // 4. Parent-folder bundle thread resolves logical parent folder from activeEnvironmentSelection
+    const bundleThread: ThreadSummary = {
+      ...makeM4BThread({ id: "th_bundle_parent", title: "Stack bundle" }),
+      environmentKind: "git-worktree",
+      environmentConfig: {
+        environmentId: "env_stack_wt",
+        worktreeBundleId: "wb-1",
+        worktreeBundleDir: "/app/worktree-bundles/th_bundle_parent/wb-1",
+        cwd: "/app/worktree-bundles/th_bundle_parent/wb-1",
+      },
+      activeEnvironmentSelection: {
+        mode: "repos",
+        environmentId: "env_stack_wt",
+        primaryRepositoryId: "repo_parent",
+        writableRepositoryIds: ["repo_parent"],
+        referenceRepositoryIds: [],
+        worktree: true,
+      },
+      environmentRoots: [
+        {
+          id: "root_child_a",
+          revisionId: "rev_1",
+          threadId: "th_bundle_parent",
+          repositoryId: "repo_a",
+          checkoutId: "chk_a",
+          role: "primary",
+          access: "rw",
+          resolvedRootPath: "/app/worktree-bundles/th_bundle_parent/wb-1/core",
+          repoRootPath: "/tmp/core",
+          worktreePath: "/app/worktree-bundles/th_bundle_parent/wb-1/core",
+          worktreeBranch: "oe/stack",
+          baseRef: null,
+          managedWorktree: true,
+          worktreeRemovedAt: null,
+          worktreeBundleMemberId: "wbm-1",
+        },
+      ],
+    };
+    const resolvedWritables = resolveWritableRepositoriesForThread(
+      bundleThread,
+      [parentFolder, gitRepoA, plainFolderB],
+    );
+    assert.deepEqual(
+      resolvedWritables.map((r) => r.repository.id),
+      ["repo_parent"],
+    );
   });
 });

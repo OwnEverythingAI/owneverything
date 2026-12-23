@@ -1574,6 +1574,28 @@ export async function inspectGrantedWorktree(
     };
   }
 
+  if (target.exists) {
+    const ptrCheck = verifyWorktreeDotGitPointer(
+      req.worktreePath,
+      repoInfo.repoRoot,
+    );
+    if (!ptrCheck.ok) {
+      return {
+        owned: false,
+        exists: true,
+        repoRoot: repoInfo.repoRoot,
+        worktreePath: target.resolvedPath,
+        branchName: null,
+        dirtyCount: 0,
+        untrackedCount: 0,
+        unmergedCommitCount: 0,
+        unmergedCommits: [],
+        safeToRemove: false,
+        warnings: [ptrCheck.reason],
+      };
+    }
+  }
+
   if (!target.exists) {
     return {
       owned: true,
@@ -1756,6 +1778,14 @@ export async function removeGrantedWorktree(
         out.stderr || out.stdout || `git worktree remove failed (${out.code})`,
       );
     }
+  } else if (req.skipPrune) {
+    // Missing directory with skipPrune: deregister ONLY this specific worktree
+    // without running repository-wide `git worktree prune --expire=now`.
+    await runGitCommand(
+      inspection.repoRoot,
+      ["worktree", "remove", "--force", "--", inspection.worktreePath],
+      { allowedRoots: req.grantedFolders },
+    ).catch(() => undefined);
   }
 
   if (!req.skipPrune) {
@@ -1799,14 +1829,142 @@ export async function removeGrantedWorktree(
 }
 
 /**
- * Verifies that a linked worktree's `.git` pointer file is a regular (non-symlink)
- * file whose `gitdir:` target resolves strictly inside `<realRepoRoot>/.git/worktrees/`.
- * Called before host-mediated Git operations on managed worktrees (ADR 0101 §4).
+ * Atomically deletes `refs/heads/<branchName>` ONLY if the branch is not checked
+ * out in any registered worktree AND its current ref value matches `expectedSha`.
+ * Uses `git update-ref -d <ref> <oldoid>` so a concurrent commit cannot be lost.
+ */
+export async function deleteBranchIfAtSha(params: {
+  readonly repoDir: string;
+  readonly branchName: string;
+  readonly expectedSha: string;
+  readonly grantedFolders: readonly string[];
+}): Promise<{ readonly deleted: boolean; readonly reason?: string }> {
+  const safeBranch = validateBranchOrRef(params.branchName, "branchName");
+  const expectedSha = params.expectedSha.trim();
+  if (!/^[0-9a-f]{40}$/i.test(expectedSha)) {
+    return { deleted: false, reason: "invalid_expected_sha" };
+  }
+  const fullRef = `refs/heads/${safeBranch}`;
+  let registered: Awaited<ReturnType<typeof listRepositoryWorktrees>>;
+  try {
+    registered = await listRepositoryWorktrees(
+      params.repoDir,
+      params.grantedFolders,
+    );
+  } catch (err) {
+    return {
+      deleted: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (registered.some((entry) => entry.branchRef === fullRef)) {
+    return { deleted: false, reason: "branch_still_checked_out" };
+  }
+  const out = await runGitCommand(
+    params.repoDir,
+    ["update-ref", "-d", fullRef, expectedSha],
+    { allowedRoots: params.grantedFolders },
+  );
+  if (out.code !== 0) {
+    return {
+      deleted: false,
+      reason: out.stderr.trim() || out.stdout.trim() || `update-ref failed (${out.code})`,
+    };
+  }
+  return { deleted: true };
+}
+
+function resolveSourceRepoCommonGitDir(
+  realRepoRoot: string,
+): { readonly ok: true; readonly commonGitDir: string } | { readonly ok: false; readonly reason: string } {
+  const repoDotGit = path.join(realRepoRoot, ".git");
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(repoDotGit);
+  } catch {
+    return { ok: false, reason: "Source repository .git entry is missing" };
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, reason: "Source repository .git must not be a symlink" };
+  }
+  if (st.isDirectory()) {
+    try {
+      return { ok: true, commonGitDir: fs.realpathSync(repoDotGit) };
+    } catch {
+      return { ok: false, reason: "Unable to resolve source repository .git directory" };
+    }
+  }
+  if (st.isFile()) {
+    // Support source repositories that are themselves linked worktrees or submodules.
+    let raw: string;
+    try {
+      raw = fs.readFileSync(repoDotGit, "utf8");
+    } catch (err) {
+      return {
+        ok: false,
+        reason: `Unable to read source repository .git file: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    const match = /^\s*gitdir:\s*(.+?)\s*$/im.exec(raw);
+    if (!match || !match[1]) {
+      return { ok: false, reason: "Malformed source repository .git pointer file" };
+    }
+    let realSourceGitDir: string;
+    try {
+      realSourceGitDir = fs.realpathSync(path.resolve(realRepoRoot, match[1]));
+    } catch {
+      return { ok: false, reason: "Source repository .git pointer target does not exist" };
+    }
+    const commondirFile = path.join(realSourceGitDir, "commondir");
+    try {
+      const commondirStat = fs.lstatSync(commondirFile);
+      if (commondirStat.isSymbolicLink()) {
+        return { ok: false, reason: "Source repository commondir must not be a symlink" };
+      }
+      if (commondirStat.isFile()) {
+        const relCommon = fs.readFileSync(commondirFile, "utf8").trim();
+        if (!relCommon) {
+          return { ok: false, reason: "Empty commondir file in source repository metadata" };
+        }
+        return {
+          ok: true,
+          commonGitDir: fs.realpathSync(path.resolve(realSourceGitDir, relCommon)),
+        };
+      }
+    } catch {
+      // No commondir file -> sourceGitDir itself is the common git directory (e.g., submodule)
+    }
+    return { ok: true, commonGitDir: realSourceGitDir };
+  }
+  return { ok: false, reason: "Unsupported source repository .git file type" };
+}
+
+/**
+ * Verifies that a linked worktree directory is a non-symlink directory whose `.git`
+ * pointer is a regular (non-symlink) file pointing strictly inside the source
+ * repository's `<commonGitDir>/worktrees/` AND whose metadata `gitdir` backlink
+ * resolves strictly back to this exact worktree's `.git` file (ADR 0101 §4).
  */
 export function verifyWorktreeDotGitPointer(
   worktreePath: string,
   repoRootPath: string,
 ): { readonly ok: true; readonly gitDir: string } | { readonly ok: false; readonly reason: string } {
+  let wtStat: fs.Stats;
+  try {
+    wtStat = fs.lstatSync(worktreePath);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Worktree directory is missing or unreadable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) {
+    return {
+      ok: false,
+      reason: "Worktree directory must be a non-symlink directory",
+    };
+  }
+
   let realWorktree: string;
   let realRepoRoot: string;
   try {
@@ -1852,7 +2010,13 @@ export function verifyWorktreeDotGitPointer(
   } catch {
     return { ok: false, reason: "Worktree .git pointer target does not exist" };
   }
-  const expectedWorktreesDir = path.join(realRepoRoot, ".git", "worktrees");
+
+  const commonGitRes = resolveSourceRepoCommonGitDir(realRepoRoot);
+  if (!commonGitRes.ok) {
+    return commonGitRes;
+  }
+
+  const expectedWorktreesDir = path.join(commonGitRes.commonGitDir, "worktrees");
   let realExpectedWorktreesDir: string;
   try {
     realExpectedWorktreesDir = fs.realpathSync(expectedWorktreesDir);
@@ -1868,6 +2032,47 @@ export function verifyWorktreeDotGitPointer(
       reason: "Worktree .git pointer escapes the source repository's .git/worktrees directory",
     };
   }
+
+  // Verify the metadata directory's reverse `gitdir` backlink resolves strictly
+  // back to this exact worktree's `.git` pointer file so one worktree cannot
+  // redirect host Git operations to another worktree's index/metadata.
+  const backlinkFile = path.join(realGitDir, "gitdir");
+  let backlinkStat: fs.Stats;
+  try {
+    backlinkStat = fs.lstatSync(backlinkFile);
+  } catch {
+    return { ok: false, reason: "Worktree metadata gitdir backlink file is missing" };
+  }
+  if (backlinkStat.isSymbolicLink() || !backlinkStat.isFile()) {
+    return { ok: false, reason: "Worktree metadata gitdir backlink must be a regular file" };
+  }
+  let backlinkRaw: string;
+  try {
+    backlinkRaw = fs.readFileSync(backlinkFile, "utf8").trim();
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Unable to read worktree metadata gitdir backlink: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!backlinkRaw) {
+    return { ok: false, reason: "Worktree metadata gitdir backlink is empty" };
+  }
+  let realBacklink: string;
+  let realDotGit: string;
+  try {
+    realBacklink = fs.realpathSync(path.resolve(realGitDir, backlinkRaw));
+    realDotGit = fs.realpathSync(dotGitPath);
+  } catch {
+    return { ok: false, reason: "Worktree metadata gitdir backlink target does not exist" };
+  }
+  if (realBacklink !== realDotGit) {
+    return {
+      ok: false,
+      reason: "Worktree .git pointer redirects to metadata belonging to a different worktree",
+    };
+  }
+
   return { ok: true, gitDir: realGitDir };
 }
 
@@ -2032,7 +2237,7 @@ export function resolveManagedBundleMemberPath(
   return memberPath;
 }
 
-function isAuthorizedBundleMemberPath(
+export function isAuthorizedBundleMemberPath(
   candidatePath: string,
   authorizedPath: string,
   appDataDir: string,
@@ -2132,24 +2337,53 @@ export function deriveBundleMemberDirNames(
 
 /**
  * Inspects `<bundleDir>` for any loose files or directories sitting outside
- * the known managed worktree member directories.
+ * the known managed worktree member directories, returning explicit failure
+ * when the directory is a symlink, wrong type, or unreadable.
  */
+export function inspectBundleLooseFilesDetailed(
+  bundleDir: string,
+  memberDirNames: readonly string[],
+):
+  | { readonly ok: true; readonly files: string[] }
+  | { readonly ok: false; readonly reason: string } {
+  if (!fs.existsSync(bundleDir)) {
+    return { ok: true, files: [] };
+  }
+  try {
+    const st = fs.lstatSync(bundleDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return {
+        ok: false,
+        reason: "Managed worktree bundle directory is a symlink or not a directory",
+      };
+    }
+    const isCaseInsensitiveFs =
+      process.platform === "darwin" || process.platform === "win32";
+    const expectedExact = new Set(memberDirNames);
+    const expectedLower = new Set(memberDirNames.map((n) => n.toLowerCase()));
+    const entries = fs.readdirSync(bundleDir);
+    const files = entries
+      .filter((name) =>
+        isCaseInsensitiveFs
+          ? !expectedLower.has(name.toLowerCase())
+          : !expectedExact.has(name),
+      )
+      .sort((a, b) => a.localeCompare(b));
+    return { ok: true, files };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Unable to inspect bundle root directory: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 export function inspectBundleLooseFiles(
   bundleDir: string,
   memberDirNames: readonly string[],
 ): string[] {
-  if (!fs.existsSync(bundleDir)) return [];
-  try {
-    const st = fs.lstatSync(bundleDir);
-    if (st.isSymbolicLink() || !st.isDirectory()) return [];
-    const expectedLower = new Set(memberDirNames.map((n) => n.toLowerCase()));
-    const entries = fs.readdirSync(bundleDir);
-    return entries
-      .filter((name) => !expectedLower.has(name.toLowerCase()))
-      .sort((a, b) => a.localeCompare(b));
-  } catch {
-    return [];
-  }
+  const res = inspectBundleLooseFilesDetailed(bundleDir, memberDirNames);
+  return res.ok ? res.files : [];
 }
 
 const BRANCH_STOP_WORDS = new Set([

@@ -7,6 +7,7 @@ import {
   MAX_ENVIRONMENT_MANIFEST_BYTES,
   buildThreadEnvironmentManifest,
   combinePromptWithEnvironmentManifest,
+  composePromptWithContextBlocks,
   sanitizeManifestValue,
 } from "./environment-manifest.ts";
 import type { ThreadEnvironmentRoot, WorkspaceRepository } from "./types.ts";
@@ -146,5 +147,51 @@ describe("environment-manifest (ADR 0101)", () => {
     assert.ok(fresh.startsWith("[Environment Context]"));
     assert.ok(fresh.endsWith("Fix bug"));
     assert.equal(sanitizeManifestValue("a\nb\tc"), "a b c");
+  });
+
+  it("strips nested Environment Context tags, honors read-only access labels, and keeps resume marker at byte 0 for Lead threads", () => {
+    const nested = sanitizeManifestValue("[Environment [Environment Context]Context] evil");
+    assert.ok(!/\[\/?Environment Context\]/i.test(nested));
+
+    const roManifest = buildThreadEnvironmentManifest({
+      cwd: "/tmp/parent",
+      environmentKind: "granted-folder",
+      capabilityProfile: "folder-read",
+      roots: [
+        makeRoot({
+          id: "r1",
+          role: "primary",
+          access: "ro",
+          resolvedRootPath: "/tmp/parent",
+          repoRootPath: null,
+        }),
+        makeRoot({
+          id: "r2",
+          role: "nested",
+          access: "ro",
+          resolvedRootPath: "/tmp/parent/api",
+          repoRootPath: "/tmp/parent/api",
+        }),
+      ],
+    });
+    assert.ok(roManifest);
+    assert.ok(!roManifest.includes("Writable roots:"));
+    assert.ok(roManifest.includes("Read-only attached directories:"));
+    assert.ok(
+      roManifest.includes(
+        "Nested Git repositories inside working directory (read-only):",
+      ),
+    );
+
+    const leadResumed = composePromptWithContextBlocks({
+      prompt: "Ship phase 2",
+      fallbackHistorySummary: "Paragraph 1\n\nParagraph 2",
+      leadPrefix: "[Lead Coordinator]",
+      environmentManifest: roManifest,
+    });
+    assert.ok(leadResumed.startsWith("[Resumed conversation context]\nParagraph 1\n\nParagraph 2\n\n"));
+    assert.ok(leadResumed.includes("[Lead Coordinator]"));
+    assert.ok(leadResumed.includes(roManifest));
+    assert.ok(leadResumed.endsWith("\n\n[Current message]\nShip phase 2"));
   });
 });
