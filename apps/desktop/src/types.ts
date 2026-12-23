@@ -734,17 +734,45 @@ export function hasFolderGrant(
   );
 }
 
+export interface ThreadGitTargetOptions {
+  readonly environmentRevisionId?: string | undefined;
+  readonly rootId?: string | undefined;
+  readonly repositoryId?: string | undefined;
+  readonly bundleId?: string | undefined;
+}
+
+export function buildGitTargetKey(
+  threadId: string,
+  rootId?: string | null,
+): string {
+  const trimmed = rootId?.trim();
+  return trimmed ? `${threadId}::root::${trimmed}` : threadId;
+}
+
 export function hasCodePanelCapability(
   thread: ThreadSummary | null | undefined,
 ): boolean {
   if (!thread) return false;
-  if (thread.executionPolicy.capabilityProfile !== "code-execution") {
+  if (
+    thread.environmentKind === "workspace-only" ||
+    thread.executionPolicy.capabilityProfile === "business" ||
+    thread.environmentConfig["zeroPrimary"] === true
+  ) {
     return false;
   }
-  return (
-    thread.environmentKind === "git-worktree" ||
-    (thread.environmentKind === "granted-folder" &&
-      Boolean(thread.environmentConfig["isGitRepo"]))
+  if (thread.environmentKind === "git-worktree") {
+    return true;
+  }
+  if (thread.environmentKind !== "granted-folder") {
+    return false;
+  }
+  if (Boolean(thread.environmentConfig["isGitRepo"])) {
+    return true;
+  }
+  return (thread.environmentRoots ?? []).some(
+    (r) =>
+      (r.role === "primary" || r.role === "writable" || r.role === "nested") &&
+      (r.repoRootPath !== null || r.worktreePath !== null),
   );
 }
 

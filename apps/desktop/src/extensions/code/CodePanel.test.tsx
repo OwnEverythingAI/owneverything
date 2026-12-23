@@ -50,9 +50,9 @@ function makeThread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   };
 }
 
-describe("CodePanel & ADR 0092 capability gate", () => {
-  it("stays strictly hidden/unmounted on workspace-only, folder-read, folder-write, and non-git granted-folder threads", () => {
-    const cases: ThreadSummary[] = [
+describe("CodePanel & ADR 0092 / ADR 0101 capability gate", () => {
+  it("stays strictly hidden/unmounted on workspace-only, 0-primary, and non-git granted-folder threads, while mounting read-only on git-backed folder-read and read-write on folder-write", () => {
+    const hiddenCases: ThreadSummary[] = [
       makeThread({
         executionPolicy: {
           ...makeThread().executionPolicy,
@@ -66,15 +66,7 @@ describe("CodePanel & ADR 0092 capability gate", () => {
           capabilityProfile: "folder-read",
         },
         environmentKind: "granted-folder",
-        environmentConfig: { cwd: "/repo", isGitRepo: true },
-      }),
-      makeThread({
-        executionPolicy: {
-          ...makeThread().executionPolicy,
-          capabilityProfile: "folder-write",
-        },
-        environmentKind: "granted-folder",
-        environmentConfig: { cwd: "/repo", isGitRepo: true },
+        environmentConfig: { cwd: "", zeroPrimary: true, isGitRepo: false },
       }),
       makeThread({
         executionPolicy: {
@@ -86,11 +78,110 @@ describe("CodePanel & ADR 0092 capability gate", () => {
       }),
     ];
 
-    for (const t of cases) {
+    for (const t of hiddenCases) {
       assert.equal(hasCodePanelCapability(t), false);
       const html = renderToStaticMarkup(<CodePanel thread={t} />);
       assert.equal(html, "");
     }
+
+    // ADR 0101 §5: Git-backed direct checkouts mount CodePanel in folder-read (read-only) and folder-write
+    const folderReadGit = makeThread({
+      executionPolicy: {
+        ...makeThread().executionPolicy,
+        capabilityProfile: "folder-read",
+      },
+      environmentKind: "granted-folder",
+      environmentConfig: { cwd: "/repo", isGitRepo: true },
+    });
+    assert.equal(hasCodePanelCapability(folderReadGit), true);
+    const readOnlyHtml = renderToStaticMarkup(
+      <CodePanel
+        thread={folderReadGit}
+        gitStatus={{
+          isGitRepo: true,
+          repoRoot: "/repo",
+          worktreePath: null,
+          branch: "main",
+          headSha: "1234567abcdef",
+          isDetached: false,
+          isWorktree: false,
+          files: [
+            {
+              path: "src/app.ts",
+              indexStatus: " ",
+              worktreeStatus: "M",
+              staged: false,
+              unstaged: true,
+              untracked: false,
+              additions: 1,
+              deletions: 0,
+            },
+          ],
+          truncated: false,
+        }}
+        onStageFile={async () => {}}
+        onRevertFile={async () => {}}
+      />,
+    );
+    assert.match(readOnlyHtml, /src\/app\.ts/);
+    assert.doesNotMatch(readOnlyHtml, />Stage</);
+    assert.doesNotMatch(readOnlyHtml, />Revert/);
+
+    const folderWriteGit = makeThread({
+      executionPolicy: {
+        ...makeThread().executionPolicy,
+        capabilityProfile: "folder-write",
+      },
+      environmentKind: "granted-folder",
+      environmentConfig: { cwd: "/repo", isGitRepo: true },
+    });
+    assert.equal(hasCodePanelCapability(folderWriteGit), true);
+
+    // Parent folder with nested Git roots also exposes Changes under Standard (folder-read)
+    const parentFolderWithNested = makeThread({
+      executionPolicy: {
+        ...makeThread().executionPolicy,
+        capabilityProfile: "folder-read",
+      },
+      environmentKind: "granted-folder",
+      environmentConfig: { cwd: "/workspace", isGitRepo: false },
+      environmentRoots: [
+        {
+          id: "root-parent",
+          revisionId: "rev-1",
+          threadId: "th_code_1",
+          repositoryId: "repo-parent",
+          checkoutId: "chk-parent",
+          role: "primary",
+          access: "ro",
+          resolvedRootPath: "/workspace",
+          repoRootPath: null,
+          worktreePath: null,
+          worktreeBranch: null,
+          baseRef: null,
+          managedWorktree: false,
+          worktreeRemovedAt: null,
+        },
+        {
+          id: "root-nested-a",
+          revisionId: "rev-1",
+          threadId: "th_code_1",
+          repositoryId: "repo-a",
+          checkoutId: "chk-a",
+          role: "nested",
+          access: "ro",
+          resolvedRootPath: "/workspace/repo-a",
+          repoRootPath: "/workspace/repo-a",
+          worktreePath: null,
+          worktreeBranch: null,
+          baseRef: null,
+          managedWorktree: false,
+          worktreeRemovedAt: null,
+          parentRootRepositoryId: "repo-parent",
+        },
+      ],
+    });
+    assert.equal(hasCodePanelCapability(parentFolderWithNested), true);
   });
 
   it("mounts on code-execution git-worktree and git-backed granted-folder threads with diff hunks, binary notice, and worktree/stage/revert controls", () => {

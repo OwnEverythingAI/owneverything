@@ -3170,9 +3170,29 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
       });
       assert.equal(nonGitThread.thread.environmentConfig["isGitRepo"], false);
 
-      // Non-code-execution thread is blocked from gitStatus
+      // Plain non-Git folder is rejected by gitStatus (NOT_A_GIT_REPO) and folder-read blocks mutating gitStage (FORBIDDEN)
       await assert.rejects(
         () => host.gitStatus({ threadId: nonGitThread.thread.id }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "NOT_A_GIT_REPO",
+      );
+      await assert.rejects(
+        () => host.gitStage({ threadId: nonGitThread.thread.id, all: true }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "FORBIDDEN",
+      );
+
+      // ADR 0101 §5: Git-backed folder-read allows read-only gitStatus but blocks mutating gitStage
+      const readOnlyGitThread = await host.createThread({
+        workspaceConnectionId: "local",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoDir },
+        confirmEscalation: true,
+      });
+      const roStatus = await host.gitStatus({ threadId: readOnlyGitThread.thread.id });
+      assert.equal(roStatus.isGitRepo, true);
+      await assert.rejects(
+        () => host.gitStage({ threadId: readOnlyGitThread.thread.id, all: true }),
         (err: unknown) => err instanceof SidecarRpcError && err.code === "FORBIDDEN",
       );
 
@@ -8312,6 +8332,248 @@ rl.on("line", async (line) => {
       await store.close();
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("ADR 0101 Phase 2: parent folder discovery, tombstones, nested roots, revision-aware Git RPCs, and multi-writable escalation", async () => {
+    const tmp = makeTempDir("oe-adr0101-p2-");
+    const workspaceRoot = path.join(tmp, "OwnEverything");
+    const repoA = path.join(workspaceRoot, "repo-a");
+    const repoB = path.join(workspaceRoot, "repo-b");
+    const repoOutside = path.join(tmp, "repo-outside");
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+    fs.mkdirSync(repoOutside, { recursive: true });
+
+    for (const dir of [repoA, repoB, repoOutside]) {
+      execFileSync("git", ["init", "-b", "main"], { cwd: dir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir });
+      fs.writeFileSync(path.join(dir, "README.md"), `# ${path.basename(dir)}\n`);
+      execFileSync("git", ["add", "README.md"], { cwd: dir });
+      execFileSync("git", ["commit", "-m", "initial"], { cwd: dir });
+    }
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(tmp, "threads.sqlite"),
+    });
+    let host: ThreadHost | null = null;
+    try {
+      await store.upsertConnection({
+        id: "local",
+        kind: "local",
+        name: "Local",
+        baseUrl: "http://127.0.0.1:0",
+        installationId: "local",
+        memberId: "local-owner",
+        memberRole: "owner",
+        status: "connected",
+        generation: 1,
+        updatedAt: new Date().toISOString(),
+      });
+      host = new ThreadHost({
+        store,
+        appDataDir: path.join(tmp, "appdata"),
+        drivers: [new FakeDriver()],
+        grantedFolders: [tmp],
+      });
+      await host.reconcileOnBoot();
+      // 1. Registering parent folder automatically discovers depth-1 nested Git repos
+      const parentReg = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: workspaceRoot,
+      });
+      assert.equal(parentReg.repository?.kind, "folder");
+
+      const listed = await host.listRepositories({ workspaceConnectionId: "local" });
+      const parentEntry = listed.repositories.find(
+        (r) => r.repository.id === parentReg.repository?.id,
+      );
+      assert.ok(parentEntry);
+      assert.equal(parentEntry.nestedRepositoryIds?.length, 2);
+      const repoAEntry = listed.repositories.find(
+        (r) => r.activeCheckout?.canonicalPath === fs.realpathSync(repoA),
+      );
+      const repoBEntry = listed.repositories.find(
+        (r) => r.activeCheckout?.canonicalPath === fs.realpathSync(repoB),
+      );
+      assert.ok(repoAEntry && repoBEntry);
+      assert.equal(repoAEntry.activeCheckout?.autoDiscovered, true);
+
+      // 2. Removing a child checkout records a tombstone so refresh never resurrects it
+      await host.removeRepositoryCheckout({
+        workspaceConnectionId: "local",
+        checkoutId: repoBEntry.activeCheckout!.id,
+      });
+      const afterRefresh = await host.listRepositories({
+        workspaceConnectionId: "local",
+        refresh: true,
+      });
+      const parentAfterRefresh = afterRefresh.repositories.find(
+        (r) => r.repository.id === parentReg.repository?.id,
+      );
+      assert.deepEqual(parentAfterRefresh?.nestedRepositoryIds, [
+        repoAEntry.repository.id,
+      ]);
+      assert.deepEqual(parentAfterRefresh?.excludedChildPaths, [
+        fs.realpathSync(repoB),
+      ]);
+
+      // Re-registering repoB explicitly clears the exclusion tombstone
+      await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoB,
+      });
+      const afterReinclude = await host.listRepositories({
+        workspaceConnectionId: "local",
+      });
+      const parentAfterReinclude = afterReinclude.repositories.find(
+        (r) => r.repository.id === parentReg.repository?.id,
+      );
+      assert.equal(parentAfterReinclude?.nestedRepositoryIds?.length, 2);
+      assert.deepEqual(parentAfterReinclude?.excludedChildPaths, []);
+
+      // 3. Direct parent-folder thread materializes nested roots and supports revision-aware Git RPCs
+      const created = await host.createThread({
+        workspaceConnectionId: "local",
+        environmentKind: "granted-folder",
+        capabilityProfile: "folder-write",
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: parentReg.repository!.id,
+          writableRepositoryIds: [parentReg.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: false,
+        },
+        confirmEscalation: true,
+      });
+      const roots = created.thread.environmentRoots ?? [];
+      const nestedRoots = roots.filter((r) => r.role === "nested");
+      assert.equal(nestedRoots.length, 2);
+      const revId = created.thread.activeEnvironmentRevisionId!;
+      assert.ok(revId);
+
+      // Mutating Git RPC without rootId on multi-repo thread fails closed with AMBIGUOUS_GIT_ROOT
+      fs.writeFileSync(path.join(repoA, "README.md"), "# updated A\n");
+      await assert.rejects(
+        () =>
+          host.gitStage({
+            threadId: created.thread.id,
+            environmentRevisionId: revId,
+            filePaths: ["README.md"],
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "AMBIGUOUS_GIT_ROOT",
+      );
+
+      // Stale revision ID fails closed with STALE_ENVIRONMENT_REVISION
+      const rootA = nestedRoots.find(
+        (r) => r.resolvedRootPath === fs.realpathSync(repoA),
+      )!;
+      await assert.rejects(
+        () =>
+          host.gitStatus({
+            threadId: created.thread.id,
+            environmentRevisionId: "rev-stale-does-not-exist",
+            rootId: rootA.id,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError &&
+          err.code === "STALE_ENVIRONMENT_REVISION",
+      );
+
+      // Valid rootId + revision succeeds for status, stage, and getThreadGitContext
+      const statusA = await host.gitStatus({
+        threadId: created.thread.id,
+        environmentRevisionId: revId,
+        rootId: rootA.id,
+      });
+      assert.ok(statusA.files.some((f) => f.path === "README.md"));
+      await host.gitStage({
+        threadId: created.thread.id,
+        environmentRevisionId: revId,
+        rootId: rootA.id,
+        filePaths: ["README.md"],
+      });
+      const gitCtxA = await host.getThreadGitContext(
+        created.thread.id,
+        "local",
+        { environmentRevisionId: revId, rootId: rootA.id },
+      );
+      assert.equal(gitCtxA?.rootId, rootA.id);
+      assert.equal(gitCtxA?.repositoryId, repoAEntry.repository.id);
+      assert.equal(gitCtxA?.headRef, "main");
+
+      // 4. Adding a second writable repo to an existing thread requires explicit escalation confirmation
+      const outsideReg = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoOutside,
+      });
+      const singleRepoThread = await host.createThread({
+        workspaceConnectionId: "local",
+        environmentKind: "granted-folder",
+        capabilityProfile: "folder-write",
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: repoAEntry.repository.id,
+          writableRepositoryIds: [repoAEntry.repository.id],
+          referenceRepositoryIds: [],
+          worktree: false,
+        },
+        confirmEscalation: true,
+      });
+      await assert.rejects(
+        () =>
+          host.updateEnvironment({
+            threadId: singleRepoThread.thread.id,
+            environmentKind: "granted-folder",
+            capabilityProfile: "folder-write",
+            localApprovalMode: "accept-edits",
+            environmentSelection: {
+              mode: "repos",
+              primaryRepositoryId: repoAEntry.repository.id,
+              writableRepositoryIds: [
+                repoAEntry.repository.id,
+                outsideReg.repository!.id,
+              ],
+              referenceRepositoryIds: [],
+              worktree: false,
+            },
+            confirmEscalation: false,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError &&
+          err.code === "ESCALATION_CONFIRMATION_REQUIRED",
+      );
+      const expanded = await host.updateEnvironment({
+        threadId: singleRepoThread.thread.id,
+        environmentKind: "granted-folder",
+        capabilityProfile: "folder-write",
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: repoAEntry.repository.id,
+          writableRepositoryIds: [
+            repoAEntry.repository.id,
+            outsideReg.repository!.id,
+          ],
+          referenceRepositoryIds: [],
+          worktree: false,
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(
+        (expanded.thread.environmentRoots ?? []).filter(
+          (r) => r.role === "primary" || r.role === "writable",
+        ).length,
+        2,
+      );
+    } finally {
+      await host?.close();
+      await store.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

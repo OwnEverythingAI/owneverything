@@ -1742,3 +1742,76 @@ export async function removeGrantedWorktree(
 
   return inspection;
 }
+
+/**
+ * Verifies that a linked worktree's `.git` pointer file is a regular (non-symlink)
+ * file whose `gitdir:` target resolves strictly inside `<realRepoRoot>/.git/worktrees/`.
+ * Called before host-mediated Git operations on managed worktrees (ADR 0101 §4).
+ */
+export function verifyWorktreeDotGitPointer(
+  worktreePath: string,
+  repoRootPath: string,
+): { readonly ok: true; readonly gitDir: string } | { readonly ok: false; readonly reason: string } {
+  let realWorktree: string;
+  let realRepoRoot: string;
+  try {
+    realWorktree = fs.realpathSync(worktreePath);
+    realRepoRoot = fs.realpathSync(repoRootPath);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Failed to resolve worktree or repository path: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const dotGitPath = path.join(realWorktree, ".git");
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(dotGitPath);
+  } catch {
+    return { ok: false, reason: "Worktree .git pointer file is missing" };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return {
+      ok: false,
+      reason: "Worktree .git must be a regular pointer file, not a symlink or directory",
+    };
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(dotGitPath, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Unable to read worktree .git pointer: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  const match = /^\s*gitdir:\s*(.+?)\s*$/im.exec(raw);
+  if (!match || !match[1]) {
+    return { ok: false, reason: "Malformed worktree .git pointer file" };
+  }
+  const candidateGitDir = path.resolve(realWorktree, match[1]);
+  let realGitDir: string;
+  try {
+    realGitDir = fs.realpathSync(candidateGitDir);
+  } catch {
+    return { ok: false, reason: "Worktree .git pointer target does not exist" };
+  }
+  const expectedWorktreesDir = path.join(realRepoRoot, ".git", "worktrees");
+  let realExpectedWorktreesDir: string;
+  try {
+    realExpectedWorktreesDir = fs.realpathSync(expectedWorktreesDir);
+  } catch {
+    return { ok: false, reason: "Repository .git/worktrees metadata directory is missing" };
+  }
+  if (
+    realGitDir === realExpectedWorktreesDir ||
+    !isPathContainedWithin(realGitDir, realExpectedWorktreesDir)
+  ) {
+    return {
+      ok: false,
+      reason: "Worktree .git pointer escapes the source repository's .git/worktrees directory",
+    };
+  }
+  return { ok: true, gitDir: realGitDir };
+}

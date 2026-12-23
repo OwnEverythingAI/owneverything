@@ -1164,12 +1164,29 @@ export const desktopIpc = {
     });
   },
 
-  threadGitStatus(threadId: string): Promise<GitStatusResult> {
-    return desktopThreadRpc<GitStatusResult>("thread.gitStatus", { threadId });
+  threadGitStatus(
+    threadId: string,
+    options?: {
+      readonly environmentRevisionId?: string;
+      readonly rootId?: string;
+      readonly repositoryId?: string;
+    },
+  ): Promise<GitStatusResult> {
+    return desktopThreadRpc<GitStatusResult>("thread.gitStatus", {
+      threadId,
+      ...(options?.environmentRevisionId
+        ? { environmentRevisionId: options.environmentRevisionId }
+        : {}),
+      ...(options?.rootId ? { rootId: options.rootId } : {}),
+      ...(options?.repositoryId ? { repositoryId: options.repositoryId } : {}),
+    });
   },
 
   threadGitDiff(params: {
     readonly threadId: string;
+    readonly environmentRevisionId?: string;
+    readonly rootId?: string;
+    readonly repositoryId?: string;
     readonly scope?: "all" | "staged" | "unstaged";
     readonly filePath?: string;
   }): Promise<GitDiffResult> {
@@ -1178,6 +1195,9 @@ export const desktopIpc = {
 
   threadGitStage(params: {
     readonly threadId: string;
+    readonly environmentRevisionId?: string;
+    readonly rootId?: string;
+    readonly repositoryId?: string;
     readonly filePaths?: readonly string[];
     readonly all?: boolean;
   }): Promise<{ readonly staged: boolean }> {
@@ -1189,6 +1209,9 @@ export const desktopIpc = {
 
   threadGitUnstage(params: {
     readonly threadId: string;
+    readonly environmentRevisionId?: string;
+    readonly rootId?: string;
+    readonly repositoryId?: string;
     readonly filePaths?: readonly string[];
     readonly all?: boolean;
   }): Promise<{ readonly unstaged: boolean }> {
@@ -1200,6 +1223,9 @@ export const desktopIpc = {
 
   threadGitRevertFile(params: {
     readonly threadId: string;
+    readonly environmentRevisionId?: string;
+    readonly rootId?: string;
+    readonly repositoryId?: string;
     readonly filePath: string;
     readonly includeUntracked?: boolean;
   }): Promise<{ readonly reverted: boolean }> {
@@ -1209,14 +1235,28 @@ export const desktopIpc = {
     );
   },
 
-  inspectThreadWorktree(threadId: string): Promise<WorktreeInspection> {
+  inspectThreadWorktree(
+    threadId: string,
+    options?: {
+      readonly environmentRevisionId?: string;
+      readonly bundleId?: string;
+      readonly rootId?: string;
+    },
+  ): Promise<WorktreeInspection> {
     return desktopThreadRpc<WorktreeInspection>("thread.worktree.inspect", {
       threadId,
+      ...(options?.environmentRevisionId
+        ? { environmentRevisionId: options.environmentRevisionId }
+        : {}),
+      ...(options?.bundleId ? { bundleId: options.bundleId } : {}),
+      ...(options?.rootId ? { rootId: options.rootId } : {}),
     });
   },
 
   removeThreadWorktree(params: {
     readonly threadId: string;
+    readonly environmentRevisionId?: string;
+    readonly bundleId?: string;
     readonly force?: boolean;
   }): Promise<{
     readonly inspection: WorktreeInspection;

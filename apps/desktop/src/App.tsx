@@ -1493,16 +1493,21 @@ export function App() {
               });
             }}
             onRefreshGit={handleRefreshGit}
-            onRefreshThreadGit={(threadId) => {
-              void cockpitStore.refreshThreadGit(threadId);
+            onRefreshThreadGit={(threadId, target) => {
+              void cockpitStore.refreshThreadGit(threadId, "all", target);
             }}
             onStageFile={async (filePath) => {
               if (activeThread) {
                 await cockpitStore.stageThreadFiles(activeThread.id, [filePath]);
               }
             }}
-            onStageThreadFile={async (threadId, filePath) => {
-              await cockpitStore.stageThreadFiles(threadId, [filePath]);
+            onStageThreadFile={async (threadId, filePath, target) => {
+              await cockpitStore.stageThreadFiles(
+                threadId,
+                [filePath],
+                undefined,
+                target,
+              );
             }}
             onUnstageFile={async (filePath) => {
               if (activeThread) {
@@ -1511,8 +1516,13 @@ export function App() {
                 ]);
               }
             }}
-            onUnstageThreadFile={async (threadId, filePath) => {
-              await cockpitStore.unstageThreadFiles(threadId, [filePath]);
+            onUnstageThreadFile={async (threadId, filePath, target) => {
+              await cockpitStore.unstageThreadFiles(
+                threadId,
+                [filePath],
+                undefined,
+                target,
+              );
             }}
             onRevertFile={async (filePath, includeUntracked) => {
               if (activeThread) {
@@ -1523,11 +1533,17 @@ export function App() {
                 );
               }
             }}
-            onRevertThreadFile={async (threadId, filePath, includeUntracked) => {
+            onRevertThreadFile={async (
+              threadId,
+              filePath,
+              includeUntracked,
+              target,
+            ) => {
               await cockpitStore.revertThreadFile(
                 threadId,
                 filePath,
                 includeUntracked,
+                target,
               );
             }}
             onInspectWorktree={() => {
@@ -1536,16 +1552,16 @@ export function App() {
               }
               return cockpitStore.inspectThreadWorktree(activeThread.id);
             }}
-            onInspectThreadWorktree={(threadId) =>
-              cockpitStore.inspectThreadWorktree(threadId)
+            onInspectThreadWorktree={(threadId, target) =>
+              cockpitStore.inspectThreadWorktree(threadId, target)
             }
             onRemoveWorktree={async (force) => {
               if (activeThread) {
                 await cockpitStore.removeThreadWorktree(activeThread.id, force);
               }
             }}
-            onRemoveThreadWorktree={async (threadId, force) => {
-              await cockpitStore.removeThreadWorktree(threadId, force);
+            onRemoveThreadWorktree={async (threadId, force, target) => {
+              await cockpitStore.removeThreadWorktree(threadId, force, target);
             }}
             onOpenRecord={(rec) => {
               void cockpitStore.openWorkspaceRoute(activeWorkspaceId, {

@@ -28,10 +28,17 @@ import {
 
 export interface ThreadGitContext {
   readonly workspaceConnectionId: string;
+  readonly rootId?: string | null;
   readonly repositoryId: string | null;
   readonly scmHost?: string | null;
   readonly externalRepoFullName: string | null;
   readonly headRef: string | null;
+}
+
+export interface ThreadGitContextOptions {
+  readonly environmentRevisionId?: string | undefined;
+  readonly rootId?: string | undefined;
+  readonly repositoryId?: string | undefined;
 }
 
 export interface DesktopGitHubClientDeps {
@@ -53,6 +60,7 @@ export interface DesktopGitHubClientDeps {
   readonly getThreadGitContext?: (
     threadId: string,
     workspaceConnectionId: string,
+    options?: ThreadGitContextOptions,
   ) => Promise<ThreadGitContext | null> | ThreadGitContext | null;
   readonly now?: () => string;
 }
@@ -810,7 +818,15 @@ export class DesktopGitHubClient {
 
     const threadCtx = this.#deps.getThreadGitContext
       ? await Promise.resolve(
-          this.#deps.getThreadGitContext(threadId, workspaceConnectionId),
+          this.#deps.getThreadGitContext(threadId, workspaceConnectionId, {
+            ...(params.environmentRevisionId !== undefined
+              ? { environmentRevisionId: params.environmentRevisionId }
+              : {}),
+            ...(params.rootId !== undefined ? { rootId: params.rootId } : {}),
+            ...(params.repositoryId !== undefined
+              ? { repositoryId: params.repositoryId }
+              : {}),
+          }),
         )
       : null;
 
@@ -827,15 +843,29 @@ export class DesktopGitHubClient {
           `Thread '${threadId}' does not belong to workspace '${workspaceConnectionId}'`,
         );
       }
+      const requestedParamRepoId = params.repositoryId?.trim() || null;
       if (
-        params.repositoryId?.trim() &&
+        requestedParamRepoId &&
         threadCtx.repositoryId &&
-        params.repositoryId.trim() !== threadCtx.repositoryId
+        requestedParamRepoId !== threadCtx.repositoryId
       ) {
-        throw new SidecarRpcError(
-          "PRINCIPAL_MISMATCH",
-          `Repository '${params.repositoryId}' does not match thread '${threadId}'`,
+        // Legacy callers sometimes passed the external GitHub repository ID in
+        // `repositoryId` instead of `githubRepositoryId`. Only reject when it
+        // does not match the GitHub repository linked to this thread's local repo.
+        const matchesExternalForThreadRepo = status.repositories.some(
+          (item) =>
+            item.id === requestedParamRepoId &&
+            (item.matchedLocalRepositoryId === threadCtx.repositoryId ||
+              (threadCtx.externalRepoFullName !== null &&
+                item.fullName.toLowerCase() ===
+                  threadCtx.externalRepoFullName.toLowerCase())),
         );
+        if (!matchesExternalForThreadRepo) {
+          throw new SidecarRpcError(
+            "PRINCIPAL_MISMATCH",
+            `Repository '${params.repositoryId}' does not match thread '${threadId}'`,
+          );
+        }
       }
     }
 
@@ -865,8 +895,12 @@ export class DesktopGitHubClient {
       };
     }
 
+    const requestedGitHubRepoId = params.githubRepositoryId?.trim() || null;
     const requestedRepoId =
-      params.repositoryId?.trim() || threadCtx?.repositoryId || null;
+      requestedGitHubRepoId ||
+      params.repositoryId?.trim() ||
+      threadCtx?.repositoryId ||
+      null;
     const headRef = params.headRef?.trim() || threadCtx?.headRef || null;
 
     if (!headRef) {
@@ -899,6 +933,16 @@ export class DesktopGitHubClient {
     }
 
     const matchedRepo = status.repositories.find((item) => {
+      if (requestedGitHubRepoId) {
+        if (item.id === requestedGitHubRepoId) {
+          return true;
+        }
+      }
+      if (threadCtx?.repositoryId) {
+        if (item.matchedLocalRepositoryId === threadCtx.repositoryId) {
+          return true;
+        }
+      }
       if (requestedRepoId) {
         if (
           item.id === requestedRepoId ||

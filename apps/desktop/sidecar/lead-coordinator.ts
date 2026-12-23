@@ -40,6 +40,16 @@ export function buildLeadCoordinatorPromptPrefix(
     (typeof thread.environmentConfig["primaryRepositoryId"] === "string"
       ? thread.environmentConfig["primaryRepositoryId"]
       : null);
+  const writableRepoIds = new Set<string>(
+    attachedRoots
+      .filter((r) => r.role === "writable" && r.repositoryId)
+      .map((r) => r.repositoryId as string),
+  );
+  const nestedRepoIds = new Set<string>(
+    attachedRoots
+      .filter((r) => r.role === "nested" && r.repositoryId)
+      .map((r) => r.repositoryId as string),
+  );
   const referenceRepoIds = new Set<string>(
     attachedRoots
       .filter((r) => r.role === "reference" && r.repositoryId)
@@ -70,9 +80,13 @@ export function buildLeadCoordinatorPromptPrefix(
       const attachState =
         primaryRepoId === r.id
           ? "attached:primary"
-          : referenceRepoIds.has(r.id)
-            ? "attached:reference(read-only)"
-            : "registered";
+          : writableRepoIds.has(r.id)
+            ? "attached:writable"
+            : nestedRepoIds.has(r.id)
+              ? "attached:nested"
+              : referenceRepoIds.has(r.id)
+                ? "attached:reference(read-only)"
+                : "registered";
       const checkout = entry.activeCheckout ?? entry.checkouts[0] ?? null;
       const branch =
         r.kind === "git" && checkout?.currentBranch

@@ -13,10 +13,44 @@ import type {
   WorkspaceRepositoryWithCheckout,
 } from "./types.ts";
 import {
+  assertDotGitContainedBeforeGitSpawn,
   inspectGitRepository,
   listRepositoryWorktrees,
   runGitCommand,
 } from "./worktree.ts";
+
+export const MAX_DISCOVERED_CHILDREN_PER_PARENT = 25;
+
+const IGNORED_PARENT_CHILD_NAMES = new Set([
+  "node_modules",
+  "worktrees",
+  "dist",
+  "build",
+  "target",
+  ".git",
+]);
+
+function isIgnoredParentChildDirName(name: string): boolean {
+  if (!name || name.startsWith(".")) return true;
+  const lower = name.toLowerCase();
+  if (IGNORED_PARENT_CHILD_NAMES.has(lower)) return true;
+  if (lower.endsWith("-worktrees") || lower.endsWith("_worktrees")) return true;
+  return false;
+}
+
+export interface DiscoveredNestedRepoEntry {
+  readonly repository: WorkspaceRepository;
+  readonly checkout: LocalRepositoryCheckout;
+}
+
+export interface DiscoverNestedGitReposResult {
+  readonly parentCanonicalPath: string;
+  readonly discovered: readonly DiscoveredNestedRepoEntry[];
+  readonly skippedExcluded: readonly string[];
+  readonly skippedLinkedWorktrees: readonly string[];
+  readonly skippedEscapingGit: readonly string[];
+  readonly truncated: boolean;
+}
 
 export interface NormalizedGitRemote {
   readonly normalized: string;
@@ -37,6 +71,7 @@ export interface CheckoutValidationResult {
   readonly dirtyFileCount: number;
   readonly activeWorktreeCount: number;
   readonly lastInspectedAt: string;
+  readonly detectedGitRepo?: boolean;
 }
 
 export interface RegisterLocalRepositoryParams {
@@ -528,15 +563,24 @@ export async function validateCheckoutState(params: {
   }
 
   if (repository.kind === "folder") {
+    // Detect if a plain folder later became a Git repository (e.g. via `git init`)
+    const folderProbe = await inspectGitRepository(realPath, grantedFolders, {
+      allowOutsideRepoAsNonGit: true,
+      includeStatus: false,
+    }).catch(() => null);
+    const becameGit = Boolean(
+      folderProbe?.isGitRepo && folderProbe.repoRoot === realPath,
+    );
     return {
       validationState: "valid",
       grantRef: matchedGrantRef ?? checkout.grantRef,
       detectedRemoteUrl: null,
-      currentBranch: null,
-      headSha: null,
+      currentBranch: becameGit ? (folderProbe?.currentBranch ?? null) : null,
+      headSha: becameGit ? (folderProbe?.headSha ?? null) : null,
       dirtyFileCount: 0,
       activeWorktreeCount: 0,
       lastInspectedAt: now,
+      ...(becameGit ? { detectedGitRepo: true } : {}),
     };
   }
 
@@ -591,5 +635,315 @@ export async function validateCheckoutState(params: {
     dirtyFileCount: probe.dirtyFileCount,
     activeWorktreeCount,
     lastInspectedAt: now,
+  };
+}
+
+/**
+ * Bounded depth-1 discovery of nested Git repositories under a granted parent
+ * folder (ADR 0101 §2).
+ *
+ * Security & reconciliation invariants:
+ * - Only inspects immediate non-symlink subdirectories whose `.git` is a real
+ *   non-symlink directory (skipping linked worktree `.git` pointer files while
+ *   flagging any `.git` symlink/file pointing outside granted folders).
+ * - Verifies parent `(dev, ino)` identity before and after scanning to discard
+ *   stale results if the parent folder was replaced or revoked mid-scan.
+ * - Respects `parent_folder_exclusions`, soft-deleted checkouts, and archived
+ *   repositories so explicitly removed children are never silently resurrected.
+ * - Deduplicates by exact canonical path first, preserving `autoDiscovered = false`
+ *   for user-registered repositories.
+ * - Preserves ADR 0097 ambiguous-remote consent by storing `normalizedRemoteUrl: null`
+ *   on newly discovered children with multiple distinct remotes.
+ */
+export async function discoverNestedGitRepositories(params: {
+  readonly store: ThreadStore;
+  readonly workspaceConnectionId: string;
+  readonly memberId: string;
+  readonly parentFolderPath: string;
+  readonly grantedFolders: readonly string[];
+  readonly isStale?: () => boolean;
+}): Promise<DiscoverNestedGitReposResult> {
+  const realParentPath = assertGrantedWorkingDir(
+    params.parentFolderPath,
+    params.grantedFolders,
+  );
+  const initialStat = fs.statSync(realParentPath);
+  const parentIdentityStillValid = (): boolean => {
+    if (params.isStale?.()) return false;
+    try {
+      const currentReal = assertGrantedWorkingDir(
+        realParentPath,
+        params.grantedFolders,
+      );
+      if (currentReal !== realParentPath) return false;
+      const st = fs.statSync(currentReal);
+      return st.dev === initialStat.dev && st.ino === initialStat.ino;
+    } catch {
+      return false;
+    }
+  };
+
+  let dirEntries: fs.Dirent[];
+  try {
+    dirEntries = fs.readdirSync(realParentPath, { withFileTypes: true });
+  } catch {
+    return {
+      parentCanonicalPath: realParentPath,
+      discovered: [],
+      skippedExcluded: [],
+      skippedLinkedWorktrees: [],
+      skippedEscapingGit: [],
+      truncated: false,
+    };
+  }
+  dirEntries.sort((a, b) => a.name.localeCompare(b.name));
+
+  const exclusions = await params.store.listParentFolderExclusions({
+    workspaceConnectionId: params.workspaceConnectionId,
+    memberId: params.memberId,
+    parentCanonicalPath: realParentPath,
+  });
+  const excludedPaths = new Set(exclusions.map((e) => e.childCanonicalPath));
+
+  const existingRepos = await params.store.listWorkspaceRepositories(
+    params.workspaceConnectionId,
+    params.memberId,
+    { includeArchived: false },
+  );
+  const existingByCanonicalPath = new Map<
+    string,
+    { readonly repository: WorkspaceRepository; readonly checkout: LocalRepositoryCheckout }
+  >();
+  const existingByRemote = new Map<string, WorkspaceRepositoryWithCheckout>();
+  const existingTags = existingRepos.map((r) => r.repository.shortTag);
+  for (const entry of existingRepos) {
+    if (entry.repository.normalizedRemoteUrl) {
+      existingByRemote.set(entry.repository.normalizedRemoteUrl, entry);
+    }
+    for (const chk of entry.checkouts) {
+      existingByCanonicalPath.set(chk.canonicalPath, {
+        repository: entry.repository,
+        checkout: chk,
+      });
+    }
+  }
+
+  const discovered: DiscoveredNestedRepoEntry[] = [];
+  const skippedExcluded: string[] = [];
+  const skippedLinkedWorktrees: string[] = [];
+  const skippedEscapingGit: string[] = [];
+  let truncated = false;
+  const now = new Date().toISOString();
+
+  for (const entry of dirEntries) {
+    if (!parentIdentityStillValid()) {
+      return {
+        parentCanonicalPath: realParentPath,
+        discovered: [],
+        skippedExcluded,
+        skippedLinkedWorktrees,
+        skippedEscapingGit,
+        truncated: false,
+      };
+    }
+    if (isIgnoredParentChildDirName(entry.name)) continue;
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+
+    const candidatePath = path.join(realParentPath, entry.name);
+    let realChildPath: string;
+    try {
+      const childLstat = fs.lstatSync(candidatePath);
+      if (childLstat.isSymbolicLink() || !childLstat.isDirectory()) continue;
+      realChildPath = assertGrantedWorkingDir(
+        candidatePath,
+        params.grantedFolders,
+      );
+    } catch {
+      continue;
+    }
+
+    const dotGitPath = path.join(realChildPath, ".git");
+    let dotGitStat: fs.Stats;
+    try {
+      dotGitStat = fs.lstatSync(dotGitPath);
+    } catch {
+      continue; // Not a Git repository
+    }
+
+    if (dotGitStat.isSymbolicLink()) {
+      skippedEscapingGit.push(realChildPath);
+      continue;
+    }
+    if (dotGitStat.isFile()) {
+      // Distinguish linked worktrees (valid pointer inside granted folders or to a real repo)
+      // from escaping/malformed .git pointer files.
+      try {
+        const content = fs.readFileSync(dotGitPath, "utf8").trim();
+        const match = /^gitdir:\s*(.+)$/i.exec(content);
+        if (match && match[1]) {
+          const resolvedGitDir = path.resolve(realChildPath, match[1].trim());
+          if (resolvedGitDir.includes(`${path.sep}.git${path.sep}worktrees${path.sep}`)) {
+            skippedLinkedWorktrees.push(realChildPath);
+          } else {
+            skippedEscapingGit.push(realChildPath);
+          }
+        } else {
+          skippedEscapingGit.push(realChildPath);
+        }
+      } catch {
+        skippedEscapingGit.push(realChildPath);
+      }
+      continue;
+    }
+    if (!dotGitStat.isDirectory()) {
+      continue;
+    }
+
+    if (excludedPaths.has(realChildPath)) {
+      skippedExcluded.push(realChildPath);
+      continue;
+    }
+
+    if (discovered.length >= MAX_DISCOVERED_CHILDREN_PER_PARENT) {
+      truncated = true;
+      break;
+    }
+
+    // Verify .git containment before spawning git
+    try {
+      assertDotGitContainedBeforeGitSpawn(realChildPath, params.grantedFolders);
+    } catch {
+      skippedEscapingGit.push(realChildPath);
+      continue;
+    }
+
+    const probe = await inspectGitRepository(
+      realChildPath,
+      params.grantedFolders,
+      { allowOutsideRepoAsNonGit: true, includeStatus: true },
+    ).catch(() => null);
+    if (!probe || !probe.isGitRepo || probe.repoRoot !== realChildPath) {
+      continue;
+    }
+
+    const existingExact = existingByCanonicalPath.get(realChildPath);
+    if (existingExact) {
+      discovered.push(existingExact);
+      continue;
+    }
+
+    const remotes = await inspectGitRemotes(
+      realChildPath,
+      params.grantedFolders,
+    ).catch(() => []);
+    const uniqueRemotes = deduplicateRemotesByNormalized(remotes);
+    // Preserve ADR 0097 ambiguous-remote consent: only bind normalizedRemoteUrl
+    // automatically when there is a single unambiguous remote (or an exact match
+    // to an already-registered workspace repository remote).
+    let selectedRemote: DetectedGitRemote | null = null;
+    let matchedExistingRepo: WorkspaceRepositoryWithCheckout | undefined;
+    for (const remote of uniqueRemotes) {
+      const hit = existingByRemote.get(remote.normalized);
+      if (hit) {
+        matchedExistingRepo = hit;
+        selectedRemote = remote;
+        break;
+      }
+    }
+    if (!matchedExistingRepo && uniqueRemotes.length === 1) {
+      selectedRemote = uniqueRemotes[0] ?? null;
+    }
+
+    // Respect soft-deleted checkouts and archived repositories (never silently resurrect!)
+    const tombstone = await params.store.hasCheckoutTombstoneOrArchivedRepo({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: params.memberId,
+      canonicalPath: realChildPath,
+      normalizedRemoteUrl: selectedRemote?.normalized ?? null,
+    });
+    if (tombstone.hasDeletedCheckout || tombstone.hasArchivedRepo) {
+      skippedExcluded.push(realChildPath);
+      continue;
+    }
+
+    if (!parentIdentityStillValid()) {
+      return {
+        parentCanonicalPath: realParentPath,
+        discovered: [],
+        skippedExcluded,
+        skippedLinkedWorktrees,
+        skippedEscapingGit,
+        truncated: false,
+      };
+    }
+
+    const grantRef =
+      findMatchingGrantRef(realChildPath, params.grantedFolders) ??
+      realParentPath;
+    const worktrees = await listRepositoryWorktrees(
+      realChildPath,
+      params.grantedFolders,
+    ).catch(() => []);
+    const activeWorktreeCount = worktrees.filter(
+      (w) => w.realPath !== realChildPath,
+    ).length;
+
+    const dirName = path.basename(realChildPath) || "Repository";
+    const name =
+      matchedExistingRepo?.repository.name ??
+      (selectedRemote?.fullName
+        ? path.posix.basename(selectedRemote.fullName)
+        : dirName);
+    const shortTag =
+      matchedExistingRepo?.repository.shortTag ??
+      deriveShortTag(name, existingTags);
+    existingTags.push(shortTag);
+
+    const upserted = await params.store.upsertWorkspaceRepositoryAndCheckout({
+      workspaceConnectionId: params.workspaceConnectionId,
+      memberId: params.memberId,
+      ...(matchedExistingRepo
+        ? { repositoryId: matchedExistingRepo.repository.id }
+        : {}),
+      kind: "git",
+      name,
+      shortTag,
+      normalizedRemoteUrl: selectedRemote?.normalized ?? null,
+      scmHost: selectedRemote?.host ?? null,
+      externalRepoFullName: selectedRemote?.fullName ?? null,
+      canonicalPath: realChildPath,
+      grantRef,
+      validationState: "valid",
+      detectedRemoteUrl: selectedRemote?.normalized ?? null,
+      currentBranch: probe.currentBranch,
+      headSha: probe.headSha,
+      dirtyFileCount: probe.dirtyFileCount,
+      activeWorktreeCount,
+      lastInspectedAt: now,
+      autoDiscovered: true,
+    });
+
+    const entryOut = {
+      repository: upserted.repository,
+      checkout: upserted.checkout,
+    };
+    existingByCanonicalPath.set(realChildPath, entryOut);
+    if (upserted.repository.normalizedRemoteUrl) {
+      existingByRemote.set(upserted.repository.normalizedRemoteUrl, {
+        repository: upserted.repository,
+        checkouts: [upserted.checkout],
+        activeCheckout: upserted.checkout,
+      });
+    }
+    discovered.push(entryOut);
+  }
+
+  return {
+    parentCanonicalPath: realParentPath,
+    discovered,
+    skippedExcluded,
+    skippedLinkedWorktrees,
+    skippedEscapingGit,
+    truncated,
   };
 }

@@ -12,7 +12,9 @@ import {
   LOCAL_APPROVAL_MODE_RANK,
   clampLocalApprovalMode,
   deriveAutomationCommandSpecs as sharedDeriveAutomationCommandSpecs,
+  buildGitTargetKey,
   hasCodePanelCapability,
+  type ThreadGitTargetOptions,
   isHiddenLegacyEmptyThread,
   isPendingApprovalStatus,
   resolveEffectiveLocalApprovalMode,
@@ -6032,11 +6034,26 @@ export function createCockpitStore(
         const providerChanged =
           patch.providerId !== undefined &&
           patch.providerId !== current.providerId;
+        const selectionFingerprint = (
+          s: DraftEnvironmentSelection | null | undefined,
+        ): string =>
+          s
+            ? JSON.stringify({
+                mode: s.mode,
+                primaryRepositoryId: s.primaryRepositoryId ?? null,
+                writableRepositoryIds: s.writableRepositoryIds ?? [],
+                referenceRepositoryIds: s.referenceRepositoryIds ?? [],
+                worktree: Boolean(s.worktree),
+                environmentId: s.environmentId ?? null,
+              })
+            : "";
         const envChanged =
           nextEnvKind !== current.environmentKind ||
           nextFolderPath !== current.folderPath ||
-          (nextEnvironmentSelection?.environmentId ?? null) !==
-            (current.environmentSelection?.environmentId ?? null) ||
+          nextUseWorktree !== current.useWorktree ||
+          nextMode !== current.localApprovalMode ||
+          selectionFingerprint(nextEnvironmentSelection) !==
+            selectionFingerprint(current.environmentSelection) ||
           (patch.fromProjectDefault === false &&
             current.fromProjectDefault === true);
         const nextDraft: ComposeDraftState = {
@@ -9253,6 +9270,7 @@ export function createCockpitStore(
 
     async loadWorkspaceRepositories(
       workspaceConnectionId?: string,
+      options?: { readonly refresh?: boolean },
     ): Promise<readonly WorkspaceRepositoryWithCheckout[]> {
       if (!transport.isTauri()) return [];
       const wsId =
@@ -9264,7 +9282,10 @@ export function createCockpitStore(
         async () => {
           const res = await transport.threadRpc<{
             repositories?: readonly WorkspaceRepositoryWithCheckout[];
-          }>("repo.list", { workspaceConnectionId: wsId });
+          }>("repo.list", {
+            workspaceConnectionId: wsId,
+            ...(options?.refresh === true ? { refresh: true } : {}),
+          });
           const repositories = Array.isArray(res?.repositories)
             ? res.repositories
             : [];
@@ -9716,7 +9737,10 @@ export function createCockpitStore(
     async syncThreadGitHubPr(params: {
       readonly workspaceConnectionId?: string;
       readonly threadId: string;
+      readonly environmentRevisionId?: string;
+      readonly rootId?: string;
       readonly repositoryId?: string;
+      readonly githubRepositoryId?: string;
       readonly headRef?: string;
     }): Promise<DesktopGitHubSyncThreadPrResult | null> {
       if (!transport.isTauri()) return null;
@@ -9727,6 +9751,10 @@ export function createCockpitStore(
         state.activeWorkspaceId ??
         "";
       const revToken = getThreadRevocationToken(params.threadId, wsId);
+      const expectedRevId =
+        params.environmentRevisionId ??
+        thread?.activeEnvironmentRevisionId ??
+        null;
       return runOperation(
         `github:syncPr:${params.threadId}`,
         async () => {
@@ -9736,8 +9764,15 @@ export function createCockpitStore(
               {
                 workspaceConnectionId: wsId,
                 threadId: params.threadId,
+                ...(expectedRevId
+                  ? { environmentRevisionId: expectedRevId }
+                  : {}),
+                ...(params.rootId !== undefined ? { rootId: params.rootId } : {}),
                 ...(params.repositoryId !== undefined
                   ? { repositoryId: params.repositoryId }
+                  : {}),
+                ...(params.githubRepositoryId !== undefined
+                  ? { githubRepositoryId: params.githubRepositoryId }
                   : {}),
                 ...(params.headRef !== undefined
                   ? { headRef: params.headRef }
@@ -9748,7 +9783,16 @@ export function createCockpitStore(
             return res;
           }
           setState((prev) => {
+            const currentRevId =
+              prev.threadsById[params.threadId]?.activeEnvironmentRevisionId ??
+              null;
+            if (expectedRevId && currentRevId && currentRevId !== expectedRevId) {
+              return prev;
+            }
             const nextPrs = { ...prev.githubPrsByThreadRepo };
+            if (params.rootId) {
+              nextPrs[`${params.threadId}:${params.rootId}`] = res.pullRequests;
+            }
             if (res.repositoryId) {
               nextPrs[`${params.threadId}:${res.repositoryId}`] =
                 res.pullRequests;
@@ -10248,6 +10292,20 @@ export function createCockpitStore(
                   },
                 };
             const codeEligible = hasCodePanelCapability(res.thread);
+            const clearThreadGitKeys = <T>(
+              rec: Readonly<Record<string, T | null>>,
+            ): Record<string, T | null> => {
+              const out: Record<string, T | null> = {};
+              const prefix = `${params.threadId}::root::`;
+              for (const [k, v] of Object.entries(rec)) {
+                if (k === params.threadId || k.startsWith(prefix)) continue;
+                out[k] = v;
+              }
+              if (!codeEligible) {
+                out[params.threadId] = null;
+              }
+              return out;
+            };
             next = {
               ...next,
               contextRailOpenByThread: {
@@ -10256,18 +10314,8 @@ export function createCockpitStore(
                   ? true
                   : Boolean(next.contextRailOpenByThread[params.threadId]),
               },
-              ...(!codeEligible
-                ? {
-                    gitStatusByThread: {
-                      ...next.gitStatusByThread,
-                      [params.threadId]: null,
-                    },
-                    gitDiffByThread: {
-                      ...next.gitDiffByThread,
-                      [params.threadId]: null,
-                    },
-                  }
-                : {}),
+              gitStatusByThread: clearThreadGitKeys(next.gitStatusByThread),
+              gitDiffByThread: clearThreadGitKeys(next.gitDiffByThread),
             };
             return next;
           });
@@ -10280,35 +10328,80 @@ export function createCockpitStore(
     async refreshThreadGit(
       threadId: string,
       scope: "all" | "staged" | "unstaged" = "all",
+      target?: ThreadGitTargetOptions,
     ): Promise<{ readonly status: GitStatusResult; readonly diff: GitDiffResult } | null> {
       if (!transport.isTauri()) return null;
       const thread = state.threadsById[threadId];
       if (!hasCodePanelCapability(thread)) {
         return null;
       }
+      const expectedRevId =
+        target?.environmentRevisionId ??
+        thread?.activeEnvironmentRevisionId ??
+        null;
+      const storageKey = buildGitTargetKey(threadId, target?.rootId);
+      const opKey = target?.rootId
+        ? `git:thread:${threadId}:${target.rootId}`
+        : `git:thread:${threadId}`;
       return runOperation(
-        `git:thread:${threadId}`,
+        opKey,
         async () => {
           const [status, diff] = await Promise.all([
             transport.threadRpc<GitStatusResult>("thread.gitStatus", {
               threadId,
+              ...(expectedRevId ? { environmentRevisionId: expectedRevId } : {}),
+              ...(target?.rootId ? { rootId: target.rootId } : {}),
+              ...(target?.repositoryId
+                ? { repositoryId: target.repositoryId }
+                : {}),
             }),
             transport.threadRpc<GitDiffResult>("thread.gitDiff", {
               threadId,
               scope,
+              ...(expectedRevId ? { environmentRevisionId: expectedRevId } : {}),
+              ...(target?.rootId ? { rootId: target.rootId } : {}),
+              ...(target?.repositoryId
+                ? { repositoryId: target.repositoryId }
+                : {}),
             }),
           ]);
-          setState((prev) => ({
-            ...prev,
-            gitStatusByThread: {
+          setState((prev) => {
+            const latestThread = prev.threadsById[threadId];
+            const currentRevId =
+              latestThread?.activeEnvironmentRevisionId ?? null;
+            if (
+              expectedRevId &&
+              currentRevId &&
+              currentRevId !== expectedRevId
+            ) {
+              // Drop stale async response from a previous environment revision
+              return prev;
+            }
+            const nextStatus: Record<string, GitStatusResult | null> = {
               ...prev.gitStatusByThread,
-              [threadId]: status,
-            },
-            gitDiffByThread: {
+              [storageKey]: status,
+            };
+            const nextDiff: Record<string, GitDiffResult | null> = {
               ...prev.gitDiffByThread,
-              [threadId]: diff,
-            },
-          }));
+              [storageKey]: diff,
+            };
+            const firstGitRoot = (latestThread?.environmentRoots ?? []).find(
+              (r) =>
+                (r.role === "primary" ||
+                  r.role === "writable" ||
+                  r.role === "nested") &&
+                (r.repoRootPath !== null || r.worktreePath !== null),
+            );
+            if (!target?.rootId || firstGitRoot?.id === target.rootId) {
+              nextStatus[threadId] = status;
+              nextDiff[threadId] = diff;
+            }
+            return {
+              ...prev,
+              gitStatusByThread: nextStatus,
+              gitDiffByThread: nextDiff,
+            };
+          });
           return { status, diff };
         },
         { threadId },
@@ -10319,16 +10412,30 @@ export function createCockpitStore(
       threadId: string,
       filePaths?: readonly string[],
       all?: boolean,
+      target?: ThreadGitTargetOptions,
     ): Promise<void> {
+      const thread = state.threadsById[threadId];
+      const expectedRevId =
+        target?.environmentRevisionId ??
+        thread?.activeEnvironmentRevisionId ??
+        undefined;
+      const opKey = target?.rootId
+        ? `git:thread:${threadId}:${target.rootId}`
+        : `git:thread:${threadId}`;
       await runOperation(
-        `git:thread:${threadId}`,
+        opKey,
         async () => {
           await transport.threadRpc("thread.gitStage", {
             threadId,
+            ...(expectedRevId ? { environmentRevisionId: expectedRevId } : {}),
+            ...(target?.rootId ? { rootId: target.rootId } : {}),
+            ...(target?.repositoryId
+              ? { repositoryId: target.repositoryId }
+              : {}),
             ...(filePaths ? { filePaths } : {}),
             ...(all !== undefined ? { all } : {}),
           });
-          await actions.refreshThreadGit(threadId);
+          await actions.refreshThreadGit(threadId, "all", target);
         },
         { threadId },
       );
@@ -10338,16 +10445,30 @@ export function createCockpitStore(
       threadId: string,
       filePaths?: readonly string[],
       all?: boolean,
+      target?: ThreadGitTargetOptions,
     ): Promise<void> {
+      const thread = state.threadsById[threadId];
+      const expectedRevId =
+        target?.environmentRevisionId ??
+        thread?.activeEnvironmentRevisionId ??
+        undefined;
+      const opKey = target?.rootId
+        ? `git:thread:${threadId}:${target.rootId}`
+        : `git:thread:${threadId}`;
       await runOperation(
-        `git:thread:${threadId}`,
+        opKey,
         async () => {
           await transport.threadRpc("thread.gitUnstage", {
             threadId,
+            ...(expectedRevId ? { environmentRevisionId: expectedRevId } : {}),
+            ...(target?.rootId ? { rootId: target.rootId } : {}),
+            ...(target?.repositoryId
+              ? { repositoryId: target.repositoryId }
+              : {}),
             ...(filePaths ? { filePaths } : {}),
             ...(all !== undefined ? { all } : {}),
           });
-          await actions.refreshThreadGit(threadId);
+          await actions.refreshThreadGit(threadId, "all", target);
         },
         { threadId },
       );
@@ -10357,27 +10478,52 @@ export function createCockpitStore(
       threadId: string,
       filePath: string,
       includeUntracked = false,
+      target?: ThreadGitTargetOptions,
     ): Promise<void> {
+      const thread = state.threadsById[threadId];
+      const expectedRevId =
+        target?.environmentRevisionId ??
+        thread?.activeEnvironmentRevisionId ??
+        undefined;
+      const opKey = target?.rootId
+        ? `git:thread:${threadId}:${target.rootId}`
+        : `git:thread:${threadId}`;
       await runOperation(
-        `git:thread:${threadId}`,
+        opKey,
         async () => {
           await transport.threadRpc("thread.gitRevertFile", {
             threadId,
+            ...(expectedRevId ? { environmentRevisionId: expectedRevId } : {}),
+            ...(target?.rootId ? { rootId: target.rootId } : {}),
+            ...(target?.repositoryId
+              ? { repositoryId: target.repositoryId }
+              : {}),
             filePath,
             includeUntracked,
           });
-          await actions.refreshThreadGit(threadId);
+          await actions.refreshThreadGit(threadId, "all", target);
         },
         { threadId },
       );
     },
 
-    async inspectThreadWorktree(threadId: string): Promise<WorktreeInspection> {
+    async inspectThreadWorktree(
+      threadId: string,
+      target?: ThreadGitTargetOptions,
+    ): Promise<WorktreeInspection> {
+      const thread = state.threadsById[threadId];
+      const expectedRevId =
+        target?.environmentRevisionId ??
+        thread?.activeEnvironmentRevisionId ??
+        undefined;
       return runOperation(
         `git:worktree:${threadId}`,
         async () =>
           transport.threadRpc<WorktreeInspection>("thread.worktree.inspect", {
             threadId,
+            ...(expectedRevId ? { environmentRevisionId: expectedRevId } : {}),
+            ...(target?.bundleId ? { bundleId: target.bundleId } : {}),
+            ...(target?.rootId ? { rootId: target.rootId } : {}),
           }),
         { threadId },
       );
@@ -10386,26 +10532,43 @@ export function createCockpitStore(
     async removeThreadWorktree(
       threadId: string,
       force = false,
+      target?: ThreadGitTargetOptions,
     ): Promise<void> {
+      const thread = state.threadsById[threadId];
+      const expectedRevId =
+        target?.environmentRevisionId ??
+        thread?.activeEnvironmentRevisionId ??
+        undefined;
       await runOperation(
         `git:worktree:${threadId}`,
         async () => {
           await transport.threadRpc("thread.worktree.remove", {
             threadId,
+            ...(expectedRevId ? { environmentRevisionId: expectedRevId } : {}),
+            ...(target?.bundleId ? { bundleId: target.bundleId } : {}),
             force,
           });
           await actions.loadThread(threadId);
-          setState((prev) => ({
-            ...prev,
-            gitStatusByThread: {
-              ...prev.gitStatusByThread,
-              [threadId]: null,
-            },
-            gitDiffByThread: {
-              ...prev.gitDiffByThread,
-              [threadId]: null,
-            },
-          }));
+          setState((prev) => {
+            const prefix = `${threadId}::root::`;
+            const nextStatus: Record<string, GitStatusResult | null> = {};
+            const nextDiff: Record<string, GitDiffResult | null> = {};
+            for (const [k, v] of Object.entries(prev.gitStatusByThread)) {
+              if (k === threadId || k.startsWith(prefix)) continue;
+              nextStatus[k] = v;
+            }
+            for (const [k, v] of Object.entries(prev.gitDiffByThread)) {
+              if (k === threadId || k.startsWith(prefix)) continue;
+              nextDiff[k] = v;
+            }
+            nextStatus[threadId] = null;
+            nextDiff[threadId] = null;
+            return {
+              ...prev,
+              gitStatusByThread: nextStatus,
+              gitDiffByThread: nextDiff,
+            };
+          });
         },
         { threadId },
       );

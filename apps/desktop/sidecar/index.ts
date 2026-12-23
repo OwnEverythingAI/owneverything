@@ -821,11 +821,16 @@ async function main(): Promise<void> {
               });
               return res.repositories;
             },
-            getThreadGitContext: async (threadId, workspaceConnectionId) => {
+            getThreadGitContext: async (
+              threadId,
+              workspaceConnectionId,
+              options,
+            ) => {
               if (!threadHost) return null;
               return threadHost.getThreadGitContext(
                 threadId,
                 workspaceConnectionId,
+                options,
               );
             },
           });
@@ -2985,7 +2990,11 @@ async function main(): Promise<void> {
         case "repo.list": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "repo.list" }>;
-          const result = await host.listRepositories(c.params);
+          const refresh = assertOptionalBoolean(c.params.refresh, "refresh");
+          const result = await host.listRepositories({
+            workspaceConnectionId: c.params.workspaceConnectionId,
+            ...(refresh !== undefined ? { refresh } : {}),
+          });
           emit({
             type: "response",
             id: cmdId,
