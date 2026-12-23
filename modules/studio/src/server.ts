@@ -11,6 +11,7 @@ import {
   ExportStudioDraft,
   ExportStudioDraftResult,
   GetStudioCampaign,
+  GetStudioConfig,
   GetStudioDraft,
   GetStudioLearning,
   GetStudioUtmLink,
@@ -26,10 +27,12 @@ import {
   ListStudioUtmLinksResult,
   MarkStudioDraftExported,
   MemoryEntry,
+  ObjectStoragePort,
   PromoteStudioLearning,
   ProposeStudioLearning,
   RejectStudioLearning,
   StudioCampaignRecord,
+  StudioConfigResult,
   StudioDraftBodyJson,
   StudioDraftRecord,
   StudioLearningPromotionRecord,
@@ -37,6 +40,7 @@ import {
   UpdateStudioCampaign,
   UpdateStudioDraft,
   UpdateStudioUtmLink,
+  UpsertStudioDraftByExternalKey,
   type ApprovalSummary,
 } from "@owneverything/contracts";
 import {
@@ -49,12 +53,15 @@ import {
   type ServerPlugin,
 } from "@owneverything/core";
 import { exportDraft } from "./export.ts";
+import { registerStudioAssetActions } from "./assets.ts";
 import { events, manifest, studioEvents } from "./index.ts";
 import {
   redactUnauthorizedMemoryRefs,
   resolveMemorySnapshots,
 } from "./memory-grounding.ts";
 import { migrateStudio } from "./migrate.ts";
+import { registerStudioPublishingActions } from "./publishing.ts";
+import { createStudioPublishWorkerLoop } from "./worker.ts";
 import {
   studioCampaigns,
   studioDrafts,
@@ -88,6 +95,8 @@ export interface StudioPluginOptions {
   rolePermissions?: StudioRolePermissions | undefined;
   publicBaseUrl?: string | undefined;
   allowedLandingHosts?: string | undefined;
+  encryptionKey?: string | undefined;
+  maxWorkspaceStorageBytes?: number | undefined;
 }
 
 const MAX_CALENDAR_RANGE_MS = 93 * 24 * 60 * 60 * 1000;
@@ -112,7 +121,37 @@ export function createStudioServerPlugin(
     manifest,
     migrate: migrateStudio,
     migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
-    install({ actions, bus }) {
+    install({ actions, bus, ports, workers }) {
+      // -----------------------------------------------------------------------
+      // Config & Storage Capabilities
+      // -----------------------------------------------------------------------
+
+      actions.register("studio", {
+        name: "studio.config.get",
+        description:
+          "Read Studio workspace defaults (defaultTimeZone, defaultUtmSource, allowedLandingHosts) and object storage readiness.",
+        permission: "studio:read",
+        mutation: false,
+        riskTier: "read",
+        input: GetStudioConfig,
+        output: StudioConfigResult,
+        authorize: requireStudioReader,
+        handler: async (_input, ctx) => {
+          const appConfig = await readStudioAppConfig(
+            ctx.tx,
+            ctx.organizationId,
+          );
+          const storage = ports.get(ObjectStoragePort);
+          return {
+            defaultTimeZone: appConfig.defaultTimeZone,
+            defaultUtmSource: appConfig.defaultUtmSource,
+            allowedLandingHosts:
+              appConfig.allowedLandingHosts ?? fallbackAllowedLandingHosts,
+            storageConfigured: Boolean(storage),
+            storageCapabilities: storage ? storage.capabilities : null,
+          };
+        },
+      });
       async function assertCampaignOwned(
         ctx: ActionContext,
         campaignId: string | null | undefined,
@@ -848,7 +887,10 @@ export function createStudioServerPlugin(
         ],
         authorize: requireStudioWriter,
         validate: (input) => {
-          if (!isValidIanaTimeZone(input.timeZone)) {
+          if (
+            input.timeZone !== undefined &&
+            !isValidIanaTimeZone(input.timeZone)
+          ) {
             throw new ActionError(
               "INVALID_INPUT",
               `Invalid IANA time zone: ${input.timeZone}`,
@@ -871,6 +913,18 @@ export function createStudioServerPlugin(
             ctx,
             input.memoryRefs,
           );
+          const appConfig = await readStudioAppConfig(
+            ctx.tx,
+            ctx.organizationId,
+          );
+          const resolvedTimeZone =
+            input.timeZone ?? appConfig.defaultTimeZone ?? "UTC";
+          if (!isValidIanaTimeZone(resolvedTimeZone)) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              `Invalid IANA time zone: ${resolvedTimeZone}`,
+            );
+          }
 
           const id = randomUUID();
           const now = new Date();
@@ -893,8 +947,10 @@ export function createStudioServerPlugin(
               scheduledFor: input.scheduledFor
                 ? new Date(input.scheduledFor)
                 : null,
-              timeZone: input.timeZone,
+              timeZone: resolvedTimeZone,
               status: input.status,
+              externalKey: input.externalKey ?? null,
+              batchTag: input.batchTag ?? null,
               exportedAt: null,
               version: 1,
               createdBy: ctx.actor.id,
@@ -904,6 +960,212 @@ export function createStudioServerPlugin(
             })
             .returning();
 
+          const record = toStudioDraftRecord(row!);
+          await bus.publish(
+            {
+              id: randomUUID(),
+              type: "studio.draft.changed",
+              organizationId: ctx.organizationId,
+              actor: ctx.actor,
+              aggregateId: record.id,
+              occurredAt: now.toISOString(),
+              payload: {
+                id: record.id,
+                channel: record.channel,
+                status: record.status,
+                scheduledFor: record.scheduledFor,
+                version: record.version,
+              },
+            },
+            { tx: ctx.tx },
+          );
+          return record;
+        },
+      });
+
+      actions.register("studio", {
+        name: "studio.draft.upsertByExternalKey",
+        description:
+          "Idempotently create or update a Studio draft keyed by organization-scoped externalKey for headless pipelines.",
+        permission: "studio:write",
+        mutation: true,
+        riskTier: "internal_write",
+        agentInvocable: true,
+        personalAiCallable: true,
+        input: UpsertStudioDraftByExternalKey,
+        output: StudioDraftRecord,
+        touches: (_input, output) => [
+          { module: "studio", type: "draft", id: output.id },
+        ],
+        authorize: requireStudioWriter,
+        validate: (input) => {
+          if (
+            input.timeZone !== undefined &&
+            !isValidIanaTimeZone(input.timeZone)
+          ) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              `Invalid IANA time zone: ${input.timeZone}`,
+            );
+          }
+          if (input.status === "scheduled" && !input.scheduledFor) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "scheduledFor is required when status is scheduled",
+            );
+          }
+        },
+        handler: async (input, ctx) => {
+          await assertCampaignOwned(ctx, input.campaignId);
+          const utmLink = input.utmLinkId
+            ? await loadUtmLinkOwned(ctx, input.utmLinkId)
+            : null;
+          const appConfig = await readStudioAppConfig(
+            ctx.tx,
+            ctx.organizationId,
+          );
+          const resolvedTimeZone =
+            input.timeZone ?? appConfig.defaultTimeZone ?? "UTC";
+          if (!isValidIanaTimeZone(resolvedTimeZone)) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              `Invalid IANA time zone: ${resolvedTimeZone}`,
+            );
+          }
+
+          const [existing] = await ctx.tx
+            .select()
+            .from(studioDrafts)
+            .where(
+              and(
+                eq(studioDrafts.organizationId, ctx.organizationId),
+                eq(studioDrafts.externalKey, input.externalKey),
+              ),
+            )
+            .for("update");
+
+          const now = new Date();
+          if (existing) {
+            const nextMemoryRefs =
+              input.memoryRefs !== undefined
+                ? await resolveMemorySnapshots(actions, ctx, input.memoryRefs)
+                : existing.memoryRefsJson;
+            const [updated] = await ctx.tx
+              .update(studioDrafts)
+              .set({
+                campaignId:
+                  input.campaignId !== undefined
+                    ? input.campaignId
+                    : existing.campaignId,
+                channel: input.channel,
+                format: input.format,
+                title: input.title,
+                bodyText: input.bodyText,
+                bodyJson:
+                  input.bodyJson !== undefined
+                    ? StudioDraftBodyJson.parse(input.bodyJson)
+                    : existing.bodyJson,
+                memoryRefsJson: nextMemoryRefs,
+                utmLinkId:
+                  input.utmLinkId !== undefined
+                    ? (utmLink?.id ?? null)
+                    : existing.utmLinkId,
+                utmUrl:
+                  input.utmLinkId !== undefined
+                    ? (utmLink?.builtUrl ?? null)
+                    : existing.utmUrl,
+                scheduledFor:
+                  input.scheduledFor !== undefined
+                    ? input.scheduledFor
+                      ? new Date(input.scheduledFor)
+                      : null
+                    : existing.scheduledFor,
+                timeZone:
+                  input.timeZone !== undefined
+                    ? resolvedTimeZone
+                    : existing.timeZone,
+                status: input.status,
+                batchTag:
+                  input.batchTag !== undefined
+                    ? input.batchTag
+                    : existing.batchTag,
+                version: existing.version + 1,
+                updatedBy: ctx.actor.id,
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(studioDrafts.organizationId, ctx.organizationId),
+                  eq(studioDrafts.id, existing.id),
+                ),
+              )
+              .returning();
+            const rawRecord = toStudioDraftRecord(updated!);
+            const record =
+              input.memoryRefs === undefined
+                ? (
+                    await redactUnauthorizedMemoryRefs(actions, ctx, [
+                      rawRecord,
+                    ])
+                  )[0]!
+                : rawRecord;
+            await bus.publish(
+              {
+                id: randomUUID(),
+                type: "studio.draft.changed",
+                organizationId: ctx.organizationId,
+                actor: ctx.actor,
+                aggregateId: record.id,
+                occurredAt: now.toISOString(),
+                payload: {
+                  id: record.id,
+                  channel: record.channel,
+                  status: record.status,
+                  scheduledFor: record.scheduledFor,
+                  version: record.version,
+                },
+              },
+              { tx: ctx.tx },
+            );
+            return record;
+          }
+
+          const memorySnapshots = await resolveMemorySnapshots(
+            actions,
+            ctx,
+            input.memoryRefs ?? [],
+          );
+          const id = randomUUID();
+          const bodyJson = StudioDraftBodyJson.parse(input.bodyJson ?? {});
+          const [row] = await ctx.tx
+            .insert(studioDrafts)
+            .values({
+              organizationId: ctx.organizationId,
+              id,
+              campaignId: input.campaignId ?? null,
+              channel: input.channel,
+              format: input.format,
+              title: input.title,
+              bodyText: input.bodyText,
+              bodyJson,
+              memoryRefsJson: memorySnapshots,
+              utmLinkId: utmLink?.id ?? null,
+              utmUrl: utmLink?.builtUrl ?? null,
+              scheduledFor: input.scheduledFor
+                ? new Date(input.scheduledFor)
+                : null,
+              timeZone: resolvedTimeZone,
+              status: input.status,
+              externalKey: input.externalKey,
+              batchTag: input.batchTag ?? null,
+              exportedAt: null,
+              version: 1,
+              createdBy: ctx.actor.id,
+              updatedBy: ctx.actor.id,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .returning();
           const record = toStudioDraftRecord(row!);
           await bus.publish(
             {
@@ -1037,6 +1299,14 @@ export function createStudioServerPlugin(
               scheduledFor: nextScheduledFor,
               timeZone: nextTimeZone,
               status: nextStatus,
+              externalKey:
+                input.externalKey !== undefined
+                  ? input.externalKey
+                  : current.externalKey,
+              batchTag:
+                input.batchTag !== undefined
+                  ? input.batchTag
+                  : current.batchTag,
               version: current.version + 1,
               updatedBy: ctx.actor.id,
               updatedAt: now,
@@ -1139,6 +1409,9 @@ export function createStudioServerPlugin(
                   : undefined,
                 input.status
                   ? eq(studioDrafts.status, input.status)
+                  : undefined,
+                input.batchTag
+                  ? eq(studioDrafts.batchTag, input.batchTag)
                   : undefined,
                 input.after ? gt(studioDrafts.id, input.after) : undefined,
               ),
@@ -2054,6 +2327,32 @@ export function createStudioServerPlugin(
           return record;
         },
       });
+
+      // -----------------------------------------------------------------------
+      // Phase 1 Media Assets, Phase 2A Publishing Engine & Worker Loop
+      // -----------------------------------------------------------------------
+
+      registerStudioAssetActions({
+        actions,
+        bus,
+        ports,
+        maxWorkspaceStorageBytes: options.maxWorkspaceStorageBytes,
+      });
+
+      registerStudioPublishingActions({
+        actions,
+        bus,
+        ports,
+        encryptionKey: options.encryptionKey,
+      });
+
+      workers?.register(
+        "studio",
+        createStudioPublishWorkerLoop({
+          bus,
+          encryptionKey: options.encryptionKey,
+        }),
+      );
     },
   };
 }

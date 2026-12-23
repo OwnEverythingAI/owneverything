@@ -198,6 +198,7 @@ test(
         "remote-plugins:external-app-webhooks",
         "remote-plugins:external-tool-executions",
         "remote-plugins:remote-runs",
+        "studio:publish",
         "support:email-replies",
         "workspace:approval-lifecycle",
         "workspace:email-reconcile",

@@ -432,7 +432,7 @@ test("studio serverPlugin registers all manifest actions with strict safety inva
     } as never,
   });
 
-  assert.equal(workerCount, 0);
+  assert.equal(workerCount, 1);
   assert.equal(scheduleCount, 0);
 
   const byName = new Map(

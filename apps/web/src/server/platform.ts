@@ -5,11 +5,17 @@ import { createAutomationsPlugin } from "@owneverything/mod-automations/server";
 import { createCaptureServerPlugin } from "@owneverything/mod-capture/server";
 import { createOutboundServerPlugin } from "@owneverything/mod-outbound/server";
 import { createStudioServerPlugin } from "@owneverything/mod-studio/server";
+import { studioWebhookPublisherPlugin } from "@owneverything/mod-studio/webhook";
+import { studioBufferPublisherPlugin } from "@owneverything/mod-studio/buffer";
 import { createInboxServerPlugin } from "@owneverything/mod-inbox/server";
 import { gmailInboxPlugin } from "@owneverything/mod-inbox/gmail";
 import {
+  localObjectStoragePlugin,
   nangoOAuthBrokerPlugin,
   parseEncryptionKey,
+  resolveLocalObjectStorageConfig,
+  resolveS3ObjectStorageConfig,
+  s3ObjectStoragePlugin,
   type NangoOAuthBrokerConfig,
   type OutboxOptions,
   type ServerPlugin,
@@ -391,6 +397,8 @@ export function createDefaultPlugins(
     env["OWNEVERYTHING_AGENT_ENCRYPTION_KEY"]?.trim();
   const outboundEncryptionKey =
     env["OWNEVERYTHING_OUTBOUND_ENCRYPTION_KEY"]?.trim();
+  const studioEncryptionKey =
+    env["OWNEVERYTHING_STUDIO_ENCRYPTION_KEY"]?.trim();
   const googlePlacesApiKey =
     env["OWNEVERYTHING_GOOGLE_PLACES_API_KEY"]?.trim();
   const rawPublicUrl = env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
@@ -417,6 +425,10 @@ export function createDefaultPlugins(
   const oauthBrokerConfig = resolveOAuthBrokerConfig(env);
   const suppressionMirrorConfig =
     resolveControlPlaneSuppressionMirrorConfig(env);
+  const s3StorageConfig = resolveS3ObjectStorageConfig(env);
+  const localStorageConfig = s3StorageConfig
+    ? undefined
+    : resolveLocalObjectStorageConfig(env);
   const sandboxUrl = env["OWNEVERYTHING_SANDBOX_URL"]?.trim();
   const sandboxToken = env["OWNEVERYTHING_SANDBOX_TOKEN"]?.trim();
   const allowInsecureSandboxHttp =
@@ -426,6 +438,10 @@ export function createDefaultPlugins(
 
   return [
     ...createCorePlugins({ rolePermissions }),
+    ...(s3StorageConfig ? [s3ObjectStoragePlugin(s3StorageConfig)] : []),
+    ...(localStorageConfig
+      ? [localObjectStoragePlugin(localStorageConfig)]
+      : []),
     createCrmServerPlugin(
       googlePlacesApiKey ? { googlePlacesApiKey } : undefined,
     ),
@@ -526,6 +542,18 @@ export function createDefaultPlugins(
     createStudioServerPlugin({
       rolePermissions,
       ...(capturePublicBaseUrl ? { publicBaseUrl: capturePublicBaseUrl } : {}),
+      ...(studioEncryptionKey ? { encryptionKey: studioEncryptionKey } : {}),
+    }),
+    studioWebhookPublisherPlugin({
+      allowLoopbackHttp:
+        env["NODE_ENV"] === "test" || env["NODE_ENV"] === "development",
+    }),
+    studioBufferPublisherPlugin({
+      ...(env["OWNEVERYTHING_BUFFER_API_URL"]?.trim()
+        ? { apiUrl: env["OWNEVERYTHING_BUFFER_API_URL"]!.trim() }
+        : {}),
+      allowLoopbackHttp:
+        env["NODE_ENV"] === "test" || env["NODE_ENV"] === "development",
     }),
     // Remote plugins (ADR 0044). The local subprocess adapter is for development
     // only and is NOT isolation.

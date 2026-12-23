@@ -78,6 +78,8 @@ const baseRolePermissions: RolePermissions = {
     "studio:read",
     "studio:write",
     "studio:promote",
+    "studio:publish",
+    "studio:manage",
     "email:read",
     "email:manage",
   ],
@@ -139,6 +141,7 @@ const baseRolePermissions: RolePermissions = {
     "studio:read",
     "studio:write",
     "studio:promote",
+    "studio:publish",
     "email:read",
   ],
   viewer: [

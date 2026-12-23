@@ -24,7 +24,10 @@
     "./schema": "./src/schema.ts",
     "./utm": "./src/utm.ts",
     "./export": "./src/export.ts",
-    "./migrate": "./src/migrate.ts"
+    "./migrate": "./src/migrate.ts",
+    "./webhook": "./src/publishers/webhook.ts",
+    "./buffer": "./src/publishers/buffer.ts",
+    "./worker": "./src/worker.ts"
   },
   "files": [
     "src",
