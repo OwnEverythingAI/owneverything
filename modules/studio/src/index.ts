@@ -62,6 +62,7 @@ export const manifest: PluginManifest = {
     "studio.connection.get",
     "studio.connection.list",
     "studio.connection.discoverDestinations",
+    "studio.destination.get",
     "studio.destination.list",
     "studio.destination.update",
     "studio.publication.prepare",

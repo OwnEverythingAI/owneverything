@@ -209,6 +209,7 @@ export {
   APPROVAL_MANAGE,
   APPROVAL_CHECKPOINT,
   RUNNER_STEP_CHECKPOINT_ACTION,
+  lockRuntimeStateShare,
 } from "./workspace/approvals.ts";
 export {
   clearApprovalPolicyCacheForTests,

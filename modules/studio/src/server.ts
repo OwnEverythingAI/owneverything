@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   CaptureFormRecord,
@@ -69,6 +69,7 @@ import {
   studioUtmLinks,
 } from "./schema.ts";
 import {
+  advisoryLockKey,
   normalizeTags,
   readStudioAppConfig,
   requireStudioReader,
@@ -1032,6 +1033,15 @@ export function createStudioServerPlugin(
               `Invalid IANA time zone: ${resolvedTimeZone}`,
             );
           }
+
+          const [lockA, lockB] = advisoryLockKey(
+            "studio:draft:extkey",
+            ctx.organizationId,
+            input.externalKey,
+          );
+          await ctx.tx.execute(
+            sql`select pg_advisory_xact_lock(${lockA}, ${lockB})`,
+          );
 
           const [existing] = await ctx.tx
             .select()

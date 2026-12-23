@@ -49,6 +49,13 @@ export interface FinalizeUploadInput {
   readonly contentType: string;
   readonly expectedSha256Hex?: string;
   readonly expectedByteSize?: number;
+  /** Optional ETag captured during server verification to pin `x-amz-copy-source-if-match`. */
+  readonly expectedSourceEtag?: string | null;
+  /**
+   * When `false`, leaves `stagingKey` intact so the caller can delete it strictly
+   * after its database transaction commits. Defaults to `true`.
+   */
+  readonly deleteStaging?: boolean;
 }
 
 export interface FinalizeUploadResult {

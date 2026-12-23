@@ -6,12 +6,15 @@ import {
   studioPublisherPortFor,
   type StudioPublicationAssetSnapshot,
   type StudioPublicationReceiptEntry,
+  type StudioPublisherAdvanceResult,
   type StudioPublisherMediaAccess,
 } from "@owneverything/contracts";
 import {
   isSendBarrierBlocked,
+  lockRuntimeStateShare,
   scrubSecrets,
   workspaceApprovalRuntimeState,
+  type DbExecutor,
   type EventBus,
   type WorkerLoopContext,
   type WorkerLoopDefinition,
@@ -23,6 +26,7 @@ import {
   resolveStudioEncryptionKey,
   sealStudioAttemptCheckpoint,
 } from "./credentials.ts";
+import { computePublicationContentFingerprint } from "./publishing.ts";
 import {
   studioAssets,
   studioDestinations,
@@ -31,13 +35,20 @@ import {
   studioPublisherConnections,
 } from "./schema.ts";
 import {
+  sanitizeExternalPostId,
+  sanitizeExternalPostUrl,
   toStudioDestinationRecord,
   toStudioPublicationRecord,
 } from "./shared.ts";
 
 const LEASE_DURATION_MS = 90_000;
 const MAX_RETRY_ATTEMPTS = 5;
+const MAX_PROCESSING_AGE_MS = 24 * 60 * 60 * 1000;
 const WORKER_ACTOR = { kind: "service" as const, id: "studio.publish.worker" };
+
+function stablePublicationIdempotencyKey(publicationId: string): string {
+  return `studio:pub:${publicationId}`;
+}
 
 function appendSanitizedReceipt(
   existing: readonly StudioPublicationReceiptEntry[],
@@ -90,6 +101,135 @@ function createMediaAccess(
   };
 }
 
+type DispatchGateResult =
+  | { ok: true }
+  | { ok: false; errorCode: string; reason: string };
+
+async function verifyPublicationDispatchGateInTx(
+  tx: DbExecutor,
+  ctx: WorkerLoopContext,
+  pub: typeof studioPublications.$inferSelect,
+  dest: typeof studioDestinations.$inferSelect | null,
+  conn: typeof studioPublisherConnections.$inferSelect | null,
+): Promise<DispatchGateResult> {
+  if (!conn || conn.status !== "active") {
+    return {
+      ok: false,
+      errorCode: "connection_inactive",
+      reason: `Publisher connection is ${conn?.status ?? "missing"}; dispatch blocked`,
+    };
+  }
+  if (conn.authorizationGeneration !== pub.authorizationGeneration) {
+    return {
+      ok: false,
+      errorCode: "authorization_generation_changed",
+      reason:
+        "Publisher connection credentials or account changed since approval; re-prepare and re-approve required",
+    };
+  }
+  if (!dest || !dest.enabled || dest.status !== "active") {
+    return {
+      ok: false,
+      errorCode: "destination_disabled",
+      reason:
+        "Target Studio destination is disabled or inactive; dispatch blocked",
+    };
+  }
+  if (
+    dest.externalChannelId !== pub.pinnedExternalChannelId ||
+    conn.externalAccountId !== pub.pinnedExternalAccountId
+  ) {
+    return {
+      ok: false,
+      errorCode: "destination_pin_mismatch",
+      reason:
+        "Destination channel or account identity no longer matches the approved publication pin",
+    };
+  }
+  if (!pub.executionAuthorizationId) {
+    return {
+      ok: false,
+      errorCode: "execution_authorization_missing",
+      reason:
+        "Publication is missing a mandatory ExecutionAuthorization record; refusing dispatch",
+    };
+  }
+  const authPort = ctx.ports.get(ExecutionAuthorizationPort);
+  if (!authPort) {
+    return {
+      ok: false,
+      errorCode: "authorization_port_missing",
+      reason:
+        "ExecutionAuthorizationPort is unavailable; refusing external publish",
+    };
+  }
+  const verified = await authPort.verifyInTx(tx, {
+    organizationId: ctx.organizationId,
+    executionAuthorizationId: pub.executionAuthorizationId,
+    action: "studio.publication.queue",
+    expectedTargetRecordRef: {
+      module: "studio",
+      type: "publication",
+      id: pub.id,
+    },
+    requireBinding: true,
+  });
+  if (!verified.ok) {
+    return {
+      ok: false,
+      errorCode: "authorization_revoked",
+      reason: verified.reason,
+    };
+  }
+  const pinnedFp = verified.factsJson?.["contentFingerprint"];
+  if (typeof pinnedFp !== "string" || pinnedFp !== pub.contentFingerprint) {
+    return {
+      ok: false,
+      errorCode: "fingerprint_mismatch",
+      reason:
+        "Publication content fingerprint is missing or does not match approved authorization",
+    };
+  }
+  const approvedDryRun = verified.factsJson?.["dryRunOnly"];
+  if (typeof approvedDryRun !== "boolean") {
+    return {
+      ok: false,
+      errorCode: "dry_run_fact_missing",
+      reason:
+        "Approved execution authorization is missing the frozen dryRunOnly fact; refusing dispatch",
+    };
+  }
+  const snapshotDryRun = pub.payloadSnapshotJson.dryRunOnly === true;
+  if ((approvedDryRun || snapshotDryRun) && !dest.dryRunOnly) {
+    return {
+      ok: false,
+      errorCode: "dry_run_mode_drift",
+      reason:
+        "Publication was approved for dry-run only, but destination is now live; prepare and approve a fresh live publication",
+    };
+  }
+  const recomputedFingerprint = computePublicationContentFingerprint({
+    destinationId: dest.id,
+    pinnedExternalAccountId: conn.externalAccountId,
+    pinnedExternalChannelId: dest.externalChannelId,
+    dryRunOnly: snapshotDryRun,
+    authorizationGeneration: pub.authorizationGeneration,
+    schedulingMode: pub.schedulingMode,
+    scheduledFor: pub.scheduledFor?.toISOString() ?? null,
+    timeZone: pub.timeZone,
+    payloadSnapshot: pub.payloadSnapshotJson,
+  });
+  if (recomputedFingerprint !== pub.contentFingerprint) {
+    return {
+      ok: false,
+      errorCode: "snapshot_integrity_mismatch",
+      reason:
+        "Publication frozen snapshot or destination pin failed SHA-256 integrity verification",
+    };
+  }
+  return { ok: true };
+}
+
 export function createStudioPublishWorkerLoop(options: {
   bus: EventBus;
   encryptionKey?: string | undefined;
@@ -101,47 +241,58 @@ export function createStudioPublishWorkerLoop(options: {
   ): Promise<Date | null> {
     const candidates: Date[] = [];
 
-    const [nextDuePub] = await ctx.db
+    // Respect Emergency Pause so paused workspaces do not hot-poll overdue publications.
+    const [runtimeState] = await ctx.db
       .select({
-        dueAt: sql<Date | string | null>`min(coalesce(${studioPublications.nextAttemptAt}, ${studioPublications.scheduledFor}, ${studioPublications.createdAt}))`,
+        emergencyPausedAt: workspaceApprovalRuntimeState.emergencyPausedAt,
       })
-      .from(studioPublications)
-      .where(
-        and(
-          eq(studioPublications.organizationId, ctx.organizationId),
-          inArray(studioPublications.status, [
-            "queued",
-            "scheduled",
-            "processing",
-          ]),
-        ),
-      );
-    if (nextDuePub?.dueAt) {
-      candidates.push(
-        nextDuePub.dueAt instanceof Date
-          ? nextDuePub.dueAt
-          : new Date(nextDuePub.dueAt),
-      );
-    }
+      .from(workspaceApprovalRuntimeState)
+      .where(eq(workspaceApprovalRuntimeState.organizationId, ctx.organizationId))
+      .limit(1);
 
-    const [nextLease] = await ctx.db
-      .select({
-        leaseAt: sql<Date | string | null>`min(${studioPublications.leaseExpiresAt})`,
-      })
-      .from(studioPublications)
-      .where(
-        and(
-          eq(studioPublications.organizationId, ctx.organizationId),
-          eq(studioPublications.status, "dispatching"),
-          isNotNull(studioPublications.leaseExpiresAt),
-        ),
-      );
-    if (nextLease?.leaseAt) {
-      candidates.push(
-        nextLease.leaseAt instanceof Date
-          ? nextLease.leaseAt
-          : new Date(nextLease.leaseAt),
-      );
+    if (!runtimeState?.emergencyPausedAt) {
+      const [nextDuePub] = await ctx.db
+        .select({
+          dueAt: sql<Date | string | null>`min(coalesce(${studioPublications.nextAttemptAt}, ${studioPublications.scheduledFor}, ${studioPublications.createdAt}))`,
+        })
+        .from(studioPublications)
+        .where(
+          and(
+            eq(studioPublications.organizationId, ctx.organizationId),
+            inArray(studioPublications.status, [
+              "queued",
+              "scheduled",
+              "processing",
+            ]),
+          ),
+        );
+      if (nextDuePub?.dueAt) {
+        candidates.push(
+          nextDuePub.dueAt instanceof Date
+            ? nextDuePub.dueAt
+            : new Date(nextDuePub.dueAt),
+        );
+      }
+
+      const [nextLease] = await ctx.db
+        .select({
+          leaseAt: sql<Date | string | null>`min(${studioPublications.leaseExpiresAt})`,
+        })
+        .from(studioPublications)
+        .where(
+          and(
+            eq(studioPublications.organizationId, ctx.organizationId),
+            eq(studioPublications.status, "dispatching"),
+            isNotNull(studioPublications.leaseExpiresAt),
+          ),
+        );
+      if (nextLease?.leaseAt) {
+        candidates.push(
+          nextLease.leaseAt instanceof Date
+            ? nextLease.leaseAt
+            : new Date(nextLease.leaseAt),
+        );
+      }
     }
 
     const [nextPendingAsset] = await ctx.db
@@ -218,6 +369,21 @@ export function createStudioPublishWorkerLoop(options: {
     const newLeaseExpiresAt = new Date(now.getTime() + LEASE_DURATION_MS);
 
     const claimed = await ctx.db.transaction(async (tx) => {
+      // Lock runtime state in SHARE mode before checking Emergency Pause to close the direct_human pause race.
+      await lockRuntimeStateShare(tx, ctx.organizationId);
+      const [liveState] = await tx
+        .select({
+          emergencyPausedAt: workspaceApprovalRuntimeState.emergencyPausedAt,
+        })
+        .from(workspaceApprovalRuntimeState)
+        .where(
+          eq(workspaceApprovalRuntimeState.organizationId, ctx.organizationId),
+        )
+        .limit(1);
+      if (liveState?.emergencyPausedAt) {
+        return null;
+      }
+
       const [stale] = await tx
         .select()
         .from(studioPublications)
@@ -280,22 +446,61 @@ export function createStudioPublishWorkerLoop(options: {
         .orderBy(desc(studioPublicationAttempts.attemptNumber))
         .limit(1);
 
-      return { pub: stale, dest: dest ?? null, conn: conn ?? null, attempt: attempt ?? null };
+      const gate = await verifyPublicationDispatchGateInTx(
+        tx,
+        ctx,
+        stale,
+        dest ?? null,
+        conn ?? null,
+      );
+
+      return {
+        pub: stale,
+        dest: dest ?? null,
+        conn: conn ?? null,
+        attempt: attempt ?? null,
+        gate,
+      };
     });
 
     if (!claimed) return false;
 
-    const { pub, dest, conn, attempt } = claimed;
-    const adapter = conn ? ctx.ports.get(studioPublisherPortFor(conn.provider)) : undefined;
+    const { pub, dest, conn, attempt, gate } = claimed;
+    const adapter = conn
+      ? ctx.ports.get(studioPublisherPortFor(conn.provider))
+      : undefined;
 
     let reconciledOutcome:
-      | { status: "published"; externalPostId: string | null; externalPostUrl: string | null; detail: string }
-      | { status: "requires_user_action"; externalPostId: string | null; externalPostUrl: string | null; detail: string }
+      | {
+          status: "published";
+          externalPostId: string | null;
+          externalPostUrl: string | null;
+          detail: string;
+        }
+      | {
+          status: "scheduled_in_provider";
+          externalPostId: string | null;
+          externalPostUrl: string | null;
+          detail: string;
+        }
+      | {
+          status: "requires_user_action";
+          externalPostId: string | null;
+          externalPostUrl: string | null;
+          detail: string;
+        }
       | { status: "failed"; errorCode: string; detail: string }
       | { status: "processing"; nextPollAt: Date; detail: string }
       | { status: "uncertain"; errorCode: string; detail: string };
 
-    if (!conn || !dest || !adapter || !adapter.reconcile) {
+    if (!gate.ok) {
+      // Never decrypt credentials or call reconcile() when connection/destination/authorization is revoked or drifted.
+      reconciledOutcome = {
+        status: "uncertain",
+        errorCode: `reconcile_blocked_${gate.errorCode}`,
+        detail: `Automatic lease reconciliation skipped (${gate.reason}); verify external delivery manually.`,
+      };
+    } else if (!conn || !dest || !adapter || !adapter.reconcile) {
       reconciledOutcome = {
         status: "uncertain",
         errorCode: "lease_expired_no_reconcile",
@@ -316,14 +521,13 @@ export function createStudioPublishWorkerLoop(options: {
           },
         );
         secretValues = Object.values(credentials);
-        const checkpoint =
-          attempt?.checkpointEncrypted
-            ? openStudioAttemptCheckpoint(attempt.checkpointEncrypted, key, {
-                organizationId: ctx.organizationId,
-                publicationId: pub.id,
-                attemptId: attempt.id,
-              })
-            : null;
+        const checkpoint = attempt?.checkpointEncrypted
+          ? openStudioAttemptCheckpoint(attempt.checkpointEncrypted, key, {
+              organizationId: ctx.organizationId,
+              publicationId: pub.id,
+              attemptId: attempt.id,
+            })
+          : null;
         const res = await adapter.reconcile({
           organizationId: ctx.organizationId,
           publication: toStudioPublicationRecord(pub),
@@ -336,22 +540,54 @@ export function createStudioPublishWorkerLoop(options: {
             credentials,
             metadata: (conn.metadataJson ?? {}) as Record<string, unknown>,
           },
-          idempotencyKey: attempt?.idempotencyKey ?? `${pub.id}:attempt:1`,
+          idempotencyKey:
+            attempt?.idempotencyKey ?? stablePublicationIdempotencyKey(pub.id),
           checkpoint,
           signal: ctx.signal,
         });
         if (res.outcome === "published") {
           reconciledOutcome = {
             status: "published",
-            externalPostId: res.externalPostId,
-            externalPostUrl: res.externalPostUrl,
-            detail: scrubSecrets(res.detail ?? "Recovered via reconcile()", secretValues),
+            externalPostId: sanitizeExternalPostId(
+              res.externalPostId,
+              secretValues,
+            ),
+            externalPostUrl: sanitizeExternalPostUrl(
+              res.externalPostUrl,
+              secretValues,
+            ),
+            detail: scrubSecrets(
+              res.detail ?? "Recovered via reconcile()",
+              secretValues,
+            ),
+          };
+        } else if (res.outcome === "scheduled_in_provider") {
+          reconciledOutcome = {
+            status: "scheduled_in_provider",
+            externalPostId: sanitizeExternalPostId(
+              res.externalPostId,
+              secretValues,
+            ),
+            externalPostUrl: sanitizeExternalPostUrl(
+              res.externalPostUrl,
+              secretValues,
+            ),
+            detail: scrubSecrets(
+              res.detail ?? "Recovered via reconcile(): scheduled in provider",
+              secretValues,
+            ),
           };
         } else if (res.outcome === "requires_user_action") {
           reconciledOutcome = {
             status: "requires_user_action",
-            externalPostId: res.externalPostId,
-            externalPostUrl: res.externalPostUrl,
+            externalPostId: sanitizeExternalPostId(
+              res.externalPostId,
+              secretValues,
+            ),
+            externalPostUrl: sanitizeExternalPostUrl(
+              res.externalPostUrl,
+              secretValues,
+            ),
             detail: scrubSecrets(res.detail, secretValues),
           };
         } else if (res.outcome === "not_published") {
@@ -359,7 +595,8 @@ export function createStudioPublishWorkerLoop(options: {
             status: "failed",
             errorCode: "reconciled_not_published",
             detail: scrubSecrets(
-              res.detail ?? "Crash recovery confirmed external post did not occur",
+              res.detail ??
+                "Crash recovery confirmed external post did not occur",
               secretValues,
             ),
           };
@@ -384,7 +621,9 @@ export function createStudioPublishWorkerLoop(options: {
           status: "uncertain",
           errorCode: "reconcile_error",
           detail: scrubSecrets(
-            err instanceof Error ? err.message : "Reconcile error after lease expiry",
+            err instanceof Error
+              ? err.message
+              : "Reconcile error after lease expiry",
             secretValues,
           ).slice(0, 400),
         };
@@ -406,11 +645,17 @@ export function createStudioPublishWorkerLoop(options: {
         .for("update");
       if (!current) return;
 
+      const hasExternalMeta =
+        reconciledOutcome.status === "published" ||
+        reconciledOutcome.status === "scheduled_in_provider" ||
+        reconciledOutcome.status === "requires_user_action";
+
       const receipts = appendSanitizedReceipt(current.receiptsJson ?? [], {
         at: doneAt.toISOString(),
         event: `lease_recovery:${reconciledOutcome.status}`,
         detail: reconciledOutcome.detail,
         ...(reconciledOutcome.status === "published" ||
+        reconciledOutcome.status === "scheduled_in_provider" ||
         reconciledOutcome.status === "requires_user_action"
           ? {
               externalPostId: reconciledOutcome.externalPostId,
@@ -437,7 +682,8 @@ export function createStudioPublishWorkerLoop(options: {
                 lastErrorCode: null,
                 lastErrorSummary: null,
               }
-            : reconciledOutcome.status === "requires_user_action"
+            : reconciledOutcome.status === "scheduled_in_provider" ||
+                reconciledOutcome.status === "requires_user_action"
               ? {
                   externalPostId: reconciledOutcome.externalPostId,
                   externalPostUrl: reconciledOutcome.externalPostUrl,
@@ -469,15 +715,13 @@ export function createStudioPublishWorkerLoop(options: {
         await tx
           .update(studioPublicationAttempts)
           .set({
-            status:
-              reconciledOutcome.status === "published" ||
-              reconciledOutcome.status === "requires_user_action"
-                ? "succeeded"
-                : reconciledOutcome.status === "uncertain"
-                  ? "uncertain"
-                  : reconciledOutcome.status === "failed"
-                    ? "failed"
-                    : "running",
+            status: hasExternalMeta
+              ? "succeeded"
+              : reconciledOutcome.status === "uncertain"
+                ? "uncertain"
+                : reconciledOutcome.status === "failed"
+                  ? "failed"
+                  : "running",
             finishedAt:
               reconciledOutcome.status === "processing" ? null : doneAt,
             errorCode:
@@ -556,7 +800,7 @@ export function createStudioPublishWorkerLoop(options: {
       return false;
     }
 
-    // 3. Emergency Pause check across ALL execution bases (including direct_human!).
+    // 3. Fast pre-check for Emergency Pause across ALL execution bases.
     const [runtimeState] = await ctx.db
       .select({
         emergencyPausedAt: workspaceApprovalRuntimeState.emergencyPausedAt,
@@ -589,16 +833,20 @@ export function createStudioPublishWorkerLoop(options: {
           attemptId: string;
           idempotencyKey: string;
           checkpointEncrypted: string | null;
+          wasProcessing: boolean;
         };
 
     const claim = await ctx.db.transaction<ClaimResult>(async (tx) => {
-      // Re-check Emergency Pause inside the claim transaction.
+      // Lock runtime state in SHARE mode before checking Emergency Pause (closes direct_human pause race).
+      await lockRuntimeStateShare(tx, ctx.organizationId);
       const [liveState] = await tx
         .select({
           emergencyPausedAt: workspaceApprovalRuntimeState.emergencyPausedAt,
         })
         .from(workspaceApprovalRuntimeState)
-        .where(eq(workspaceApprovalRuntimeState.organizationId, ctx.organizationId))
+        .where(
+          eq(workspaceApprovalRuntimeState.organizationId, ctx.organizationId),
+        )
         .limit(1);
       if (liveState?.emergencyPausedAt) {
         return { kind: "none" };
@@ -657,16 +905,20 @@ export function createStudioPublishWorkerLoop(options: {
         )
         .limit(1);
 
-      const failInTx = async (errorCode: string, errorSummary: string) => {
+      const failInTx = async (
+        errorCode: string,
+        errorSummary: string,
+        targetStatus: "failed" | "uncertain" = "failed",
+      ) => {
         const receipts = appendSanitizedReceipt(pub.receiptsJson ?? [], {
           at: now.toISOString(),
-          event: "blocked",
+          event: targetStatus === "uncertain" ? "uncertain" : "blocked",
           detail: errorSummary,
         });
         const [updated] = await tx
           .update(studioPublications)
           .set({
-            status: "failed",
+            status: targetStatus,
             nextAttemptAt: null,
             leaseToken: null,
             leaseExpiresAt: null,
@@ -688,7 +940,10 @@ export function createStudioPublishWorkerLoop(options: {
           await bus.publish(
             {
               id: randomUUID(),
-              type: "studio.publication.failed",
+              type:
+                targetStatus === "uncertain"
+                  ? "studio.publication.uncertain"
+                  : "studio.publication.failed",
               organizationId: ctx.organizationId,
               actor: WORKER_ACTOR,
               aggregateId: updated.id,
@@ -707,73 +962,37 @@ export function createStudioPublishWorkerLoop(options: {
         return { kind: "settled" as const };
       };
 
-      if (!conn || conn.status !== "active") {
+      const wasProcessing = pub.status === "processing";
+      const gate = await verifyPublicationDispatchGateInTx(
+        tx,
+        ctx,
+        pub,
+        dest ?? null,
+        conn ?? null,
+      );
+      if (!gate.ok) {
+        // If already accepted remotely (processing), park as uncertain instead of failed so we don't imply non-delivery.
         return failInTx(
-          "connection_inactive",
-          `Publisher connection is ${conn?.status ?? "missing"}; dispatch blocked`,
-        );
-      }
-      if (conn.authorizationGeneration !== pub.authorizationGeneration) {
-        return failInTx(
-          "authorization_generation_changed",
-          "Publisher connection credentials or account changed since approval; re-prepare and re-approve required",
-        );
-      }
-      if (!dest || !dest.enabled || dest.status !== "active") {
-        return failInTx(
-          "destination_disabled",
-          "Target Studio destination is disabled or inactive; dispatch blocked",
+          gate.errorCode,
+          gate.reason,
+          wasProcessing ? "uncertain" : "failed",
         );
       }
 
-      // Live ExecutionAuthorizationPort re-verification bound to contentFingerprint & publication record.
-      if (pub.executionAuthorizationId) {
-        const authPort = ctx.ports.get(ExecutionAuthorizationPort);
-        if (!authPort) {
-          return failInTx(
-            "authorization_port_missing",
-            "ExecutionAuthorizationPort is unavailable; refusing external publish",
-          );
-        }
-        const verified = await authPort.verifyInTx(tx, {
-          organizationId: ctx.organizationId,
-          executionAuthorizationId: pub.executionAuthorizationId,
-          action: "studio.publication.queue",
-          expectedTargetRecordRef: {
-            module: "studio",
-            type: "publication",
-            id: pub.id,
-          },
-          requireBinding: true,
-        });
-        if (!verified.ok) {
-          return failInTx("authorization_revoked", verified.reason);
-        }
-        const pinnedFp = verified.factsJson?.["contentFingerprint"];
-        if (
-          typeof pinnedFp === "string" &&
-          pinnedFp !== pub.contentFingerprint
-        ) {
-          return failInTx(
-            "fingerprint_mismatch",
-            "Publication content fingerprint does not match approved authorization",
-          );
-        }
-      }
-
-      const adapter = ctx.ports.get(studioPublisherPortFor(conn.provider));
+      const adapter = ctx.ports.get(studioPublisherPortFor(conn!.provider));
       if (!adapter) {
         return failInTx(
           "adapter_missing",
-          `Studio publisher adapter for "${conn.provider}" is not registered`,
+          `Studio publisher adapter for "${conn!.provider}" is not registered`,
+          wasProcessing ? "uncertain" : "failed",
         );
       }
 
       // Dry-run safety gate: validate preflight and settle with ZERO external HTTP calls!
-      if (dest.dryRunOnly) {
+      if (dest!.dryRunOnly) {
         const storage = ctx.ports.get(ObjectStoragePort);
         const preflight = adapter.preflight({
-          destination: toStudioDestinationRecord(dest),
+          destination: toStudioDestinationRecord(dest!),
           schedulingMode: pub.schedulingMode,
           scheduledFor: pub.scheduledFor?.toISOString() ?? null,
           payload: pub.payloadSnapshotJson,
@@ -835,13 +1054,13 @@ export function createStudioPublishWorkerLoop(options: {
         return { kind: "settled" };
       }
 
-      // Acquire lease + create/resume attempt record.
+      // Acquire lease + create/resume attempt record with one stable publication-scoped idempotency key.
+      const idempotencyKey = stablePublicationIdempotencyKey(pub.id);
       let attemptId: string;
-      let idempotencyKey: string;
       let checkpointEncrypted: string | null = null;
       let nextAttemptCount = pub.attemptCount;
 
-      if (pub.status === "processing") {
+      if (wasProcessing) {
         const [existingAttempt] = await tx
           .select()
           .from(studioPublicationAttempts)
@@ -854,28 +1073,44 @@ export function createStudioPublishWorkerLoop(options: {
           .orderBy(desc(studioPublicationAttempts.attemptNumber))
           .limit(1);
         if (existingAttempt) {
+          if (
+            now.getTime() - existingAttempt.startedAt.getTime() >
+            MAX_PROCESSING_AGE_MS
+          ) {
+            await tx
+              .update(studioPublicationAttempts)
+              .set({
+                status: "uncertain",
+                finishedAt: now,
+                errorCode: "processing_timed_out",
+              })
+              .where(
+                and(
+                  eq(
+                    studioPublicationAttempts.organizationId,
+                    ctx.organizationId,
+                  ),
+                  eq(studioPublicationAttempts.id, existingAttempt.id),
+                ),
+              );
+            return failInTx(
+              "processing_timed_out",
+              "Asynchronous publication exceeded maximum processing duration (24h); reconcile or confirm status manually",
+              "uncertain",
+            );
+          }
           attemptId = existingAttempt.id;
-          idempotencyKey = existingAttempt.idempotencyKey;
           checkpointEncrypted = existingAttempt.checkpointEncrypted;
         } else {
-          attemptId = randomUUID();
-          nextAttemptCount = pub.attemptCount + 1;
-          idempotencyKey = `${pub.id}:attempt:${nextAttemptCount}`;
-          await tx.insert(studioPublicationAttempts).values({
-            organizationId: ctx.organizationId,
-            id: attemptId,
-            publicationId: pub.id,
-            attemptNumber: nextAttemptCount,
-            status: "running",
-            checkpointEncrypted: null,
-            idempotencyKey,
-            startedAt: now,
-          });
+          return failInTx(
+            "processing_attempt_missing",
+            "Processing publication is missing its attempt checkpoint; reconcile manually",
+            "uncertain",
+          );
         }
       } else {
         attemptId = randomUUID();
         nextAttemptCount = pub.attemptCount + 1;
-        idempotencyKey = `${pub.id}:attempt:${nextAttemptCount}`;
         await tx.insert(studioPublicationAttempts).values({
           organizationId: ctx.organizationId,
           id: attemptId,
@@ -910,93 +1145,139 @@ export function createStudioPublishWorkerLoop(options: {
       return {
         kind: "dispatch",
         pub: claimedPub!,
-        dest,
-        conn,
+        dest: dest!,
+        conn: conn!,
         attemptId,
         idempotencyKey,
         checkpointEncrypted,
+        wasProcessing,
       };
     });
 
     if (claim.kind === "none") return false;
     if (claim.kind === "settled") return true;
 
-    // 6. Execute adapter.advance() OUTSIDE any database transaction.
-    const { pub, dest, conn, attemptId, idempotencyKey, checkpointEncrypted } =
-      claim;
+    // 6. Prepare credentials/checkpoint and execute adapter.advance() OUTSIDE any database transaction.
+    const {
+      pub,
+      dest,
+      conn,
+      attemptId,
+      idempotencyKey,
+      checkpointEncrypted,
+      wasProcessing,
+    } = claim;
     const adapter = ctx.ports.get(studioPublisherPortFor(conn.provider))!;
-    const key = resolveStudioEncryptionKey(encryptionKey);
-    const credentials = openStudioConnectionCredentials(
-      conn.credentialsEncrypted,
-      key,
-      {
-        organizationId: ctx.organizationId,
-        connectionId: conn.id,
-        secretVersion: conn.secretVersion,
-      },
-    );
-    const secretValues = Object.values(credentials);
-    const checkpoint = checkpointEncrypted
-      ? openStudioAttemptCheckpoint(checkpointEncrypted, key, {
-          organizationId: ctx.organizationId,
-          publicationId: pub.id,
-          attemptId,
-        })
-      : null;
 
-    const renewLease = async () => {
-      await ctx.db
-        .update(studioPublications)
-        .set({
-          leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS),
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(studioPublications.organizationId, ctx.organizationId),
-            eq(studioPublications.id, pub.id),
-            eq(studioPublications.leaseToken, leaseToken),
-          ),
-        );
-    };
+    let key: Buffer | null = null;
+    let secretValues: string[] = [];
+    let result: StudioPublisherAdvanceResult;
 
-    const heartbeat = setInterval(() => {
-      void renewLease().catch(() => {});
-    }, 30_000);
-    heartbeat.unref?.();
+    // Pre-dispatch setup inside try/catch so decryption or missing storage fails cleanly as pre-send terminal_error!
+    let credentials: Record<string, string> | null = null;
+    let checkpoint: Record<string, unknown> | null = null;
+    let preDispatchFailure: StudioPublisherAdvanceResult | null = null;
 
-    let result;
     try {
-      result = await adapter.advance({
-        organizationId: ctx.organizationId,
-        publication: toStudioPublicationRecord(pub),
-        destination: toStudioDestinationRecord(dest),
-        connection: {
-          id: conn.id,
-          provider: conn.provider,
-          baseUrl: conn.baseUrl,
-          externalAccountId: conn.externalAccountId,
-          credentials,
-          metadata: (conn.metadataJson ?? {}) as Record<string, unknown>,
+      key = resolveStudioEncryptionKey(encryptionKey);
+      credentials = openStudioConnectionCredentials(
+        conn.credentialsEncrypted,
+        key,
+        {
+          organizationId: ctx.organizationId,
+          connectionId: conn.id,
+          secretVersion: conn.secretVersion,
         },
-        attemptId,
-        idempotencyKey,
-        checkpoint,
-        media: createMediaAccess(ctx.ports),
-        signal: ctx.signal,
-        renewLease,
-      });
+      );
+      secretValues = Object.values(credentials);
+      checkpoint = checkpointEncrypted
+        ? openStudioAttemptCheckpoint(checkpointEncrypted, key, {
+            organizationId: ctx.organizationId,
+            publicationId: pub.id,
+            attemptId,
+          })
+        : null;
+      if (
+        !wasProcessing &&
+        pub.payloadSnapshotJson.assets.length > 0 &&
+        !ctx.ports.get(ObjectStoragePort)
+      ) {
+        preDispatchFailure = {
+          outcome: "terminal_error",
+          errorCode: "storage_port_missing",
+          errorSummary:
+            "ObjectStoragePort is not configured on this host; cannot sign media assets for dispatch",
+        };
+      }
     } catch (err) {
-      result = {
-        outcome: "uncertain" as const,
-        errorCode: "adapter_threw",
+      preDispatchFailure = {
+        outcome: wasProcessing ? "uncertain" : "terminal_error",
+        errorCode: "credential_decryption_failed",
         errorSummary: scrubSecrets(
-          err instanceof Error ? err.message : "Publisher adapter threw",
+          err instanceof Error
+            ? err.message
+            : "Failed to decrypt publisher connection credentials",
           secretValues,
         ).slice(0, 400),
       };
-    } finally {
-      clearInterval(heartbeat);
+    }
+
+    if (preDispatchFailure) {
+      result = preDispatchFailure;
+    } else {
+      const renewLease = async () => {
+        await ctx.db
+          .update(studioPublications)
+          .set({
+            leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS),
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(studioPublications.organizationId, ctx.organizationId),
+              eq(studioPublications.id, pub.id),
+              eq(studioPublications.leaseToken, leaseToken),
+            ),
+          );
+      };
+
+      const heartbeat = setInterval(() => {
+        void renewLease().catch(() => {});
+      }, 30_000);
+      heartbeat.unref?.();
+
+      try {
+        result = await adapter.advance({
+          organizationId: ctx.organizationId,
+          publication: toStudioPublicationRecord(pub),
+          destination: toStudioDestinationRecord(dest),
+          connection: {
+            id: conn.id,
+            provider: conn.provider,
+            baseUrl: conn.baseUrl,
+            externalAccountId: conn.externalAccountId,
+            credentials: credentials!,
+            metadata: (conn.metadataJson ?? {}) as Record<string, unknown>,
+          },
+          attemptId,
+          idempotencyKey,
+          checkpoint,
+          media: createMediaAccess(ctx.ports),
+          signal: ctx.signal,
+          renewLease,
+        });
+      } catch (err) {
+        result = {
+          outcome: "uncertain",
+          errorCode: "adapter_threw",
+          errorSummary: scrubSecrets(
+            err instanceof Error ? err.message : "Publisher adapter threw",
+            secretValues,
+          ).slice(0, 400),
+        };
+      } finally {
+        clearInterval(heartbeat);
+      }
     }
 
     // 7. Persist outcome in a short commit tx guarded by leaseToken.
@@ -1013,12 +1294,99 @@ export function createStudioPublishWorkerLoop(options: {
           ),
         )
         .for("update");
-      if (!current) return;
+
+      if (!current) {
+        // Lease changed while advance() was in flight — never silently drop a real provider outcome!
+        const [latestPub] = await tx
+          .select()
+          .from(studioPublications)
+          .where(
+            and(
+              eq(studioPublications.organizationId, ctx.organizationId),
+              eq(studioPublications.id, pub.id),
+            ),
+          )
+          .for("update");
+
+        const latePostId =
+          result.outcome === "published" ||
+          result.outcome === "scheduled_in_provider" ||
+          result.outcome === "requires_user_action"
+            ? sanitizeExternalPostId(result.externalPostId, secretValues)
+            : null;
+        const latePostUrl =
+          result.outcome === "published" ||
+          result.outcome === "scheduled_in_provider" ||
+          result.outcome === "requires_user_action"
+            ? sanitizeExternalPostUrl(result.externalPostUrl, secretValues)
+            : null;
+
+        await tx
+          .update(studioPublicationAttempts)
+          .set({
+            status:
+              result.outcome === "published" ||
+              result.outcome === "scheduled_in_provider" ||
+              result.outcome === "requires_user_action"
+                ? "succeeded"
+                : result.outcome === "uncertain"
+                  ? "uncertain"
+                  : "failed",
+            finishedAt: doneAt,
+            errorCode:
+              result.outcome === "retryable_error" ||
+              result.outcome === "terminal_error" ||
+              result.outcome === "uncertain"
+                ? result.errorCode
+                : "lease_lost_after_outcome",
+          })
+          .where(
+            and(
+              eq(studioPublicationAttempts.organizationId, ctx.organizationId),
+              eq(studioPublicationAttempts.id, attemptId),
+            ),
+          );
+
+        if (latestPub) {
+          const receipts = appendSanitizedReceipt(
+            latestPub.receiptsJson ?? [],
+            {
+              at: doneAt.toISOString(),
+              event: `late_outcome:${result.outcome}`,
+              detail: `Worker lease changed before commit; adapter reported "${result.outcome}"`,
+              externalPostId: latePostId,
+              externalPostUrl: latePostUrl,
+            },
+            secretValues,
+          );
+          await tx
+            .update(studioPublications)
+            .set({
+              receiptsJson: receipts,
+              ...(latePostId && !latestPub.externalPostId
+                ? { externalPostId: latePostId }
+                : {}),
+              ...(latePostUrl && !latestPub.externalPostUrl
+                ? { externalPostUrl: latePostUrl }
+                : {}),
+              version: latestPub.version + 1,
+              updatedBy: WORKER_ACTOR.id,
+              updatedAt: doneAt,
+            })
+            .where(
+              and(
+                eq(studioPublications.organizationId, ctx.organizationId),
+                eq(studioPublications.id, latestPub.id),
+              ),
+            );
+        }
+        return;
+      }
 
       const sealCheckpointIfPresent = (
         cp: Readonly<Record<string, unknown>> | null | undefined,
       ): string | null => {
-        if (!cp) return null;
+        if (!cp || !key) return null;
         return sealStudioAttemptCheckpoint(cp, key, {
           organizationId: ctx.organizationId,
           publicationId: current.id,
@@ -1027,14 +1395,22 @@ export function createStudioPublishWorkerLoop(options: {
       };
 
       if (result.outcome === "published") {
+        const externalPostId = sanitizeExternalPostId(
+          result.externalPostId,
+          secretValues,
+        );
+        const externalPostUrl = sanitizeExternalPostUrl(
+          result.externalPostUrl,
+          secretValues,
+        );
         const receipts = appendSanitizedReceipt(
           current.receiptsJson ?? [],
           {
             at: doneAt.toISOString(),
             event: "published",
             detail: result.detail ?? "Published successfully",
-            externalPostId: result.externalPostId,
-            externalPostUrl: result.externalPostUrl,
+            externalPostId,
+            externalPostUrl,
           },
           secretValues,
         );
@@ -1042,8 +1418,8 @@ export function createStudioPublishWorkerLoop(options: {
           .update(studioPublications)
           .set({
             status: "published",
-            externalPostId: result.externalPostId,
-            externalPostUrl: result.externalPostUrl,
+            externalPostId,
+            externalPostUrl,
             publishedAt: doneAt,
             nextAttemptAt: null,
             leaseToken: null,
@@ -1095,24 +1471,39 @@ export function createStudioPublishWorkerLoop(options: {
         return;
       }
 
-      if (result.outcome === "requires_user_action") {
+      if (
+        result.outcome === "scheduled_in_provider" ||
+        result.outcome === "requires_user_action"
+      ) {
+        const externalPostId = sanitizeExternalPostId(
+          result.externalPostId,
+          secretValues,
+        );
+        const externalPostUrl = sanitizeExternalPostUrl(
+          result.externalPostUrl,
+          secretValues,
+        );
+        const detail =
+          result.outcome === "scheduled_in_provider"
+            ? (result.detail ?? "Scheduled in remote publisher")
+            : result.detail;
         const receipts = appendSanitizedReceipt(
           current.receiptsJson ?? [],
           {
             at: doneAt.toISOString(),
-            event: "requires_user_action",
-            detail: result.detail,
-            externalPostId: result.externalPostId,
-            externalPostUrl: result.externalPostUrl,
+            event: result.outcome,
+            detail,
+            externalPostId,
+            externalPostUrl,
           },
           secretValues,
         );
         const [updated] = await tx
           .update(studioPublications)
           .set({
-            status: "requires_user_action",
-            externalPostId: result.externalPostId,
-            externalPostUrl: result.externalPostUrl,
+            status: result.outcome,
+            externalPostId,
+            externalPostUrl,
             nextAttemptAt: null,
             leaseToken: null,
             leaseExpiresAt: null,
@@ -1196,7 +1587,11 @@ export function createStudioPublishWorkerLoop(options: {
           .returning();
         await tx
           .update(studioPublicationAttempts)
-          .set({ checkpointEncrypted: sealedCp })
+          .set({
+            status: "running",
+            finishedAt: null,
+            checkpointEncrypted: sealedCp ?? checkpointEncrypted,
+          })
           .where(
             and(
               eq(studioPublicationAttempts.organizationId, ctx.organizationId),
@@ -1231,10 +1626,90 @@ export function createStudioPublishWorkerLoop(options: {
           0,
           400,
         );
-        const exhausted = current.attemptCount >= MAX_RETRY_ATTEMPTS;
         const backoffMs =
           result.retryAfterMs ??
-          Math.min(30 * 60_000, 15_000 * 2 ** (current.attemptCount - 1));
+          Math.min(30 * 60_000, 15_000 * 2 ** Math.max(0, current.attemptCount - 1));
+
+        // If polling an already-accepted 202 job fails transiently (e.g. 503), STAY in `processing` with the SAME attempt & checkpoint!
+        if (wasProcessing) {
+          const receipts = appendSanitizedReceipt(
+            current.receiptsJson ?? [],
+            {
+              at: doneAt.toISOString(),
+              event: "poll_retry_scheduled",
+              detail: safeErr,
+            },
+            secretValues,
+          );
+          const [updated] = await tx
+            .update(studioPublications)
+            .set({
+              status: "processing",
+              nextAttemptAt: new Date(doneAt.getTime() + backoffMs),
+              leaseToken: null,
+              leaseExpiresAt: null,
+              lastErrorCode: result.errorCode,
+              lastErrorSummary: safeErr,
+              receiptsJson: receipts,
+              version: current.version + 1,
+              updatedBy: WORKER_ACTOR.id,
+              updatedAt: doneAt,
+            })
+            .where(
+              and(
+                eq(studioPublications.organizationId, ctx.organizationId),
+                eq(studioPublications.id, current.id),
+                eq(studioPublications.leaseToken, leaseToken),
+              ),
+            )
+            .returning();
+          await tx
+            .update(studioPublicationAttempts)
+            .set({
+              status: "running",
+              finishedAt: null,
+              errorCode: result.errorCode,
+              ...(result.checkpoint
+                ? {
+                    checkpointEncrypted: sealCheckpointIfPresent(
+                      result.checkpoint,
+                    ),
+                  }
+                : {}),
+            })
+            .where(
+              and(
+                eq(
+                  studioPublicationAttempts.organizationId,
+                  ctx.organizationId,
+                ),
+                eq(studioPublicationAttempts.id, attemptId),
+              ),
+            );
+          if (updated) {
+            await bus.publish(
+              {
+                id: randomUUID(),
+                type: "studio.publication.changed",
+                organizationId: ctx.organizationId,
+                actor: WORKER_ACTOR,
+                aggregateId: updated.id,
+                occurredAt: doneAt.toISOString(),
+                payload: {
+                  id: updated.id,
+                  draftId: updated.draftId,
+                  destinationId: updated.destinationId,
+                  status: updated.status,
+                  version: updated.version,
+                },
+              },
+              { tx },
+            );
+          }
+          return;
+        }
+
+        const exhausted = current.attemptCount >= MAX_RETRY_ATTEMPTS;
         const nextStatus = exhausted ? "failed" : "queued";
         const receipts = appendSanitizedReceipt(
           current.receiptsJson ?? [],
@@ -1249,7 +1724,9 @@ export function createStudioPublishWorkerLoop(options: {
           .update(studioPublications)
           .set({
             status: nextStatus,
-            nextAttemptAt: exhausted ? null : new Date(doneAt.getTime() + backoffMs),
+            nextAttemptAt: exhausted
+              ? null
+              : new Date(doneAt.getTime() + backoffMs),
             leaseToken: null,
             leaseExpiresAt: null,
             lastErrorCode: result.errorCode,

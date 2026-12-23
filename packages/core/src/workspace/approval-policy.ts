@@ -861,6 +861,11 @@ function evaluateApprovalPolicyInner(
   const agentMandatoryApproval =
     input.actor.requesterKind === "agent" &&
     input.action.alwaysRequireAgentApproval;
+  const lockedExternalSendRequiresApproval =
+    isAiRequester &&
+    input.action.externalSend &&
+    input.action.alwaysRequireAgentApproval &&
+    !input.action.allowPolicyGrant;
   const adminLockedForAgentOrAutomation =
     input.action.riskTier === "admin" &&
     (input.actor.requesterKind === "agent" ||
@@ -882,6 +887,7 @@ function evaluateApprovalPolicyInner(
     actorForceApproval ||
     adminLockedForAgentOrAutomation ||
     agentMandatoryApproval ||
+    lockedExternalSendRequiresApproval ||
     agentTierRequiresApproval ||
     externalToolRequiresApproval ||
     aiExternalSendRequiresApproval ||

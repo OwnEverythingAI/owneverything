@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import {
   ActionError,
   isManagedAgent,
   requireManagedAgent,
   requireWorkspaceMember,
+  scrubSecrets,
   workspaceApps,
   type ActionContext,
   type DbExecutor,
@@ -186,6 +188,100 @@ export function normalizeTags(tags: readonly string[]): string[] {
     out.push(clean);
   }
   return out;
+}
+
+export function advisoryLockKey(
+  namespace: string,
+  organizationId: string,
+  key: string,
+): [number, number] {
+  const digest = createHash("sha256")
+    .update(`${namespace}:${organizationId}:${key}`, "utf8")
+    .digest();
+  return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}
+
+function isDisallowedExternalPostHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !h ||
+    h === "localhost" ||
+    h === "::1" ||
+    h === "0.0.0.0" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal")
+  ) {
+    return true;
+  }
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) {
+    return true;
+  }
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) {
+    return true;
+  }
+  if (/^(fc|fd|fe80):/i.test(h)) {
+    return true;
+  }
+  return false;
+}
+
+function looksLikeSignedStorageString(value: string): boolean {
+  const lower = value.toLowerCase();
+  return (
+    lower.includes("x-amz-signature") ||
+    lower.includes("x-amz-credential") ||
+    lower.includes("/api/storage/local/")
+  );
+}
+
+export function sanitizeExternalPostId(
+  raw: unknown,
+  extraSecrets: readonly (string | undefined)[] = [],
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || looksLikeSignedStorageString(trimmed)) return null;
+  const scrubbed = scrubSecrets(trimmed, extraSecrets).trim();
+  if (!scrubbed || looksLikeSignedStorageString(scrubbed)) return null;
+  return scrubbed.slice(0, 255);
+}
+
+export function sanitizeExternalPostUrl(
+  raw: unknown,
+  extraSecrets: readonly (string | undefined)[] = [],
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1000 || looksLikeSignedStorageString(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
+  if (isDisallowedExternalPostHost(parsed.hostname)) return null;
+  for (const key of parsed.searchParams.keys()) {
+    const lk = key.toLowerCase();
+    if (
+      lk === "x-amz-signature" ||
+      lk === "x-amz-credential" ||
+      lk === "x-amz-security-token" ||
+      lk === "sig" ||
+      lk === "token"
+    ) {
+      return null;
+    }
+  }
+  const normalized = parsed.toString();
+  if (normalized.length > 1000) return null;
+  const scrubbed = scrubSecrets(normalized, extraSecrets);
+  if (scrubbed !== normalized) return null;
+  return normalized;
 }
 
 export function toStudioCampaignRecord(

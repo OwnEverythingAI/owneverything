@@ -466,8 +466,23 @@
 .studio-media-stage video {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
+}
+
+.studio-media-open-link {
+  font-size: var(--text-xs);
+  margin-top: 2px;
+}
+
+.studio-section-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.studio-section-row textarea {
+  flex: 1;
 }
 
 .studio-media-stage audio {

@@ -17,6 +17,10 @@ import {
   type OutboundUrlOptions,
   type ServerPlugin,
 } from "@owneverything/core";
+import {
+  sanitizeExternalPostId,
+  sanitizeExternalPostUrl,
+} from "../shared.ts";
 
 const DEFAULT_BUFFER_GRAPHQL_URL = "https://api.buffer.com";
 const DEFAULT_TIMEOUT_MS = 25_000;
@@ -29,20 +33,25 @@ export interface StudioBufferPublisherOptions {
   readonly timeoutMs?: number | undefined;
 }
 
-const DISCOVER_CHANNELS_QUERY = `
-query StudioDiscoverChannels {
+const DISCOVER_ORGANIZATIONS_QUERY = `
+query StudioDiscoverOrganizations {
   account {
     organizations {
       id
-      channels {
-        id
-        name
-        displayName
-        service
-        serviceId
-        avatar
-      }
     }
+  }
+}
+`;
+
+const DISCOVER_CHANNELS_QUERY = `
+query StudioDiscoverChannels($input: ChannelsInput!) {
+  channels(input: $input) {
+    id
+    name
+    displayName
+    service
+    serviceId
+    avatar
   }
 }
 `;
@@ -64,6 +73,9 @@ mutation StudioCreatePost($input: CreatePostInput!) {
   }
 }
 `;
+
+const SUPPORTED_BUFFER_ROLES = new Set(["primary", "carousel_item"]);
+const SUPPORTED_BUFFER_KINDS = new Set(["image", "video"]);
 
 function mapBufferService(raw: string | undefined): StudioTargetPlatform {
   const s = (raw ?? "").trim().toLowerCase();
@@ -110,7 +122,12 @@ async function postBufferGraphql(params: {
   signal: AbortSignal;
   outboundOpts: OutboundUrlOptions;
   fetcher?: typeof fetch | undefined;
-}): Promise<{ status: number; body: Record<string, unknown> | null }> {
+}): Promise<{
+  status: number;
+  retryAfterMs: number;
+  body: Record<string, unknown> | null;
+  parseError: boolean;
+}> {
   const res = await safeOutboundFetch(
     params.url,
     {
@@ -132,9 +149,15 @@ async function postBufferGraphql(params: {
     },
   );
 
+  const retryAfterRaw = res.headers.get("retry-after");
+  const retryAfterMs =
+    retryAfterRaw && /^\d+$/.test(retryAfterRaw)
+      ? Math.min(3600, Number.parseInt(retryAfterRaw, 10)) * 1000
+      : 60_000;
+
   const reader = res.body?.getReader();
   if (!reader) {
-    return { status: res.status, body: null };
+    return { status: res.status, retryAfterMs, body: null, parseError: false };
   }
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -153,14 +176,22 @@ async function postBufferGraphql(params: {
     reader.releaseLock();
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (!text) return { status: res.status, body: null };
+  if (!text) {
+    return { status: res.status, retryAfterMs, body: null, parseError: false };
+  }
   try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { status: res.status, retryAfterMs, body: null, parseError: true };
+    }
     return {
       status: res.status,
-      body: JSON.parse(text) as Record<string, unknown>,
+      retryAfterMs,
+      body: parsed as Record<string, unknown>,
+      parseError: false,
     };
   } catch {
-    return { status: res.status, body: null };
+    return { status: res.status, retryAfterMs, body: null, parseError: true };
   }
 }
 
@@ -169,8 +200,9 @@ export function createStudioBufferPublisherAdapter(
 ): StudioPublisherAdapter {
   const apiUrl = options.apiUrl?.trim() || DEFAULT_BUFFER_GRAPHQL_URL;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  // Never allow plain HTTP on public hosts; allowLoopbackHttp only permits localhost/127.0.0.1 in tests/dev.
   const outboundOpts: OutboundUrlOptions = {
-    allowHttp: options.allowLoopbackHttp ?? false,
+    allowHttp: false,
     allowLoopbackHttp: options.allowLoopbackHttp ?? false,
     allowPrivateNetwork: false,
     useEnvAllowedPrivateHosts: false,
@@ -183,8 +215,11 @@ export function createStudioBufferPublisherAdapter(
     supportsReconcile: false,
 
     async discoverDestinations(input): Promise<readonly StudioDiscoveredDestination[]> {
-      const token =
-        input.credentials["apiKey"] ?? input.credentials["accessToken"] ?? "";
+      const token = (
+        input.credentials["apiKey"] ??
+        input.credentials["accessToken"] ??
+        ""
+      ).trim();
       if (!token) {
         throw new Error("Buffer connection requires an apiKey or accessToken");
       }
@@ -195,46 +230,85 @@ export function createStudioBufferPublisherAdapter(
         : controller.signal;
 
       try {
-        const { status, body } = await postBufferGraphql({
-          url: apiUrl,
-          token,
-          query: DISCOVER_CHANNELS_QUERY,
-          signal,
-          outboundOpts,
-          fetcher: options.fetch,
-        });
-        if (status < 200 || status >= 300 || !body) {
-          throw new Error(`Buffer destination discovery failed (HTTP ${status})`);
+        let orgIds: string[] = [];
+        if (input.externalAccountId?.trim()) {
+          orgIds = [input.externalAccountId.trim()];
+        } else {
+          const orgRes = await postBufferGraphql({
+            url: apiUrl,
+            token,
+            query: DISCOVER_ORGANIZATIONS_QUERY,
+            signal,
+            outboundOpts,
+            fetcher: options.fetch,
+          });
+          if (orgRes.status < 200 || orgRes.status >= 300 || !orgRes.body) {
+            throw new Error(
+              `Buffer organization discovery failed (HTTP ${orgRes.status})`,
+            );
+          }
+          const gqlErrors = orgRes.body["errors"] as
+            | Array<{ message?: string }>
+            | undefined;
+          if (Array.isArray(gqlErrors) && gqlErrors.length > 0) {
+            throw new Error(
+              scrubSecrets(
+                gqlErrors[0]?.message ?? "Buffer GraphQL organization discovery error",
+                [token],
+              ),
+            );
+          }
+          const data = orgRes.body["data"] as {
+            account?: {
+              organizations?: Array<{ id?: string }>;
+            };
+          };
+          orgIds = (data?.account?.organizations ?? [])
+            .map((o) => o.id?.trim() ?? "")
+            .filter(Boolean);
         }
-        const gqlErrors = body["errors"] as Array<{ message?: string }> | undefined;
-        if (Array.isArray(gqlErrors) && gqlErrors.length > 0) {
-          throw new Error(
-            scrubSecrets(
-              gqlErrors[0]?.message ?? "Buffer GraphQL discovery error",
-              [token],
-            ),
-          );
-        }
-        const data = body["data"] as {
-          account?: {
-            organizations?: Array<{
+
+        const discovered: StudioDiscoveredDestination[] = [];
+        const seenChannelIds = new Set<string>();
+        for (const organizationId of orgIds) {
+          const chRes = await postBufferGraphql({
+            url: apiUrl,
+            token,
+            query: DISCOVER_CHANNELS_QUERY,
+            variables: { input: { organizationId } },
+            signal,
+            outboundOpts,
+            fetcher: options.fetch,
+          });
+          if (chRes.status < 200 || chRes.status >= 300 || !chRes.body) {
+            throw new Error(
+              `Buffer channel discovery failed (HTTP ${chRes.status})`,
+            );
+          }
+          const gqlErrors = chRes.body["errors"] as
+            | Array<{ message?: string }>
+            | undefined;
+          if (Array.isArray(gqlErrors) && gqlErrors.length > 0) {
+            throw new Error(
+              scrubSecrets(
+                gqlErrors[0]?.message ?? "Buffer GraphQL channel discovery error",
+                [token],
+              ),
+            );
+          }
+          const data = chRes.body["data"] as {
+            channels?: Array<{
               id?: string;
-              channels?: Array<{
-                id?: string;
-                name?: string;
-                displayName?: string;
-                service?: string;
-                serviceId?: string;
-                avatar?: string;
-              }>;
+              name?: string;
+              displayName?: string;
+              service?: string;
+              serviceId?: string;
+              avatar?: string;
             }>;
           };
-        };
-        const orgs = data?.account?.organizations ?? [];
-        const discovered: StudioDiscoveredDestination[] = [];
-        for (const org of orgs) {
-          for (const ch of org.channels ?? []) {
-            if (!ch.id) continue;
+          for (const ch of data?.channels ?? []) {
+            if (!ch.id || seenChannelIds.has(ch.id)) continue;
+            seenChannelIds.add(ch.id);
             const targetPlatform = mapBufferService(ch.service);
             discovered.push({
               targetPlatform,
@@ -277,6 +351,28 @@ export function createStudioBufferPublisherAdapter(
           `Text exceeds ${input.destination.targetPlatform} cap of ${input.destination.capabilities.maxTextLength} characters`,
         );
       }
+
+      for (const asset of input.payload.assets) {
+        if (!SUPPORTED_BUFFER_KINDS.has(asset.kind)) {
+          errors.push(
+            `Buffer does not support "${asset.kind}" asset "${asset.filename}"`,
+          );
+        }
+        if (!SUPPORTED_BUFFER_ROLES.has(asset.role)) {
+          errors.push(
+            `Buffer does not support asset role "${asset.role}" ("${asset.filename}"); detach or change role to primary/carousel_item`,
+          );
+        }
+      }
+      if (
+        input.destination.capabilities.maxAssets &&
+        input.payload.assets.length > input.destination.capabilities.maxAssets
+      ) {
+        errors.push(
+          `Attached media count (${input.payload.assets.length}) exceeds ${input.destination.targetPlatform} limit of ${input.destination.capabilities.maxAssets}`,
+        );
+      }
+
       if (
         input.payload.assets.length > 0 &&
         input.storageCapabilities &&
@@ -286,7 +382,32 @@ export function createStudioBufferPublisherAdapter(
           "Buffer pulls media via public URLs, but this workspace uses loopback local storage. Configure S3/R2 object storage or use the Webhook Bridge.",
         );
       }
-      if (input.payload.platformOptions.bufferSchedulingType === "notification") {
+
+      const opts = input.payload.platformOptions;
+      const ignoredOptions: string[] = [];
+      if (opts.firstComment) ignoredOptions.push("firstComment");
+      if (opts.instagramCollaborators && opts.instagramCollaborators.length > 0) {
+        ignoredOptions.push("instagramCollaborators");
+      }
+      if (opts.locationId) ignoredOptions.push("locationId");
+      if (opts.shareToFeed !== undefined) ignoredOptions.push("shareToFeed");
+      if (
+        opts.youtubePrivacyStatus ||
+        opts.youtubeCategoryId ||
+        opts.youtubeMadeForKids !== undefined ||
+        opts.youtubeContainsSyntheticMedia !== undefined
+      ) {
+        ignoredOptions.push("youtube*");
+      }
+      if (opts.webhookMeta && Object.keys(opts.webhookMeta).length > 0) {
+        ignoredOptions.push("webhookMeta");
+      }
+      if (ignoredOptions.length > 0) {
+        warnings.push(
+          `Buffer adapter does not forward platform options: ${ignoredOptions.join(", ")}`,
+        );
+      }
+      if (opts.bufferSchedulingType === "notification") {
         warnings.push(
           "Buffer notification mode sends a mobile reminder instead of direct auto-publishing; final status will be requires_user_action.",
         );
@@ -297,10 +418,11 @@ export function createStudioBufferPublisherAdapter(
     async advance(
       input: StudioPublisherAdvanceInput,
     ): Promise<StudioPublisherAdvanceResult> {
-      const token =
+      const token = (
         input.connection.credentials["apiKey"] ??
         input.connection.credentials["accessToken"] ??
-        "";
+        ""
+      ).trim();
       if (!token) {
         return {
           outcome: "terminal_error",
@@ -309,19 +431,36 @@ export function createStudioBufferPublisherAdapter(
         };
       }
 
-      const images: Array<{ url: string; alt?: string }> = [];
-      const videos: Array<{ url: string; title?: string }> = [];
-      for (const asset of input.publication.payloadSnapshot.assets) {
+      const orderedAssets = [...input.publication.payloadSnapshot.assets].sort(
+        (a, b) => a.sortOrder - b.sortOrder,
+      );
+      const assetInputs: Array<
+        { image: { url: string; altText?: string } } | { video: { url: string } }
+      > = [];
+      for (const asset of orderedAssets) {
+        if (
+          !SUPPORTED_BUFFER_KINDS.has(asset.kind) ||
+          !SUPPORTED_BUFFER_ROLES.has(asset.role)
+        ) {
+          return {
+            outcome: "terminal_error",
+            errorCode: "unsupported_buffer_asset",
+            errorSummary: `Buffer does not support ${asset.kind} asset "${asset.filename}" with role "${asset.role}"`,
+          };
+        }
         const presigned = await input.media.presignAssetGet(asset, 900);
         if (asset.kind === "image") {
-          images.push({
-            url: presigned.url,
-            ...(asset.altText ? { alt: asset.altText } : {}),
+          assetInputs.push({
+            image: {
+              url: presigned.url,
+              ...(asset.altText ? { altText: asset.altText } : {}),
+            },
           });
-        } else if (asset.kind === "video") {
-          videos.push({
-            url: presigned.url,
-            title: input.publication.payloadSnapshot.title,
+        } else {
+          assetInputs.push({
+            video: {
+              url: presigned.url,
+            },
           });
         }
       }
@@ -355,14 +494,7 @@ export function createStudioBufferPublisherAdapter(
           ...(mode === "customScheduled" && input.publication.scheduledFor
             ? { dueAt: input.publication.scheduledFor }
             : {}),
-          ...(images.length > 0 || videos.length > 0
-            ? {
-                assets: {
-                  ...(images.length > 0 ? { images } : {}),
-                  ...(videos.length > 0 ? { videos } : {}),
-                },
-              }
-            : {}),
+          ...(assetInputs.length > 0 ? { assets: assetInputs } : {}),
         },
       };
 
@@ -371,7 +503,9 @@ export function createStudioBufferPublisherAdapter(
       const signal = AbortSignal.any([input.signal, controller.signal]);
 
       let status: number;
+      let retryAfterMs: number;
       let body: Record<string, unknown> | null;
+      let parseError: boolean;
       try {
         const res = await postBufferGraphql({
           url: apiUrl,
@@ -383,9 +517,10 @@ export function createStudioBufferPublisherAdapter(
           fetcher: options.fetch,
         });
         status = res.status;
+        retryAfterMs = res.retryAfterMs;
         body = res.body;
+        parseError = res.parseError;
       } catch (err) {
-        clearTimeout(timer);
         return {
           outcome: "uncertain",
           errorCode: "buffer_transport_uncertain",
@@ -398,19 +533,28 @@ export function createStudioBufferPublisherAdapter(
         clearTimeout(timer);
       }
 
-      if (status === 429 || status === 502 || status === 503) {
+      // Only HTTP 429 is safe for automatic retry; 502/503/5xx on Buffer (no idempotency key) MUST be uncertain!
+      if (status === 429) {
         return {
           outcome: "retryable_error",
-          errorCode: `buffer_http_${status}`,
-          errorSummary: `Buffer API returned transient HTTP ${status}`,
-          retryAfterMs: 60_000,
+          errorCode: "buffer_http_429",
+          errorSummary: "Buffer API returned HTTP 429 (rate limited)",
+          retryAfterMs,
         };
       }
       if (status >= 500) {
         return {
           outcome: "uncertain",
           errorCode: `buffer_http_${status}`,
-          errorSummary: `Buffer API returned ambiguous HTTP ${status}`,
+          errorSummary: `Buffer API returned ambiguous HTTP ${status}; verify in Buffer before retrying`,
+        };
+      }
+      if (status >= 200 && status < 300 && (parseError || !body)) {
+        return {
+          outcome: "uncertain",
+          errorCode: "buffer_invalid_2xx_response",
+          errorSummary:
+            "Buffer API returned HTTP 2xx with an unreadable or empty body; verify in Buffer",
         };
       }
       if (status < 200 || status >= 300 || !body) {
@@ -451,12 +595,17 @@ export function createStudioBufferPublisherAdapter(
         };
       }
 
-      const externalPostId = result.post.id ?? null;
-      const externalPostUrl = result.post.externalLink ?? null;
+      const externalPostId = sanitizeExternalPostId(result.post.id, [token]);
+      const externalPostUrl = sanitizeExternalPostUrl(
+        result.post.externalLink,
+        [token],
+      );
+      const postStatus = (result.post.status ?? "").trim().toLowerCase();
+
       if (
         schedulingType === "notification" ||
-        result.post.status === "needs_approval" ||
-        result.post.status === "notification"
+        postStatus === "needs_approval" ||
+        postStatus === "notification"
       ) {
         return {
           outcome: "requires_user_action",
@@ -467,14 +616,36 @@ export function createStudioBufferPublisherAdapter(
         };
       }
 
+      if (postStatus === "sent" || postStatus === "published") {
+        return {
+          outcome: "published",
+          externalPostId,
+          externalPostUrl,
+          detail: "Published via Buffer",
+        };
+      }
+
+      if (
+        mode === "customScheduled" ||
+        postStatus === "buffer" ||
+        postStatus === "scheduled" ||
+        postStatus === "queued"
+      ) {
+        return {
+          outcome: "scheduled_in_provider",
+          externalPostId,
+          externalPostUrl,
+          detail:
+            mode === "customScheduled"
+              ? "Scheduled in Buffer queue"
+              : "Queued in Buffer for delivery",
+        };
+      }
+
       return {
-        outcome: "published",
-        externalPostId,
-        externalPostUrl,
-        detail:
-          mode === "customScheduled"
-            ? "Scheduled in Buffer"
-            : "Dispatched to Buffer",
+        outcome: "uncertain",
+        errorCode: "buffer_unrecognized_status",
+        errorSummary: `Buffer created post (${externalPostId ?? "unknown"}) with unrecognized status "${result.post.status ?? ""}"; verify delivery in Buffer`,
       };
     },
   };

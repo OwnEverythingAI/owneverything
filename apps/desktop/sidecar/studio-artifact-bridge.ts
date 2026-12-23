@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import {
@@ -54,6 +54,33 @@ export interface StudioArtifactBridgeResult {
   readonly attachedDraftId: string | null;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return (
+    lower === "localhost" ||
+    lower.endsWith(".localhost") ||
+    lower === "::1" ||
+    /^127(?:\.\d{1,3}){3}$/.test(lower)
+  );
+}
+
+function validateUploadTransferUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Workspace returned an invalid upload URL");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Upload URL must not contain embedded credentials");
+  }
+  if (parsed.protocol === "https:") return parsed;
+  if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
+    return parsed;
+  }
+  throw new Error("Upload URL must use HTTPS or a loopback local storage endpoint");
+}
+
 /**
  * Verifies that `candidateFile` resolves (following symlinks via `realpath`)
  * to a regular file strictly contained inside at least one granted folder.
@@ -67,7 +94,7 @@ export async function assertPathInsideGrantedFolders(
   }
   const resolvedCandidate = await realpath(path.resolve(candidateFile));
   const st = await lstat(resolvedCandidate);
-  if (!st.isFile()) {
+  if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error("Artifact upload target must be a regular file");
   }
 
@@ -88,17 +115,49 @@ export async function assertPathInsideGrantedFolders(
   );
 }
 
-async function hashLocalFile(
-  filePath: string,
+async function hashOpenHandle(
+  handle: FileHandle,
 ): Promise<{ sha256: string; byteSize: number }> {
   const hash = createHash("sha256");
-  let byteSize = 0;
-  for await (const chunk of createReadStream(filePath)) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    byteSize += buf.byteLength;
-    hash.update(buf);
+  const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+  let offset = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(
+      chunkBuf,
+      0,
+      chunkBuf.byteLength,
+      offset,
+    );
+    if (bytesRead === 0) break;
+    hash.update(chunkBuf.subarray(0, bytesRead));
+    offset += bytesRead;
   }
-  return { sha256: hash.digest("hex"), byteSize };
+  return { sha256: hash.digest("hex"), byteSize: offset };
+}
+
+function streamOpenHandleFromStart(
+  handle: FileHandle,
+  expectedByteSize: number,
+): ReadableStream<Uint8Array> {
+  const chunkSize = 64 * 1024;
+  let offset = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (offset >= expectedByteSize) {
+        controller.close();
+        return;
+      }
+      const toRead = Math.min(chunkSize, expectedByteSize - offset);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+      if (bytesRead === 0) {
+        controller.close();
+        return;
+      }
+      offset += bytesRead;
+      controller.enqueue(new Uint8Array(buf.buffer, buf.byteOffset, bytesRead));
+    },
+  });
 }
 
 export function inferStudioArtifactMime(filePath: string): string | null {
@@ -109,10 +168,10 @@ export function inferStudioArtifactMime(filePath: string): string | null {
 /**
  * Paired Desktop artifact-upload bridge (ADR 0102 / ADR 0103).
  *
- * Streams rendered local media from a granted project folder straight to the
- * workspace's ObjectStoragePort using `studio.asset.requestUpload` -> direct
- * `PUT` -> `studio.asset.complete`, scrubbing signed URLs from all logs/errors
- * and returning only the finalized `assetId` metadata.
+ * Opens a single O_NOFOLLOW file handle after granted-folder containment
+ * validation so hashing and streaming upload read the exact same inode without
+ * TOCTOU reopen races. Scrubs signed URLs from every error and returns only
+ * finalized `assetId` metadata.
  */
 export async function uploadStudioArtifactFromGrantedFolder(
   input: StudioArtifactBridgeInput,
@@ -129,83 +188,106 @@ export async function uploadStudioArtifactFromGrantedFolder(
     );
   }
 
-  const { sha256, byteSize } = await hashLocalFile(safePath);
-  if (byteSize <= 0) {
-    throw new Error("Cannot upload empty artifact file");
-  }
-
-  const uploadRes = RequestStudioAssetUploadResult.parse(
-    await input.callAction(
-      "studio.asset.requestUpload",
-      { filename, mimeType, byteSize, sha256 },
-      randomUUID(),
-    ),
-  );
-  if (!uploadRes.uploadUrl) {
-    throw new Error("Workspace did not return a signed upload URL");
-  }
-
-  const fetcher = input.fetchFn ?? fetch;
+  const openFlags =
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const handle = await open(safePath, openFlags);
   try {
-    const bodyStream = Readable.toWeb(
-      createReadStream(safePath),
-    ) as ReadableStream<Uint8Array>;
-    const putInit: RequestInit & { duplex?: "half" } = {
-      method: "PUT",
-      headers: {
-        ...(uploadRes.uploadHeaders ?? {}),
-        "Content-Type": mimeType,
-        "Content-Length": String(byteSize),
-      },
-      body: bodyStream,
-      duplex: "half",
-    };
-    const putRes = await fetcher(uploadRes.uploadUrl, putInit);
-    if (!putRes.ok) {
+    const statBefore = await handle.stat();
+    if (!statBefore.isFile()) {
+      throw new Error("Artifact upload target must be a regular file");
+    }
+
+    const { sha256, byteSize } = await hashOpenHandle(handle);
+    if (byteSize <= 0) {
+      throw new Error("Cannot upload empty artifact file");
+    }
+
+    const uploadRes = RequestStudioAssetUploadResult.parse(
+      await input.callAction(
+        "studio.asset.requestUpload",
+        { filename, mimeType, byteSize, sha256 },
+        randomUUID(),
+      ),
+    );
+    if (!uploadRes.uploadUrl) {
+      throw new Error("Workspace did not return a signed upload URL");
+    }
+    const validatedUrl = validateUploadTransferUrl(uploadRes.uploadUrl);
+
+    // Re-check file size on the same handle before streaming bytes out.
+    const statBeforePut = await handle.stat();
+    if (statBeforePut.size !== byteSize) {
       throw new Error(
-        `Artifact upload transfer failed with HTTP ${putRes.status}`,
+        "Artifact file changed on disk while preparing upload; retry after rendering completes",
       );
     }
-  } catch (err) {
-    const rawMsg =
-      err instanceof Error ? err.message : "Artifact upload transfer failed";
-    throw new Error(scrubStorageUrls(rawMsg));
-  }
 
-  const completed = StudioAssetRecord.parse(
-    await input.callAction(
-      "studio.asset.complete",
-      {
-        assetId: uploadRes.asset.id,
-        expectedVersion: uploadRes.asset.version,
-      },
-      randomUUID(),
-    ),
-  );
+    const fetcher = input.fetchFn ?? fetch;
+    try {
+      const bodyStream = streamOpenHandleFromStart(handle, byteSize);
+      const putInit: RequestInit & { duplex?: "half" } = {
+        method: "PUT",
+        redirect: "error",
+        headers: {
+          ...(uploadRes.uploadHeaders ?? {}),
+          "Content-Type": mimeType,
+          "Content-Length": String(byteSize),
+        },
+        body: bodyStream,
+        duplex: "half",
+      };
+      const putRes = await fetcher(validatedUrl.toString(), putInit);
+      if (!putRes.ok) {
+        throw new Error(
+          `Artifact upload transfer failed with HTTP ${putRes.status}`,
+        );
+      }
+    } catch (err) {
+      const rawMsg =
+        err instanceof Error ? err.message : "Artifact upload transfer failed";
+      throw new Error(scrubStorageUrls(rawMsg));
+    }
 
-  let attachedDraftId: string | null = null;
-  if (input.draftId) {
-    await input.callAction(
-      "studio.draft.asset.attach",
-      {
-        draftId: input.draftId,
-        assetId: completed.id,
-        role: input.role ?? "primary",
-        ...(input.altText ? { altText: input.altText } : {}),
-      },
-      randomUUID(),
+    const completed = StudioAssetRecord.parse(
+      await input.callAction(
+        "studio.asset.complete",
+        {
+          assetId: uploadRes.asset.id,
+          expectedVersion: uploadRes.asset.version,
+        },
+        randomUUID(),
+      ),
     );
-    attachedDraftId = input.draftId;
-  }
 
-  return {
-    assetId: completed.id,
-    filename: completed.filename,
-    mimeType: completed.mimeType,
-    byteSize: completed.byteSize,
-    sha256: completed.sha256,
-    status: completed.status,
-    version: completed.version,
-    attachedDraftId,
-  };
+    let attachedDraftId: string | null = null;
+    if (input.draftId) {
+      await input.callAction(
+        "studio.draft.asset.attach",
+        {
+          draftId: input.draftId,
+          assetId: completed.id,
+          role: input.role ?? "primary",
+          ...(input.altText ? { altText: input.altText } : {}),
+        },
+        randomUUID(),
+      );
+      attachedDraftId = input.draftId;
+    }
+
+    return {
+      assetId: completed.id,
+      filename: completed.filename,
+      mimeType: completed.mimeType,
+      byteSize: completed.byteSize,
+      sha256: completed.sha256,
+      status: completed.status,
+      version: completed.version,
+      attachedDraftId,
+    };
+  } finally {
+    await handle.close();
+  }
 }
+
+// Keep Readable referenced cleanly if needed by future callers.
+export { Readable };

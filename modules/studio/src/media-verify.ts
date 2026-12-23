@@ -37,6 +37,27 @@ export const STUDIO_ALLOWED_MIMES: Readonly<Record<string, AllowedMimeSpec>> = {
   },
 };
 
+const ALLOWED_MP4_BRANDS = new Set([
+  "isom",
+  "iso2",
+  "iso3",
+  "iso4",
+  "iso5",
+  "iso6",
+  "avc1",
+  "mp41",
+  "mp42",
+  "mp71",
+  "M4V ",
+  "dash",
+  "msdh",
+  "msix",
+  "f4v ",
+]);
+
+const ALLOWED_MOV_BRANDS = new Set(["qt  "]);
+const ALLOWED_M4A_BRANDS = new Set(["M4A ", "M4B "]);
+
 export function normalizeDeclaredMime(raw: string): string {
   const lower = raw.split(";")[0]?.trim().toLowerCase() ?? "";
   if (lower === "image/jpg") return "image/jpeg";
@@ -83,7 +104,6 @@ function readJpegDimensions(buf: Buffer): { width: number; height: number } | nu
     if (offset + 2 > buf.length) break;
     const len = buf.readUInt16BE(offset);
     if (len < 2 || offset + len > buf.length) break;
-    // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
     const isSof =
       (marker >= 0xc0 && marker <= 0xc3) ||
       (marker >= 0xc5 && marker <= 0xc7) ||
@@ -124,7 +144,7 @@ function readWebpDimensions(buf: Buffer): { width: number; height: number } | nu
 
 /**
  * Inspects container magic bytes from a bounded prefix buffer (up to 64 KiB)
- * to reject MIME spoofing (e.g., HTML/SVG/executables disguised as PNG/MP4).
+ * to reject MIME spoofing and unsupported container brands (e.g., HEIC/AVIF/HTML).
  */
 export function sniffMediaHeader(
   header: Buffer,
@@ -195,28 +215,33 @@ export function sniffMediaHeader(
     }
   }
 
-  // ISO Base Media (MP4 / QuickTime / M4A): ....ftyp
+  // ISO Base Media (MP4 / QuickTime / M4A): validate explicit safe major brand!
   if (
     header.length >= 12 &&
     header.subarray(4, 8).toString("ascii") === "ftyp"
   ) {
     const majorBrand = header.subarray(8, 12).toString("ascii");
-    if (majorBrand === "qt  ") {
+    if (ALLOWED_MOV_BRANDS.has(majorBrand)) {
       return { detectedMime: "video/quicktime", width: null, height: null };
     }
-    if (majorBrand === "M4A " || majorBrand === "M4B ") {
+    if (ALLOWED_M4A_BRANDS.has(majorBrand)) {
       return { detectedMime: "audio/mp4", width: null, height: null };
     }
-    return { detectedMime: "video/mp4", width: null, height: null };
+    if (ALLOWED_MP4_BRANDS.has(majorBrand)) {
+      return { detectedMime: "video/mp4", width: null, height: null };
+    }
+    // Reject unknown/unsupported ISO BMFF brands such as heic, avif, mif1.
+    return { detectedMime: null, width: null, height: null };
   }
 
-  // WebM / Matroska EBML: 1A 45 DF A3
+  // WebM EBML: 1A 45 DF A3 AND DocType "webm" in header prefix
   if (
-    header.length >= 4 &&
+    header.length >= 16 &&
     header[0] === 0x1a &&
     header[1] === 0x45 &&
     header[2] === 0xdf &&
-    header[3] === 0xa3
+    header[3] === 0xa3 &&
+    header.subarray(0, Math.min(header.length, 64)).includes(Buffer.from("webm", "ascii"))
   ) {
     return { detectedMime: "video/webm", width: null, height: null };
   }
@@ -236,10 +261,10 @@ export function sniffMediaHeader(
     return { detectedMime: "audio/mpeg", width: null, height: null };
   }
 
-  // Plaintext caption formats (WebVTT / SRT) — disallow HTML/script markup!
+  // Plaintext caption formats (WebVTT / SRT)
   if (declaredMime === "text/vtt" || declaredMime === "application/x-subrip") {
     const text = header.toString("utf8").replace(/^\uFEFF/, "").trimStart();
-    if (/<script\b|<html\b|<svg\b/i.test(text)) {
+    if (/<script\b|<html\b|<svg\b|javascript:/i.test(text)) {
       return { detectedMime: null, width: null, height: null };
     }
     if (declaredMime === "text/vtt" && text.startsWith("WEBVTT")) {
@@ -262,7 +287,6 @@ export function isCompatibleSniffedMime(
 ): boolean {
   if (!detectedMime) return false;
   if (declaredMime === detectedMime) return true;
-  // ISO BMFF containers (`mp4` / `mov` / `m4a`) frequently share compatible `ftyp` brands.
   if (
     (declaredMime === "video/quicktime" && detectedMime === "video/mp4") ||
     (declaredMime === "video/mp4" && detectedMime === "video/quicktime") ||
@@ -284,7 +308,7 @@ export interface StreamVerificationResult {
 /**
  * Streams an entire object with bounded memory (never buffers large videos in
  * RAM), captures the first 64 KiB for magic-byte & dimension sniffing, and
- * verifies total byte size and SHA-256 digest.
+ * scans complete bounded caption files for active HTML/script markup.
  */
 export async function verifyMediaStream(
   stream: ReadableStream<Uint8Array>,
@@ -292,7 +316,10 @@ export async function verifyMediaStream(
   maxBytes: number,
 ): Promise<StreamVerificationResult> {
   const MAX_HEADER_BYTES = 65_536;
+  const isCaption =
+    declaredMime === "text/vtt" || declaredMime === "application/x-subrip";
   const headerChunks: Buffer[] = [];
+  const captionChunks: Buffer[] = [];
   let headerBytes = 0;
   let totalBytes = 0;
   const hash = createHash("sha256");
@@ -313,6 +340,9 @@ export async function verifyMediaStream(
         headerChunks.push(Buffer.from(value.subarray(0, take)));
         headerBytes += take;
       }
+      if (isCaption) {
+        captionChunks.push(Buffer.from(value));
+      }
     }
   } finally {
     reader.releaseLock();
@@ -320,6 +350,18 @@ export async function verifyMediaStream(
 
   const header = Buffer.concat(headerChunks);
   const sniffed = sniffMediaHeader(header, declaredMime);
+  if (isCaption && sniffed.detectedMime) {
+    const fullText = Buffer.concat(captionChunks).toString("utf8");
+    if (/<script\b|<html\b|<svg\b|javascript:/i.test(fullText)) {
+      return {
+        byteSize: totalBytes,
+        sha256Hex: hash.digest("hex"),
+        detectedMime: null,
+        width: null,
+        height: null,
+      };
+    }
+  }
   return {
     byteSize: totalBytes,
     sha256Hex: hash.digest("hex"),

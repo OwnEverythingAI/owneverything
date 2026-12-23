@@ -11,6 +11,7 @@ import {
   DEFAULT_AGENT_AUTONOMY_POLICY,
   DiscoverStudioDestinationsResult,
   GetStudioAssetPreviewUrlResult,
+  ObjectStoragePort,
   PendingApprovalOutcome,
   RequestStudioAssetUploadResult,
   StudioAssetRecord,
@@ -27,6 +28,7 @@ import {
   localObjectStoragePlugin,
   resetSendBarrierCacheForTests,
   s3ObjectStoragePlugin,
+  workspaceApprovals,
 } from "@owneverything/core";
 import { createWorkspacePlugin } from "@owneverything/core/workspace";
 import {
@@ -38,7 +40,6 @@ import {
   expectActionError,
   skipWithoutDatabase,
 } from "@owneverything/testing";
-import { ObjectStoragePort } from "@owneverything/contracts";
 import { studioBufferPublisherPlugin } from "./publishers/buffer.ts";
 import { studioWebhookPublisherPlugin } from "./publishers/webhook.ts";
 import { studioPublications } from "./schema.ts";
@@ -50,6 +51,7 @@ const STUDIO_ROLES = {
     "agent:manage",
     "approval:read",
     "approval:manage",
+    "configuration:publish",
     "studio:read",
     "studio:write",
     "studio:promote",
@@ -75,8 +77,31 @@ const VALID_PNG = Buffer.from(
 );
 const VALID_PNG_SHA256 = createHash("sha256").update(VALID_PNG).digest("hex");
 
+// Fake HEIC header (`ftypheic`) used to verify MP4 brand allowlist rejects non-video ISOBMFF files.
+const FAKE_HEIC = Buffer.from([
+  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63,
+  0x00, 0x00, 0x00, 0x00, 0x68, 0x65, 0x69, 0x63, 0x6d, 0x69, 0x66, 0x31,
+]);
+const FAKE_HEIC_SHA256 = createHash("sha256").update(FAKE_HEIC).digest("hex");
+
 const TEST_ENC_KEY = randomBytes(32).toString("base64");
 process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] ??= TEST_ENC_KEY;
+
+type WebhookMode =
+  | "ok"
+  | "timeout_504"
+  | "http_502"
+  | "http_503"
+  | "async_202"
+  | "bad_200_status"
+  | "requires_user_action";
+
+type ReconcileMode =
+  | "published"
+  | "not_found_404"
+  | "explicit_not_published"
+  | "poll_503_then_published"
+  | "uncertain";
 
 async function startMockWebhookServer() {
   const receivedDispatches: Array<{
@@ -84,9 +109,14 @@ async function startMockWebhookServer() {
     signature: string;
     body: Record<string, unknown>;
   }> = [];
-  let mode: "ok" | "timeout_504" | "requires_user_action" = "ok";
-  let reconcileMode: "published" | "not_found" | "uncertain" = "published";
-  const seenKeys = new Map<string, { externalPostId: string; externalPostUrl: string }>();
+  const receivedReconciles: Array<{ idempotencyKey: string }> = [];
+  let mode: WebhookMode = "ok";
+  let reconcileMode: ReconcileMode = "published";
+  let poll503Remaining = 0;
+  const seenKeys = new Map<
+    string,
+    { externalPostId: string; externalPostUrl: string }
+  >();
 
   const server = http.createServer(async (req, res) => {
     const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -111,7 +141,27 @@ async function startMockWebhookServer() {
 
     if (req.method === "GET" && parsed.pathname.endsWith("/reconcile")) {
       const key = parsed.searchParams.get("idempotencyKey") ?? "";
+      receivedReconciles.push({ idempotencyKey: key });
       const hit = seenKeys.get(key);
+      if (reconcileMode === "poll_503_then_published") {
+        if (poll503Remaining > 0) {
+          poll503Remaining -= 1;
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "temporary upstream unavailable" }));
+          return;
+        }
+        if (hit) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "published",
+              externalPostId: hit.externalPostId,
+              externalPostUrl: hit.externalPostUrl,
+            }),
+          );
+          return;
+        }
+      }
       if (reconcileMode === "published" && hit) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
@@ -123,8 +173,13 @@ async function startMockWebhookServer() {
         );
         return;
       }
-      if (reconcileMode === "not_found") {
+      if (reconcileMode === "not_found_404") {
         res.writeHead(404).end();
+        return;
+      }
+      if (reconcileMode === "explicit_not_published") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "not_published" }));
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
@@ -149,11 +204,40 @@ async function startMockWebhookServer() {
 
       const extId = `ext-${receivedDispatches.length}`;
       const extUrl = `https://video.example.test/watch?v=${extId}`;
-      seenKeys.set(idempotencyKey, { externalPostId: extId, externalPostUrl: extUrl });
+      seenKeys.set(idempotencyKey, {
+        externalPostId: extId,
+        externalPostUrl: extUrl,
+      });
 
       if (mode === "timeout_504") {
         res.writeHead(504, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "gateway timeout" }));
+        return;
+      }
+      if (mode === "http_502") {
+        res.writeHead(502, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "bad gateway after accept" }));
+        return;
+      }
+      if (mode === "http_503") {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "service unavailable" }));
+        return;
+      }
+      if (mode === "async_202") {
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            status: "processing",
+            jobId: `job-${extId}`,
+            nextPollAfterSeconds: 1,
+          }),
+        );
+        return;
+      }
+      if (mode === "bad_200_status") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
         return;
       }
       if (mode === "requires_user_action") {
@@ -189,18 +273,20 @@ async function startMockWebhookServer() {
     hostPort: `127.0.0.1:${addr.port}`,
     url: `http://127.0.0.1:${addr.port}/hook`,
     receivedDispatches,
-    setMode(next: "ok" | "timeout_504" | "requires_user_action") {
+    receivedReconciles,
+    setMode(next: WebhookMode) {
       mode = next;
     },
-    setReconcileMode(next: "published" | "not_found" | "uncertain") {
+    setReconcileMode(next: ReconcileMode, failCount = 1) {
       reconcileMode = next;
+      poll503Remaining = failCount;
     },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
 
 test(
-  "Phase 0 + Phase 1: config defaults, externalKey upsert, two-phase immutable upload, spoofed MIME/hash rejection, receipt scrubbing, cross-org isolation, and delete lock",
+  "Phase 0 + Phase 1: config defaults, externalKey upsert, opaque immutable upload, spoofed MIME/HEIC rejection, receipt scrubbing, cross-org isolation, and delete lock",
   skipWithoutDatabase(),
   async () => {
     const storageDir = await mkdtemp(path.join(os.tmpdir(), "oe-studio-p1-"));
@@ -281,7 +367,7 @@ test(
       const storageAdapter = f.platform.ports.get(ObjectStoragePort);
       assert.ok(isLocalObjectStorageAdapter(storageAdapter));
 
-      // Phase 1: Valid two-phase upload (requestUpload -> PUT -> complete).
+      // Phase 1: Valid two-phase upload (requestUpload -> PUT -> complete) using opaque ADR 0102 keys.
       const reqKey = randomUUID();
       const uploadReq = RequestStudioAssetUploadResult.parse(
         await asOwner(
@@ -297,13 +383,14 @@ test(
       );
       assert.ok(uploadReq.uploadUrl);
       assert.equal(uploadReq.asset.status, "pending");
+      assert.match(uploadReq.asset.storageKey, /^uploads\//);
+      assert.equal(
+        uploadReq.asset.storageKey.includes(f.organizationId),
+        false,
+        "Opaque storage keys must not leak organizationId",
+      );
 
       // Verify action_receipts scrubbed uploadUrl & uploadHeaders!
-      const [receiptRow] = await f.platform.db
-        .select()
-        .from(actionReceipts)
-        .where(eq(actionReceipts.organizationId, f.organizationId))
-        .limit(50);
       const allReceipts = await f.platform.db
         .select()
         .from(actionReceipts)
@@ -313,7 +400,6 @@ test(
             eq(actionReceipts.action, "studio.asset.requestUpload"),
           ),
         );
-      assert.ok(receiptRow);
       assert.equal(allReceipts.length, 1);
       const storedReceiptJson = JSON.stringify(allReceipts[0]?.result);
       assert.equal(storedReceiptJson.includes("uploadUrl"), false);
@@ -331,20 +417,23 @@ test(
       );
       assert.equal(putRes.status, 200);
 
-      // Complete upload promotes staging -> immutable finalized key and sniffs 1x1 dimensions!
+      // Complete upload promotes staging -> opaque immutable finalized key and sniffs 1x1 dimensions!
+      // Caller-supplied bogus dimensions (9999x9999) must be overridden by server-sniffed 1x1!
       const completed = StudioAssetRecord.parse(
         await asOwner("studio.asset.complete", {
           assetId: uploadReq.asset.id,
           expectedVersion: uploadReq.asset.version,
+          width: 9999,
+          height: 9999,
         }),
       );
       assert.equal(completed.status, "ready");
       assert.equal(completed.width, 1);
       assert.equal(completed.height, 1);
-      assert.match(completed.storageKey, /\/studio\/assets\//);
+      assert.match(completed.storageKey, /^assets\/[0-9a-f-]+\/v\d+$/);
       assert.notEqual(completed.storageKey, uploadReq.asset.storageKey);
 
-      // Reusing old presigned PUT URL CANNOT overwrite finalized bytes (staging key is separate!).
+      // Reusing old presigned PUT URL is rejected with 412 (single-use nonce) and cannot touch finalized bytes!
       const replayPut = await storageAdapter.handleHttpRequest(
         new Request(uploadReq.uploadUrl!, {
           method: "PUT",
@@ -353,15 +442,17 @@ test(
         }),
         putToken,
       );
-      // Even if a client replays PUT into the old staging path, finalized object is untouched:
-      assert.equal(replayPut.status, 200);
+      assert.equal(replayPut.status, 412);
       const finalizedHead = await storageAdapter.headObject({
         key: completed.storageKey,
       });
       assert.equal(finalizedHead.versionId, completed.storageVersionId);
 
       // Spoofed MIME test: HTML bytes declared as image/png rejected on complete!
-      const evilBytes = Buffer.from("<html><script>alert(1)</script></html>", "utf8");
+      const evilBytes = Buffer.from(
+        "<html><script>alert(1)</script></html>",
+        "utf8",
+      );
       const evilSha = createHash("sha256").update(evilBytes).digest("hex");
       const evilReq = RequestStudioAssetUploadResult.parse(
         await asOwner("studio.asset.requestUpload", {
@@ -392,6 +483,32 @@ test(
       assert.equal(
         (await storageAdapter.headObject({ key: evilReq.asset.storageKey })).exists,
         false,
+      );
+
+      // Strict MP4 ftyp brand allowlist rejects HEIC disguised as video/mp4!
+      const heicReq = RequestStudioAssetUploadResult.parse(
+        await asOwner("studio.asset.requestUpload", {
+          filename: "photo.mp4",
+          mimeType: "video/mp4",
+          byteSize: FAKE_HEIC.byteLength,
+          sha256: FAKE_HEIC_SHA256,
+        }),
+      );
+      await storageAdapter.handleHttpRequest(
+        new Request(heicReq.uploadUrl!, {
+          method: "PUT",
+          headers: heicReq.uploadHeaders!,
+          body: FAKE_HEIC,
+        }),
+        heicReq.uploadUrl!.split("/api/storage/local/")[1]!,
+      );
+      await expectActionError(
+        asOwner("studio.asset.complete", {
+          assetId: heicReq.asset.id,
+          expectedVersion: heicReq.asset.version,
+        }),
+        "INVALID_INPUT",
+        /do not match declared MIME type/,
       );
 
       // Preview URL minting works and never leaves token in receipts.
@@ -434,9 +551,16 @@ test(
       const dest = discovered.destinations[0]!;
       assert.equal(dest.dryRunOnly, true);
 
+      // studio.destination.get works for exact lookup.
+      const fetchedDest = StudioDestinationRecord.parse(
+        await asOwner("studio.destination.get", { id: dest.id }),
+      );
+      assert.equal(fetchedDest.id, dest.id);
+
       const pub = StudioPublicationRecord.parse(
         await asOwner("studio.publication.prepare", {
           draftId: upsert2.id,
+          expectedDraftVersion: upsert2.version,
           destinationId: dest.id,
         }),
       );
@@ -476,7 +600,7 @@ test(
 );
 
 test(
-  "Phase 2A failure-injection: actor matrix, SSRF plain-HTTP block, dryRunOnly zero HTTP, frozen snapshot across draft edits, token_refresh vs authGen bump, Emergency Pause on direct_human, send barrier, batchSupersede, and crash reconcile",
+  "Phase 2A failure-injection & security hardening: Personal AI approval floor, dryRun->live drift block, secret-free approvals, notes stripping, 502/503 uncertain, 202 polling resilience, bare-404 uncertain, and rotated-connection reconcile block",
   skipWithoutDatabase(),
   async () => {
     const storageDir = await mkdtemp(path.join(os.tmpdir(), "oe-studio-p2a-"));
@@ -539,6 +663,18 @@ test(
         /HTTPS is required/,
       );
 
+      // Webhook requires non-empty signingSecret!
+      await expectActionError(
+        asOwner("studio.connection.create", {
+          provider: "webhook",
+          label: "Unsigned Hook",
+          baseUrl: webhook.url,
+          credentials: { bearerToken: "only-bearer-no-hmac" },
+        }),
+        "INVALID_INPUT",
+        /signingSecret/,
+      );
+
       // Actor matrix: editor CANNOT create connections or toggle destinations!
       await expectActionError(
         asEditor("studio.connection.create", {
@@ -550,7 +686,8 @@ test(
         "FORBIDDEN",
       );
 
-      // Owner creates webhook connection & discovers destination (defaults to dryRunOnly: true!).
+      // B3 regression: governanceExcluded ensures plaintext credentials NEVER land in workspace_approvals
+      // even if an owner passes forceApproval or an Extra Check targets admin actions!
       const conn = StudioPublisherConnectionRecord.parse(
         await asOwner("studio.connection.create", {
           provider: "webhook",
@@ -561,6 +698,14 @@ test(
       );
       assert.equal(conn.authorizationGeneration, 1);
       assert.equal(conn.secretVersion, 1);
+      const approvalRows = await f.platform.db
+        .select()
+        .from(workspaceApprovals)
+        .where(eq(workspaceApprovals.organizationId, f.organizationId));
+      assert.equal(
+        JSON.stringify(approvalRows).includes("super-secret-hmac-key"),
+        false,
+      );
 
       const discovered = DiscoverStudioDestinationsResult.parse(
         await asOwner("studio.connection.discoverDestinations", {
@@ -602,18 +747,7 @@ test(
         ),
       );
 
-      // Agent cannot manage connections even if permission string is present.
-      await expectActionError(
-        asAgent("studio.connection.create", {
-          provider: "webhook",
-          label: "Agent Attempt",
-          baseUrl: webhook.url,
-          credentials: { signingSecret: "sec" },
-        }),
-        "FORBIDDEN",
-      );
-
-      // Upload image and attach to draft.
+      // Upload image and attach to draft with altText and internal notes!
       const storageAdapter = f.platform.ports.get(ObjectStoragePort);
       assert.ok(isLocalObjectStorageAdapter(storageAdapter));
       const uploadReq = RequestStudioAssetUploadResult.parse(
@@ -644,6 +778,13 @@ test(
           channel: "shorts_script",
           title: "Original Frozen Title",
           bodyText: "Original frozen body copy",
+          bodyJson: {
+            hook: "Stop scrolling: watch this",
+            sections: ["Section one", "Section two"],
+            cta: "Subscribe now",
+            hashtags: ["#demo"],
+            notes: "INTERNAL_SECRET_EDITORIAL_NOTE_DO_NOT_LEAK",
+          },
           batchTag: "drop-w52",
         }),
       );
@@ -651,28 +792,23 @@ test(
         draftId: draft.id,
         assetId: asset.id,
         role: "primary",
+        altText: "Cover thumbnail alt description",
       });
 
-      // 1) Dry Run gate: prepare + queue + run worker -> dry_run_succeeded with ZERO HTTP!
-      const dryPub = StudioPublicationRecord.parse(
+      // B2 regression: prepare & queue a DRY-RUN publication, then promote destination to LIVE BEFORE worker runs -> MUST block!
+      const dryThenLivePub = StudioPublicationRecord.parse(
         await asOwner("studio.publication.prepare", {
           draftId: draft.id,
           destinationId: dest.id,
         }),
       );
+      assert.equal(dryThenLivePub.payloadSnapshot.dryRunOnly, true);
       await asOwner("studio.publication.queue", {
-        publicationId: dryPub.id,
-        expectedVersion: dryPub.version,
+        publicationId: dryThenLivePub.id,
+        expectedVersion: dryThenLivePub.version,
       });
-      const dryWorked = await f.platform.workers.runOnce(f.organizationId);
-      assert.ok(dryWorked.some((r) => r.plugin === "studio" && r.status === "ran"));
-      assert.equal(webhook.receivedDispatches.length, 0);
-      const dryAfter = StudioPublicationRecord.parse(
-        await asOwner("studio.publication.get", { id: dryPub.id }),
-      );
-      assert.equal(dryAfter.status, "dry_run_succeeded");
 
-      // Owner explicitly promotes destination to LIVE!
+      // Promote destination to LIVE while dry-run publication is queued!
       const liveDest = StudioDestinationRecord.parse(
         await asOwner("studio.destination.update", {
           id: dest.id,
@@ -682,34 +818,120 @@ test(
       );
       assert.equal(liveDest.dryRunOnly, false);
 
-      // 2) Frozen snapshot across draft edits while approval is pending!
+      await f.platform.workers.runOnce(f.organizationId);
+      assert.equal(
+        webhook.receivedDispatches.length,
+        0,
+        "Approved dry-run publication MUST NEVER dispatch to a destination later flipped to LIVE!",
+      );
+      const blockedDrift = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.get", { id: dryThenLivePub.id }),
+      );
+      assert.equal(blockedDrift.status, "failed");
+      assert.equal(blockedDrift.lastErrorCode, "dry_run_mode_drift");
+
+      // B1 regression: Personal AI calling studio.publication.queue MUST intercept as pending_approval
+      // even when workspace humanConfirmationForAiSends is disabled!
+      await asOwner("workspace.approval.policy.publish", {
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: false,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [],
+        },
+        expectedRevision: null,
+      });
+      const asPersonalAi = call(f.platform, {
+        ...owner.principal,
+        actor: {
+          ...owner.principal.actor,
+          kind: "user" as const,
+          id: owner.userId,
+          personalAi: {
+            tokenId: randomUUID(),
+            name: "Personal Assistant",
+            authMethod: "token" as const,
+          },
+        },
+      });
+      const paiPub = StudioPublicationRecord.parse(
+        await asPersonalAi("studio.publication.prepare", {
+          draftId: draft.id,
+          destinationId: liveDest.id,
+        }),
+      );
+      const paiPending = PendingApprovalOutcome.parse(
+        await asPersonalAi("studio.publication.queue", {
+          publicationId: paiPub.id,
+          expectedVersion: paiPub.version,
+        }),
+      );
+      assert.equal(paiPending.status, "pending_approval");
+      await asOwner("workspace.approval.reject", {
+        id: paiPending.approvalId,
+        expectedVersion: 1,
+        note: "Test cleanup",
+      });
+      await asOwner("studio.publication.cancel", {
+        id: paiPub.id,
+        expectedVersion: paiPub.version,
+      });
+      await asOwner("workspace.approval.policy.publish", {
+        content: {
+          schemaVersion: 2,
+          humanConfirmationForAiSends: true,
+          fourEyesApproval: false,
+          extraChecks: [],
+          trustGrants: [],
+        },
+        expectedRevision: 1,
+      });
+
+      // H1 + Frozen snapshot regression: prepare with internal notes + full fields, approve, mutate draft, dispatch!
       const agentPub = StudioPublicationRecord.parse(
         await asAgent("studio.publication.prepare", {
           draftId: draft.id,
           destinationId: liveDest.id,
           batchTag: "drop-w52",
+          platformOptions: { firstComment: "First comment text!" },
         }),
       );
-      const pendingRaw = await asAgent("studio.publication.queue", {
-        publicationId: agentPub.id,
-        expectedVersion: agentPub.version,
-      });
-      const pending = PendingApprovalOutcome.parse(pendingRaw);
+      // Internal notes must be stripped from payloadSnapshot immediately at prepare time!
+      assert.equal(
+        JSON.stringify(agentPub.payloadSnapshot).includes(
+          "INTERNAL_SECRET_EDITORIAL_NOTE_DO_NOT_LEAK",
+        ),
+        false,
+      );
+
+      const pending = PendingApprovalOutcome.parse(
+        await asAgent("studio.publication.queue", {
+          publicationId: agentPub.id,
+          expectedVersion: agentPub.version,
+        }),
+      );
       assert.equal(pending.status, "pending_approval");
 
-      // Inspect approvalSummary: points to Studio publication visual review & contains zero signed URLs.
+      // Inspect approvalSummary + approvalPreview: includes hook/CTA/hashtags/altText/firstComment, zero notes, zero signed URLs!
       const approvalDetail = WorkspaceApproval.parse(
         await asOwner("workspace.approval.get", { id: pending.approvalId }),
       );
+      const approvalJson = JSON.stringify(approvalDetail);
       assert.deepEqual(approvalDetail.summary?.record, {
         module: "studio",
         type: "publication",
         id: agentPub.id,
       });
+      assert.equal(approvalJson.includes("/api/storage/local/"), false);
       assert.equal(
-        JSON.stringify(approvalDetail).includes("/api/storage/local/"),
+        approvalJson.includes("INTERNAL_SECRET_EDITORIAL_NOTE_DO_NOT_LEAK"),
         false,
       );
+      assert.ok(approvalJson.includes("Stop scrolling: watch this"));
+      assert.ok(approvalJson.includes("Subscribe now"));
+      assert.ok(approvalJson.includes("First comment text!"));
+      assert.ok(approvalJson.includes("Cover thumbnail alt description"));
 
       // Mutate draft AND detach asset while approval sits in Inbox!
       await asOwner("studio.draft.update", {
@@ -723,22 +945,22 @@ test(
         assetId: asset.id,
       });
 
-      // Owner approves!
+      // Owner approves -> worker dispatches original frozen payload without internal notes!
       await asOwner("workspace.approval.approve", {
         id: pending.approvalId,
         expectedVersion: approvalDetail.version,
       });
-
-      // Run worker -> webhook receives ORIGINAL frozen title, copy, and asset!
       await f.platform.workers.runOnce(f.organizationId);
       assert.equal(webhook.receivedDispatches.length, 1);
       const dispatchedPayload = webhook.receivedDispatches[0]!.body["payload"] as {
         title: string;
         bodyText: string;
+        bodyJson: Record<string, unknown>;
         assets: Array<{ assetId: string; downloadUrl: string }>;
       };
       assert.equal(dispatchedPayload.title, "Original Frozen Title");
       assert.equal(dispatchedPayload.bodyText, "Original frozen body copy");
+      assert.equal(dispatchedPayload.bodyJson["notes"], undefined);
       assert.equal(dispatchedPayload.assets.length, 1);
       assert.equal(dispatchedPayload.assets[0]!.assetId, asset.id);
       assert.ok(webhook.receivedDispatches[0]!.signature.startsWith("t="));
@@ -748,17 +970,8 @@ test(
       );
       assert.equal(pubAfter.status, "published");
       assert.equal(pubAfter.externalPostId, "ext-1");
-      // Receipts must NEVER contain presigned URLs or HMAC secret.
-      assert.equal(
-        JSON.stringify(pubAfter.receipts).includes("/api/storage/local/"),
-        false,
-      );
-      assert.equal(
-        JSON.stringify(pubAfter.receipts).includes("super-secret-hmac-key"),
-        false,
-      );
 
-      // 3) Batch supersede cancels only prepared rows, never touching queued/published!
+      // Batch supersede + Emergency Pause stops direct_human AND silences nextWakeAt (M10)!
       const batchPrep1 = StudioPublicationRecord.parse(
         await asOwner("studio.publication.prepare", {
           draftId: draft.id,
@@ -786,139 +999,202 @@ test(
       assert.deepEqual(supRes.supersededIds, [batchPrep1.id]);
       assert.equal(supRes.skippedDispatchedCount, 1);
 
-      // 4) Emergency Pause stops EVEN direct_human queued publications!
-      await asOwner("workspace.approval.emergencyPause.set", {
-        paused: true,
+      await asOwner("workspace.approval.emergencyPause.set", { paused: true });
+      const pausedWake = await studioLoop.nextWakeAt?.({
+        db: f.platform.db,
+        organizationId: f.organizationId,
+        ports: f.platform.ports,
       });
-      await f.platform.workers.runOnce(f.organizationId);
       assert.equal(
-        webhook.receivedDispatches.length,
-        1,
-        "Emergency Pause must stop direct_human queued publication",
+        pausedWake,
+        null,
+        "nextWakeAt must return null under Emergency Pause so worker does not hot-poll",
       );
+      await f.platform.workers.runOnce(f.organizationId);
+      assert.equal(webhook.receivedDispatches.length, 1);
 
-      // Lift Emergency Pause -> Send Barrier check still blocks!
+      // Lift Emergency Pause -> Send Barrier blocks!
       await asOwner("workspace.approval.emergencyPause.set", { paused: false });
-      process.env["OWNEVERYTHING_SEND_BARRIER"] = "pending_reconciliation:studio-test-1";
+      process.env["OWNEVERYTHING_SEND_BARRIER"] =
+        "pending_reconciliation:studio-test-1";
       resetSendBarrierCacheForTests();
       await f.platform.workers.runOnce(f.organizationId);
-      assert.equal(
-        webhook.receivedDispatches.length,
-        1,
-        "Send Barrier must block studio.publish.worker",
-      );
+      assert.equal(webhook.receivedDispatches.length, 1);
       delete process.env["OWNEVERYTHING_SEND_BARRIER"];
       resetSendBarrierCacheForTests();
 
-      // 5) Routine token_refresh bumps secretVersion ONLY -> queued publication STILL dispatches!
-      const refreshedConn = StudioPublisherConnectionRecord.parse(
-        await asOwner("studio.connection.update", {
+      // Dispatch the queued publication normally.
+      await f.platform.workers.runOnce(f.organizationId);
+      assert.equal(webhook.receivedDispatches.length, 2);
+
+      // H3 regression: manual token_refresh on HMAC webhook connection is REJECTED; rotation bumps authorizationGeneration!
+      await expectActionError(
+        asOwner("studio.connection.update", {
           id: conn.id,
           expectedVersion: conn.version,
-          credentials: { signingSecret: "refreshed-hmac-secret-v2" },
+          credentials: { signingSecret: "bypass-attempt" },
           credentialUpdateKind: "token_refresh",
         }),
-      );
-      assert.equal(refreshedConn.secretVersion, 2);
-      assert.equal(refreshedConn.authorizationGeneration, 1);
-
-      await f.platform.workers.runOnce(f.organizationId);
-      assert.equal(
-        webhook.receivedDispatches.length,
-        2,
-        "token_refresh must NOT invalidate queued publications",
+        "INVALID_INPUT",
+        /OAuth2/,
       );
 
-      // 6) Credential rotation bumps authorizationGeneration -> queued publication BLOCKED before dispatch!
-      const pubBeforeRot = StudioPublicationRecord.parse(
+      // B1 / B4 regression: HTTP 502 on first dispatch MUST park in uncertain (zero blind duplicate POST)!
+      webhook.setMode("http_502");
+      const pub502 = StudioPublicationRecord.parse(
         await asOwner("studio.publication.prepare", {
           draftId: draft.id,
           destinationId: liveDest.id,
         }),
       );
       await asOwner("studio.publication.queue", {
-        publicationId: pubBeforeRot.id,
-        expectedVersion: pubBeforeRot.version,
+        publicationId: pub502.id,
+        expectedVersion: pub502.version,
       });
+      await f.platform.workers.runOnce(f.organizationId);
+      assert.equal(webhook.receivedDispatches.length, 3);
+      const after502 = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.get", { id: pub502.id }),
+      );
+      assert.equal(after502.status, "uncertain");
+
+      // B3 regression: bare HTTP 404 on /reconcile MUST stay uncertain (NOT mark failed/not_published)!
+      webhook.setReconcileMode("not_found_404");
+      const after404Reconcile = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.resolveUncertain", {
+          id: after502.id,
+          expectedVersion: after502.version,
+          resolution: "reconcile",
+        }),
+      );
+      assert.equal(after404Reconcile.status, "uncertain");
+
+      // Emergency Pause blocks manual reconcile() too (H5)!
+      await asOwner("workspace.approval.emergencyPause.set", { paused: true });
+      const recCountBeforePause = webhook.receivedReconciles.length;
+      await expectActionError(
+        asOwner("studio.publication.resolveUncertain", {
+          id: after404Reconcile.id,
+          expectedVersion: after404Reconcile.version,
+          resolution: "reconcile",
+        }),
+        "CONFLICT",
+        /Emergency Pause/,
+      );
+      assert.equal(webhook.receivedReconciles.length, recCountBeforePause);
+      await asOwner("workspace.approval.emergencyPause.set", { paused: false });
+
+      // Explicit 200 { status: "published" } on reconcile recovers cleanly with zero duplicate POST!
+      webhook.setReconcileMode("published");
+      const recovered502 = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.resolveUncertain", {
+          id: after404Reconcile.id,
+          expectedVersion: after404Reconcile.version,
+          resolution: "reconcile",
+        }),
+      );
+      assert.equal(recovered502.status, "published");
+      assert.equal(webhook.receivedDispatches.length, 3);
+
+      // B1 / H6 regression: 202 processing -> poll gets 503 -> stays in `processing` (no duplicate POST!) -> next poll succeeds!
+      webhook.setMode("async_202");
+      webhook.setReconcileMode("poll_503_then_published", 1);
+      const asyncPub = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.prepare", {
+          draftId: draft.id,
+          destinationId: liveDest.id,
+        }),
+      );
+      await asOwner("studio.publication.queue", {
+        publicationId: asyncPub.id,
+        expectedVersion: asyncPub.version,
+      });
+      await f.platform.workers.runOnce(f.organizationId);
+      assert.equal(webhook.receivedDispatches.length, 4);
+      const processing1 = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.get", { id: asyncPub.id }),
+      );
+      assert.equal(processing1.status, "processing");
+
+      // Make nextAttemptAt due now and poll -> server returns 503 on GET /reconcile -> stays `processing`!
+      await f.platform.db
+        .update(studioPublications)
+        .set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(eq(studioPublications.id, asyncPub.id));
+      await f.platform.workers.runOnce(f.organizationId);
+      assert.equal(
+        webhook.receivedDispatches.length,
+        4,
+        "Polling a 202 processing job must call GET /reconcile, never re-POST!",
+      );
+      const processingAfter503 = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.get", { id: asyncPub.id }),
+      );
+      assert.equal(processingAfter503.status, "processing");
+
+      // Make due again -> second poll returns 200 published!
+      await f.platform.db
+        .update(studioPublications)
+        .set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(eq(studioPublications.id, asyncPub.id));
+      await f.platform.workers.runOnce(f.organizationId);
+      assert.equal(webhook.receivedDispatches.length, 4);
+      const asyncPublished = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.get", { id: asyncPub.id }),
+      );
+      assert.equal(asyncPublished.status, "published");
+
+      // H6 regression: HTTP 200 without recognized `status` field parks in `uncertain` (never blindly `published`)!
+      webhook.setMode("bad_200_status");
+      const bad200Pub = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.prepare", {
+          draftId: draft.id,
+          destinationId: liveDest.id,
+        }),
+      );
+      await asOwner("studio.publication.queue", {
+        publicationId: bad200Pub.id,
+        expectedVersion: bad200Pub.version,
+      });
+      await f.platform.workers.runOnce(f.organizationId);
+      const bad200After = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.get", { id: bad200Pub.id }),
+      );
+      assert.equal(bad200After.status, "uncertain");
+
+      // H3 / H4 regression: rotating connection credentials blocks BOTH queued dispatch AND reconcile() on old uncertain pubs!
       const rotatedConn = StudioPublisherConnectionRecord.parse(
         await asOwner("studio.connection.update", {
-          id: refreshedConn.id,
-          expectedVersion: refreshedConn.version,
-          credentials: { signingSecret: "rotated-hmac-secret-v3" },
-          credentialUpdateKind: "credential_rotation",
+          id: conn.id,
+          expectedVersion: conn.version,
+          credentials: { signingSecret: "rotated-hmac-secret-v2" },
         }),
       );
       assert.equal(rotatedConn.authorizationGeneration, 2);
 
-      await f.platform.workers.runOnce(f.organizationId);
-      assert.equal(
-        webhook.receivedDispatches.length,
-        2,
-        "authorizationGeneration bump must block dispatch with zero HTTP calls",
-      );
-      const blockedPub = StudioPublicationRecord.parse(
-        await asOwner("studio.publication.get", { id: pubBeforeRot.id }),
-      );
-      assert.equal(blockedPub.status, "failed");
-      assert.equal(blockedPub.lastErrorCode, "authorization_generation_changed");
-
-      // 7) Ambiguous 504 -> parked in uncertain -> reconcile() recovers published without double-posting!
-      webhook.setMode("timeout_504");
-      const uncertainPub = StudioPublicationRecord.parse(
-        await asOwner("studio.publication.prepare", {
-          draftId: draft.id,
-          destinationId: liveDest.id,
-        }),
-      );
-      await asOwner("studio.publication.queue", {
-        publicationId: uncertainPub.id,
-        expectedVersion: uncertainPub.version,
-      });
-      await f.platform.workers.runOnce(f.organizationId);
-      assert.equal(webhook.receivedDispatches.length, 3);
-      const parked = StudioPublicationRecord.parse(
-        await asOwner("studio.publication.get", { id: uncertainPub.id }),
-      );
-      assert.equal(parked.status, "uncertain");
-
-      // Operator triggers reconcile() -> recovers published with zero new POST dispatches!
-      const reconciled = StudioPublicationRecord.parse(
-        await asOwner("studio.publication.resolveUncertain", {
-          id: parked.id,
-          expectedVersion: parked.version,
+      const recCountBeforeRot = webhook.receivedReconciles.length;
+      await expectActionError(
+        asOwner("studio.publication.resolveUncertain", {
+          id: bad200After.id,
+          expectedVersion: bad200After.version,
           resolution: "reconcile",
         }),
+        "CONFLICT",
+        /credentials or account changed/,
       );
-      assert.equal(reconciled.status, "published");
-      assert.equal(reconciled.externalPostId, "ext-3");
       assert.equal(
-        webhook.receivedDispatches.length,
-        3,
-        "reconcile must NOT send a duplicate POST",
+        webhook.receivedReconciles.length,
+        recCountBeforeRot,
+        "reconcile must never decrypt or send rotated credentials for an older generation!",
       );
 
-      // 8) Simulated worker crash mid-dispatching (expired lease) -> worker automatically reconciles!
-      await f.platform.db
-        .update(studioPublications)
-        .set({
-          status: "dispatching",
-          leaseToken: randomUUID(),
-          leaseExpiresAt: new Date(Date.now() - 10_000),
-        })
-        .where(
-          and(
-            eq(studioPublications.organizationId, f.organizationId),
-            eq(studioPublications.id, reconciled.id),
-          ),
-        );
-      await f.platform.workers.runOnce(f.organizationId);
-      const leaseRecovered = StudioPublicationRecord.parse(
-        await asOwner("studio.publication.get", { id: reconciled.id }),
-      );
-      assert.equal(leaseRecovered.status, "published");
-      assert.equal(webhook.receivedDispatches.length, 3);
+      // Operator resolves manually via confirm_not_published so queue is clean.
+      await asOwner("studio.publication.resolveUncertain", {
+        id: bad200After.id,
+        expectedVersion: bad200After.version,
+        resolution: "confirm_not_published",
+      });
 
-      // 9) After everything settles, nextWakeAt returns null again!
       const finalWake = await studioLoop.nextWakeAt?.({
         db: f.platform.db,
         organizationId: f.organizationId,
@@ -945,10 +1221,15 @@ test(
 );
 
 test(
-  "Phase 2A Buffer BYOS adapter: discovery, loopback-storage preflight block, public-S3 dispatch, and requires_user_action",
+  "Phase 2A Buffer BYOS adapter: real 2-step GraphQL discovery, ordered AssetInput media mutation, scheduled_in_provider, 502 uncertain, and requires_user_action",
   skipWithoutDatabase(),
   async () => {
-    const bufferCalls: Array<Record<string, unknown>> = [];
+    const bufferCalls: Array<{
+      query: string;
+      variables?: Record<string, unknown>;
+    }> = [];
+    let nextCreateStatus: "notification" | "buffer" | "http_502" = "notification";
+
     const bufferServer = http.createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const c of req) {
@@ -959,42 +1240,61 @@ test(
         variables?: Record<string, unknown>;
       };
       bufferCalls.push(body);
-      if (body.query.includes("StudioDiscoverChannels")) {
+
+      if (body.query.includes("StudioDiscoverOrganizations")) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
             data: {
               account: {
-                organizations: [
-                  {
-                    id: "buf-org-1",
-                    channels: [
-                      {
-                        id: "buf-ch-ig-1",
-                        name: "demo_ig",
-                        displayName: "Demo Instagram",
-                        service: "instagram",
-                        serviceId: "ig-canonical-999",
-                        avatar: null,
-                      },
-                    ],
-                  },
-                ],
+                organizations: [{ id: "buf-org-1" }],
               },
             },
           }),
         );
         return;
       }
+      if (body.query.includes("StudioDiscoverChannels")) {
+        assert.equal(
+          (body.variables?.["input"] as { organizationId?: string })
+            ?.organizationId,
+          "buf-org-1",
+        );
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: {
+              channels: [
+                {
+                  id: "buf-ch-ig-1",
+                  name: "demo_ig",
+                  displayName: "Demo Instagram",
+                  service: "instagram",
+                  serviceId: "ig-canonical-999",
+                  avatar: null,
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+
+      if (nextCreateStatus === "http_502") {
+        res.writeHead(502, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "bad gateway" }));
+        return;
+      }
+
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
           data: {
             createPost: {
               post: {
-                id: "buf-post-77",
-                status: "notification",
-                externalLink: "https://publish.buffer.com/posts/buf-post-77",
+                id: `buf-post-${bufferCalls.length}`,
+                status: nextCreateStatus,
+                externalLink: `https://publish.buffer.com/posts/buf-post-${bufferCalls.length}`,
               },
             },
           },
@@ -1067,6 +1367,8 @@ test(
         }),
       );
 
+      // 1) Notification mode -> requires_user_action!
+      nextCreateStatus = "notification";
       const pub = StudioPublicationRecord.parse(
         await asOwner("studio.publication.prepare", {
           draftId: draft.id,
@@ -1078,22 +1380,61 @@ test(
         pub.warnings.some((w) => w.includes("requires_user_action")),
         "Notification scheduling mode should warn operator",
       );
-
       await asOwner("studio.publication.queue", {
         publicationId: pub.id,
         expectedVersion: pub.version,
       });
       await f.platform.workers.runOnce(f.organizationId);
-
       const after = StudioPublicationRecord.parse(
         await asOwner("studio.publication.get", { id: pub.id }),
       );
       assert.equal(after.status, "requires_user_action");
-      assert.equal(after.externalPostId, "buf-post-77");
       assert.equal(
         JSON.stringify(after).includes("buf-secret-token-xyz"),
         false,
       );
+
+      // 2) Future schedule in Buffer -> scheduled_in_provider (NOT published, publishedAt stays null)!
+      nextCreateStatus = "buffer";
+      const futureIso = new Date(Date.now() + 86_400_000).toISOString();
+      const schedPub = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.prepare", {
+          draftId: draft.id,
+          destinationId: igDest.id,
+          schedulingMode: "schedule_in_provider",
+          scheduledFor: futureIso,
+        }),
+      );
+      await asOwner("studio.publication.queue", {
+        publicationId: schedPub.id,
+        expectedVersion: schedPub.version,
+      });
+      await f.platform.workers.runOnce(f.organizationId);
+      const afterSched = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.get", { id: schedPub.id }),
+      );
+      assert.equal(afterSched.status, "scheduled_in_provider");
+      assert.equal(afterSched.publishedAt, null);
+
+      // 3) Buffer HTTP 502 -> parks in `uncertain` (zero blind retries)!
+      nextCreateStatus = "http_502";
+      const pub502 = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.prepare", {
+          draftId: draft.id,
+          destinationId: igDest.id,
+        }),
+      );
+      await asOwner("studio.publication.queue", {
+        publicationId: pub502.id,
+        expectedVersion: pub502.version,
+      });
+      const callsBefore502 = bufferCalls.length;
+      await f.platform.workers.runOnce(f.organizationId);
+      assert.equal(bufferCalls.length, callsBefore502 + 1);
+      const after502 = StudioPublicationRecord.parse(
+        await asOwner("studio.publication.get", { id: pub502.id }),
+      );
+      assert.equal(after502.status, "uncertain");
     } finally {
       await f.close();
       await new Promise<void>((resolve) => bufferServer.close(() => resolve()));

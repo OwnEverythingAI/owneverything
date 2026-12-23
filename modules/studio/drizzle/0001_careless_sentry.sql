@@ -113,7 +113,8 @@ CREATE TABLE "studio_publications" (
 	"updated_by" text NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "studio_publications_pk" PRIMARY KEY("organization_id","id")
+	CONSTRAINT "studio_publications_pk" PRIMARY KEY("organization_id","id"),
+	CONSTRAINT "studio_publications_exec_auth_required_chk" CHECK ("studio_publications"."status" not in ('queued', 'scheduled', 'dispatching', 'processing', 'scheduled_in_provider', 'requires_user_action', 'published', 'dry_run_succeeded', 'uncertain') or "studio_publications"."execution_authorization_id" is not null)
 );
 --> statement-breakpoint
 CREATE TABLE "studio_publisher_connections" (
@@ -159,7 +160,7 @@ CREATE INDEX "studio_draft_assets_org_draft_order_idx" ON "studio_draft_assets" 
 CREATE INDEX "studio_draft_assets_org_asset_idx" ON "studio_draft_assets" USING btree ("organization_id","asset_id");--> statement-breakpoint
 CREATE INDEX "studio_publication_assets_org_asset_idx" ON "studio_publication_assets" USING btree ("organization_id","asset_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "studio_publication_attempts_pub_num_uidx" ON "studio_publication_attempts" USING btree ("organization_id","publication_id","attempt_number");--> statement-breakpoint
-CREATE UNIQUE INDEX "studio_publication_attempts_idempotency_uidx" ON "studio_publication_attempts" USING btree ("organization_id","idempotency_key");--> statement-breakpoint
+CREATE INDEX "studio_publication_attempts_idempotency_idx" ON "studio_publication_attempts" USING btree ("organization_id","idempotency_key");--> statement-breakpoint
 CREATE UNIQUE INDEX "studio_publications_org_external_key_uidx" ON "studio_publications" USING btree ("organization_id","external_key") WHERE "studio_publications"."external_key" is not null;--> statement-breakpoint
 CREATE INDEX "studio_publications_org_status_scheduled_idx" ON "studio_publications" USING btree ("organization_id","status","scheduled_for");--> statement-breakpoint
 CREATE INDEX "studio_publications_org_status_next_attempt_idx" ON "studio_publications" USING btree ("organization_id","status","next_attempt_at");--> statement-breakpoint

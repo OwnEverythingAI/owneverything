@@ -1,5 +1,5 @@
 {
-  "id": "ce6bc25f-134b-41b5-bc87-4d1cf77dfd31",
+  "id": "01e78c53-59b8-45d7-b607-dee1dbb7a76c",
   "prevId": "c48abd8a-cbe3-4e8e-907c-6e0a28b5a5a9",
   "version": "7",
   "dialect": "postgresql",
@@ -1551,8 +1551,8 @@
           "method": "btree",
           "with": {}
         },
-        "studio_publication_attempts_idempotency_uidx": {
-          "name": "studio_publication_attempts_idempotency_uidx",
+        "studio_publication_attempts_idempotency_idx": {
+          "name": "studio_publication_attempts_idempotency_idx",
           "columns": [
             {
               "expression": "organization_id",
@@ -1567,7 +1567,7 @@
               "nulls": "last"
             }
           ],
-          "isUnique": true,
+          "isUnique": false,
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -2045,7 +2045,12 @@
       },
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "studio_publications_exec_auth_required_chk": {
+          "name": "studio_publications_exec_auth_required_chk",
+          "value": "\"studio_publications\".\"status\" not in ('queued', 'scheduled', 'dispatching', 'processing', 'scheduled_in_provider', 'requires_user_action', 'published', 'dry_run_succeeded', 'uncertain') or \"studio_publications\".\"execution_authorization_id\" is not null"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.studio_publisher_connections": {

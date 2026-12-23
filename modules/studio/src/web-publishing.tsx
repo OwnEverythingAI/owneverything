@@ -7,7 +7,7 @@ import { PaperPlaneTilt } from "@phosphor-icons/react/PaperPlaneTilt";
 import { PlugsConnected } from "@phosphor-icons/react/PlugsConnected";
 import { Trash } from "@phosphor-icons/react/Trash";
 import { Warning } from "@phosphor-icons/react/Warning";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   BatchSupersedeStudioPublicationsResult,
   DiscoverStudioDestinationsResult,
@@ -16,6 +16,7 @@ import {
   ListStudioDraftAssetsResult,
   ListStudioPublicationsResult,
   ListStudioPublisherConnectionsResult,
+  PendingApprovalOutcome,
   RequestStudioAssetUploadResult,
   StudioAssetRecord,
   StudioDestinationRecord,
@@ -26,6 +27,7 @@ import {
   StudioSchedulingMode,
   type StudioDraftAssetRecord,
   type StudioDraftRecord,
+  type StudioPlatformOptions,
   type StudioPublicationAssetSnapshot,
 } from "@owneverything/contracts";
 import {
@@ -85,6 +87,68 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
+function formatInTimeZone(iso: string, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+      timeZone,
+    }).format(new Date(iso));
+  } catch {
+    return formatDateTime(iso);
+  }
+}
+
+function isSafeHttpsUrl(raw: string | null | undefined): raw is string {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function listNonEmptyPlatformOptions(
+  opts: StudioPlatformOptions,
+): Array<[string, string]> {
+  const rows: Array<[string, string]> = [];
+  if (opts.bufferSchedulingType) {
+    rows.push(["Buffer mode", opts.bufferSchedulingType]);
+  }
+  if (opts.firstComment) {
+    rows.push(["First comment", opts.firstComment]);
+  }
+  if (opts.instagramCollaborators && opts.instagramCollaborators.length > 0) {
+    rows.push(["Instagram collaborators", opts.instagramCollaborators.join(", ")]);
+  }
+  if (opts.locationId) {
+    rows.push(["Location ID", opts.locationId]);
+  }
+  if (opts.shareToFeed !== undefined) {
+    rows.push(["Share to feed", opts.shareToFeed ? "Yes" : "No"]);
+  }
+  if (opts.youtubePrivacyStatus) {
+    rows.push(["YouTube privacy", opts.youtubePrivacyStatus]);
+  }
+  if (opts.youtubeCategoryId) {
+    rows.push(["YouTube category", opts.youtubeCategoryId]);
+  }
+  if (opts.youtubeMadeForKids !== undefined) {
+    rows.push(["Made for kids", opts.youtubeMadeForKids ? "Yes" : "No"]);
+  }
+  if (opts.youtubeContainsSyntheticMedia !== undefined) {
+    rows.push([
+      "Synthetic media disclosure",
+      opts.youtubeContainsSyntheticMedia ? "Yes" : "No",
+    ]);
+  }
+  if (opts.webhookMeta && Object.keys(opts.webhookMeta).length > 0) {
+    rows.push(["Webhook metadata", JSON.stringify(opts.webhookMeta)]);
+  }
+  return rows;
+}
+
 async function computeFileSha256Hex(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
   const digest = await crypto.subtle.digest("SHA-256", buf);
@@ -93,10 +157,16 @@ async function computeFileSha256Hex(file: File): Promise<string> {
     .join("");
 }
 
+interface SignedPreviewEntry {
+  url: string;
+  expiresAtMs: number;
+}
+
 /**
  * Shared media carousel/video preview strip used in Draft Editor,
  * Publications Queue, and the Approvals Inbox Publication Record View.
- * Mints ephemeral signed GET URLs on demand and never persists them.
+ * Mints ephemeral signed GET URLs on demand, refreshes them before/on expiry,
+ * renders media uncropped (object-fit: contain), and never persists URLs.
  */
 export function MediaAssetStrip({
   actions,
@@ -113,45 +183,74 @@ export function MediaAssetStrip({
   onMove?(index: number, delta: -1 | 1): void;
   onDetach?(item: MediaStripItem): void;
 }) {
-  const [urls, setUrls] = useState<Record<string, string>>({});
+  const [entries, setEntries] = useState<Record<string, SignedPreviewEntry>>(
+    {},
+  );
+
+  const fetchPreviewUrl = useCallback(
+    async (assetId: string): Promise<SignedPreviewEntry | null> => {
+      try {
+        const res = GetStudioAssetPreviewUrlResult.parse(
+          await actions.execute("studio.asset.previewUrl", {
+            id: assetId,
+            disposition: "inline",
+          }),
+        );
+        if (res.url) {
+          const parsedExp = res.expiresAt ? Date.parse(res.expiresAt) : NaN;
+          const expiresAtMs = Number.isFinite(parsedExp)
+            ? parsedExp
+            : Date.now() + 240_000;
+          return { url: res.url, expiresAtMs };
+        }
+      } catch {
+        // Asset may be pending/deleted or storage unconfigured.
+      }
+      return null;
+    },
+    [actions],
+  );
 
   useEffect(() => {
     let cancelled = false;
-    const missing = items.filter((item) => !urls[item.assetId]);
-    if (missing.length === 0) return;
+    const now = Date.now();
+    const staleOrMissing = items.filter((item) => {
+      const existing = entries[item.assetId];
+      return !existing || now >= existing.expiresAtMs - 15_000;
+    });
+    if (staleOrMissing.length === 0) return;
 
     void Promise.all(
-      missing.map(async (item) => {
-        try {
-          const res = GetStudioAssetPreviewUrlResult.parse(
-            await actions.execute("studio.asset.previewUrl", {
-              id: item.assetId,
-              disposition: "inline",
-            }),
-          );
-          if (res.url) {
-            return [item.assetId, res.url] as const;
-          }
-        } catch {
-          // Asset may be pending/deleted or storage unconfigured.
-        }
-        return null;
+      staleOrMissing.map(async (item) => {
+        const entry = await fetchPreviewUrl(item.assetId);
+        return entry ? ([item.assetId, entry] as const) : null;
       }),
     ).then((pairs) => {
       if (cancelled) return;
-      const next: Record<string, string> = {};
+      const next: Record<string, SignedPreviewEntry> = {};
       for (const pair of pairs) {
         if (pair) next[pair[0]] = pair[1];
       }
       if (Object.keys(next).length > 0) {
-        setUrls((prev) => ({ ...prev, ...next }));
+        setEntries((prev) => ({ ...prev, ...next }));
       }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [actions, items, urls]);
+  }, [items, entries, fetchPreviewUrl]);
+
+  const refreshSingle = useCallback(
+    (assetId: string) => {
+      void fetchPreviewUrl(assetId).then((entry) => {
+        if (entry) {
+          setEntries((prev) => ({ ...prev, [assetId]: entry }));
+        }
+      });
+    },
+    [fetchPreviewUrl],
+  );
 
   if (items.length === 0) return null;
 
@@ -161,7 +260,7 @@ export function MediaAssetStrip({
       aria-label="Attached media assets"
     >
       {items.map((item, idx) => {
-        const previewUrl = urls[item.assetId];
+        const previewUrl = entries[item.assetId]?.url;
         return (
           <figure key={item.id} className="studio-media-tile">
             <div className="studio-media-stage">
@@ -170,6 +269,7 @@ export function MediaAssetStrip({
                   src={previewUrl}
                   alt={item.altText ?? item.filename}
                   loading="lazy"
+                  onError={() => refreshSingle(item.assetId)}
                 />
               ) : item.kind === "video" && previewUrl ? (
                 <video
@@ -177,9 +277,15 @@ export function MediaAssetStrip({
                   controls
                   preload="metadata"
                   playsInline
+                  onError={() => refreshSingle(item.assetId)}
                 />
               ) : item.kind === "audio" && previewUrl ? (
-                <audio src={previewUrl} controls preload="metadata" />
+                <audio
+                  src={previewUrl}
+                  controls
+                  preload="metadata"
+                  onError={() => refreshSingle(item.assetId)}
+                />
               ) : (
                 <div className="studio-media-placeholder">
                   <FilmStrip size={20} aria-hidden="true" />
@@ -193,6 +299,21 @@ export function MediaAssetStrip({
                 <span className="studio-muted">
                   {item.role} • {formatBytes(item.byteSize)}
                 </span>
+                {item.altText && (
+                  <span className="studio-muted" title={item.altText}>
+                    Alt: {item.altText}
+                  </span>
+                )}
+                {!compact && previewUrl && (
+                  <a
+                    href={previewUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="studio-media-open-link"
+                  >
+                    Open full size
+                  </a>
+                )}
               </div>
               {canEdit && (
                 <div className="studio-media-controls">
@@ -242,6 +363,7 @@ export function MediaAssetStrip({
 export function DraftMediaAndPublishPanel({
   actions,
   draft,
+  isDirty = false,
   storageConfigured,
   canWrite,
   canPublish,
@@ -250,6 +372,7 @@ export function DraftMediaAndPublishPanel({
 }: {
   actions: ActionClient;
   draft: StudioDraftRecord;
+  isDirty?: boolean;
   storageConfigured: boolean;
   canWrite: boolean;
   canPublish: boolean;
@@ -391,10 +514,25 @@ export function DraftMediaAndPublishPanel({
   }
 
   async function handlePrepare(andQueue: boolean) {
-    if (!destId) return;
+    if (!destId || isDirty || uploading) return;
+    const selectedDest = destinations.find((d) => d.id === destId);
+    if (
+      andQueue &&
+      selectedDest &&
+      !selectedDest.dryRunOnly &&
+      typeof window !== "undefined" &&
+      !window.confirm(
+        `Queue LIVE external publication to "${selectedDest.displayName}" (${selectedDest.targetPlatform})?`,
+      )
+    ) {
+      return;
+    }
+
     setPubBusy(true);
     setErr("");
     try {
+      const browserTz =
+        Intl.DateTimeFormat().resolvedOptions().timeZone || draft.timeZone;
       const scheduledFor =
         schedMode === "publish_now"
           ? null
@@ -406,22 +544,30 @@ export function DraftMediaAndPublishPanel({
           "studio.publication.prepare",
           {
             draftId: draft.id,
+            expectedDraftVersion: draft.version,
             destinationId: destId,
             schedulingMode: schedMode,
             scheduledFor,
-            timeZone: draft.timeZone,
+            timeZone: schedLocal ? browserTz : draft.timeZone,
             batchTag: draft.batchTag,
           },
           crypto.randomUUID(),
         ),
       );
       if (andQueue && canPublish) {
-        await actions.execute(
+        const queueRes = await actions.execute(
           "studio.publication.queue",
           { publicationId: pub.id, expectedVersion: pub.version },
           crypto.randomUUID(),
         );
-        onStatusNotice("Prepared and queued publication.");
+        const pending = PendingApprovalOutcome.safeParse(queueRes);
+        if (pending.success) {
+          onStatusNotice(
+            "Prepared snapshot and submitted for approval in Approvals Inbox.",
+          );
+        } else {
+          onStatusNotice("Prepared and queued publication.");
+        }
       } else {
         onStatusNotice("Prepared immutable publication snapshot.");
       }
@@ -497,6 +643,12 @@ export function DraftMediaAndPublishPanel({
       {destinations.length > 0 && canWrite && (
         <div className="studio-publish-box">
           <strong>Prepare publication</strong>
+          {isDirty && (
+            <p className="notice" role="status">
+              Save your draft edits before preparing or queueing a publication
+              snapshot.
+            </p>
+          )}
           <div className="studio-form-row">
             <div>
               <label htmlFor="sd-pub-dest">Destination</label>
@@ -504,7 +656,7 @@ export function DraftMediaAndPublishPanel({
                 id="sd-pub-dest"
                 value={destId}
                 onChange={(e) => setDestId(e.target.value)}
-                disabled={pubBusy}
+                disabled={pubBusy || isDirty}
               >
                 {destinations.map((d) => (
                   <option key={d.id} value={d.id}>
@@ -522,7 +674,7 @@ export function DraftMediaAndPublishPanel({
                 onChange={(e) =>
                   setSchedMode(e.target.value as StudioSchedulingMode)
                 }
-                disabled={pubBusy}
+                disabled={pubBusy || isDirty}
               >
                 <option value="publish_now">Publish now</option>
                 <option value="schedule_in_oe">Schedule in OwnEverything</option>
@@ -533,13 +685,13 @@ export function DraftMediaAndPublishPanel({
             </div>
             {schedMode !== "publish_now" && (
               <div>
-                <label htmlFor="sd-pub-when">Publish at</label>
+                <label htmlFor="sd-pub-when">Publish at (browser time)</label>
                 <input
                   id="sd-pub-when"
                   type="datetime-local"
                   value={schedLocal}
                   onChange={(e) => setSchedLocal(e.target.value)}
-                  disabled={pubBusy}
+                  disabled={pubBusy || isDirty}
                 />
               </div>
             )}
@@ -548,7 +700,7 @@ export function DraftMediaAndPublishPanel({
             <button
               type="button"
               className="quiet"
-              disabled={pubBusy || !destId}
+              disabled={pubBusy || uploading || isDirty || !destId}
               onClick={() => void handlePrepare(false)}
             >
               <CloudArrowUp size={14} aria-hidden="true" />
@@ -558,7 +710,7 @@ export function DraftMediaAndPublishPanel({
               <button
                 type="button"
                 className="primary"
-                disabled={pubBusy || !destId}
+                disabled={pubBusy || uploading || isDirty || !destId}
                 onClick={() => void handlePrepare(true)}
               >
                 <PaperPlaneTilt size={14} aria-hidden="true" />
@@ -580,24 +732,27 @@ export function DraftMediaAndPublishPanel({
 
 /**
  * Studio Publications Queue tab: filterable by batchTag & status, renders inline
- * MediaAssetStrip, supports Batch Supersede, Queue, Cancel, and Uncertain resolution.
+ * MediaAssetStrip, supports pagination, Batch Supersede, Queue, Cancel, and Uncertain resolution.
  */
 export function PublicationsView({
   actions,
   canWrite,
   canPublish,
+  refreshKey = 0,
   onOpenRecord,
   onStatusNotice,
 }: {
   actions: ActionClient;
   canWrite: boolean;
   canPublish: boolean;
+  refreshKey?: number;
   onOpenRecord?(id: string): void;
   onStatusNotice(msg: string): void;
 }) {
   const [publications, setPublications] = useState<StudioPublicationRecord[]>(
     [],
   );
+  const [nextAfter, setNextAfter] = useState<string | null>(null);
   const [destinations, setDestinations] = useState<StudioDestinationRecord[]>(
     [],
   );
@@ -623,7 +778,9 @@ export function PublicationsView({
     ])
       .then(([pubRes, destRes]) => {
         if (cancelled) return;
-        setPublications(ListStudioPublicationsResult.parse(pubRes).rows);
+        const parsedPubs = ListStudioPublicationsResult.parse(pubRes);
+        setPublications(parsedPubs.rows);
+        setNextAfter(parsedPubs.nextAfter);
         setDestinations(ListStudioDestinationsResult.parse(destRes).rows);
       })
       .catch((e) => {
@@ -635,16 +792,38 @@ export function PublicationsView({
     return () => {
       cancelled = true;
     };
-  }, [actions, statusFilter, batchFilter, rev]);
+  }, [actions, statusFilter, batchFilter, rev, refreshKey]);
 
   const destById = new Map(destinations.map((d) => [d.id, d]));
 
-  async function runAction(fn: () => Promise<void>, notice: string) {
+  async function loadMore() {
+    if (!nextAfter || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const parsedPubs = ListStudioPublicationsResult.parse(
+        await actions.execute("studio.publication.list", {
+          ...(statusFilter !== "all" ? { status: statusFilter } : {}),
+          ...(batchFilter.trim() ? { batchTag: batchFilter.trim() } : {}),
+          after: nextAfter,
+          limit: 100,
+        }),
+      );
+      setPublications((prev) => [...prev, ...parsedPubs.rows]);
+      setNextAfter(parsedPubs.nextAfter);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runAction(fn: () => Promise<string | void>, defaultNotice: string) {
     setError("");
     setBusy(true);
     try {
-      await fn();
-      onStatusNotice(notice);
+      const notice = await fn();
+      onStatusNotice(notice ?? defaultNotice);
       setRev((r) => r + 1);
     } catch (e) {
       setError(errorText(e));
@@ -690,9 +869,7 @@ export function PublicationsView({
                     crypto.randomUUID(),
                   ),
                 );
-                onStatusNotice(
-                  `Superseded ${res.supersededCount} prepared publication(s); skipped ${res.skippedDispatchedCount} already queued/dispatched.`,
-                );
+                return `Superseded ${res.supersededCount} prepared publication(s); skipped ${res.skippedDispatchedCount} already queued/dispatched.`;
               }, "Batch supersede complete.")
             }
           >
@@ -717,87 +894,145 @@ export function PublicationsView({
           </p>
         </div>
       ) : (
-        <div className="studio-card-grid">
-          {publications.map((pub) => {
-            const dest = destById.get(pub.destinationId);
-            return (
-              <article key={pub.id} className="studio-card">
-                <div className="studio-card-head">
-                  <h3>{pub.payloadSnapshot.title}</h3>
-                  <span
-                    className={`badge${
-                      pub.status === "published" ||
-                      pub.status === "dry_run_succeeded"
-                        ? " success"
-                        : pub.status === "failed" || pub.status === "uncertain"
-                          ? " danger"
-                          : ""
-                    }`}
-                  >
-                    {pub.status}
-                  </span>
-                </div>
-                <p className="studio-muted">
-                  {dest
-                    ? `${dest.displayName} (${dest.targetPlatform} • ${dest.dryRunOnly ? "Dry Run" : "LIVE"})`
-                    : pub.pinnedExternalChannelId}
-                  {pub.batchTag ? ` • batch:${pub.batchTag}` : ""}
-                </p>
-                {pub.scheduledFor && (
+        <>
+          <div className="studio-card-grid">
+            {publications.map((pub) => {
+              const dest = destById.get(pub.destinationId);
+              const isLive = !pub.payloadSnapshot.dryRunOnly;
+              return (
+                <article key={pub.id} className="studio-card">
+                  <div className="studio-card-head">
+                    <h3>{pub.payloadSnapshot.title}</h3>
+                    <span
+                      className={`badge${
+                        pub.status === "published" ||
+                        pub.status === "scheduled_in_provider" ||
+                        pub.status === "dry_run_succeeded"
+                          ? " success"
+                          : pub.status === "failed" ||
+                              pub.status === "uncertain"
+                            ? " danger"
+                            : ""
+                      }`}
+                    >
+                      {pub.status}
+                    </span>
+                  </div>
                   <p className="studio-muted">
-                    Scheduled: {formatDateTime(pub.scheduledFor)} ({pub.timeZone}
-                    )
+                    {dest
+                      ? `${dest.displayName} (${dest.targetPlatform} • ${isLive ? "LIVE" : "Dry Run"})`
+                      : pub.pinnedExternalChannelId}
+                    {pub.batchTag ? ` • batch:${pub.batchTag}` : ""}
                   </p>
-                )}
-
-                <MediaAssetStrip
-                  actions={actions}
-                  items={toMediaStripItemsFromSnapshot(
-                    pub.payloadSnapshot.assets,
+                  {pub.scheduledFor && (
+                    <p className="studio-muted">
+                      Scheduled: {formatInTimeZone(pub.scheduledFor, pub.timeZone)}{" "}
+                      ({pub.timeZone})
+                    </p>
                   )}
-                  compact
-                />
 
-                {pub.lastErrorSummary && (
-                  <p className="notice danger">{pub.lastErrorSummary}</p>
-                )}
+                  <MediaAssetStrip
+                    actions={actions}
+                    items={toMediaStripItemsFromSnapshot(
+                      pub.payloadSnapshot.assets,
+                    )}
+                    compact
+                  />
 
-                <div className="toolbar-actions">
-                  {onOpenRecord && (
-                    <button
-                      type="button"
-                      className="quiet"
-                      onClick={() => onOpenRecord(pub.id)}
-                    >
-                      Inspect
-                    </button>
+                  {pub.lastErrorSummary && (
+                    <p className="notice danger">{pub.lastErrorSummary}</p>
                   )}
-                  {canPublish && pub.status === "prepared" && (
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={busy}
-                      onClick={() =>
-                        void runAction(async () => {
-                          await actions.execute(
-                            "studio.publication.queue",
-                            {
-                              publicationId: pub.id,
-                              expectedVersion: pub.version,
-                            },
-                            crypto.randomUUID(),
-                          );
-                        }, `Queued "${pub.payloadSnapshot.title}".`)
-                      }
-                    >
-                      Queue publish
-                    </button>
-                  )}
-                  {canWrite &&
-                    (pub.status === "prepared" ||
-                      pub.status === "queued" ||
-                      pub.status === "scheduled" ||
-                      pub.status === "failed") && (
+
+                  <div className="toolbar-actions">
+                    {onOpenRecord && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        onClick={() => onOpenRecord(pub.id)}
+                      >
+                        Inspect
+                      </button>
+                    )}
+                    {canPublish && pub.status === "prepared" && (
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={busy}
+                        onClick={() => {
+                          if (
+                            isLive &&
+                            typeof window !== "undefined" &&
+                            !window.confirm(
+                              `Queue LIVE external publication "${pub.payloadSnapshot.title}"?`,
+                            )
+                          ) {
+                            return;
+                          }
+                          void runAction(async () => {
+                            const res = await actions.execute(
+                              "studio.publication.queue",
+                              {
+                                publicationId: pub.id,
+                                expectedVersion: pub.version,
+                              },
+                              crypto.randomUUID(),
+                            );
+                            if (PendingApprovalOutcome.safeParse(res).success) {
+                              return `Submitted "${pub.payloadSnapshot.title}" for approval in Approvals Inbox.`;
+                            }
+                            return `Queued "${pub.payloadSnapshot.title}".`;
+                          }, `Queued "${pub.payloadSnapshot.title}".`);
+                        }}
+                      >
+                        Queue publish
+                      </button>
+                    )}
+                    {canWrite &&
+                      (pub.status === "prepared" ||
+                        pub.status === "queued" ||
+                        pub.status === "scheduled" ||
+                        pub.status === "failed") && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(async () => {
+                              await actions.execute(
+                                "studio.publication.cancel",
+                                { id: pub.id, expectedVersion: pub.version },
+                                crypto.randomUUID(),
+                              );
+                            }, `Canceled "${pub.payloadSnapshot.title}".`)
+                          }
+                        >
+                          Cancel
+                        </button>
+                      )}
+                  </div>
+
+                  {canPublish && pub.status === "uncertain" && (
+                    <div className="toolbar-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={busy}
+                        onClick={() =>
+                          void runAction(async () => {
+                            await actions.execute(
+                              "studio.publication.resolveUncertain",
+                              {
+                                id: pub.id,
+                                expectedVersion: pub.version,
+                                resolution: "reconcile",
+                              },
+                              crypto.randomUUID(),
+                            );
+                          }, "Reconciled uncertain publication.")
+                        }
+                      >
+                        Reconcile
+                      </button>
                       <button
                         type="button"
                         className="quiet"
@@ -805,86 +1040,66 @@ export function PublicationsView({
                         onClick={() =>
                           void runAction(async () => {
                             await actions.execute(
-                              "studio.publication.cancel",
-                              { id: pub.id, expectedVersion: pub.version },
+                              "studio.publication.resolveUncertain",
+                              {
+                                id: pub.id,
+                                expectedVersion: pub.version,
+                                resolution: "confirm_published",
+                              },
                               crypto.randomUUID(),
                             );
-                          }, `Canceled "${pub.payloadSnapshot.title}".`)
+                          }, "Confirmed published.")
                         }
                       >
-                        Cancel
+                        Confirm published
                       </button>
-                    )}
-                </div>
-
-                {canPublish && pub.status === "uncertain" && (
-                  <div className="toolbar-actions">
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={busy}
-                      onClick={() =>
-                        void runAction(async () => {
-                          await actions.execute(
-                            "studio.publication.resolveUncertain",
-                            {
-                              id: pub.id,
-                              expectedVersion: pub.version,
-                              resolution: "reconcile",
-                            },
-                            crypto.randomUUID(),
-                          );
-                        }, "Reconciled uncertain publication.")
-                      }
-                    >
-                      Reconcile
-                    </button>
-                    <button
-                      type="button"
-                      className="quiet"
-                      disabled={busy}
-                      onClick={() =>
-                        void runAction(async () => {
-                          await actions.execute(
-                            "studio.publication.resolveUncertain",
-                            {
-                              id: pub.id,
-                              expectedVersion: pub.version,
-                              resolution: "confirm_published",
-                            },
-                            crypto.randomUUID(),
-                          );
-                        }, "Confirmed published.")
-                      }
-                    >
-                      Confirm published
-                    </button>
-                    <button
-                      type="button"
-                      className="quiet"
-                      disabled={busy}
-                      onClick={() =>
-                        void runAction(async () => {
-                          await actions.execute(
-                            "studio.publication.resolveUncertain",
-                            {
-                              id: pub.id,
-                              expectedVersion: pub.version,
-                              resolution: "confirm_not_published",
-                            },
-                            crypto.randomUUID(),
-                          );
-                        }, "Marked not published.")
-                      }
-                    >
-                      Confirm not published
-                    </button>
-                  </div>
-                )}
-              </article>
-            );
-          })}
-        </div>
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={busy}
+                        onClick={() => {
+                          if (
+                            typeof window !== "undefined" &&
+                            !window.confirm(
+                              "Confirm that this post did NOT publish externally? Only do this after verifying on the destination platform to avoid duplicate posts.",
+                            )
+                          ) {
+                            return;
+                          }
+                          void runAction(async () => {
+                            await actions.execute(
+                              "studio.publication.resolveUncertain",
+                              {
+                                id: pub.id,
+                                expectedVersion: pub.version,
+                                resolution: "confirm_not_published",
+                              },
+                              crypto.randomUUID(),
+                            );
+                          }, "Marked not published.");
+                        }}
+                      >
+                        Confirm not published
+                      </button>
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+          {nextAfter && (
+            <div className="toolbar-actions">
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => void loadMore()}
+              >
+                Load more publications
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -896,10 +1111,12 @@ export function PublicationsView({
 export function ConnectionsView({
   actions,
   canManage,
+  refreshKey = 0,
   onStatusNotice,
 }: {
   actions: ActionClient;
   canManage: boolean;
+  refreshKey?: number;
   onStatusNotice(msg: string): void;
 }) {
   const [connections, setConnections] = useState<
@@ -937,7 +1154,7 @@ export function ConnectionsView({
     return () => {
       cancelled = true;
     };
-  }, [actions, rev]);
+  }, [actions, rev, refreshKey]);
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -1023,8 +1240,8 @@ export function ConnectionsView({
           <div>
             <label htmlFor="sc-secret">
               {provider === "webhook"
-                ? "HMAC signing secret (sealed at rest)"
-                : "Buffer API access token (sealed at rest)"}
+                ? "HMAC signing secret (required, sealed at rest)"
+                : "Buffer API access token (required, sealed at rest)"}
             </label>
             <input
               id="sc-secret"
@@ -1109,6 +1326,14 @@ export function ConnectionsView({
                       className="quiet"
                       disabled={busy}
                       onClick={async () => {
+                        if (
+                          typeof window !== "undefined" &&
+                          !window.confirm(
+                            `Disconnect "${conn.label}"? All its destinations will be disabled and pending publications blocked.`,
+                          )
+                        ) {
+                          return;
+                        }
                         setBusy(true);
                         setError("");
                         try {
@@ -1155,6 +1380,15 @@ export function ConnectionsView({
                               className="quiet"
                               disabled={busy}
                               onClick={async () => {
+                                if (
+                                  dest.dryRunOnly &&
+                                  typeof window !== "undefined" &&
+                                  !window.confirm(
+                                    `Enable LIVE publishing on "${dest.displayName}" (${dest.targetPlatform})? Newly prepared and approved publications will post externally.`,
+                                  )
+                                ) {
+                                  return;
+                                }
                                 setBusy(true);
                                 setError("");
                                 try {
@@ -1200,7 +1434,8 @@ export function ConnectionsView({
 /**
  * Registered Record View for `{ module: "studio", type: "publication", id }`.
  * Opened directly from Approvals Inbox so approvers watch videos, inspect
- * carousel frames, verify destination/Dry-Run mode, and read exact frozen copy.
+ * uncropped carousel frames, verify destination/Dry-Run mode, and read EVERY
+ * frozen outbound field before approving.
  */
 export function PublicationRecordView({
   reference,
@@ -1215,6 +1450,8 @@ export function PublicationRecordView({
   useEffect(() => {
     if (!actions || !canRead) return;
     let cancelled = false;
+    setPub(null);
+    setDest(null);
     setError("");
     void actions
       .execute("studio.publication.get", { id: reference.id })
@@ -1224,13 +1461,10 @@ export function PublicationRecordView({
         setPub(parsed);
         onUnavailable?.(false);
         const destRes = await actions
-          .execute("studio.destination.list", { limit: 100 })
+          .execute("studio.destination.get", { id: parsed.destinationId })
           .catch(() => null);
         if (!cancelled && destRes) {
-          const found = ListStudioDestinationsResult.parse(destRes).rows.find(
-            (d) => d.id === parsed.destinationId,
-          );
-          if (found) setDest(found);
+          setDest(StudioDestinationRecord.parse(destRes));
         }
       })
       .catch((cause) => {
@@ -1266,19 +1500,33 @@ export function PublicationRecordView({
     );
   }
 
+  const snapshot = pub.payloadSnapshot;
+  const platformOptionRows = listNonEmptyPlatformOptions(
+    snapshot.platformOptions,
+  );
+  const dryRunDrift = Boolean(snapshot.dryRunOnly && dest && !dest.dryRunOnly);
+
   return (
     <div className="studio-record">
       <div className="studio-card-head">
-        <h2>{pub.payloadSnapshot.title}</h2>
+        <h2>{snapshot.title}</h2>
         <div className="toolbar-actions">
-          {dest && (
-            <span className={`badge${dest.dryRunOnly ? "" : " success"}`}>
-              {dest.dryRunOnly ? "DRY RUN ONLY" : "LIVE PUBLISH"}
-            </span>
-          )}
+          <span
+            className={`badge${snapshot.dryRunOnly ? "" : " success"}`}
+          >
+            {snapshot.dryRunOnly ? "DRY RUN ONLY" : "LIVE PUBLISH"}
+          </span>
           <span className="badge">{pub.status}</span>
         </div>
       </div>
+
+      {dryRunDrift && (
+        <div className="notice danger" role="alert">
+          <Warning size={14} aria-hidden="true" /> This snapshot was prepared
+          for Dry Run, but the destination is now LIVE. Dispatch is blocked;
+          prepare a fresh live publication instead.
+        </div>
+      )}
 
       {pub.warnings.length > 0 && (
         <div className="notice" role="status">
@@ -1288,7 +1536,7 @@ export function PublicationRecordView({
 
       <MediaAssetStrip
         actions={actions}
-        items={toMediaStripItemsFromSnapshot(pub.payloadSnapshot.assets)}
+        items={toMediaStripItemsFromSnapshot(snapshot.assets)}
       />
 
       <dl className="property-list">
@@ -1302,12 +1550,44 @@ export function PublicationRecordView({
         <dd>
           {pub.schedulingMode === "publish_now"
             ? "Publish immediately"
-            : `${pub.schedulingMode} — ${pub.scheduledFor ? formatDateTime(pub.scheduledFor) : "unscheduled"} (${pub.timeZone})`}
+            : `${pub.schedulingMode} — ${pub.scheduledFor ? formatInTimeZone(pub.scheduledFor, pub.timeZone) : "unscheduled"} (${pub.timeZone})`}
         </dd>
         <dt>Content fingerprint</dt>
         <dd>
           <code>{pub.contentFingerprint}</code>
         </dd>
+        {snapshot.utmUrl && (
+          <>
+            <dt>UTM URL</dt>
+            <dd>
+              <code>{snapshot.utmUrl}</code>
+            </dd>
+          </>
+        )}
+        {snapshot.bodyJson.hook && (
+          <>
+            <dt>Hook</dt>
+            <dd>{snapshot.bodyJson.hook}</dd>
+          </>
+        )}
+        {snapshot.bodyJson.cta && (
+          <>
+            <dt>Call to action</dt>
+            <dd>{snapshot.bodyJson.cta}</dd>
+          </>
+        )}
+        {snapshot.bodyJson.hashtags.length > 0 && (
+          <>
+            <dt>Hashtags</dt>
+            <dd>{snapshot.bodyJson.hashtags.join(" ")}</dd>
+          </>
+        )}
+        {platformOptionRows.map(([k, v]) => (
+          <div key={k} style={{ display: "contents" }}>
+            <dt>{k}</dt>
+            <dd>{v}</dd>
+          </div>
+        ))}
         {pub.batchTag && (
           <>
             <dt>Batch tag</dt>
@@ -1316,7 +1596,7 @@ export function PublicationRecordView({
             </dd>
           </>
         )}
-        {pub.externalPostUrl && (
+        {isSafeHttpsUrl(pub.externalPostUrl) && (
           <>
             <dt>External post</dt>
             <dd>
@@ -1332,9 +1612,22 @@ export function PublicationRecordView({
         )}
       </dl>
 
+      {snapshot.bodyJson.sections.length > 0 && (
+        <div>
+          <strong>Structured sections ({snapshot.bodyJson.sections.length})</strong>
+          <div className="studio-thread-list">
+            {snapshot.bodyJson.sections.map((section, idx) => (
+              <pre key={idx} className="studio-preview-pre">
+                {section}
+              </pre>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div>
         <strong>Frozen copy snapshot</strong>
-        <pre className="studio-preview-pre">{pub.payloadSnapshot.bodyText}</pre>
+        <pre className="studio-preview-pre">{snapshot.bodyText}</pre>
       </div>
 
       {pub.receipts.length > 0 && (

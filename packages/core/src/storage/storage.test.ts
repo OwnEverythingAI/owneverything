@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -25,8 +25,10 @@ async function readStreamToBuffer(
   return Buffer.concat(chunks);
 }
 
-test("LocalObjectStorageAdapter: two-phase upload, replay rejection, ranged read, and tampered token rejection", async () => {
+test("LocalObjectStorageAdapter: two-phase upload, staging guard, single-use PUT nonce, HEAD ignoring Range, symlink rejection, and tampered token rejection", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "oe-local-storage-"));
+  const outsideFile = path.join(os.tmpdir(), `oe-outside-${Date.now()}.txt`);
+  await writeFile(outsideFile, "secret-outside-root", "utf8");
   try {
     let nowMs = Date.parse("2026-12-23T12:00:00.000Z");
     const adapter = createLocalObjectStorageAdapter({
@@ -44,8 +46,22 @@ test("LocalObjectStorageAdapter: two-phase upload, replay rejection, ranged read
     const sha256Hex = createHash("sha256").update(payload).digest("hex");
     const sha256Base64 = createHash("sha256").update(payload).digest("base64");
 
+    // Staging namespace guard: presigned PUT outside uploads/ is rejected!
+    await assert.rejects(
+      () =>
+        adapter.createPresignedPut({
+          key: "assets/asset-1/v1",
+          contentType: "video/mp4",
+          contentLength: payload.byteLength,
+          sha256Base64,
+          expiresInSeconds: 300,
+          ifNoneMatch: "*",
+        }),
+      /under uploads\//,
+    );
+
     const presignedPut = await adapter.createPresignedPut({
-      key: "org1/studio/uploads/up-1",
+      key: "uploads/up-1",
       contentType: "video/mp4",
       contentLength: payload.byteLength,
       sha256Base64,
@@ -90,8 +106,8 @@ test("LocalObjectStorageAdapter: two-phase upload, replay rejection, ranged read
 
     // Finalize moves staging -> immutable final key and removes staging.
     const finalized = await adapter.finalizeUpload({
-      stagingKey: "org1/studio/uploads/up-1",
-      finalKey: "org1/studio/assets/asset-1/rev-1",
+      stagingKey: "uploads/up-1",
+      finalKey: "assets/asset-1/v1",
       contentType: "video/mp4",
       expectedSha256Hex: sha256Hex,
       expectedByteSize: payload.byteLength,
@@ -99,22 +115,52 @@ test("LocalObjectStorageAdapter: two-phase upload, replay rejection, ranged read
     assert.equal(finalized.byteSize, payload.byteLength);
     assert.ok(finalized.storageVersionId);
     assert.equal(
-      (await adapter.headObject({ key: "org1/studio/uploads/up-1" })).exists,
+      (await adapter.headObject({ key: "uploads/up-1" })).exists,
       false,
     );
+
+    // Replaying the consumed single-use PUT token even AFTER staging deletion fails with 412!
+    const postDeleteReplay = await adapter.handleHttpRequest(
+      new Request(presignedPut.url, {
+        method: "PUT",
+        headers: presignedPut.headers,
+        body: payload,
+      }),
+      putToken,
+    );
+    assert.equal(postDeleteReplay.status, 412);
 
     // Finalizing again to the same immutable key fails (write-once).
     await assert.rejects(() =>
       adapter.finalizeUpload({
-        stagingKey: "org1/studio/assets/asset-1/rev-1",
-        finalKey: "org1/studio/assets/asset-1/rev-1",
+        stagingKey: "assets/asset-1/v1",
+        finalKey: "assets/asset-1/v1",
         contentType: "video/mp4",
       }),
+    );
+
+    // Version ID mismatch rejected on headObject / openReadStream.
+    assert.equal(
+      (
+        await adapter.headObject({
+          key: finalized.storageKey,
+          versionId: "wrong-version-id",
+        })
+      ).exists,
+      false,
+    );
+
+    // Symlink inside rootDir pointing outside is rejected!
+    await symlink(outsideFile, path.join(dir, "escape-link"));
+    await assert.rejects(
+      () => adapter.headObject({ key: "escape-link" }),
+      /symbolic link/i,
     );
 
     // Direct server ranged read.
     const rangeRead = await adapter.openReadStream({
       key: finalized.storageKey,
+      versionId: finalized.storageVersionId,
       range: { start: 10, end: 15 },
     });
     const sliceBuf = await readStreamToBuffer(rangeRead.stream);
@@ -123,6 +169,7 @@ test("LocalObjectStorageAdapter: two-phase upload, replay rejection, ranged read
     // Signed GET with HTTP Range (206 Partial Content for <video> seeking).
     const presignedGet = await adapter.createPresignedGet({
       key: finalized.storageKey,
+      versionId: finalized.storageVersionId,
       expiresInSeconds: 60,
       responseContentType: "video/mp4",
     });
@@ -142,6 +189,20 @@ test("LocalObjectStorageAdapter: two-phase upload, replay rejection, ranged read
     assert.equal(rangeRes.headers.get("cache-control"), "private, no-store");
     assert.equal(await rangeRes.text(), "0123456789");
 
+    // HEAD ignores Range per RFC 9110 §14.2 and returns 200 with full Content-Length!
+    const headWithRange = await adapter.handleHttpRequest(
+      new Request(presignedGet.url, {
+        method: "HEAD",
+        headers: { Range: "bytes=0-9" },
+      }),
+      getToken,
+    );
+    assert.equal(headWithRange.status, 200);
+    assert.equal(
+      headWithRange.headers.get("content-length"),
+      String(payload.byteLength),
+    );
+
     // Tampered token rejected.
     const tampered = await adapter.handleHttpRequest(
       new Request(presignedGet.url, { method: "GET" }),
@@ -158,23 +219,29 @@ test("LocalObjectStorageAdapter: two-phase upload, replay rejection, ranged read
     assert.equal(expired.status, 403);
 
     // Delete cleans up cleanly.
-    await adapter.deleteObject({ key: finalized.storageKey });
+    await adapter.deleteObject({
+      key: finalized.storageKey,
+      versionId: finalized.storageVersionId,
+    });
     assert.equal(
       (await adapter.headObject({ key: finalized.storageKey })).exists,
       false,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
+    await rm(outsideFile, { force: true });
   }
 });
 
-test("S3ObjectStorageAdapter: SigV4 presigned PUT/GET, sessionToken, CopyObject finalize, and URL scrubbing", async () => {
+test("S3ObjectStorageAdapter: SigV4 presigned PUT/GET, CopyObject <Error> rejection, If-Match pinning, and URL scrubbing", async () => {
   const objects = new Map<
     string,
     { body: Buffer; contentType: string; etag: string; versionId: string }
   >();
   let lastAuthHeader = "";
   let lastSecurityToken = "";
+  let lastCopySourceIfMatch = "";
+  let forceCopyXmlError = false;
 
   const server = http.createServer(async (req, res) => {
     const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -185,6 +252,17 @@ test("S3ObjectStorageAdapter: SigV4 presigned PUT/GET, sessionToken, CopyObject 
     if (req.method === "PUT") {
       const copySource = req.headers["x-amz-copy-source"];
       if (typeof copySource === "string") {
+        lastCopySourceIfMatch = String(
+          req.headers["x-amz-copy-source-if-match"] ?? "",
+        );
+        if (forceCopyXmlError) {
+          // Simulate S3 HTTP 200 response carrying an XML <Error> body!
+          res.writeHead(200, { "content-type": "application/xml" });
+          res.end(
+            `<Error><Code>InternalError</Code><Message>Simulated mid-stream copy error</Message></Error>`,
+          );
+          return;
+        }
         if (req.headers["if-none-match"] === "*" && objects.has(objectKey)) {
           res.writeHead(412).end();
           return;
@@ -193,6 +271,13 @@ test("S3ObjectStorageAdapter: SigV4 presigned PUT/GET, sessionToken, CopyObject 
         const src = objects.get(srcKey);
         if (!src) {
           res.writeHead(404).end();
+          return;
+        }
+        if (
+          lastCopySourceIfMatch &&
+          lastCopySourceIfMatch.replace(/^"|"$/g, "") !== src.etag
+        ) {
+          res.writeHead(412).end();
           return;
         }
         const versionId = "v-copy-1";
@@ -308,11 +393,14 @@ test("S3ObjectStorageAdapter: SigV4 presigned PUT/GET, sessionToken, CopyObject 
       allowHttp: true,
     });
 
+    // Loopback S3 endpoint is automatically detected as not publicly reachable.
+    assert.equal(adapter.capabilities.publicInternetPullReachable, false);
+
     const data = Buffer.from("hello-s3-studio-video-bytes", "utf8");
     const sha256Base64 = createHash("sha256").update(data).digest("base64");
 
     const presignedPut = await adapter.createPresignedPut({
-      key: "org1/studio/uploads/up-42",
+      key: "uploads/up-42",
       contentType: "image/png",
       contentLength: data.byteLength,
       sha256Base64,
@@ -327,7 +415,10 @@ test("S3ObjectStorageAdapter: SigV4 presigned PUT/GET, sessionToken, CopyObject 
     const scrubbed = scrubSecrets(`Upload failed at ${presignedPut.url}`);
     assert.doesNotMatch(scrubbed, /temp-r2-session-token-123/);
     assert.match(scrubbed, /X-Amz-Signature=\[REDACTED\]/);
-    assert.match(scrubStorageUrls("/api/storage/local/eyJvcCI6ImdldCJ9.abc123456789"), /\/api\/storage\/local\/\[REDACTED\]/);
+    assert.match(
+      scrubStorageUrls("/api/storage/local/eyJvcCI6ImdldCJ9.abc123456789"),
+      /\/api\/storage\/local\/\[REDACTED\]/,
+    );
 
     // Execute presigned PUT directly against mock S3.
     const putRes = await fetch(presignedPut.url, {
@@ -336,19 +427,44 @@ test("S3ObjectStorageAdapter: SigV4 presigned PUT/GET, sessionToken, CopyObject 
       body: data,
     });
     assert.equal(putRes.status, 200);
+    const stagingHead = await adapter.headObject({ key: "uploads/up-42" });
+    assert.equal(stagingHead.exists, true);
 
-    // Finalize via SigV4 CopyObject -> deletes staging.
+    // HTTP 200 <Error> CopyObject body MUST fail and preserve staging bytes!
+    forceCopyXmlError = true;
+    await assert.rejects(
+      () =>
+        adapter.finalizeUpload({
+          stagingKey: "uploads/up-42",
+          finalKey: "assets/asset-42/v1",
+          contentType: "image/png",
+          expectedByteSize: data.byteLength,
+          expectedSourceEtag: stagingHead.etag,
+        }),
+      /CopyObject returned an error/,
+    );
+    assert.equal(
+      (await adapter.headObject({ key: "uploads/up-42" })).exists,
+      true,
+      "Staging object must NOT be deleted when CopyObject returns HTTP 200 <Error>",
+    );
+    forceCopyXmlError = false;
+
+    // Finalize via SigV4 CopyObject with ETag pinning -> deletes staging.
     const fin = await adapter.finalizeUpload({
-      stagingKey: "org1/studio/uploads/up-42",
-      finalKey: "org1/studio/assets/asset-42/rev-1",
+      stagingKey: "uploads/up-42",
+      finalKey: "assets/asset-42/v1",
       contentType: "image/png",
+      expectedByteSize: data.byteLength,
+      expectedSourceEtag: stagingHead.etag,
     });
     assert.equal(fin.storageVersionId, "v-copy-1");
     assert.equal(fin.byteSize, data.byteLength);
+    assert.ok(lastCopySourceIfMatch.length > 0);
     assert.match(lastAuthHeader, /^AWS4-HMAC-SHA256 Credential=AKIA_TEST_KEY\//);
     assert.equal(lastSecurityToken, "temp-r2-session-token-123");
     assert.equal(
-      (await adapter.headObject({ key: "org1/studio/uploads/up-42" })).exists,
+      (await adapter.headObject({ key: "uploads/up-42" })).exists,
       false,
     );
 
@@ -357,7 +473,10 @@ test("S3ObjectStorageAdapter: SigV4 presigned PUT/GET, sessionToken, CopyObject 
       key: fin.storageKey,
       range: { start: 6, end: 14 },
     });
-    assert.equal((await readStreamToBuffer(ranged.stream)).toString("utf8"), "s3-studio");
+    assert.equal(
+      (await readStreamToBuffer(ranged.stream)).toString("utf8"),
+      "s3-studio",
+    );
 
     // Presigned GET carries response headers & versionId.
     const getSigned = await adapter.createPresignedGet({

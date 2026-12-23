@@ -35,6 +35,7 @@ import { ProviderRegistry } from "./providers/registry.ts";
 import { SessionPool } from "./providers/session-pool.ts";
 import type { ByokProviderId } from "./providers/types.ts";
 import { type CliCommandOverrideMap, PairedRunner } from "./runner.ts";
+import { uploadStudioArtifactFromGrantedFolder } from "./studio-artifact-bridge.ts";
 import { ThreadStore } from "./store/thread-store.ts";
 import { ThreadHost, SidecarRpcError, sanitizeNotificationText } from "./thread-host.ts";
 import {
@@ -309,6 +310,7 @@ async function main(): Promise<void> {
   });
 
   let activeAppDataDir: string | null = null;
+  let activeGrantedFolders: string[] = [];
 
   const localRuntime = new LocalWorkspaceRuntime({
     onDiagnostic: logDiagnostic,
@@ -522,6 +524,7 @@ async function main(): Promise<void> {
           }
           const appDataDir = path.resolve(p.appDataDir);
           activeAppDataDir = appDataDir;
+          activeGrantedFolders = [...(p.grantedFolders ?? [])];
           resolvedPath = p.resolvedPath ?? process.env["PATH"] ?? "";
           providerOverrides = { ...(p.providerOverrides ?? {}) };
 
@@ -3506,6 +3509,7 @@ async function main(): Promise<void> {
         }
         case "sync_workspaces": {
           const c = cmd as Extract<SidecarCommand, { method: "sync_workspaces" }>;
+          activeGrantedFolders = [...c.params.grantedFolders];
           await syncConnections(c.params.workspaces);
           await threadHost?.setGrantedFolders(
             c.params.grantedFolders,
@@ -3524,6 +3528,7 @@ async function main(): Promise<void> {
             SidecarCommand,
             { method: "set_granted_folders" }
           >;
+          activeGrantedFolders = [...c.params.grantedFolders];
           await threadHost?.setGrantedFolders(
             c.params.grantedFolders,
             c.params.scopedGrantedFolders,
@@ -3883,6 +3888,53 @@ async function main(): Promise<void> {
                 ? { bootstrappedLocalCredentials }
                 : {}),
             },
+          });
+          break;
+        }
+        case "upload_studio_artifact": {
+          const p = (cmd.params ?? {}) as {
+            readonly workspaceId?: string;
+            readonly filePath?: string;
+            readonly mimeType?: string;
+            readonly filename?: string;
+            readonly draftId?: string;
+            readonly role?:
+              | "primary"
+              | "thumbnail"
+              | "carousel_item"
+              | "subtitle"
+              | "attachment";
+            readonly altText?: string;
+          };
+          const workspaceId = p.workspaceId?.trim();
+          const filePath = p.filePath?.trim();
+          if (!workspaceId || !filePath) {
+            throw new Error(
+              "upload_studio_artifact requires workspaceId and filePath",
+            );
+          }
+          const client = connectionRegistry?.getClient(workspaceId);
+          if (!client) {
+            throw new Error(
+              `Workspace "${workspaceId}" is not connected in Desktop sidecar`,
+            );
+          }
+          const uploaded = await uploadStudioArtifactFromGrantedFolder({
+            filePath,
+            grantedFolders: activeGrantedFolders,
+            mimeType: p.mimeType,
+            filename: p.filename,
+            draftId: p.draftId,
+            role: p.role,
+            altText: p.altText,
+            callAction: (action, input, key) =>
+              client.callAction(action, input, key),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: uploaded,
           });
           break;
         }

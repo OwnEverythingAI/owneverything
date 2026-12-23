@@ -10,7 +10,10 @@ import {
   lstat,
   readdir,
   chmod,
+  rename,
+  unlink,
 } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { join, resolve, dirname, relative, isAbsolute } from "node:path";
 import { createDb, readAppliedMigrations } from "@owneverything/core";
 import type { ServerHost } from "../server/host.ts";
@@ -599,6 +602,14 @@ async function verifyBackupManifest(
         `Duplicate object storage path in backup manifest: ${obj.relativePath}`,
       );
     }
+    if (
+      obj.relativePath.startsWith("uploads/") ||
+      obj.relativePath.includes("/uploads/")
+    ) {
+      throw new Error(
+        `Refusing staging upload path in backup manifest: ${obj.relativePath}`,
+      );
+    }
     if (!obj.backupFile.startsWith("object-storage/")) {
       throw new Error(
         `Invalid object storage backup file path: ${obj.backupFile}`,
@@ -619,6 +630,123 @@ async function verifyBackupManifest(
   }
 
   return { manifest, primaryDumpFullPath, companions, objectStorageFiles };
+}
+
+async function assertNoSymlinkPath(
+  rootDir: string,
+  relPath: string,
+): Promise<string> {
+  const resolvedRoot = resolve(rootDir);
+  const rootSt = await lstat(resolvedRoot).catch(() => null);
+  if (rootSt?.isSymbolicLink()) {
+    throw new Error(`Storage root must not be a symbolic link: ${resolvedRoot}`);
+  }
+  const segments = relPath.split("/");
+  let cursor = resolvedRoot;
+  for (const seg of segments) {
+    cursor = join(cursor, seg);
+    const st = await lstat(cursor).catch(() => null);
+    if (st?.isSymbolicLink()) {
+      throw new Error(`Refusing symbolic link in object storage path: ${relPath}`);
+    }
+  }
+  return safePath(resolvedRoot, relPath);
+}
+
+async function backupLocalObjectStorage(
+  output: string,
+  explicitDir?: string,
+): Promise<ObjectStorageBackupFile[]> {
+  const objectStorageDir =
+    explicitDir?.trim() ||
+    process.env["OWNEVERYTHING_LOCAL_STORAGE_DIR"]?.trim() ||
+    undefined;
+  const objectStorageFiles: ObjectStorageBackupFile[] = [];
+  if (!objectStorageDir) return objectStorageFiles;
+
+  const storageRoot = resolve(objectStorageDir);
+  const storageStat = await lstat(storageRoot).catch(() => null);
+  if (!storageStat) return objectStorageFiles;
+  if (storageStat.isSymbolicLink() || !storageStat.isDirectory()) {
+    throw new Error(
+      `Local object storage root must be a regular directory: ${storageRoot}`,
+    );
+  }
+
+  const storageEntries = (await walk(storageRoot)).sort();
+  for (const relPath of storageEntries) {
+    if (relPath.startsWith("uploads/") || relPath.includes("/uploads/")) {
+      continue;
+    }
+    const srcPath = await assertNoSymlinkPath(storageRoot, relPath);
+    const st = await lstat(srcPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(
+        `Refusing non-regular file in local object storage: ${relPath}`,
+      );
+    }
+    const backupFile = `object-storage/${relPath}`;
+    const destPath = safePath(output, backupFile);
+    await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+    await copyFile(srcPath, destPath);
+    await chmod(destPath, 0o600);
+    objectStorageFiles.push({
+      relativePath: relPath,
+      backupFile,
+      sha256: await fileDigest(destPath),
+      bytes: st.size,
+    });
+  }
+  return objectStorageFiles;
+}
+
+function resolveRestoreObjectStorageDir(
+  verifiedFiles: readonly VerifiedObjectStorageRestore[],
+  explicitDir?: string,
+  skipObjectStorageRestore?: boolean,
+): string | null {
+  if (verifiedFiles.length === 0 || skipObjectStorageRestore) return null;
+  const targetDir =
+    explicitDir?.trim() ||
+    process.env["OWNEVERYTHING_LOCAL_STORAGE_DIR"]?.trim() ||
+    undefined;
+  if (!targetDir) {
+    throw new Error(
+      "Backup contains local object storage files; provide objectStorageDir / OWNEVERYTHING_LOCAL_STORAGE_DIR or set skipObjectStorageRestore: true",
+    );
+  }
+  return resolve(targetDir);
+}
+
+async function restoreLocalObjectStorage(
+  verifiedFiles: readonly VerifiedObjectStorageRestore[],
+  resolvedStorageDir: string,
+): Promise<string[]> {
+  const rootSt = await lstat(resolvedStorageDir).catch(() => null);
+  if (rootSt?.isSymbolicLink()) {
+    throw new Error(
+      `Refusing symlink object storage target directory: ${resolvedStorageDir}`,
+    );
+  }
+  await mkdir(resolvedStorageDir, { recursive: true, mode: 0o700 });
+  const restored: string[] = [];
+  for (const file of verifiedFiles) {
+    const dest = await assertNoSymlinkPath(resolvedStorageDir, file.relativePath);
+    await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
+    // Re-check ancestors after mkdir and install atomically without following leaf symlinks.
+    await assertNoSymlinkPath(resolvedStorageDir, file.relativePath);
+    const tmpDest = `${dest}.restore-${randomUUID()}`;
+    try {
+      await copyFile(file.backupFullPath, tmpDest);
+      await chmod(tmpDest, 0o600);
+      await rename(tmpDest, dest);
+    } catch (err) {
+      await unlink(tmpDest).catch(() => {});
+      throw err;
+    }
+    restored.push(file.relativePath);
+  }
+  return restored;
 }
 
 async function ensureCompanionDatabase(
@@ -808,40 +936,10 @@ export async function createBackup(
     skipDatabaseDump: options.skipDatabaseDump,
   });
 
-  const objectStorageDir =
-    options.objectStorageDir?.trim() ||
-    process.env["OWNEVERYTHING_LOCAL_STORAGE_DIR"]?.trim() ||
-    undefined;
-  const objectStorageFiles: ObjectStorageBackupFile[] = [];
-  if (objectStorageDir) {
-    const storageRoot = resolve(objectStorageDir);
-    const storageExists = await lstat(storageRoot).then(
-      (st) => st.isDirectory(),
-      () => false,
-    );
-    if (storageExists) {
-      const storageEntries = (await walk(storageRoot)).sort();
-      for (const relPath of storageEntries) {
-        if (relPath.startsWith("uploads/") || relPath.includes("/uploads/")) {
-          continue;
-        }
-        const srcPath = safePath(storageRoot, relPath);
-        const st = await lstat(srcPath);
-        if (st.isSymbolicLink() || !st.isFile()) continue;
-        const backupFile = `object-storage/${relPath}`;
-        const destPath = safePath(output, backupFile);
-        await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
-        await copyFile(srcPath, destPath);
-        await chmod(destPath, 0o600);
-        objectStorageFiles.push({
-          relativePath: relPath,
-          backupFile,
-          sha256: await fileDigest(destPath),
-          bytes: st.size,
-        });
-      }
-    }
-  }
+  const objectStorageFiles = await backupLocalObjectStorage(
+    output,
+    options.objectStorageDir,
+  );
 
   const manifest = BackupManifest.parse({
     formatVersion: 1,
@@ -878,6 +976,8 @@ export interface RestoreBackupOptions {
   skipDatabaseRestore?: boolean;
   /** Optional target directory for restoring local object storage files. */
   objectStorageDir?: string;
+  /** Explicitly opt out of restoring backed-up local object storage files. */
+  skipObjectStorageRestore?: boolean;
 }
 
 export interface RestoreBackupResult {
@@ -903,6 +1003,13 @@ export async function restoreBackup(
 ): Promise<RestoreBackupResult> {
   const backupRoot = resolve(options.backupDir);
   const verified = await verifyBackupManifest(backupRoot);
+
+  // Fail closed BEFORE touching targetRoot or databases if archive carries local media.
+  const targetObjectStorageDir = resolveRestoreObjectStorageDir(
+    verified.objectStorageFiles,
+    options.objectStorageDir,
+    options.skipObjectStorageRestore,
+  );
 
   const needsDatabaseRestore =
     !options.skipDatabaseRestore &&
@@ -969,22 +1076,12 @@ export async function restoreBackup(
     );
   }
 
-  const restoredObjectStorageFiles: string[] = [];
-  const targetObjectStorageDir =
-    options.objectStorageDir?.trim() ||
-    process.env["OWNEVERYTHING_LOCAL_STORAGE_DIR"]?.trim() ||
-    undefined;
-  if (verified.objectStorageFiles.length > 0 && targetObjectStorageDir) {
-    const resolvedStorageDir = resolve(targetObjectStorageDir);
-    await mkdir(resolvedStorageDir, { recursive: true, mode: 0o700 });
-    for (const file of verified.objectStorageFiles) {
-      const dest = safePath(resolvedStorageDir, file.relativePath);
-      await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
-      await copyFile(file.backupFullPath, dest);
-      await chmod(dest, 0o600);
-      restoredObjectStorageFiles.push(file.relativePath);
-    }
-  }
+  const restoredObjectStorageFiles = targetObjectStorageDir
+    ? await restoreLocalObjectStorage(
+        verified.objectStorageFiles,
+        targetObjectStorageDir,
+      )
+    : [];
 
   return {
     manifest: verified.manifest,
@@ -1000,6 +1097,7 @@ export async function restoreBackup(
 export interface ExportInstallationOptions {
   runCommand?: CommandRunner;
   skipCompanionDatabases?: boolean;
+  objectStorageDir?: string;
 }
 
 /** Quiesce web/worker writes first. Includes application ACLs and all PostgreSQL-held files/history. */
@@ -1106,6 +1204,10 @@ export async function exportInstallation(
       runCommand,
       skipDatabaseDump: exportOptions?.skipCompanionDatabases,
     });
+    const objectStorageFiles = await backupLocalObjectStorage(
+      output,
+      exportOptions?.objectStorageDir,
+    );
     const backupManifest = BackupManifest.parse({
       formatVersion: 1,
       createdAt: new Date().toISOString(),
@@ -1116,6 +1218,7 @@ export async function exportInstallation(
         bytes: primaryDumpStat.size,
       },
       companionApps,
+      ...(objectStorageFiles.length > 0 ? { objectStorageFiles } : {}),
     });
     await writeFile(
       join(output, backupManifestFile),
@@ -1169,12 +1272,14 @@ export async function verifyExport(directory: string) {
 export interface RestoreInstallationOptions {
   targetRoot?: string;
   runCommand?: CommandRunner;
+  objectStorageDir?: string;
+  skipObjectStorageRestore?: boolean;
 }
 
 /**
  * Only restores to an empty database. Code is verified and retained for the
- * operator to build. Companion compose overlays and companion databases are
- * also restored when present in `backup-manifest.json`.
+ * operator to build. Companion compose overlays, companion databases, and
+ * backed-up local object storage files are also restored when present.
  */
 export async function restoreInstallation(
   url: string,
@@ -1185,6 +1290,13 @@ export async function restoreInstallation(
   const verifiedBackup = backupManifest
     ? await verifyBackupManifest(root)
     : undefined;
+  const targetObjectStorageDir = verifiedBackup
+    ? resolveRestoreObjectStorageDir(
+        verifiedBackup.objectStorageFiles,
+        restoreOptions?.objectStorageDir,
+        restoreOptions?.skipObjectStorageRestore,
+      )
+    : null;
   const runCommand = restoreOptions?.runCommand ?? defaultCommandRunner;
   const connection = createDb(url);
   try {
@@ -1222,6 +1334,12 @@ export async function restoreInstallation(
       );
     }
     await restoreCompanionDatabases(url, verifiedBackup.companions, runCommand);
+    if (targetObjectStorageDir) {
+      await restoreLocalObjectStorage(
+        verifiedBackup.objectStorageFiles,
+        targetObjectStorageDir,
+      );
+    }
   }
   return manifest;
 }

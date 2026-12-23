@@ -1066,6 +1066,7 @@ function LiveStudio({
             actions={actions}
             canWrite={canWrite}
             canPublish={canPublish}
+            refreshKey={revision + (records?.revision ?? 0)}
             onOpenRecord={(id) =>
               records?.open({ module: "studio", type: "publication", id })
             }
@@ -1077,6 +1078,7 @@ function LiveStudio({
           <ConnectionsView
             actions={actions}
             canManage={canManage}
+            refreshKey={revision + (records?.revision ?? 0)}
             onStatusNotice={setStatusNotice}
           />
         )}
@@ -1460,12 +1462,24 @@ function DraftEditorDialog({
   const [batchTag, setBatchTag] = useState(draft?.batchTag ?? "");
   const [hook, setHook] = useState(draft?.bodyJson.hook ?? "");
   const [bodyText, setBodyText] = useState(draft?.bodyText ?? "");
-  // Preserve structured bodyJson.sections authored by agents or prior edits.
-  const [hasStructuredSections, setHasStructuredSections] = useState(
-    () => (draft?.bodyJson.sections?.length ?? 0) > 0,
-  );
-  const [sectionsRaw, setSectionsRaw] = useState(() =>
-    (draft?.bodyJson.sections ?? []).join("\n---\n"),
+  const deriveBodySections = (text: string) =>
+    text
+      .split(/\r?\n\s*\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  // Enter explicit structured-sections mode ONLY when stored sections diverge from bodyText paragraphs.
+  const [hasStructuredSections, setHasStructuredSections] = useState(() => {
+    const stored = draft?.bodyJson.sections ?? [];
+    if (stored.length === 0) return false;
+    const derived = deriveBodySections(draft?.bodyText ?? "");
+    if (stored.length !== derived.length) return true;
+    return stored.some((val, idx) => val !== derived[idx]);
+  });
+  const [sectionsList, setSectionsList] = useState<string[]>(() =>
+    draft?.bodyJson.sections && draft.bodyJson.sections.length > 0
+      ? [...draft.bodyJson.sections]
+      : [],
   );
   const [cta, setCta] = useState(draft?.bodyJson.cta ?? "");
   const [hashtagsRaw, setHashtagsRaw] = useState(
@@ -1484,16 +1498,60 @@ function DraftEditorDialog({
 
   const resolvedSections = useMemo(() => {
     if (hasStructuredSections) {
-      return sectionsRaw
-        .split(/\r?\n---\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+      return sectionsList.map((s) => s.trim()).filter(Boolean);
     }
-    return bodyText
-      .split(/\r?\n\s*\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }, [hasStructuredSections, sectionsRaw, bodyText]);
+    return deriveBodySections(bodyText);
+  }, [hasStructuredSections, sectionsList, bodyText]);
+
+  const isDirty = useMemo(() => {
+    if (!draft) return true;
+    const initialScheduled = draft.scheduledFor
+      ? toLocalDateTimeInput(draft.scheduledFor)
+      : "";
+    const initialHashtags = draft.bodyJson.hashtags.join(", ");
+    const initialMem = (draft.memoryRefs ?? [])
+      .map((r) => `${r.kind}:${r.id}`)
+      .join("|");
+    const currentMem = memoryRefs.map((r) => `${r.kind}:${r.id}`).join("|");
+    const initialSections = (draft.bodyJson.sections ?? []).join("\u0000");
+    const currentSections = resolvedSections.join("\u0000");
+    return (
+      title !== draft.title ||
+      channel !== draft.channel ||
+      format !== draft.format ||
+      status !== draft.status ||
+      campaignId !== (draft.campaignId ?? "") ||
+      utmLinkId !== (draft.utmLinkId ?? "") ||
+      scheduledLocal !== initialScheduled ||
+      timeZone !== draft.timeZone ||
+      batchTag !== (draft.batchTag ?? "") ||
+      hook !== (draft.bodyJson.hook ?? "") ||
+      bodyText !== draft.bodyText ||
+      currentSections !== initialSections ||
+      cta !== (draft.bodyJson.cta ?? "") ||
+      hashtagsRaw !== initialHashtags ||
+      notes !== (draft.bodyJson.notes ?? "") ||
+      currentMem !== initialMem
+    );
+  }, [
+    draft,
+    title,
+    channel,
+    format,
+    status,
+    campaignId,
+    utmLinkId,
+    scheduledLocal,
+    timeZone,
+    batchTag,
+    hook,
+    bodyText,
+    resolvedSections,
+    cta,
+    hashtagsRaw,
+    notes,
+    memoryRefs,
+  ]);
 
   const previewDraft: StudioDraftRecord = useMemo(() => {
     const hashtags = hashtagsRaw
@@ -1776,27 +1834,55 @@ function DraftEditorDialog({
                 onChange={(e) => {
                   const next = e.target.checked;
                   setHasStructuredSections(next);
-                  if (next && !sectionsRaw.trim()) {
-                    setSectionsRaw(
-                      bodyText
-                        .split(/\r?\n\s*\r?\n/)
-                        .map((s) => s.trim())
-                        .filter(Boolean)
-                        .join("\n---\n"),
-                    );
+                  if (next && sectionsList.length === 0) {
+                    const derived = deriveBodySections(bodyText);
+                    setSectionsList(derived.length > 0 ? derived : [""]);
                   }
                 }}
               />{" "}
-              Preserve explicit structured sections (separate blocks with a line containing <code>---</code>)
+              Use explicit structured sections (overrides blank-line body splitting)
             </label>
             {hasStructuredSections && (
-              <textarea
-                aria-label="Structured sections"
-                rows={4}
-                value={sectionsRaw}
-                onChange={(e) => setSectionsRaw(e.target.value)}
-                disabled={!canWrite}
-              />
+              <div className="studio-form-grid">
+                {sectionsList.map((sec, idx) => (
+                  <div key={idx} className="studio-section-row">
+                    <textarea
+                      aria-label={`Structured section ${idx + 1}`}
+                      rows={2}
+                      value={sec}
+                      onChange={(e) =>
+                        setSectionsList((prev) =>
+                          prev.map((v, i) => (i === idx ? e.target.value : v)),
+                        )
+                      }
+                      disabled={!canWrite}
+                    />
+                    {canWrite && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        aria-label={`Remove section ${idx + 1}`}
+                        onClick={() =>
+                          setSectionsList((prev) =>
+                            prev.filter((_, i) => i !== idx),
+                          )
+                        }
+                      >
+                        <X size={12} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {canWrite && (
+                  <button
+                    type="button"
+                    className="quiet"
+                    onClick={() => setSectionsList((prev) => [...prev, ""])}
+                  >
+                    + Add section
+                  </button>
+                )}
+              </div>
             )}
           </div>
           <div className="studio-form-row">
@@ -1929,6 +2015,7 @@ function DraftEditorDialog({
               <DraftMediaAndPublishPanel
                 actions={actions}
                 draft={draft}
+                isDirty={isDirty}
                 storageConfigured={Boolean(storageConfigured)}
                 canWrite={canWrite}
                 canPublish={canPublish}

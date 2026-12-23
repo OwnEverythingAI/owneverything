@@ -21,6 +21,10 @@ import {
   type OutboundUrlOptions,
   type ServerPlugin,
 } from "@owneverything/core";
+import {
+  sanitizeExternalPostId,
+  sanitizeExternalPostUrl,
+} from "../shared.ts";
 
 export interface StudioWebhookPublisherOptions {
   readonly fetch?: typeof fetch | undefined;
@@ -31,6 +35,11 @@ export interface StudioWebhookPublisherOptions {
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || h.startsWith("127.");
+}
 
 function signWebhookBody(
   secret: string,
@@ -60,9 +69,13 @@ export function validateWebhookEndpointUrl(
   return syntax.url;
 }
 
-async function readBoundedJson(response: Response): Promise<unknown> {
+type BoundedJsonResult =
+  | { ok: true; data: Record<string, unknown> | null }
+  | { ok: false; error: string };
+
+async function readBoundedJson(response: Response): Promise<BoundedJsonResult> {
   const reader = response.body?.getReader();
-  if (!reader) return null;
+  if (!reader) return { ok: true, data: null };
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
@@ -72,21 +85,33 @@ async function readBoundedJson(response: Response): Promise<unknown> {
       total += value.byteLength;
       if (total > MAX_RESPONSE_BYTES) {
         await reader.cancel();
-        throw new Error("Webhook response body exceeded size limit");
+        return { ok: false, error: "Webhook response body exceeded size limit" };
       }
       chunks.push(value);
     }
   } finally {
     reader.releaseLock();
   }
-  if (total === 0) return null;
+  if (total === 0) return { ok: true, data: null };
   const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (!text) return null;
+  if (!text) return { ok: true, data: null };
   try {
-    return JSON.parse(text) as unknown;
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: "Webhook response JSON must be an object" };
+    }
+    return { ok: true, data: parsed as Record<string, unknown> };
   } catch {
-    return { rawText: text.slice(0, 300) };
+    return { ok: false, error: "Webhook returned malformed JSON body" };
   }
+}
+
+function parseRetryAfterMs(response: Response): number {
+  const raw = response.headers.get("retry-after");
+  if (raw && /^\d+$/.test(raw)) {
+    return Math.min(3600, Number.parseInt(raw, 10)) * 1000;
+  }
+  return 60_000;
 }
 
 export function createStudioWebhookPublisherAdapter(
@@ -100,6 +125,230 @@ export function createStudioWebhookPublisherAdapter(
     useEnvAllowedPrivateHosts: true,
   };
 
+  async function executeReconcileRequest(
+    input: StudioPublisherReconcileInput,
+  ): Promise<
+    | { kind: "result"; result: StudioPublisherReconcileResult }
+    | { kind: "transient"; errorCode: string; detail: string; retryAfterMs: number }
+  > {
+    const baseUrl = input.connection.baseUrl;
+    if (!baseUrl) {
+      return {
+        kind: "result",
+        result: { outcome: "uncertain", detail: "Missing webhook baseUrl" },
+      };
+    }
+    const signingSecret = (
+      input.connection.credentials["signingSecret"] ??
+      input.connection.credentials["secret"] ??
+      ""
+    ).trim();
+    if (!signingSecret) {
+      return {
+        kind: "result",
+        result: {
+          outcome: "uncertain",
+          detail: "Webhook connection is missing required signingSecret",
+        },
+      };
+    }
+    const extraSecrets = [
+      signingSecret,
+      input.connection.credentials["bearerToken"],
+    ];
+
+    let reconcileBase: URL;
+    try {
+      reconcileBase = validateWebhookEndpointUrl(
+        input.connection.credentials["reconcileUrl"] || baseUrl,
+        outboundOpts,
+      );
+    } catch {
+      return {
+        kind: "result",
+        result: { outcome: "uncertain", detail: "Invalid webhook reconcile URL" },
+      };
+    }
+
+    const endpointPath = input.connection.credentials["reconcileUrl"]
+      ? reconcileBase.toString().replace(/\/+$/, "")
+      : `${reconcileBase.toString().replace(/\/+$/, "")}/reconcile`;
+    const reconcileUrl = `${endpointPath}?idempotencyKey=${encodeURIComponent(input.idempotencyKey)}`;
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "X-OwnEverything-Idempotency-Key": input.idempotencyKey,
+      "X-OwnEverything-Signature": signWebhookBody(
+        signingSecret,
+        timestampSec,
+        input.idempotencyKey,
+      ),
+    };
+    if (input.connection.credentials["bearerToken"]) {
+      headers["Authorization"] =
+        `Bearer ${input.connection.credentials["bearerToken"]}`;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const signal = AbortSignal.any([input.signal, controller.signal]);
+
+    try {
+      const res = await safeOutboundFetch(
+        reconcileUrl,
+        { method: "GET", headers, signal },
+        {
+          ...outboundOpts,
+          ...(options.fetch ? { fetcher: options.fetch } : {}),
+        },
+      );
+      if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
+        await res.body?.cancel();
+        return {
+          kind: "transient",
+          errorCode: `reconcile_http_${res.status}`,
+          detail: `Reconcile endpoint returned transient HTTP ${res.status}`,
+          retryAfterMs: parseRetryAfterMs(res),
+        };
+      }
+      if (res.status === 404) {
+        await res.body?.cancel();
+        // Bare 404 can mean the /reconcile route is unimplemented — never treat as proof of non-publication.
+        return {
+          kind: "result",
+          result: {
+            outcome: "uncertain",
+            detail:
+              "Reconcile endpoint returned HTTP 404 (unimplemented or unknown); explicit 2xx not_published status is required",
+          },
+        };
+      }
+      if (!res.ok) {
+        await res.body?.cancel();
+        return {
+          kind: "result",
+          result: {
+            outcome: "uncertain",
+            detail: `Reconcile endpoint returned HTTP ${res.status}`,
+          },
+        };
+      }
+      const parsed = await readBoundedJson(res);
+      if (!parsed.ok || !parsed.data) {
+        return {
+          kind: "result",
+          result: {
+            outcome: "uncertain",
+            detail: parsed.ok
+              ? "Reconcile endpoint returned an empty body"
+              : parsed.error,
+          },
+        };
+      }
+      const data = parsed.data;
+      const status = data["status"];
+      const externalPostId = sanitizeExternalPostId(
+        data["externalPostId"] ?? data["id"],
+        extraSecrets,
+      );
+      const externalPostUrl = sanitizeExternalPostUrl(
+        data["externalPostUrl"] ?? data["url"],
+        extraSecrets,
+      );
+      if (status === "published") {
+        return {
+          kind: "result",
+          result: {
+            outcome: "published",
+            externalPostId,
+            externalPostUrl,
+            detail:
+              typeof data["detail"] === "string"
+                ? scrubSecrets(data["detail"], extraSecrets).slice(0, 400)
+                : "Reconciled as published via webhook endpoint",
+          },
+        };
+      }
+      if (status === "scheduled_in_provider") {
+        return {
+          kind: "result",
+          result: {
+            outcome: "scheduled_in_provider",
+            externalPostId,
+            externalPostUrl,
+            detail:
+              typeof data["detail"] === "string"
+                ? scrubSecrets(data["detail"], extraSecrets).slice(0, 400)
+                : "Reconciled as scheduled in remote publisher",
+          },
+        };
+      }
+      if (status === "requires_user_action") {
+        return {
+          kind: "result",
+          result: {
+            outcome: "requires_user_action",
+            externalPostId,
+            externalPostUrl,
+            detail:
+              typeof data["detail"] === "string"
+                ? scrubSecrets(data["detail"], extraSecrets).slice(0, 400)
+                : "Reconciled: external action required",
+          },
+        };
+      }
+      if (status === "not_found" || status === "not_published") {
+        return {
+          kind: "result",
+          result: {
+            outcome: "not_published",
+            detail:
+              typeof data["detail"] === "string"
+                ? scrubSecrets(data["detail"], extraSecrets).slice(0, 400)
+                : "Reconciled: remote publisher confirmed not published",
+          },
+        };
+      }
+      if (status === "processing") {
+        const pollSeconds =
+          typeof data["nextPollAfterSeconds"] === "number" &&
+          data["nextPollAfterSeconds"] > 0
+            ? Math.min(3600, data["nextPollAfterSeconds"])
+            : 30;
+        return {
+          kind: "result",
+          result: {
+            outcome: "still_processing",
+            nextPollAt: new Date(Date.now() + pollSeconds * 1000),
+            detail:
+              typeof data["detail"] === "string"
+                ? scrubSecrets(data["detail"], extraSecrets).slice(0, 400)
+                : "Reconciled: still processing remotely",
+          },
+        };
+      }
+      return {
+        kind: "result",
+        result: {
+          outcome: "uncertain",
+          detail: "Reconcile response did not specify a recognized status",
+        },
+      };
+    } catch (err) {
+      return {
+        kind: "transient",
+        errorCode: "reconcile_transport_error",
+        detail: scrubSecrets(
+          err instanceof Error ? err.message : "Reconcile transport error",
+          extraSecrets,
+        ).slice(0, 300),
+        retryAfterMs: 30_000,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   return {
     provider: "webhook",
     defaultProviderMode: "webhook_bridge",
@@ -111,13 +360,18 @@ export function createStudioWebhookPublisherAdapter(
         throw new Error("Webhook connection requires a baseUrl");
       }
       const base = validateWebhookEndpointUrl(input.baseUrl, outboundOpts);
-      const signingSecret =
-        input.credentials["signingSecret"] ?? input.credentials["secret"] ?? "";
+      const signingSecret = (
+        input.credentials["signingSecret"] ??
+        input.credentials["secret"] ??
+        ""
+      ).trim();
+      if (!signingSecret) {
+        throw new Error("Webhook connection requires a non-empty signingSecret");
+      }
+      const defaultRequiresPublicMediaUrl = !isLoopbackHost(base.hostname);
       const destinationsUrl = `${base.toString().replace(/\/+$/, "")}/destinations`;
       const timestampSec = Math.floor(Date.now() / 1000);
-      const sig = signingSecret
-        ? signWebhookBody(signingSecret, timestampSec, "")
-        : "";
+      const sig = signWebhookBody(signingSecret, timestampSec, "");
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -132,7 +386,7 @@ export function createStudioWebhookPublisherAdapter(
             method: "GET",
             headers: {
               Accept: "application/json",
-              ...(sig ? { "X-OwnEverything-Signature": sig } : {}),
+              "X-OwnEverything-Signature": sig,
             },
             signal,
           },
@@ -142,11 +396,13 @@ export function createStudioWebhookPublisherAdapter(
           },
         );
         if (res.ok) {
-          const parsed = (await readBoundedJson(res)) as {
-            destinations?: Array<Record<string, unknown>>;
-          } | null;
-          if (parsed && Array.isArray(parsed.destinations) && parsed.destinations.length > 0) {
-            return parsed.destinations.map((item, idx) => {
+          const parsed = await readBoundedJson(res);
+          const destinations =
+            parsed.ok && parsed.data && Array.isArray(parsed.data["destinations"])
+              ? (parsed.data["destinations"] as Array<Record<string, unknown>>)
+              : [];
+          if (destinations.length > 0) {
+            return destinations.map((item, idx) => {
               const rawPlatform =
                 typeof item["targetPlatform"] === "string"
                   ? item["targetPlatform"]
@@ -183,7 +439,7 @@ export function createStudioWebhookPublisherAdapter(
                   supportsCarousel: true,
                   supportsVideo: true,
                   supportsSchedulingInProvider: true,
-                  requiresPublicMediaUrl: false,
+                  requiresPublicMediaUrl: defaultRequiresPublicMediaUrl,
                   ...(typeof item["capabilities"] === "object" &&
                   item["capabilities"] !== null
                     ? (item["capabilities"] as Record<string, unknown>)
@@ -216,7 +472,7 @@ export function createStudioWebhookPublisherAdapter(
             supportsCarousel: true,
             supportsVideo: true,
             supportsSchedulingInProvider: true,
-            requiresPublicMediaUrl: false,
+            requiresPublicMediaUrl: defaultRequiresPublicMediaUrl,
           }),
         },
       ];
@@ -266,14 +522,92 @@ export function createStudioWebhookPublisherAdapter(
           errorSummary: "Webhook connection is missing baseUrl",
         };
       }
-      const signingSecret =
+      const signingSecret = (
         input.connection.credentials["signingSecret"] ??
         input.connection.credentials["secret"] ??
-        "";
+        ""
+      ).trim();
+      if (!signingSecret) {
+        return {
+          outcome: "terminal_error",
+          errorCode: "missing_signing_secret",
+          errorSummary:
+            "Webhook connection is missing required signingSecret; unsigned dispatch is disabled",
+        };
+      }
       const extraSecrets = [
         signingSecret,
         input.connection.credentials["bearerToken"],
       ];
+
+      // Polling an already-accepted asynchronous job uses GET /reconcile instead of re-POSTing.
+      if (input.checkpoint !== null) {
+        const poll = await executeReconcileRequest({
+          organizationId: input.organizationId,
+          publication: input.publication,
+          destination: input.destination,
+          connection: input.connection,
+          idempotencyKey: input.idempotencyKey,
+          checkpoint: input.checkpoint,
+          signal: input.signal,
+        });
+        if (poll.kind === "transient") {
+          return {
+            outcome: "retryable_error",
+            errorCode: poll.errorCode,
+            errorSummary: poll.detail,
+            retryAfterMs: poll.retryAfterMs,
+            checkpoint: input.checkpoint,
+          };
+        }
+        const rec = poll.result;
+        if (rec.outcome === "published") {
+          return {
+            outcome: "published",
+            externalPostId: rec.externalPostId,
+            externalPostUrl: rec.externalPostUrl,
+            ...(rec.detail ? { detail: rec.detail } : {}),
+          };
+        }
+        if (rec.outcome === "scheduled_in_provider") {
+          return {
+            outcome: "scheduled_in_provider",
+            externalPostId: rec.externalPostId,
+            externalPostUrl: rec.externalPostUrl,
+            ...(rec.detail ? { detail: rec.detail } : {}),
+          };
+        }
+        if (rec.outcome === "requires_user_action") {
+          return {
+            outcome: "requires_user_action",
+            externalPostId: rec.externalPostId,
+            externalPostUrl: rec.externalPostUrl,
+            detail: rec.detail,
+          };
+        }
+        if (rec.outcome === "still_processing") {
+          return {
+            outcome: "processing",
+            checkpoint: input.checkpoint,
+            nextPollAt: rec.nextPollAt,
+            ...(rec.detail ? { detail: rec.detail } : {}),
+          };
+        }
+        if (rec.outcome === "not_published") {
+          return {
+            outcome: "terminal_error",
+            errorCode: "remote_not_published",
+            errorSummary:
+              rec.detail ?? "Remote webhook reported asynchronous job did not publish",
+          };
+        }
+        return {
+          outcome: "uncertain",
+          errorCode: "poll_uncertain",
+          errorSummary: rec.detail,
+          checkpoint: input.checkpoint,
+        };
+      }
 
       let targetUrl: URL;
       try {
@@ -310,6 +644,15 @@ export function createStudioWebhookPublisherAdapter(
         });
       }
 
+      // Explicitly build outbound bodyJson without internal editorial notes.
+      const rawBodyJson = input.publication.payloadSnapshot.bodyJson;
+      const outboundBodyJson = {
+        ...(rawBodyJson.hook !== undefined ? { hook: rawBodyJson.hook } : {}),
+        sections: rawBodyJson.sections,
+        ...(rawBodyJson.cta !== undefined ? { cta: rawBodyJson.cta } : {}),
+        hashtags: rawBodyJson.hashtags,
+      };
+
       const bodyObj = {
         event: "studio.publication.dispatch",
         organizationId: input.organizationId,
@@ -331,12 +674,11 @@ export function createStudioWebhookPublisherAdapter(
           channel: input.publication.payloadSnapshot.channel,
           format: input.publication.payloadSnapshot.format,
           bodyText: input.publication.payloadSnapshot.bodyText,
-          bodyJson: input.publication.payloadSnapshot.bodyJson,
+          bodyJson: outboundBodyJson,
           utmUrl: input.publication.payloadSnapshot.utmUrl,
           platformOptions: input.publication.payloadSnapshot.platformOptions,
           assets: signedAssets,
         },
-        checkpoint: input.checkpoint,
       };
       const bodyJson = JSON.stringify(bodyObj);
       const timestampSec = Math.floor(Date.now() / 1000);
@@ -344,14 +686,12 @@ export function createStudioWebhookPublisherAdapter(
         "Content-Type": "application/json",
         Accept: "application/json",
         "X-OwnEverything-Idempotency-Key": input.idempotencyKey,
-      };
-      if (signingSecret) {
-        headers["X-OwnEverything-Signature"] = signWebhookBody(
+        "X-OwnEverything-Signature": signWebhookBody(
           signingSecret,
           timestampSec,
           bodyJson,
-        );
-      }
+        ),
+      };
       if (input.connection.credentials["bearerToken"]) {
         headers["Authorization"] =
           `Bearer ${input.connection.credentials["bearerToken"]}`;
@@ -362,6 +702,7 @@ export function createStudioWebhookPublisherAdapter(
       const signal = AbortSignal.any([input.signal, controller.signal]);
 
       let response: Response;
+      let parsed: BoundedJsonResult;
       try {
         response = await safeOutboundFetch(
           targetUrl.toString(),
@@ -376,13 +717,13 @@ export function createStudioWebhookPublisherAdapter(
             ...(options.fetch ? { fetcher: options.fetch } : {}),
           },
         );
+        // Keep the abort timer active until the response body has been fully read!
+        parsed = await readBoundedJson(response);
       } catch (err) {
-        clearTimeout(timer);
         const msg = scrubSecrets(
           err instanceof Error ? err.message : "Webhook dispatch transport error",
           extraSecrets,
         );
-        // Network/timeout after initiating POST could have been processed remotely -> uncertain!
         return {
           outcome: "uncertain",
           errorCode: "transport_uncertain",
@@ -396,103 +737,176 @@ export function createStudioWebhookPublisherAdapter(
         clearTimeout(timer);
       }
 
-      const parsed = (await readBoundedJson(response).catch(() => null)) as
-        | Record<string, unknown>
-        | null;
+      const uncertainCheckpoint = {
+        dispatchedAt: new Date().toISOString(),
+        idempotencyKey: input.idempotencyKey,
+      };
 
-      if (response.status === 202 || parsed?.["status"] === "processing") {
+      if (response.status === 202) {
+        if (!parsed.ok) {
+          return {
+            outcome: "uncertain",
+            errorCode: "invalid_202_response",
+            errorSummary: parsed.error,
+            checkpoint: uncertainCheckpoint,
+          };
+        }
+        const data = parsed.data;
         const pollSeconds =
-          typeof parsed?.["nextPollAfterSeconds"] === "number" &&
-          parsed["nextPollAfterSeconds"] > 0
-            ? Math.min(3600, parsed["nextPollAfterSeconds"])
+          typeof data?.["nextPollAfterSeconds"] === "number" &&
+          data["nextPollAfterSeconds"] > 0
+            ? Math.min(3600, data["nextPollAfterSeconds"])
             : 30;
         return {
           outcome: "processing",
           checkpoint: {
-            ...(typeof parsed?.["checkpoint"] === "object" &&
-            parsed["checkpoint"] !== null
-              ? (parsed["checkpoint"] as Record<string, unknown>)
+            ...(typeof data?.["checkpoint"] === "object" &&
+            data["checkpoint"] !== null
+              ? (data["checkpoint"] as Record<string, unknown>)
               : {}),
             jobId:
-              typeof parsed?.["jobId"] === "string"
-                ? parsed["jobId"]
+              typeof data?.["jobId"] === "string"
+                ? data["jobId"]
                 : input.idempotencyKey,
           },
           nextPollAt: new Date(Date.now() + pollSeconds * 1000),
           detail:
-            typeof parsed?.["detail"] === "string"
-              ? scrubSecrets(parsed["detail"], extraSecrets).slice(0, 300)
+            typeof data?.["detail"] === "string"
+              ? scrubSecrets(data["detail"], extraSecrets).slice(0, 300)
               : "Accepted for asynchronous processing",
         };
       }
 
       if (response.ok) {
-        const externalPostId =
-          typeof parsed?.["externalPostId"] === "string"
-            ? parsed["externalPostId"].slice(0, 255)
-            : typeof parsed?.["id"] === "string"
-              ? parsed["id"].slice(0, 255)
-              : null;
-        const externalPostUrl =
-          typeof parsed?.["externalPostUrl"] === "string"
-            ? parsed["externalPostUrl"].slice(0, 1000)
-            : typeof parsed?.["url"] === "string"
-              ? parsed["url"].slice(0, 1000)
-              : null;
-        if (parsed?.["status"] === "requires_user_action") {
+        if (!parsed.ok || !parsed.data) {
+          return {
+            outcome: "uncertain",
+            errorCode: "invalid_webhook_response",
+            errorSummary: parsed.ok
+              ? "Webhook returned 2xx with an empty body; explicit status is required"
+              : parsed.error,
+            checkpoint: uncertainCheckpoint,
+          };
+        }
+        const data = parsed.data;
+        const status = data["status"];
+        const externalPostId = sanitizeExternalPostId(
+          data["externalPostId"] ?? data["id"],
+          extraSecrets,
+        );
+        const externalPostUrl = sanitizeExternalPostUrl(
+          data["externalPostUrl"] ?? data["url"],
+          extraSecrets,
+        );
+
+        if (status === "processing") {
+          const pollSeconds =
+            typeof data["nextPollAfterSeconds"] === "number" &&
+            data["nextPollAfterSeconds"] > 0
+              ? Math.min(3600, data["nextPollAfterSeconds"])
+              : 30;
+          return {
+            outcome: "processing",
+            checkpoint: {
+              ...(typeof data["checkpoint"] === "object" &&
+              data["checkpoint"] !== null
+                ? (data["checkpoint"] as Record<string, unknown>)
+                : {}),
+              jobId:
+                typeof data["jobId"] === "string"
+                  ? data["jobId"]
+                  : input.idempotencyKey,
+            },
+            nextPollAt: new Date(Date.now() + pollSeconds * 1000),
+            detail:
+              typeof data["detail"] === "string"
+                ? scrubSecrets(data["detail"], extraSecrets).slice(0, 300)
+                : "Accepted for asynchronous processing",
+          };
+        }
+        if (status === "published") {
+          return {
+            outcome: "published",
+            externalPostId,
+            externalPostUrl,
+            detail:
+              typeof data["detail"] === "string"
+                ? scrubSecrets(data["detail"], extraSecrets).slice(0, 400)
+                : "Published via webhook bridge",
+          };
+        }
+        if (status === "scheduled_in_provider") {
+          return {
+            outcome: "scheduled_in_provider",
+            externalPostId,
+            externalPostUrl,
+            detail:
+              typeof data["detail"] === "string"
+                ? scrubSecrets(data["detail"], extraSecrets).slice(0, 400)
+                : "Scheduled in webhook bridge provider",
+          };
+        }
+        if (status === "requires_user_action") {
           return {
             outcome: "requires_user_action",
             externalPostId,
             externalPostUrl,
             detail:
-              typeof parsed?.["detail"] === "string"
-                ? scrubSecrets(parsed["detail"], extraSecrets).slice(0, 400)
+              typeof data["detail"] === "string"
+                ? scrubSecrets(data["detail"], extraSecrets).slice(0, 400)
                 : "Publisher requires user completion in external app",
           };
         }
+        if (status === "failed") {
+          return {
+            outcome: "terminal_error",
+            errorCode: "remote_failed",
+            errorSummary: scrubSecrets(
+              typeof data["error"] === "string"
+                ? data["error"]
+                : typeof data["detail"] === "string"
+                  ? data["detail"]
+                  : "Webhook reported publication failure",
+              extraSecrets,
+            ).slice(0, 400),
+          };
+        }
         return {
-          outcome: "published",
-          externalPostId,
-          externalPostUrl,
-          detail:
-            typeof parsed?.["detail"] === "string"
-              ? scrubSecrets(parsed["detail"], extraSecrets).slice(0, 400)
-              : "Published via webhook bridge",
+          outcome: "uncertain",
+          errorCode: "unrecognized_webhook_status",
+          errorSummary:
+            "Webhook returned 2xx without a recognized status (published, scheduled_in_provider, processing, requires_user_action, failed)",
+          checkpoint: uncertainCheckpoint,
         };
       }
 
-      if (response.status === 429 || response.status === 503 || response.status === 502) {
-        const retryAfterRaw = response.headers.get("retry-after");
-        const retryAfterMs =
-          retryAfterRaw && /^\d+$/.test(retryAfterRaw)
-            ? Math.min(3600, Number.parseInt(retryAfterRaw, 10)) * 1000
-            : 60_000;
+      // Only HTTP 429 is proven pre-publish rate limiting and safe for automatic retry.
+      if (response.status === 429) {
         return {
           outcome: "retryable_error",
-          errorCode: `http_${response.status}`,
-          errorSummary: `Webhook endpoint returned HTTP ${response.status}`,
-          retryAfterMs,
+          errorCode: "http_429",
+          errorSummary: "Webhook endpoint returned HTTP 429 (rate limited)",
+          retryAfterMs: parseRetryAfterMs(response),
         };
       }
 
-      if (response.status === 504 || response.status >= 500) {
+      // 502/503/504/5xx on a first dispatch may occur AFTER upstream accepted the post -> uncertain!
+      if (response.status >= 500) {
         return {
           outcome: "uncertain",
           errorCode: `http_${response.status}`,
-          errorSummary: `Webhook endpoint returned ambiguous HTTP ${response.status}`,
-          checkpoint: {
-            dispatchedAt: new Date().toISOString(),
-            idempotencyKey: input.idempotencyKey,
-          },
+          errorSummary: `Webhook endpoint returned ambiguous HTTP ${response.status}; reconcile before retrying`,
+          checkpoint: uncertainCheckpoint,
         };
       }
 
+      const errData = parsed.ok ? parsed.data : null;
       return {
         outcome: "terminal_error",
         errorCode: `http_${response.status}`,
         errorSummary: scrubSecrets(
-          typeof parsed?.["error"] === "string"
-            ? parsed["error"]
+          typeof errData?.["error"] === "string"
+            ? errData["error"]
             : `Webhook endpoint rejected publication with HTTP ${response.status}`,
           extraSecrets,
         ).slice(0, 400),
@@ -502,141 +916,14 @@ export function createStudioWebhookPublisherAdapter(
     async reconcile(
       input: StudioPublisherReconcileInput,
     ): Promise<StudioPublisherReconcileResult> {
-      const baseUrl = input.connection.baseUrl;
-      if (!baseUrl) {
-        return { outcome: "uncertain", detail: "Missing webhook baseUrl" };
-      }
-      const signingSecret =
-        input.connection.credentials["signingSecret"] ??
-        input.connection.credentials["secret"] ??
-        "";
-      const extraSecrets = [
-        signingSecret,
-        input.connection.credentials["bearerToken"],
-      ];
-
-      let reconcileBase: URL;
-      try {
-        reconcileBase = validateWebhookEndpointUrl(
-          input.connection.credentials["reconcileUrl"] || baseUrl,
-          outboundOpts,
-        );
-      } catch {
-        return { outcome: "uncertain", detail: "Invalid webhook reconcile URL" };
-      }
-
-      const endpointPath = input.connection.credentials["reconcileUrl"]
-        ? reconcileBase.toString().replace(/\/+$/, "")
-        : `${reconcileBase.toString().replace(/\/+$/, "")}/reconcile`;
-      const reconcileUrl = `${endpointPath}?idempotencyKey=${encodeURIComponent(input.idempotencyKey)}`;
-      const timestampSec = Math.floor(Date.now() / 1000);
-      const headers: Record<string, string> = {
-        Accept: "application/json",
-        "X-OwnEverything-Idempotency-Key": input.idempotencyKey,
-      };
-      if (signingSecret) {
-        headers["X-OwnEverything-Signature"] = signWebhookBody(
-          signingSecret,
-          timestampSec,
-          input.idempotencyKey,
-        );
-      }
-      if (input.connection.credentials["bearerToken"]) {
-        headers["Authorization"] =
-          `Bearer ${input.connection.credentials["bearerToken"]}`;
-      }
-
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      const signal = AbortSignal.any([input.signal, controller.signal]);
-
-      try {
-        const res = await safeOutboundFetch(
-          reconcileUrl,
-          { method: "GET", headers, signal },
-          {
-            ...outboundOpts,
-            ...(options.fetch ? { fetcher: options.fetch } : {}),
-          },
-        );
-        if (res.status === 404) {
-          await res.body?.cancel();
-          return {
-            outcome: "not_published",
-            detail: "Webhook endpoint reported publication was not received",
-          };
-        }
-        if (!res.ok) {
-          await res.body?.cancel();
-          return {
-            outcome: "uncertain",
-            detail: `Reconcile endpoint returned HTTP ${res.status}`,
-          };
-        }
-        const parsed = (await readBoundedJson(res)) as Record<
-          string,
-          unknown
-        > | null;
-        const status = parsed?.["status"];
-        if (status === "published") {
-          return {
-            outcome: "published",
-            externalPostId:
-              typeof parsed?.["externalPostId"] === "string"
-                ? parsed["externalPostId"]
-                : null,
-            externalPostUrl:
-              typeof parsed?.["externalPostUrl"] === "string"
-                ? parsed["externalPostUrl"]
-                : null,
-            detail: "Reconciled as published via webhook endpoint",
-          };
-        }
-        if (status === "requires_user_action") {
-          return {
-            outcome: "requires_user_action",
-            externalPostId:
-              typeof parsed?.["externalPostId"] === "string"
-                ? parsed["externalPostId"]
-                : null,
-            externalPostUrl:
-              typeof parsed?.["externalPostUrl"] === "string"
-                ? parsed["externalPostUrl"]
-                : null,
-            detail:
-              typeof parsed?.["detail"] === "string"
-                ? scrubSecrets(parsed["detail"], extraSecrets).slice(0, 400)
-                : "Reconciled: external action required",
-          };
-        }
-        if (status === "not_found" || status === "not_published") {
-          return {
-            outcome: "not_published",
-            detail: "Reconciled: remote publisher confirmed not published",
-          };
-        }
-        if (status === "processing") {
-          return {
-            outcome: "still_processing",
-            nextPollAt: new Date(Date.now() + 30_000),
-            detail: "Reconciled: still processing remotely",
-          };
-        }
+      const outcome = await executeReconcileRequest(input);
+      if (outcome.kind === "transient") {
         return {
           outcome: "uncertain",
-          detail: "Reconcile response did not specify a recognized status",
+          detail: outcome.detail,
         };
-      } catch (err) {
-        return {
-          outcome: "uncertain",
-          detail: scrubSecrets(
-            err instanceof Error ? err.message : "Reconcile transport error",
-            extraSecrets,
-          ).slice(0, 300),
-        };
-      } finally {
-        clearTimeout(timer);
       }
+      return outcome.result;
     },
   };
 }

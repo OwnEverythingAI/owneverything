@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
   bigint,
   boolean,
+  check,
   foreignKey,
   index,
   integer,
@@ -570,6 +571,10 @@ export const studioPublications = pgTable(
       t.draftId,
       t.createdAt,
     ),
+    check(
+      "studio_publications_exec_auth_required_chk",
+      sql`${t.status} not in ('queued', 'scheduled', 'dispatching', 'processing', 'scheduled_in_provider', 'requires_user_action', 'published', 'dry_run_succeeded', 'uncertain') or ${t.executionAuthorizationId} is not null`,
+    ),
   ],
 );
 
@@ -640,7 +645,7 @@ export const studioPublicationAttempts = pgTable(
       t.publicationId,
       t.attemptNumber,
     ),
-    uniqueIndex("studio_publication_attempts_idempotency_uidx").on(
+    index("studio_publication_attempts_idempotency_idx").on(
       t.organizationId,
       t.idempotencyKey,
     ),

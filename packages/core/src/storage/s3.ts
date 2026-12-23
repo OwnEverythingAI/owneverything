@@ -57,8 +57,21 @@ export interface S3ObjectStorageConfig {
   readonly allowPrivateNetwork?: boolean | undefined;
   readonly allowHttp?: boolean | undefined;
   readonly useEnvAllowedPrivateHosts?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
   readonly fetch?: typeof fetch | undefined;
   readonly now?: (() => Date) | undefined;
+}
+
+const DEFAULT_S3_TIMEOUT_MS = 30_000;
+
+export function assertStagingUploadKey(key: string): string {
+  const clean = validateStorageKey(key);
+  if (!clean.startsWith("uploads/") && !clean.includes("/uploads/")) {
+    throw new Error(
+      "Presigned PUT uploads must target a staging key under uploads/",
+    );
+  }
+  return clean;
 }
 
 export class S3StorageError extends Error {
@@ -180,14 +193,31 @@ function parseCopyEtag(xmlText: string, headerEtag: string | null): string | nul
   return match?.[1] ?? null;
 }
 
-function isLoopbackHost(hostname: string): boolean {
+function isPrivateOrLoopbackHost(hostname: string): boolean {
   const lower = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return (
+  if (
     lower === "localhost" ||
     lower.endsWith(".localhost") ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".internal") ||
     lower === "::1" ||
     /^127(?:\.\d{1,3}){3}$/.test(lower)
-  );
+  ) {
+    return true;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(lower)) {
+    const [a, b] = lower.split(".").map(Number) as [number, number];
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 0) return true;
+  }
+  if (lower.includes(":") && /^f[cd][0-9a-f]{2}:/i.test(lower)) {
+    return true;
+  }
+  return false;
 }
 
 export function createS3ObjectStorageAdapter(
@@ -214,7 +244,8 @@ export function createS3ObjectStorageAdapter(
 
   const defaultPublicReachable =
     presignSyntax.url.protocol === "https:" &&
-    !isLoopbackHost(presignSyntax.hostname);
+    !isPrivateOrLoopbackHost(presignSyntax.hostname);
+  const timeoutMs = config.timeoutMs ?? DEFAULT_S3_TIMEOUT_MS;
 
   const capabilities: ObjectStorageCapabilities = {
     browserPreviewReachable: true,
@@ -330,6 +361,7 @@ export function createS3ObjectStorageAdapter(
       {
         method: params.method,
         headers: outgoingHeaders,
+        signal: AbortSignal.timeout(timeoutMs),
         ...(params.body !== undefined && params.body !== null
           ? { body: params.body as BodyInit }
           : {}),
@@ -421,7 +453,7 @@ export function createS3ObjectStorageAdapter(
     async createPresignedPut(
       input: PresignedPutInput,
     ): Promise<PresignedPutResult> {
-      const cleanKey = validateStorageKey(input.key);
+      const cleanKey = assertStagingUploadKey(input.key);
       const headers: Record<string, string> = {
         "Content-Type": input.contentType,
         "Content-Length": String(input.contentLength),
@@ -447,7 +479,7 @@ export function createS3ObjectStorageAdapter(
     async finalizeUpload(
       input: FinalizeUploadInput,
     ): Promise<FinalizeUploadResult> {
-      const stagingKey = validateStorageKey(input.stagingKey);
+      const stagingKey = assertStagingUploadKey(input.stagingKey);
       const finalKey = validateStorageKey(input.finalKey);
       if (stagingKey === finalKey) {
         throw new S3StorageError(
@@ -465,6 +497,15 @@ export function createS3ObjectStorageAdapter(
           "x-amz-metadata-directive": "REPLACE",
           "content-type": input.contentType,
           "if-none-match": "*",
+          ...(input.expectedSourceEtag
+            ? {
+                "x-amz-copy-source-if-match": input.expectedSourceEtag.startsWith(
+                  '"',
+                )
+                  ? input.expectedSourceEtag
+                  : `"${input.expectedSourceEtag}"`,
+              }
+            : {}),
         },
       });
       const copyText = await copyRes.text();
@@ -475,26 +516,55 @@ export function createS3ObjectStorageAdapter(
           `S3 finalize CopyObject failed with HTTP ${copyRes.status}`,
         );
       }
+      // S3 CopyObject may return HTTP 200 with an embedded <Error> XML body.
+      if (/<Error[\s>]/i.test(copyText) || !/<CopyObjectResult[\s>]/i.test(copyText)) {
+        throw new S3StorageError(
+          "copy_error_body",
+          502,
+          "S3 finalize CopyObject returned an error or missing CopyObjectResult",
+        );
+      }
 
       const versionId = copyRes.headers.get("x-amz-version-id");
       const etag = parseCopyEtag(copyText, copyRes.headers.get("etag"));
 
-      // Read back finalized metadata to obtain authoritative byteSize/etag/versionId.
+      // Confirm finalized object actually exists and matches expected size BEFORE touching staging.
       const head = await this.headObject({ key: finalKey, versionId });
-      const byteSize = head.byteSize ?? input.expectedByteSize ?? 0;
+      if (!head.exists || head.byteSize === null) {
+        throw new S3StorageError(
+          "finalize_verification_failed",
+          502,
+          "Finalized S3 object could not be verified via HeadObject",
+        );
+      }
+      if (
+        input.expectedByteSize !== undefined &&
+        head.byteSize !== input.expectedByteSize
+      ) {
+        await this.deleteObject({
+          key: finalKey,
+          versionId: head.versionId ?? versionId,
+        }).catch(() => {});
+        throw new S3StorageError(
+          "finalize_size_mismatch",
+          409,
+          "Finalized S3 object size did not match verified upload size",
+        );
+      }
 
-      // Best-effort cleanup of staging object so reused PUT URLs cannot overwrite finalized bytes.
-      try {
-        await this.deleteObject({ key: stagingKey });
-      } catch {
-        // Staging lifecycle expiration cleans up any orphaned staging object.
+      if (input.deleteStaging !== false) {
+        try {
+          await this.deleteObject({ key: stagingKey });
+        } catch {
+          // Staging lifecycle expiration cleans up any orphaned staging object.
+        }
       }
 
       return {
         storageKey: finalKey,
         storageVersionId: head.versionId ?? versionId ?? null,
         etag: head.etag ?? etag,
-        byteSize,
+        byteSize: head.byteSize,
       };
     },
 

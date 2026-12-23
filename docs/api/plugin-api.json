@@ -1044,6 +1044,7 @@
         "studio.connection.get",
         "studio.connection.list",
         "studio.connection.update",
+        "studio.destination.get",
         "studio.destination.list",
         "studio.destination.update",
         "studio.draft.asset.attach",
@@ -103330,6 +103331,246 @@
       },
       "permission": "studio:manage"
     },
+    "studio.destination.get": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "avatarUrl": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "canonicalPlatformAccountId": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "capabilities": {
+            "additionalProperties": false,
+            "properties": {
+              "maxAssets": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "maxTextLength": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "maxVideoBytes": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "requiresPublicMediaUrl": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supportsCarousel": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supportsImages": {
+                "default": true,
+                "type": "boolean"
+              },
+              "supportsSchedulingInProvider": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supportsText": {
+                "default": true,
+                "type": "boolean"
+              },
+              "supportsVideo": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "maxAssets",
+              "maxTextLength",
+              "maxVideoBytes",
+              "requiresPublicMediaUrl",
+              "supportsCarousel",
+              "supportsImages",
+              "supportsSchedulingInProvider",
+              "supportsText",
+              "supportsVideo"
+            ],
+            "type": "object"
+          },
+          "connectionId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+            "type": "string"
+          },
+          "displayName": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "dryRunOnly": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "externalChannelId": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "handle": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "identityConfidence": {
+            "enum": [
+              "verified",
+              "inferred",
+              "unverified"
+            ],
+            "type": "string"
+          },
+          "provider": {
+            "enum": [
+              "webhook",
+              "buffer",
+              "youtube",
+              "meta",
+              "linkedin",
+              "tiktok",
+              "x"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "archived",
+              "error"
+            ],
+            "type": "string"
+          },
+          "targetPlatform": {
+            "enum": [
+              "youtube",
+              "instagram",
+              "facebook",
+              "linkedin",
+              "tiktok",
+              "x",
+              "webhook",
+              "custom"
+            ],
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "avatarUrl",
+          "canonicalPlatformAccountId",
+          "capabilities",
+          "connectionId",
+          "createdAt",
+          "displayName",
+          "dryRunOnly",
+          "enabled",
+          "externalChannelId",
+          "handle",
+          "id",
+          "identityConfidence",
+          "provider",
+          "status",
+          "targetPlatform",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "studio:read"
+    },
     "studio.destination.list": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -108959,9 +109200,6 @@
                   "hook": {
                     "type": "string"
                   },
-                  "notes": {
-                    "type": "string"
-                  },
                   "sections": {
                     "default": [],
                     "items": {
@@ -108991,6 +109229,10 @@
                 "exclusiveMinimum": 0,
                 "maximum": 9007199254740991,
                 "type": "integer"
+              },
+              "dryRunOnly": {
+                "default": false,
+                "type": "boolean"
               },
               "format": {
                 "type": "string"
@@ -109079,6 +109321,7 @@
               "channel",
               "draftId",
               "draftVersion",
+              "dryRunOnly",
               "format",
               "platformOptions",
               "title",
@@ -109188,6 +109431,7 @@
               "pending_approval",
               "queued",
               "scheduled",
+              "scheduled_in_provider",
               "dispatching",
               "processing",
               "published",
@@ -109564,9 +109808,6 @@
                   "hook": {
                     "type": "string"
                   },
-                  "notes": {
-                    "type": "string"
-                  },
                   "sections": {
                     "default": [],
                     "items": {
@@ -109596,6 +109837,10 @@
                 "exclusiveMinimum": 0,
                 "maximum": 9007199254740991,
                 "type": "integer"
+              },
+              "dryRunOnly": {
+                "default": false,
+                "type": "boolean"
               },
               "format": {
                 "type": "string"
@@ -109684,6 +109929,7 @@
               "channel",
               "draftId",
               "draftVersion",
+              "dryRunOnly",
               "format",
               "platformOptions",
               "title",
@@ -109793,6 +110039,7 @@
               "pending_approval",
               "queued",
               "scheduled",
+              "scheduled_in_provider",
               "dispatching",
               "processing",
               "published",
@@ -109904,6 +110151,7 @@
               "pending_approval",
               "queued",
               "scheduled",
+              "scheduled_in_provider",
               "dispatching",
               "processing",
               "published",
@@ -110221,9 +110469,6 @@
                         "hook": {
                           "type": "string"
                         },
-                        "notes": {
-                          "type": "string"
-                        },
                         "sections": {
                           "default": [],
                           "items": {
@@ -110253,6 +110498,10 @@
                       "exclusiveMinimum": 0,
                       "maximum": 9007199254740991,
                       "type": "integer"
+                    },
+                    "dryRunOnly": {
+                      "default": false,
+                      "type": "boolean"
                     },
                     "format": {
                       "type": "string"
@@ -110341,6 +110590,7 @@
                     "channel",
                     "draftId",
                     "draftVersion",
+                    "dryRunOnly",
                     "format",
                     "platformOptions",
                     "title",
@@ -110450,6 +110700,7 @@
                     "pending_approval",
                     "queued",
                     "scheduled",
+                    "scheduled_in_provider",
                     "dispatching",
                     "processing",
                     "published",
@@ -110572,6 +110823,11 @@
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
+          },
+          "expectedDraftVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
           },
           "externalKey": {
             "anyOf": [
@@ -110971,9 +111227,6 @@
                   "hook": {
                     "type": "string"
                   },
-                  "notes": {
-                    "type": "string"
-                  },
                   "sections": {
                     "default": [],
                     "items": {
@@ -111003,6 +111256,10 @@
                 "exclusiveMinimum": 0,
                 "maximum": 9007199254740991,
                 "type": "integer"
+              },
+              "dryRunOnly": {
+                "default": false,
+                "type": "boolean"
               },
               "format": {
                 "type": "string"
@@ -111091,6 +111348,7 @@
               "channel",
               "draftId",
               "draftVersion",
+              "dryRunOnly",
               "format",
               "platformOptions",
               "title",
@@ -111200,6 +111458,7 @@
               "pending_approval",
               "queued",
               "scheduled",
+              "scheduled_in_provider",
               "dispatching",
               "processing",
               "published",
@@ -111583,9 +111842,6 @@
                   "hook": {
                     "type": "string"
                   },
-                  "notes": {
-                    "type": "string"
-                  },
                   "sections": {
                     "default": [],
                     "items": {
@@ -111615,6 +111871,10 @@
                 "exclusiveMinimum": 0,
                 "maximum": 9007199254740991,
                 "type": "integer"
+              },
+              "dryRunOnly": {
+                "default": false,
+                "type": "boolean"
               },
               "format": {
                 "type": "string"
@@ -111703,6 +111963,7 @@
               "channel",
               "draftId",
               "draftVersion",
+              "dryRunOnly",
               "format",
               "platformOptions",
               "title",
@@ -111812,6 +112073,7 @@
               "pending_approval",
               "queued",
               "scheduled",
+              "scheduled_in_provider",
               "dispatching",
               "processing",
               "published",
@@ -112217,9 +112479,6 @@
                   "hook": {
                     "type": "string"
                   },
-                  "notes": {
-                    "type": "string"
-                  },
                   "sections": {
                     "default": [],
                     "items": {
@@ -112249,6 +112508,10 @@
                 "exclusiveMinimum": 0,
                 "maximum": 9007199254740991,
                 "type": "integer"
+              },
+              "dryRunOnly": {
+                "default": false,
+                "type": "boolean"
               },
               "format": {
                 "type": "string"
@@ -112337,6 +112600,7 @@
               "channel",
               "draftId",
               "draftVersion",
+              "dryRunOnly",
               "format",
               "platformOptions",
               "title",
@@ -112446,6 +112710,7 @@
               "pending_approval",
               "queued",
               "scheduled",
+              "scheduled_in_provider",
               "dispatching",
               "processing",
               "published",
@@ -177107,6 +177372,7 @@
               "pending_approval",
               "queued",
               "scheduled",
+              "scheduled_in_provider",
               "dispatching",
               "processing",
               "published",

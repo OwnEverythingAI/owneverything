@@ -288,6 +288,7 @@ export const StudioPublicationStatus = z.enum([
   "pending_approval",
   "queued",
   "scheduled",
+  "scheduled_in_provider",
   "dispatching",
   "processing",
   "published",
@@ -504,6 +505,11 @@ export type ListStudioDestinationsResult = z.infer<
   typeof ListStudioDestinationsResult
 >;
 
+export const GetStudioDestination = z.strictObject({
+  id: StudioRecordId,
+});
+export type GetStudioDestination = z.infer<typeof GetStudioDestination>;
+
 export const UpdateStudioDestination = z.strictObject({
   id: StudioRecordId,
   expectedVersion: z.number().int().positive(),
@@ -538,16 +544,18 @@ export type StudioPublicationAssetSnapshot = z.infer<
 export const StudioPublicationPayloadSnapshot = z.strictObject({
   draftId: StudioRecordId,
   draftVersion: z.number().int().positive(),
+  /** Frozen destination execution mode at preparation time (cannot silently flip Dry Run -> Live). */
+  dryRunOnly: z.boolean().default(false),
   title: z.string(),
   channel: z.string(),
   format: z.string(),
   bodyText: z.string(),
+  /** Outbound structured copy only; internal editorial notes are stripped before freezing. */
   bodyJson: z.strictObject({
     hook: z.string().optional(),
     sections: z.array(z.string()).default([]),
     cta: z.string().optional(),
     hashtags: z.array(z.string()).default([]),
-    notes: z.string().optional(),
   }),
   utmUrl: z.string().nullable(),
   assets: z.array(StudioPublicationAssetSnapshot),
@@ -607,6 +615,7 @@ export type StudioPublicationRecord = z.infer<typeof StudioPublicationRecord>;
 export const PrepareStudioPublication = z
   .strictObject({
     draftId: StudioRecordId,
+    expectedDraftVersion: z.number().int().positive().optional(),
     destinationId: StudioRecordId,
     schedulingMode: StudioSchedulingMode.default("publish_now"),
     scheduledFor: OffsetDateTime.nullable().optional(),
@@ -760,6 +769,12 @@ export type StudioPublisherAdvanceResult =
       readonly detail?: string;
     }
   | {
+      readonly outcome: "scheduled_in_provider";
+      readonly externalPostId: string | null;
+      readonly externalPostUrl: string | null;
+      readonly detail?: string;
+    }
+  | {
       readonly outcome: "requires_user_action";
       readonly externalPostId: string | null;
       readonly externalPostUrl: string | null;
@@ -810,6 +825,12 @@ export interface StudioPublisherReconcileInput {
 export type StudioPublisherReconcileResult =
   | {
       readonly outcome: "published";
+      readonly externalPostId: string | null;
+      readonly externalPostUrl: string | null;
+      readonly detail?: string;
+    }
+  | {
+      readonly outcome: "scheduled_in_provider";
       readonly externalPostId: string | null;
       readonly externalPostUrl: string | null;
       readonly detail?: string;

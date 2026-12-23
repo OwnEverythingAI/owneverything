@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import {
   BatchSupersedeStudioPublications,
   BatchSupersedeStudioPublicationsResult,
@@ -8,6 +8,7 @@ import {
   DisconnectStudioPublisherConnection,
   DiscoverStudioDestinations,
   DiscoverStudioDestinationsResult,
+  GetStudioDestination,
   GetStudioPublication,
   GetStudioPublisherConnection,
   ListStudioDestinations,
@@ -35,20 +36,23 @@ import {
   type StudioPublicationReceiptEntry,
   type StudioPublicationStatus,
   type StudioPublisherAdapter,
+  type StudioPublisherProvider,
   type StudioPublisherReconcileResult,
 } from "@owneverything/contracts";
 import {
   ActionError,
+  isSendBarrierBlocked,
   isValidIanaTimeZone,
   scrubSecrets,
+  workspaceApprovalRuntimeState,
   workspaceRole,
-  type ActionContext,
   type ActionRegistry,
   type EventBus,
   type PortRegistry,
   type PrepareOutsideTxContext,
 } from "@owneverything/core";
 import {
+  openStudioAttemptCheckpoint,
   openStudioConnectionCredentials,
   resolveStudioEncryptionKey,
   sealStudioConnectionCredentials,
@@ -65,11 +69,14 @@ import {
   studioPublisherConnections,
 } from "./schema.ts";
 import {
+  advisoryLockKey,
   readStudioAppConfig,
   requireStudioHumanOwner,
   requireStudioPublisherCaller,
   requireStudioReader,
   requireStudioWriter,
+  sanitizeExternalPostId,
+  sanitizeExternalPostUrl,
   toStudioDestinationRecord,
   toStudioPublicationRecord,
   toStudioPublisherConnectionRecord,
@@ -94,6 +101,7 @@ export function computePublicationContentFingerprint(input: {
   destinationId: string;
   pinnedExternalAccountId: string | null;
   pinnedExternalChannelId: string;
+  dryRunOnly: boolean;
   authorizationGeneration: number;
   schedulingMode: string;
   scheduledFor: string | null;
@@ -114,6 +122,110 @@ function appendReceipt(
     ...(entry.detail ? { detail: scrubSecrets(entry.detail).slice(0, 500) } : {}),
   };
   return [...existing, sanitized].slice(-50);
+}
+
+function validateProviderCredentials(
+  provider: StudioPublisherProvider,
+  credentials: Readonly<Record<string, string>>,
+): void {
+  if (Object.keys(credentials).length === 0) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "At least one credential field is required",
+    );
+  }
+  if (provider === "webhook") {
+    const signingSecret = (
+      credentials["signingSecret"] ??
+      credentials["secret"] ??
+      ""
+    ).trim();
+    if (!signingSecret) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        "Webhook publisher connection requires a non-empty signingSecret",
+      );
+    }
+  } else if (provider === "buffer") {
+    const token = (
+      credentials["apiKey"] ??
+      credentials["accessToken"] ??
+      ""
+    ).trim();
+    if (!token) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        "Buffer publisher connection requires a non-empty apiKey or accessToken",
+      );
+    }
+  }
+}
+
+function formatPlatformOptionsSummary(
+  opts: StudioPlatformOptions,
+): string | null {
+  const parts: string[] = [];
+  if (opts.bufferSchedulingType) {
+    parts.push(`bufferSchedulingType=${opts.bufferSchedulingType}`);
+  }
+  if (opts.firstComment) {
+    parts.push(`firstComment=${opts.firstComment}`);
+  }
+  if (opts.instagramCollaborators && opts.instagramCollaborators.length > 0) {
+    parts.push(`instagramCollaborators=${opts.instagramCollaborators.join(", ")}`);
+  }
+  if (opts.locationId) {
+    parts.push(`locationId=${opts.locationId}`);
+  }
+  if (opts.shareToFeed !== undefined) {
+    parts.push(`shareToFeed=${String(opts.shareToFeed)}`);
+  }
+  if (opts.youtubePrivacyStatus) {
+    parts.push(`youtubePrivacyStatus=${opts.youtubePrivacyStatus}`);
+  }
+  if (opts.youtubeCategoryId) {
+    parts.push(`youtubeCategoryId=${opts.youtubeCategoryId}`);
+  }
+  if (opts.youtubeMadeForKids !== undefined) {
+    parts.push(`youtubeMadeForKids=${String(opts.youtubeMadeForKids)}`);
+  }
+  if (opts.youtubeContainsSyntheticMedia !== undefined) {
+    parts.push(
+      `youtubeContainsSyntheticMedia=${String(opts.youtubeContainsSyntheticMedia)}`,
+    );
+  }
+  if (opts.webhookMeta && Object.keys(opts.webhookMeta).length > 0) {
+    parts.push(`webhookMeta=${JSON.stringify(opts.webhookMeta)}`);
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
+}
+
+function buildOutboundBodyPreviewText(
+  snapshot: StudioPublicationPayloadSnapshot,
+): string {
+  const blocks: string[] = [];
+  if (snapshot.bodyJson.hook?.trim()) {
+    blocks.push(`Hook:\n${snapshot.bodyJson.hook.trim()}`);
+  }
+  if (snapshot.bodyJson.sections.length > 0) {
+    blocks.push(
+      snapshot.bodyJson.sections
+        .map((s, idx) => `Section ${idx + 1}:\n${s}`)
+        .join("\n\n"),
+    );
+  }
+  const normalizedBody = snapshot.bodyText.trim();
+  const joinedSections = snapshot.bodyJson.sections.join("\n\n").trim();
+  if (normalizedBody && normalizedBody !== joinedSections) {
+    blocks.push(`Body:\n${normalizedBody}`);
+  }
+  if (snapshot.bodyJson.cta?.trim()) {
+    blocks.push(`CTA:\n${snapshot.bodyJson.cta.trim()}`);
+  }
+  if (snapshot.bodyJson.hashtags.length > 0) {
+    blocks.push(`Hashtags: ${snapshot.bodyJson.hashtags.join(" ")}`);
+  }
+  return blocks.join("\n\n");
 }
 
 async function assertPrepareHumanOwner(
@@ -193,7 +305,9 @@ export function registerStudioPublishingActions(params: {
         );
       }
       try {
-        return validateWebhookEndpointUrl(baseUrl.trim()).toString().replace(/\/+$/, "");
+        return validateWebhookEndpointUrl(baseUrl.trim())
+          .toString()
+          .replace(/\/+$/, "");
       } catch (err) {
         throw new ActionError(
           "INVALID_INPUT",
@@ -203,7 +317,9 @@ export function registerStudioPublishingActions(params: {
     }
     if (!baseUrl || !baseUrl.trim()) return null;
     try {
-      return validateWebhookEndpointUrl(baseUrl.trim()).toString().replace(/\/+$/, "");
+      return validateWebhookEndpointUrl(baseUrl.trim())
+        .toString()
+        .replace(/\/+$/, "");
     } catch (err) {
       throw new ActionError(
         "INVALID_INPUT",
@@ -213,7 +329,8 @@ export function registerStudioPublishingActions(params: {
   }
 
   // -------------------------------------------------------------------------
-  // Publisher Connections (owner-only, never agent/PersonalAI/automation)
+  // Publisher Connections (owner-only, governanceExcluded so plaintext
+  // credentials can never be persisted in workspace_approvals.input)
   // -------------------------------------------------------------------------
 
   actions.register("studio", {
@@ -223,6 +340,7 @@ export function registerStudioPublishingActions(params: {
     permission: "studio:manage",
     mutation: true,
     riskTier: "admin",
+    governanceExcluded: true,
     agentInvocable: false,
     personalAiCallable: false,
     automationCallable: false,
@@ -233,12 +351,7 @@ export function registerStudioPublishingActions(params: {
     ],
     authorize: requireStudioHumanOwner,
     validate: (input) => {
-      if (Object.keys(input.credentials).length === 0) {
-        throw new ActionError(
-          "INVALID_INPUT",
-          "At least one credential field is required",
-        );
-      }
+      validateProviderCredentials(input.provider, input.credentials);
       validateProviderBaseUrl(input.provider, input.baseUrl);
     },
     handler: async (input, ctx) => {
@@ -306,10 +419,11 @@ export function registerStudioPublishingActions(params: {
   actions.register("studio", {
     name: "studio.connection.update",
     description:
-      "Update a Studio publisher connection. Routine token refreshes bump secretVersion only; credential rotations, baseUrl changes, or account changes bump authorizationGeneration.",
+      "Update a Studio publisher connection. Manual credential replacement, baseUrl changes, or account changes always bump authorizationGeneration; token_refresh is restricted to OAuth2 connections.",
     permission: "studio:manage",
     mutation: true,
     riskTier: "admin",
+    governanceExcluded: true,
     agentInvocable: false,
     personalAiCallable: false,
     automationCallable: false,
@@ -364,10 +478,17 @@ export function registerStudioPublishingActions(params: {
       }
 
       if (input.credentials !== undefined) {
-        if (Object.keys(input.credentials).length === 0) {
+        validateProviderCredentials(current.provider, input.credentials);
+        const isOAuthConnection =
+          current.authMode === "oauth2_broker" ||
+          current.authMode === "oauth2_direct";
+        if (
+          input.credentialUpdateKind === "token_refresh" &&
+          !isOAuthConnection
+        ) {
           throw new ActionError(
             "INVALID_INPUT",
-            "credentials must contain at least one field when provided",
+            "token_refresh is only valid for OAuth2 connections; manual credential replacement rotates authorizationGeneration",
           );
         }
         const key = resolveStudioEncryptionKey(encryptionKey);
@@ -447,6 +568,7 @@ export function registerStudioPublishingActions(params: {
     permission: "studio:manage",
     mutation: true,
     riskTier: "admin",
+    governanceExcluded: true,
     agentInvocable: false,
     personalAiCallable: false,
     automationCallable: false,
@@ -537,7 +659,8 @@ export function registerStudioPublishingActions(params: {
 
   actions.register("studio", {
     name: "studio.connection.get",
-    description: "Get a Studio publisher connection summary (never exposes sealed credentials).",
+    description:
+      "Get a Studio publisher connection summary (never exposes sealed credentials).",
     permission: "studio:read",
     mutation: false,
     riskTier: "read",
@@ -564,7 +687,8 @@ export function registerStudioPublishingActions(params: {
 
   actions.register("studio", {
     name: "studio.connection.list",
-    description: "List Studio publisher connections (never exposes sealed credentials).",
+    description:
+      "List Studio publisher connections (never exposes sealed credentials).",
     permission: "studio:read",
     mutation: false,
     riskTier: "read",
@@ -606,6 +730,7 @@ export function registerStudioPublishingActions(params: {
     permission: "studio:manage",
     mutation: true,
     riskTier: "admin",
+    governanceExcluded: true,
     agentInvocable: false,
     personalAiCallable: false,
     automationCallable: false,
@@ -616,7 +741,6 @@ export function registerStudioPublishingActions(params: {
     ],
     authorize: requireStudioHumanOwner,
     prepareOutsideTx: async (input, prepCtx) => {
-      // Security gate: check live owner standing BEFORE decrypting secrets or making outbound HTTP calls.
       await assertPrepareHumanOwner(prepCtx);
       const [conn] = await prepCtx.db
         .select()
@@ -804,6 +928,33 @@ export function registerStudioPublishingActions(params: {
   // -------------------------------------------------------------------------
 
   actions.register("studio", {
+    name: "studio.destination.get",
+    description: "Get a single discovered Studio publishing destination by ID.",
+    permission: "studio:read",
+    mutation: false,
+    riskTier: "read",
+    input: GetStudioDestination,
+    output: StudioDestinationRecord,
+    authorize: requireStudioReader,
+    handler: async (input, ctx) => {
+      const [row] = await ctx.tx
+        .select()
+        .from(studioDestinations)
+        .where(
+          and(
+            eq(studioDestinations.organizationId, ctx.organizationId),
+            eq(studioDestinations.id, input.id),
+          ),
+        )
+        .limit(1);
+      if (!row) {
+        throw new ActionError("NOT_FOUND", "Studio destination not found");
+      }
+      return toStudioDestinationRecord(row);
+    },
+  });
+
+  actions.register("studio", {
     name: "studio.destination.list",
     description: "List discovered Studio publishing destinations.",
     permission: "studio:read",
@@ -849,6 +1000,7 @@ export function registerStudioPublishingActions(params: {
     permission: "studio:manage",
     mutation: true,
     riskTier: "admin",
+    governanceExcluded: true,
     agentInvocable: false,
     personalAiCallable: false,
     automationCallable: false,
@@ -918,7 +1070,7 @@ export function registerStudioPublishingActions(params: {
             id: record.id,
             connectionId: record.connectionId,
             targetPlatform: record.targetPlatform,
-            enabled: record.enabled,
+            enabled: recStatusField(record),
             dryRunOnly: record.dryRunOnly,
             status: record.status,
             version: record.version,
@@ -937,7 +1089,7 @@ export function registerStudioPublishingActions(params: {
   actions.register("studio", {
     name: "studio.publication.prepare",
     description:
-      "Freeze an immutable publication snapshot (copy, attached finalized assets, destination, and authorizationGeneration) and run adapter preflight.",
+      "Freeze an immutable publication snapshot (outbound copy without internal notes, attached finalized assets, destination, dryRunOnly mode, and authorizationGeneration) and run adapter preflight.",
     permission: "studio:write",
     mutation: true,
     riskTier: "internal_write",
@@ -961,19 +1113,14 @@ export function registerStudioPublishingActions(params: {
     },
     handler: async (input, ctx) => {
       if (input.externalKey) {
-        const [existingByKey] = await ctx.tx
-          .select()
-          .from(studioPublications)
-          .where(
-            and(
-              eq(studioPublications.organizationId, ctx.organizationId),
-              eq(studioPublications.externalKey, input.externalKey),
-            ),
-          )
-          .limit(1);
-        if (existingByKey) {
-          return toStudioPublicationRecord(existingByKey);
-        }
+        const [lockA, lockB] = advisoryLockKey(
+          "studio:pub:extkey",
+          ctx.organizationId,
+          input.externalKey,
+        );
+        await ctx.tx.execute(
+          sql`select pg_advisory_xact_lock(${lockA}, ${lockB})`,
+        );
       }
 
       const [draft] = await ctx.tx
@@ -988,6 +1135,15 @@ export function registerStudioPublishingActions(params: {
         .limit(1);
       if (!draft) {
         throw new ActionError("NOT_FOUND", "Studio draft not found");
+      }
+      if (
+        input.expectedDraftVersion !== undefined &&
+        draft.version !== input.expectedDraftVersion
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          "Studio draft changed since you opened it; save or reload before preparing a publication",
+        );
       }
       if (draft.status === "archived") {
         throw new ActionError(
@@ -1036,19 +1192,10 @@ export function registerStudioPublishingActions(params: {
       const adapter = requireAdapter(conn.provider);
       const destRecord = toStudioDestinationRecord(dest);
 
-      const attachedRows = await ctx.tx
-        .select({
-          link: studioDraftAssets,
-          asset: studioAssets,
-        })
+      // Lock referenced studio_assets rows FOR SHARE in deterministic ID order so concurrent deletes cannot race!
+      const draftLinks = await ctx.tx
+        .select()
         .from(studioDraftAssets)
-        .innerJoin(
-          studioAssets,
-          and(
-            eq(studioAssets.organizationId, studioDraftAssets.organizationId),
-            eq(studioAssets.id, studioDraftAssets.assetId),
-          ),
-        )
         .where(
           and(
             eq(studioDraftAssets.organizationId, ctx.organizationId),
@@ -1057,30 +1204,52 @@ export function registerStudioPublishingActions(params: {
         )
         .orderBy(asc(studioDraftAssets.sortOrder), asc(studioDraftAssets.createdAt));
 
+      const uniqueLinkedAssetIds = [
+        ...new Set(draftLinks.map((l) => l.assetId)),
+      ].sort();
+      const lockedAssetMap = new Map<string, typeof studioAssets.$inferSelect>();
+      if (uniqueLinkedAssetIds.length > 0) {
+        const lockedAssets = await ctx.tx
+          .select()
+          .from(studioAssets)
+          .where(
+            and(
+              eq(studioAssets.organizationId, ctx.organizationId),
+              inArray(studioAssets.id, uniqueLinkedAssetIds),
+            ),
+          )
+          .orderBy(asc(studioAssets.id))
+          .for("share");
+        for (const a of lockedAssets) {
+          lockedAssetMap.set(a.id, a);
+        }
+      }
+
       const assetSnapshots: StudioPublicationAssetSnapshot[] = [];
-      for (const row of attachedRows) {
-        if (row.asset.status !== "ready") {
+      for (const link of draftLinks) {
+        const asset = lockedAssetMap.get(link.assetId);
+        if (!asset || asset.status !== "ready") {
           throw new ActionError(
             "CONFLICT",
-            `Attached asset "${row.asset.filename}" is ${row.asset.status} and cannot be published`,
+            `Attached asset "${asset?.filename ?? link.assetId}" is ${asset?.status ?? "missing"} and cannot be published`,
           );
         }
         assetSnapshots.push({
-          assetId: row.asset.id,
-          role: row.link.role,
-          sortOrder: row.link.sortOrder,
-          altText: row.link.altText,
-          kind: row.asset.kind,
-          filename: row.asset.filename,
-          mimeType: row.asset.mimeType,
-          byteSize: Number(row.asset.byteSize),
-          sha256: row.asset.sha256,
-          storageKey: row.asset.storageKey,
-          storageVersionId: row.asset.storageVersionId,
-          etag: row.asset.etag,
-          width: row.asset.width,
-          height: row.asset.height,
-          durationMs: row.asset.durationMs,
+          assetId: asset.id,
+          role: link.role,
+          sortOrder: link.sortOrder,
+          altText: link.altText,
+          kind: asset.kind,
+          filename: asset.filename,
+          mimeType: asset.mimeType,
+          byteSize: Number(asset.byteSize),
+          sha256: asset.sha256,
+          storageKey: asset.storageKey,
+          storageVersionId: asset.storageVersionId,
+          etag: asset.etag,
+          width: asset.width,
+          height: asset.height,
+          durationMs: asset.durationMs,
         });
       }
 
@@ -1101,21 +1270,69 @@ export function registerStudioPublishingActions(params: {
         ? scheduledForDate.toISOString()
         : null;
 
+      // Strip internal editorial `notes` when freezing the outbound publication snapshot.
+      const rawBody = draft.bodyJson ?? { sections: [], hashtags: [] };
+      const outboundBodyJson = {
+        ...(rawBody.hook !== undefined ? { hook: rawBody.hook } : {}),
+        sections: rawBody.sections ?? [],
+        ...(rawBody.cta !== undefined ? { cta: rawBody.cta } : {}),
+        hashtags: rawBody.hashtags ?? [],
+      };
+
       const payloadSnapshot: StudioPublicationPayloadSnapshot =
         StudioPublicationPayloadSnapshot.parse({
           draftId: draft.id,
           draftVersion: draft.version,
+          dryRunOnly: dest.dryRunOnly,
           title: draft.title,
           channel: draft.channel,
           format: draft.format,
           bodyText: draft.bodyText,
-          bodyJson: draft.bodyJson ?? { sections: [], hashtags: [] },
+          bodyJson: outboundBodyJson,
           utmUrl: draft.utmUrl,
           assets: assetSnapshots,
           platformOptions: StudioPlatformOptions.parse(
             input.platformOptions ?? {},
           ),
         });
+
+      const contentFingerprint = computePublicationContentFingerprint({
+        destinationId: dest.id,
+        pinnedExternalAccountId: conn.externalAccountId,
+        pinnedExternalChannelId: dest.externalChannelId,
+        dryRunOnly: dest.dryRunOnly,
+        authorizationGeneration: conn.authorizationGeneration,
+        schedulingMode: input.schedulingMode,
+        scheduledFor: scheduledForIso,
+        timeZone,
+        payloadSnapshot,
+      });
+
+      if (input.externalKey) {
+        const [existingByKey] = await ctx.tx
+          .select()
+          .from(studioPublications)
+          .where(
+            and(
+              eq(studioPublications.organizationId, ctx.organizationId),
+              eq(studioPublications.externalKey, input.externalKey),
+            ),
+          )
+          .limit(1);
+        if (existingByKey) {
+          if (
+            existingByKey.status !== "canceled" &&
+            existingByKey.status !== "superseded" &&
+            existingByKey.contentFingerprint === contentFingerprint
+          ) {
+            return toStudioPublicationRecord(existingByKey);
+          }
+          throw new ActionError(
+            "CONFLICT",
+            `A publication with externalKey "${input.externalKey}" already exists in status "${existingByKey.status}" with different content or lifecycle state`,
+          );
+        }
+      }
 
       const storage = ports.get(ObjectStoragePort);
       const preflight = adapter.preflight({
@@ -1139,10 +1356,11 @@ export function registerStudioPublishingActions(params: {
         );
       }
 
-      // Duplicate destination warning when multiple routes target the same canonical platform account.
+      // Duplicate destination warning across the same destination AND sibling routes sharing canonicalPlatformAccountId.
+      const dupDestIds = new Set<string>([dest.id]);
       if (dest.canonicalPlatformAccountId) {
         const siblingDests = await ctx.tx
-          .select({ id: studioDestinations.id, displayName: studioDestinations.displayName })
+          .select({ id: studioDestinations.id })
           .from(studioDestinations)
           .where(
             and(
@@ -1152,49 +1370,45 @@ export function registerStudioPublishingActions(params: {
                 studioDestinations.canonicalPlatformAccountId,
                 dest.canonicalPlatformAccountId,
               ),
-              ne(studioDestinations.id, dest.id),
             ),
           );
-        if (siblingDests.length > 0) {
-          const siblingIds = siblingDests.map((s) => s.id);
-          const duplicatePubs = await ctx.tx
-            .select({ id: studioPublications.id })
-            .from(studioPublications)
-            .where(
-              and(
-                eq(studioPublications.organizationId, ctx.organizationId),
-                eq(studioPublications.draftId, draft.id),
-                inArray(studioPublications.destinationId, siblingIds),
-                inArray(studioPublications.status, [
-                  "prepared",
-                  "pending_approval",
-                  "queued",
-                  "scheduled",
-                  "dispatching",
-                  "processing",
-                  "published",
-                ]),
-              ),
-            )
-            .limit(1);
-          if (duplicatePubs.length > 0) {
-            warnings.push(
-              `Duplicate destination warning: this draft already targets the same canonical ${dest.targetPlatform} account via another connection.`,
-            );
-          }
-        }
+        for (const s of siblingDests) dupDestIds.add(s.id);
       }
-
-      const contentFingerprint = computePublicationContentFingerprint({
-        destinationId: dest.id,
-        pinnedExternalAccountId: conn.externalAccountId,
-        pinnedExternalChannelId: dest.externalChannelId,
-        authorizationGeneration: conn.authorizationGeneration,
-        schedulingMode: input.schedulingMode,
-        scheduledFor: scheduledForIso,
-        timeZone,
-        payloadSnapshot,
-      });
+      const duplicatePubs = await ctx.tx
+        .select({
+          id: studioPublications.id,
+          destinationId: studioPublications.destinationId,
+          status: studioPublications.status,
+        })
+        .from(studioPublications)
+        .where(
+          and(
+            eq(studioPublications.organizationId, ctx.organizationId),
+            eq(studioPublications.draftId, draft.id),
+            inArray(studioPublications.destinationId, [...dupDestIds]),
+            inArray(studioPublications.status, [
+              "prepared",
+              "pending_approval",
+              "queued",
+              "scheduled",
+              "dispatching",
+              "processing",
+              "scheduled_in_provider",
+              "requires_user_action",
+              "uncertain",
+              "published",
+            ]),
+          ),
+        )
+        .limit(1);
+      if (duplicatePubs.length > 0) {
+        const dup = duplicatePubs[0]!;
+        warnings.push(
+          dup.destinationId === dest.id
+            ? `Duplicate destination warning: this draft already has a ${dup.status} publication targeting "${dest.displayName}".`
+            : `Duplicate destination warning: this draft already has a ${dup.status} publication targeting the same canonical ${dest.targetPlatform} account via another connection.`,
+        );
+      }
 
       const id = randomUUID();
       const now = new Date();
@@ -1229,7 +1443,7 @@ export function registerStudioPublishingActions(params: {
             {
               at: now.toISOString(),
               event: "prepared",
-              detail: `Frozen snapshot v${draft.version} with ${assetSnapshots.length} asset(s)`,
+              detail: `Frozen snapshot v${draft.version} (${dest.dryRunOnly ? "dry_run" : "live"}) with ${assetSnapshots.length} asset(s)`,
             },
           ],
           warningsJson: warnings,
@@ -1292,6 +1506,7 @@ export function registerStudioPublishingActions(params: {
     externalSend: true,
     agentInvocable: true,
     personalAiCallable: true,
+    automationCallable: false,
     alwaysRequireAgentApproval: true,
     allowPolicyGrant: false,
     editableApprovalFields: [],
@@ -1339,7 +1554,8 @@ export function registerStudioPublishingActions(params: {
         destinationId: row.pub.destinationId,
         provider: row.dest.provider,
         targetPlatform: row.dest.targetPlatform,
-        dryRunOnly: row.dest.dryRunOnly,
+        dryRunOnly: snapshot.dryRunOnly,
+        destinationDryRunOnly: row.dest.dryRunOnly,
         schedulingMode: row.pub.schedulingMode,
         scheduledFor: row.pub.scheduledFor?.toISOString() ?? null,
         contentFingerprint: row.pub.contentFingerprint,
@@ -1419,54 +1635,100 @@ export function registerStudioPublishingActions(params: {
         warnings.unshift(
           `Approving will fail: destination "${dest.displayName}" is disabled.`,
         );
+      } else if (snapshot.dryRunOnly && !dest.dryRunOnly) {
+        warnings.unshift(
+          "Approving will fail: destination switched from Dry Run to Live after preparation; prepare a fresh live publication.",
+        );
+      } else if (
+        dest.externalChannelId !== pub.pinnedExternalChannelId ||
+        conn.externalAccountId !== pub.pinnedExternalAccountId
+      ) {
+        warnings.unshift(
+          "Approving will fail: destination channel or account pin changed; prepare a fresh publication.",
+        );
       }
 
       const assetList =
         snapshot.assets.length > 0
           ? snapshot.assets
-              .map((a) => `${a.filename} (${a.kind}, ${a.role})`)
+              .map(
+                (a) =>
+                  `${a.filename} (${a.kind}, ${a.role}${a.altText ? `, alt="${a.altText}"` : ""})`,
+              )
               .join(", ")
           : "Text only (no media)";
 
-      const cleanExcerpt = scrubSecrets(snapshot.bodyText);
+      const platformOptionsSummary = formatPlatformOptionsSummary(
+        snapshot.platformOptions,
+      );
+      const cleanExcerpt = scrubSecrets(buildOutboundBodyPreviewText(snapshot));
+
+      const fields: Array<{ label: string; value: string }> = [
+        {
+          label: "Destination",
+          value: `${dest.displayName} (${dest.targetPlatform} via ${dest.provider})`.slice(
+            0,
+            500,
+          ),
+        },
+        {
+          label: "Mode",
+          value: snapshot.dryRunOnly
+            ? "DRY RUN ONLY (no external post)"
+            : "LIVE PUBLISH",
+        },
+        {
+          label: "Schedule",
+          value:
+            pub.schedulingMode === "publish_now"
+              ? "Publish immediately"
+              : `${pub.schedulingMode} at ${pub.scheduledFor?.toISOString() ?? "unscheduled"} (${pub.timeZone})`,
+        },
+        {
+          label: "Title",
+          value: snapshot.title.slice(0, 500),
+        },
+        ...(snapshot.bodyJson.hook?.trim()
+          ? [{ label: "Hook", value: scrubSecrets(snapshot.bodyJson.hook.trim()).slice(0, 500) }]
+          : []),
+        ...(snapshot.bodyJson.cta?.trim()
+          ? [{ label: "CTA", value: scrubSecrets(snapshot.bodyJson.cta.trim()).slice(0, 500) }]
+          : []),
+        ...(snapshot.bodyJson.hashtags.length > 0
+          ? [
+              {
+                label: "Hashtags",
+                value: snapshot.bodyJson.hashtags.join(" ").slice(0, 500),
+              },
+            ]
+          : []),
+        ...(snapshot.utmUrl
+          ? [{ label: "UTM URL", value: snapshot.utmUrl.slice(0, 500) }]
+          : []),
+        ...(platformOptionsSummary
+          ? [
+              {
+                label: "Platform options",
+                value: scrubSecrets(platformOptionsSummary).slice(0, 500),
+              },
+            ]
+          : []),
+        {
+          label: "Media",
+          value: scrubSecrets(assetList).slice(0, 500),
+        },
+        ...(pub.batchTag
+          ? [{ label: "Batch tag", value: pub.batchTag.slice(0, 500) }]
+          : []),
+        {
+          label: "Content fingerprint",
+          value: pub.contentFingerprint.slice(0, 16),
+        },
+      ];
 
       return {
         record: { module: "studio", type: "publication", id: pub.id },
-        fields: [
-          {
-            label: "Destination",
-            value: `${dest.displayName} (${dest.targetPlatform} via ${dest.provider})`.slice(
-              0,
-              500,
-            ),
-          },
-          {
-            label: "Mode",
-            value: dest.dryRunOnly ? "DRY RUN ONLY (no external post)" : "LIVE PUBLISH",
-          },
-          {
-            label: "Schedule",
-            value:
-              pub.schedulingMode === "publish_now"
-                ? "Publish immediately"
-                : `${pub.schedulingMode} at ${pub.scheduledFor?.toISOString() ?? "unscheduled"} (${pub.timeZone})`,
-          },
-          {
-            label: "Title",
-            value: snapshot.title.slice(0, 500),
-          },
-          {
-            label: "Media",
-            value: assetList.slice(0, 500),
-          },
-          ...(pub.batchTag
-            ? [{ label: "Batch tag", value: pub.batchTag.slice(0, 500) }]
-            : []),
-          {
-            label: "Content fingerprint",
-            value: pub.contentFingerprint.slice(0, 16),
-          },
-        ],
+        fields,
         excerpt: cleanExcerpt ? cleanExcerpt.slice(0, 2000) : null,
         excerptCut: cleanExcerpt.length > 2000,
         warning: warnings.length > 0 ? warnings.join(" ") : null,
@@ -1498,26 +1760,49 @@ export function registerStudioPublishingActions(params: {
         .limit(1);
       if (!row) return null;
       const snapshot = row.pub.payloadSnapshotJson;
-      const mediaSection =
-        snapshot.assets.length > 0
-          ? `\n\nAttached media (${snapshot.assets.length}):\n` +
+      const parts: string[] = [];
+      const bodyPreview = buildOutboundBodyPreviewText(snapshot);
+      if (bodyPreview) parts.push(bodyPreview);
+      if (snapshot.utmUrl) parts.push(`UTM URL: ${snapshot.utmUrl}`);
+      const optsSummary = formatPlatformOptionsSummary(snapshot.platformOptions);
+      if (optsSummary) parts.push(`Platform options: ${optsSummary}`);
+      if (snapshot.assets.length > 0) {
+        parts.push(
+          `Attached media (${snapshot.assets.length}):\n` +
             snapshot.assets
               .map(
                 (a, idx) =>
-                  `${idx + 1}. [${a.role}] ${a.filename} (${a.mimeType}, ${a.byteSize} bytes)`,
+                  `${idx + 1}. [${a.role}] ${a.filename} (${a.mimeType}, ${a.byteSize} bytes${a.altText ? `, alt="${a.altText}"` : ""})`,
               )
-              .join("\n")
-          : "";
-      const utmSection = snapshot.utmUrl ? `\n\nUTM URL: ${snapshot.utmUrl}` : "";
+              .join("\n"),
+        );
+      }
       return {
         sender: row.dest.displayName,
         recipient: `${row.dest.targetPlatform}:${row.dest.handle ?? row.dest.externalChannelId}`,
         subject: snapshot.title,
-        body: scrubSecrets(`${snapshot.bodyText}${utmSection}${mediaSection}`),
+        body: scrubSecrets(parts.join("\n\n")),
         bodyFormat: "text",
       };
     },
     handler: async (input, ctx) => {
+      const isDelegatedCaller =
+        ctx.actor.kind === "agent" ||
+        (ctx.actor.kind === "user" &&
+          (ctx.actor.personalAi || ctx.actor.automation));
+      if (isDelegatedCaller && !ctx.approvedBy) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Delegated callers require human approval to queue external Studio publications",
+        );
+      }
+      if (!ctx.executionAuthorizationId) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Execution authorization is required to queue a Studio publication",
+        );
+      }
+
       const [current] = await ctx.tx
         .select()
         .from(studioPublications)
@@ -1583,6 +1868,21 @@ export function registerStudioPublishingActions(params: {
           "Publisher connection authorization generation changed since preparation; prepare a fresh publication",
         );
       }
+      if (
+        dest.externalChannelId !== current.pinnedExternalChannelId ||
+        conn.externalAccountId !== current.pinnedExternalAccountId
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          "Destination channel or account identity changed since preparation; prepare a fresh publication",
+        );
+      }
+      if (current.payloadSnapshotJson.dryRunOnly && !dest.dryRunOnly) {
+        throw new ActionError(
+          "CONFLICT",
+          "Destination switched from Dry Run to Live after preparation; prepare a fresh live publication",
+        );
+      }
 
       const now = new Date();
       const isFutureOeSchedule =
@@ -1608,7 +1908,7 @@ export function registerStudioPublishingActions(params: {
         .update(studioPublications)
         .set({
           status: nextStatus,
-          executionAuthorizationId: ctx.executionAuthorizationId ?? null,
+          executionAuthorizationId: ctx.executionAuthorizationId,
           approvedBy: approverId,
           nextAttemptAt,
           receiptsJson: nextReceipts,
@@ -1656,7 +1956,8 @@ export function registerStudioPublishingActions(params: {
 
   actions.register("studio", {
     name: "studio.publication.get",
-    description: "Get a Studio publication including its frozen payload snapshot and redacted receipts.",
+    description:
+      "Get a Studio publication including its frozen payload snapshot and redacted receipts.",
     permission: "studio:read",
     mutation: false,
     riskTier: "read",
@@ -1683,7 +1984,8 @@ export function registerStudioPublishingActions(params: {
 
   actions.register("studio", {
     name: "studio.publication.list",
-    description: "List Studio publications with optional draft, destination, status, and batchTag filters.",
+    description:
+      "List Studio publications with optional draft, destination, status, and batchTag filters.",
     permission: "studio:read",
     mutation: false,
     riskTier: "read",
@@ -1724,7 +2026,8 @@ export function registerStudioPublishingActions(params: {
 
   actions.register("studio", {
     name: "studio.publication.cancel",
-    description: "Cancel a prepared, queued, scheduled, or failed Studio publication before dispatch.",
+    description:
+      "Cancel a prepared, queued, scheduled, or failed Studio publication before dispatch.",
     permission: "studio:write",
     mutation: true,
     riskTier: "internal_write",
@@ -1896,10 +2199,7 @@ export function registerStudioPublishingActions(params: {
             },
             { tx: ctx.tx },
           );
-        } else if (
-          row.status !== "canceled" &&
-          row.status !== "superseded"
-        ) {
+        } else if (row.status !== "canceled" && row.status !== "superseded") {
           skippedDispatchedCount += 1;
         }
       }
@@ -1948,6 +2248,32 @@ export function registerStudioPublishingActions(params: {
       if (input.resolution !== "reconcile") return null;
       await assertPrepareHumanPublisher(prepCtx);
 
+      // Enforce send barrier and Emergency Pause BEFORE decrypting credentials or issuing outbound reconcile requests.
+      if (await isSendBarrierBlocked(prepCtx.db, prepCtx.organizationId)) {
+        throw new ActionError(
+          "CONFLICT",
+          "Workspace send barrier is active; external reconciliation is paused",
+        );
+      }
+      const [runtimeState] = await prepCtx.db
+        .select({
+          emergencyPausedAt: workspaceApprovalRuntimeState.emergencyPausedAt,
+        })
+        .from(workspaceApprovalRuntimeState)
+        .where(
+          eq(
+            workspaceApprovalRuntimeState.organizationId,
+            prepCtx.organizationId,
+          ),
+        )
+        .limit(1);
+      if (runtimeState?.emergencyPausedAt) {
+        throw new ActionError(
+          "CONFLICT",
+          "Workspace is under Emergency Pause; external reconciliation is blocked",
+        );
+      }
+
       const [row] = await prepCtx.db
         .select({
           pub: studioPublications,
@@ -1982,12 +2308,46 @@ export function registerStudioPublishingActions(params: {
       if (!row) {
         throw new ActionError("NOT_FOUND", "Studio publication not found");
       }
+      if (row.pub.version !== input.expectedVersion) {
+        throw new ActionError(
+          "CONFLICT",
+          "Studio publication changed; reload before reconciling",
+        );
+      }
       if (row.pub.status !== "uncertain") {
         throw new ActionError(
           "CONFLICT",
           `Publication is "${row.pub.status}", not uncertain`,
         );
       }
+      if (row.conn.status !== "active") {
+        throw new ActionError(
+          "CONFLICT",
+          `Publisher connection is "${row.conn.status}"; confirm manually instead of reconciling with inactive credentials`,
+        );
+      }
+      if (row.conn.authorizationGeneration !== row.pub.authorizationGeneration) {
+        throw new ActionError(
+          "CONFLICT",
+          "Publisher connection credentials or account changed since this publication was prepared; confirm manually instead of reconciling",
+        );
+      }
+      if (!row.dest.enabled || row.dest.status !== "active") {
+        throw new ActionError(
+          "CONFLICT",
+          "Target Studio destination is disabled or inactive; confirm manually instead of reconciling",
+        );
+      }
+      if (
+        row.dest.externalChannelId !== row.pub.pinnedExternalChannelId ||
+        row.conn.externalAccountId !== row.pub.pinnedExternalAccountId
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          "Destination channel or account identity changed; confirm manually instead of reconciling",
+        );
+      }
+
       const adapter = requireAdapter(row.conn.provider);
       if (!adapter.reconcile) {
         throw new ActionError(
@@ -2008,35 +2368,54 @@ export function registerStudioPublishingActions(params: {
         .orderBy(desc(studioPublicationAttempts.attemptNumber))
         .limit(1);
 
-      const key = resolveStudioEncryptionKey(encryptionKey);
-      const credentials = openStudioConnectionCredentials(
-        row.conn.credentialsEncrypted,
-        key,
-        {
-          organizationId: prepCtx.organizationId,
-          connectionId: row.conn.id,
-          secretVersion: row.conn.secretVersion,
-        },
-      );
+      let secretValues: string[] = [];
+      try {
+        const key = resolveStudioEncryptionKey(encryptionKey);
+        const credentials = openStudioConnectionCredentials(
+          row.conn.credentialsEncrypted,
+          key,
+          {
+            organizationId: prepCtx.organizationId,
+            connectionId: row.conn.id,
+            secretVersion: row.conn.secretVersion,
+          },
+        );
+        secretValues = Object.values(credentials);
+        const checkpoint = lastAttempt?.checkpointEncrypted
+          ? openStudioAttemptCheckpoint(lastAttempt.checkpointEncrypted, key, {
+              organizationId: prepCtx.organizationId,
+              publicationId: row.pub.id,
+              attemptId: lastAttempt.id,
+            })
+          : null;
 
-      const idempotencyKey =
-        lastAttempt?.idempotencyKey ?? `${row.pub.id}:attempt:1`;
-      return adapter.reconcile({
-        organizationId: prepCtx.organizationId,
-        publication: toStudioPublicationRecord(row.pub),
-        destination: toStudioDestinationRecord(row.dest),
-        connection: {
-          id: row.conn.id,
-          provider: row.conn.provider,
-          baseUrl: row.conn.baseUrl,
-          externalAccountId: row.conn.externalAccountId,
-          credentials,
-          metadata: (row.conn.metadataJson ?? {}) as Record<string, unknown>,
-        },
-        idempotencyKey,
-        checkpoint: null,
-        signal: AbortSignal.timeout(25_000),
-      });
+        const idempotencyKey =
+          lastAttempt?.idempotencyKey ?? `studio:pub:${row.pub.id}`;
+        return await adapter.reconcile({
+          organizationId: prepCtx.organizationId,
+          publication: toStudioPublicationRecord(row.pub),
+          destination: toStudioDestinationRecord(row.dest),
+          connection: {
+            id: row.conn.id,
+            provider: row.conn.provider,
+            baseUrl: row.conn.baseUrl,
+            externalAccountId: row.conn.externalAccountId,
+            credentials,
+            metadata: (row.conn.metadataJson ?? {}) as Record<string, unknown>,
+          },
+          idempotencyKey,
+          checkpoint,
+          signal: AbortSignal.timeout(25_000),
+        });
+      } catch (err) {
+        return {
+          outcome: "uncertain",
+          detail: scrubSecrets(
+            err instanceof Error ? err.message : "Reconcile request failed",
+            secretValues,
+          ).slice(0, 400),
+        };
+      }
     },
     handler: async (input, ctx) => {
       const [current] = await ctx.tx
@@ -2077,8 +2456,14 @@ export function registerStudioPublishingActions(params: {
 
       if (input.resolution === "confirm_published") {
         nextStatus = "published";
-        externalPostId = input.externalPostId ?? externalPostId;
-        externalPostUrl = input.externalPostUrl ?? externalPostUrl;
+        externalPostId =
+          input.externalPostId !== undefined
+            ? sanitizeExternalPostId(input.externalPostId)
+            : externalPostId;
+        externalPostUrl =
+          input.externalPostUrl !== undefined
+            ? sanitizeExternalPostUrl(input.externalPostUrl)
+            : externalPostUrl;
         publishedAt = now;
         lastErrorCode = null;
         lastErrorSummary = null;
@@ -2101,16 +2486,24 @@ export function registerStudioPublishingActions(params: {
         }
         if (reconciled.outcome === "published") {
           nextStatus = "published";
-          externalPostId = reconciled.externalPostId;
-          externalPostUrl = reconciled.externalPostUrl;
+          externalPostId = sanitizeExternalPostId(reconciled.externalPostId);
+          externalPostUrl = sanitizeExternalPostUrl(reconciled.externalPostUrl);
           publishedAt = now;
           lastErrorCode = null;
           lastErrorSummary = null;
           receiptDetail = reconciled.detail ?? "Reconciled as published";
+        } else if (reconciled.outcome === "scheduled_in_provider") {
+          nextStatus = "scheduled_in_provider";
+          externalPostId = sanitizeExternalPostId(reconciled.externalPostId);
+          externalPostUrl = sanitizeExternalPostUrl(reconciled.externalPostUrl);
+          lastErrorCode = null;
+          lastErrorSummary = null;
+          receiptDetail =
+            reconciled.detail ?? "Reconciled as scheduled in remote publisher";
         } else if (reconciled.outcome === "requires_user_action") {
           nextStatus = "requires_user_action";
-          externalPostId = reconciled.externalPostId;
-          externalPostUrl = reconciled.externalPostUrl;
+          externalPostId = sanitizeExternalPostId(reconciled.externalPostId);
+          externalPostUrl = sanitizeExternalPostUrl(reconciled.externalPostUrl);
           lastErrorCode = null;
           lastErrorSummary = null;
           receiptDetail = reconciled.detail;
@@ -2205,4 +2598,8 @@ export function registerStudioPublishingActions(params: {
       return record;
     },
   });
+}
+
+function recStatusField(record: StudioDestinationRecord): boolean {
+  return record.enabled;
 }

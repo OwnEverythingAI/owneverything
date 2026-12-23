@@ -26,7 +26,6 @@ import {
   ActionError,
   isManagedAgent,
   requireManagedAgent,
-  requireWorkspaceMember,
   workspaceRole,
   type ActionContext,
   type ActionRegistry,
@@ -58,13 +57,15 @@ const PREVIEW_EXPIRY_SECONDS = 15 * 60;
 const MAX_PENDING_UPLOADS_PER_ORG = 25;
 const DEFAULT_MAX_WORKSPACE_STORAGE_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 
-const ACTIVE_PUBLICATION_STATUSES: readonly StudioPublicationStatus[] = [
+export const ACTIVE_PUBLICATION_STATUSES: readonly StudioPublicationStatus[] = [
   "prepared",
   "pending_approval",
   "queued",
   "scheduled",
+  "scheduled_in_provider",
   "dispatching",
   "processing",
+  "requires_user_action",
   "uncertain",
 ];
 
@@ -118,12 +119,14 @@ async function assertPrepareWriterEligible(
 
 interface PreparedCompleteUpload {
   readonly assetId: string;
+  readonly stagingKey: string;
   readonly finalKey: string;
   readonly storageVersionId: string | null;
   readonly etag: string | null;
   readonly byteSize: number;
   readonly sniffedWidth: number | null;
   readonly sniffedHeight: number | null;
+  readonly promotedNow: boolean;
 }
 
 export function registerStudioAssetActions(params: {
@@ -189,6 +192,13 @@ export function registerStudioAssetActions(params: {
       const spec = lookupAllowedMime(input.mimeType)!;
       const now = new Date();
 
+      // Serialize per-organization quota & pending-upload concurrency reservations.
+      if (typeof (ctx.tx as { execute?: unknown }).execute === "function") {
+        await ctx.tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${`studio-assets:${ctx.organizationId}`}, 0))`,
+        );
+      }
+
       const [pendingAgg] = await ctx.tx
         .select({
           count: sql<number>`count(*)::int`,
@@ -198,10 +208,7 @@ export function registerStudioAssetActions(params: {
           and(
             eq(studioAssets.organizationId, ctx.organizationId),
             eq(studioAssets.status, "pending"),
-            or(
-              isNull(studioAssets.expiresAt),
-              gt(studioAssets.expiresAt, now),
-            ),
+            or(isNull(studioAssets.expiresAt), gt(studioAssets.expiresAt, now)),
           ),
         );
       if (Number(pendingAgg?.count ?? 0) >= MAX_PENDING_UPLOADS_PER_ORG) {
@@ -222,7 +229,10 @@ export function registerStudioAssetActions(params: {
             ne(studioAssets.status, "deleted"),
           ),
         );
-      if (Number(usageAgg?.totalBytes ?? 0) + input.byteSize > maxWorkspaceStorageBytes) {
+      if (
+        Number(usageAgg?.totalBytes ?? 0) + input.byteSize >
+        maxWorkspaceStorageBytes
+      ) {
         throw new ActionError(
           "CONFLICT",
           "Workspace Studio media storage quota exceeded",
@@ -231,7 +241,8 @@ export function registerStudioAssetActions(params: {
 
       const assetId = randomUUID();
       const uploadId = randomUUID();
-      const stagingKey = `${ctx.organizationId}/studio/uploads/${uploadId}`;
+      // Opaque ADR 0102 staging key (never leaks organizationId in signed URLs).
+      const stagingKey = `uploads/${uploadId}`;
       const expiresAt = new Date(now.getTime() + UPLOAD_EXPIRY_SECONDS * 1000);
 
       const presigned = await storage.createPresignedPut({
@@ -407,24 +418,46 @@ export function registerStudioAssetActions(params: {
         );
       }
 
-      const revisionId = randomUUID();
-      const finalKey = `${prepCtx.organizationId}/studio/assets/${row.id}/${revisionId}`;
+      // Deterministic opaque ADR 0102 final key; retain staging until DB commit!
+      const finalKey = `assets/${row.id}/v${row.version}`;
+      const existingFinal = await storage.headObject({ key: finalKey });
+      if (
+        existingFinal.exists &&
+        existingFinal.byteSize === Number(row.byteSize)
+      ) {
+        return {
+          assetId: row.id,
+          stagingKey: row.storageKey,
+          finalKey,
+          storageVersionId: existingFinal.versionId,
+          etag: existingFinal.etag,
+          byteSize: existingFinal.byteSize,
+          sniffedWidth: verified.width,
+          sniffedHeight: verified.height,
+          promotedNow: false,
+        };
+      }
+
       const finalized = await storage.finalizeUpload({
         stagingKey: row.storageKey,
         finalKey,
         contentType: row.mimeType,
         expectedSha256Hex: row.sha256,
         expectedByteSize: Number(row.byteSize),
+        expectedSourceEtag: readRes.etag ?? head.etag,
+        deleteStaging: false,
       });
 
       return {
         assetId: row.id,
+        stagingKey: row.storageKey,
         finalKey: finalized.storageKey,
         storageVersionId: finalized.storageVersionId,
         etag: finalized.etag,
         byteSize: finalized.byteSize,
         sniffedWidth: verified.width,
         sniffedHeight: verified.height,
+        promotedNow: true,
       };
     },
     handler: async (input, ctx) => {
@@ -437,14 +470,17 @@ export function registerStudioAssetActions(params: {
         );
       }
 
-      const cleanupOrphanFinalized = () => {
-        void storage
-          .deleteObject({
-            key: prep.finalKey,
-            versionId: prep.storageVersionId,
-          })
-          .catch(() => {});
-      };
+      // Clean up promoted copy on any transaction abort/rollback (staging remains intact!).
+      if (prep.promotedNow && ctx.onAbort) {
+        ctx.onAbort(async () => {
+          await storage
+            .deleteObject({
+              key: prep.finalKey,
+              versionId: prep.storageVersionId,
+            })
+            .catch(() => {});
+        });
+      }
 
       const [current] = await ctx.tx
         .select()
@@ -457,14 +493,12 @@ export function registerStudioAssetActions(params: {
         )
         .for("update");
       if (!current) {
-        cleanupOrphanFinalized();
         throw new ActionError("NOT_FOUND", "Studio asset not found");
       }
       if (
         current.version !== input.expectedVersion ||
         current.status !== "pending"
       ) {
-        cleanupOrphanFinalized();
         throw new ActionError(
           "CONFLICT",
           "Studio asset changed while finalizing upload",
@@ -472,6 +506,14 @@ export function registerStudioAssetActions(params: {
       }
 
       const now = new Date();
+      // Always prefer server-sniffed dimensions over untrusted caller-supplied values.
+      const resolvedWidth =
+        prep.sniffedWidth ??
+        (input.width !== undefined ? input.width : current.width);
+      const resolvedHeight =
+        prep.sniffedHeight ??
+        (input.height !== undefined ? input.height : current.height);
+
       const [updated] = await ctx.tx
         .update(studioAssets)
         .set({
@@ -479,14 +521,8 @@ export function registerStudioAssetActions(params: {
           storageVersionId: prep.storageVersionId,
           etag: prep.etag,
           byteSize: prep.byteSize,
-          width:
-            input.width !== undefined
-              ? input.width
-              : (prep.sniffedWidth ?? current.width),
-          height:
-            input.height !== undefined
-              ? input.height
-              : (prep.sniffedHeight ?? current.height),
+          width: resolvedWidth,
+          height: resolvedHeight,
           durationMs:
             input.durationMs !== undefined
               ? input.durationMs
@@ -510,11 +546,18 @@ export function registerStudioAssetActions(params: {
         .returning();
 
       if (!updated) {
-        cleanupOrphanFinalized();
         throw new ActionError(
           "CONFLICT",
           "Studio asset changed while finalizing upload",
         );
+      }
+
+      // Delete staging strictly AFTER transaction commits!
+      if (ctx.onCommit) {
+        const stagingKey = prep.stagingKey;
+        ctx.onCommit(async () => {
+          await storage.deleteObject({ key: stagingKey }).catch(() => {});
+        });
       }
 
       const record = toStudioAssetRecord(updated);
@@ -775,7 +818,8 @@ export function registerStudioAssetActions(params: {
 
   actions.register("studio", {
     name: "studio.draft.asset.attach",
-    description: "Attach a finalized Studio media asset to a draft with a role and sort order.",
+    description:
+      "Attach a finalized Studio media asset to a draft with a role and sort order.",
     permission: "studio:write",
     mutation: true,
     riskTier: "internal_write",
@@ -798,11 +842,12 @@ export function registerStudioAssetActions(params: {
             eq(studioDrafts.id, input.draftId),
           ),
         )
-        .limit(1);
+        .for("share");
       if (!draft) {
         throw new ActionError("NOT_FOUND", "Studio draft not found");
       }
 
+      // Lock asset FOR SHARE to prevent racing with concurrent studio.asset.delete.
       const [asset] = await ctx.tx
         .select()
         .from(studioAssets)
@@ -812,7 +857,7 @@ export function registerStudioAssetActions(params: {
             eq(studioAssets.id, input.assetId),
           ),
         )
-        .limit(1);
+        .for("share");
       if (!asset || asset.status !== "ready") {
         throw new ActionError(
           "CONFLICT",
@@ -922,7 +967,8 @@ export function registerStudioAssetActions(params: {
 
   actions.register("studio", {
     name: "studio.draft.asset.reorder",
-    description: "Reorder or update roles/alt text of assets attached to a draft.",
+    description:
+      "Reorder or update roles/alt text of assets attached to a draft.",
     permission: "studio:write",
     mutation: true,
     riskTier: "internal_write",
@@ -979,7 +1025,8 @@ export function registerStudioAssetActions(params: {
 
   actions.register("studio", {
     name: "studio.draft.asset.list",
-    description: "List media assets attached to a Studio draft in display order.",
+    description:
+      "List media assets attached to a Studio draft in display order.",
     permission: "studio:read",
     mutation: false,
     riskTier: "read",
@@ -1015,6 +1062,3 @@ export function registerStudioAssetActions(params: {
     },
   });
 }
-
-// Keep unused imports clean if needed in future helpers.
-export { requireWorkspaceMember };
