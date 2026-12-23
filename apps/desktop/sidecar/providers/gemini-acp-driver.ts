@@ -382,7 +382,10 @@ export type StartGeminiAcpSessionParams = StartDriverSessionParams & {
   readonly fallbackHistorySummary?: string | null;
 };
 
-type AcpDriverErrorCode = DriverErrorCode | "RESUME_FAILED";
+type AcpDriverErrorCode =
+  | DriverErrorCode
+  | "RESUME_FAILED"
+  | "MULTI_ROOT_REQUIRES_WORKTREE";
 
 function makeDriverError(
   code: AcpDriverErrorCode,
@@ -873,6 +876,7 @@ export class GeminiAcpDriver implements ProviderDriver {
       supportedApprovalModes: ["standard", "accept-edits", "full-access"],
       supportsReferenceRepos: true,
       maxWritableRoots: 1,
+      supportsAdditionalWritableRoots: false,
       referenceIsolation: "host-mediated",
       shellSandboxEnforced: false,
       streaming: true,
@@ -2422,6 +2426,35 @@ export class GeminiAcpDriver implements ProviderDriver {
               ]
             : [];
 
+        const extraAcpDirs = (params.writableRoots ?? [])
+          .filter(
+            (r) =>
+              typeof r === "string" &&
+              r.trim().length > 0 &&
+              path.resolve(r) !== path.resolve(params.cwd),
+          );
+        const supportsAdditionalDirs = Boolean(
+          (
+            initRes.agentCapabilities as
+              | {
+                  readonly sessionCapabilities?: {
+                    readonly additionalDirectories?: unknown;
+                  };
+                }
+              | undefined
+          )?.sessionCapabilities?.additionalDirectories,
+        );
+        if (extraAcpDirs.length > 0 && !supportsAdditionalDirs) {
+          throw makeDriverError(
+            "MULTI_ROOT_REQUIRES_WORKTREE",
+            `${this.#kind} ACP agent does not advertise sessionCapabilities.additionalDirectories for scattered multi-root checkouts; switch to isolated Git worktrees`,
+          );
+        }
+        const extraSessionFields =
+          extraAcpDirs.length > 0 && supportsAdditionalDirs
+            ? { additionalDirectories: extraAcpDirs }
+            : {};
+
         let initialSessionResp: unknown = null;
         if (params.remoteSessionId) {
           if (initRes.agentCapabilities?.loadSession) {
@@ -2431,6 +2464,7 @@ export class GeminiAcpDriver implements ProviderDriver {
                   sessionId: params.remoteSessionId,
                   cwd: params.cwd,
                   mcpServers,
+                  ...extraSessionFields,
                 }),
                 "loadSession",
               );
@@ -2451,6 +2485,7 @@ export class GeminiAcpDriver implements ProviderDriver {
                 connection.newSession({
                   cwd: params.cwd,
                   mcpServers,
+                  ...extraSessionFields,
                 }),
                 "newSession",
               );
@@ -2467,6 +2502,7 @@ export class GeminiAcpDriver implements ProviderDriver {
               connection.newSession({
                 cwd: params.cwd,
                 mcpServers,
+                ...extraSessionFields,
               }),
               "newSession",
             );
@@ -2478,6 +2514,7 @@ export class GeminiAcpDriver implements ProviderDriver {
             connection.newSession({
               cwd: params.cwd,
               mcpServers,
+              ...extraSessionFields,
             }),
             "newSession",
           );

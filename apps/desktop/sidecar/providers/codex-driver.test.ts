@@ -2327,7 +2327,8 @@ rl.on("line", (line) => {
 
     const driver = new CodexDriver({ sourceCodexHome: path.join(base, "none") });
     assert.equal(driver.capabilities.supportsReferenceRepos, true);
-    assert.equal(driver.capabilities.maxWritableRoots, 1);
+    assert.equal(driver.capabilities.maxWritableRoots, 10);
+    assert.equal(driver.capabilities.supportsAdditionalWritableRoots, true);
     assert.equal(driver.capabilities.referenceIsolation, "host-mediated");
     assert.equal(driver.capabilities.shellSandboxEnforced, true);
 

@@ -2745,6 +2745,7 @@ rl.on("line", (line) => {
     for (const drv of [agyDriver, geminiDriver]) {
       assert.equal(drv.capabilities.supportsReferenceRepos, true);
       assert.equal(drv.capabilities.maxWritableRoots, 1);
+      assert.equal(drv.capabilities.supportsAdditionalWritableRoots, false);
       assert.equal(drv.capabilities.referenceIsolation, "host-mediated");
       assert.equal(drv.capabilities.shellSandboxEnforced, false);
     }

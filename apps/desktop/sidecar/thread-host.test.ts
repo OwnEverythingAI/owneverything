@@ -8862,4 +8862,234 @@ rl.on("line", async (line) => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("ADR 0101 Phase 4: scattered multi-root pre-persistence gate, driver writableRoots propagation, and multi-repo/environmentId subthreads", async () => {
+    const tmp = makeTempDir("oe-adr0101-p4-");
+    const appDataDir = path.join(tmp, "appdata");
+    fs.mkdirSync(appDataDir, { recursive: true });
+    const repoA = path.join(tmp, "service-a");
+    const repoB = path.join(tmp, "service-b");
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+
+    for (const dir of [repoA, repoB]) {
+      execFileSync("git", ["init", "-b", "main"], { cwd: dir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir });
+      fs.writeFileSync(path.join(dir, "README.md"), `# ${path.basename(dir)}\n`);
+      execFileSync("git", ["add", "README.md"], { cwd: dir });
+      execFileSync("git", ["commit", "-m", "initial"], { cwd: dir });
+    }
+
+    const startedSessions: Array<{
+      readonly providerId: string;
+      readonly cwd: string;
+      readonly writableRoots?: readonly string[];
+    }> = [];
+    const multiDriver = new FakeDriver({
+      id: "multi-prov",
+      maxWritableRoots: 10,
+      supportsAdditionalWritableRoots: true,
+    });
+    const origMultiStart = multiDriver.startOrResumeSession.bind(multiDriver);
+    multiDriver.startOrResumeSession = async (p, emit) => {
+      startedSessions.push({
+        providerId: "multi-prov",
+        cwd: p.cwd,
+        ...(p.writableRoots ? { writableRoots: p.writableRoots } : {}),
+      });
+      return origMultiStart(p, emit);
+    };
+
+    const singleRootDriver = new FakeDriver({
+      id: "single-only",
+      maxWritableRoots: 1,
+      supportsAdditionalWritableRoots: false,
+    });
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(tmp, "threads.sqlite"),
+    });
+    let host: ThreadHost | null = null;
+    try {
+      await store.upsertConnection({
+        id: "local",
+        kind: "local",
+        name: "Local",
+        baseUrl: "http://127.0.0.1:0",
+        installationId: "local",
+        memberId: "local-owner",
+        memberRole: "owner",
+        status: "connected",
+        generation: 1,
+        updatedAt: new Date().toISOString(),
+      });
+      host = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [multiDriver, singleRootDriver],
+        defaultProviderId: "multi-prov",
+        grantedFolders: [tmp],
+      });
+      await host.reconcileOnBoot();
+
+      const regA = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoA,
+      });
+      const regB = await host.registerLocalRepository({
+        workspaceConnectionId: "local",
+        folderPath: repoB,
+      });
+
+      // 1. Pre-persistence gate: single-only provider rejects scattered direct-checkout createAndSend
+      //    with MULTI_ROOT_REQUIRES_WORKTREE and creates ZERO orphaned threads in SQLite!
+      const threadsBefore = await host.listThreads({ workspaceConnectionId: "local" });
+      await assert.rejects(
+        () =>
+          host!.createAndSend({
+            clientRequestId: "cr-multi-fail",
+            workspaceConnectionId: "local",
+            providerId: "single-only",
+            text: "edit both repos",
+            environmentKind: "granted-folder",
+            localApprovalMode: "accept-edits",
+            environmentSelection: {
+              mode: "repos",
+              primaryRepositoryId: regA.repository!.id,
+              writableRepositoryIds: [regA.repository!.id, regB.repository!.id],
+              referenceRepositoryIds: [],
+              worktree: false,
+            },
+            confirmEscalation: true,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError &&
+          err.code === "MULTI_ROOT_REQUIRES_WORKTREE",
+      );
+      const threadsAfter = await host.listThreads({ workspaceConnectionId: "local" });
+      assert.equal(threadsAfter.length, threadsBefore.length);
+
+      // 2. Same single-only provider SUCCEEDS with coordinated worktree bundle (1 bundle cwd!)
+      const wtCreated = await host.createAndSend({
+        clientRequestId: "cr-multi-wt-ok",
+        workspaceConnectionId: "local",
+        providerId: "multi-prov",
+        text: "[chunks:bundle ok]",
+        environmentKind: "git-worktree",
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regA.repository!.id,
+          writableRepositoryIds: [regA.repository!.id, regB.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: true,
+        },
+        confirmEscalation: true,
+      });
+      await waitUntil(
+        async () =>
+          (await host!.getThreadSnapshot(wtCreated.thread.id)).turns[0]
+            ?.status === "completed",
+      );
+      const bundleStart = startedSessions.find((s) =>
+        s.cwd.includes(`${path.sep}worktree-bundles${path.sep}`),
+      );
+      assert.ok(bundleStart);
+      assert.equal(bundleStart.writableRoots?.length, 2);
+      assert.ok(
+        bundleStart.writableRoots!.every((r) => r.startsWith(`${bundleStart.cwd}${path.sep}`)),
+      );
+
+      // 3. Scattered direct checkouts on multi-prov pass both real paths in writableRoots
+      const scattered = await host.createAndSend({
+        clientRequestId: "cr-scattered-ok",
+        workspaceConnectionId: "local",
+        providerId: "multi-prov",
+        text: "[chunks:scattered ok]",
+        environmentKind: "granted-folder",
+        localApprovalMode: "accept-edits",
+        environmentSelection: {
+          mode: "repos",
+          primaryRepositoryId: regA.repository!.id,
+          writableRepositoryIds: [regA.repository!.id, regB.repository!.id],
+          referenceRepositoryIds: [],
+          worktree: false,
+        },
+        confirmEscalation: true,
+      });
+      await waitUntil(
+        async () =>
+          (await host!.getThreadSnapshot(scattered.thread.id)).turns[0]
+            ?.status === "completed",
+      );
+      const scatteredStart = startedSessions.find(
+        (s) => s.cwd === fs.realpathSync(repoA),
+      );
+      assert.deepEqual(scatteredStart?.writableRoots, [
+        fs.realpathSync(repoA),
+        fs.realpathSync(repoB),
+      ]);
+
+      // 4. Multi-repo & environmentId subthreads + conflict rejection
+      const parent = await host.createThread({
+        workspaceConnectionId: "local",
+        title: "Lead Parent",
+      });
+      const savedEnv = await host.createWorkspaceEnvironment({
+        workspaceConnectionId: "local",
+        name: "Dual Service Stack",
+        runtimeKind: "git-worktree",
+        primaryRepositoryId: regA.repository!.id,
+        writableRepositoryIds: [regA.repository!.id, regB.repository!.id],
+        referenceRepositoryIds: [],
+        defaultLocalApprovalMode: "standard",
+        maxLocalApprovalMode: "accept-edits",
+      });
+
+      // Conflicting environmentId + repositoryId is rejected
+      await assert.rejects(
+        () =>
+          host!.spawnChildThread({
+            parentThreadId: parent.thread.id,
+            confirmEscalation: true,
+            spec: {
+              clientRequestId: "sub-conflict-1",
+              title: "Bad conflict",
+              prompt: "do stuff",
+              environmentId: savedEnv.environment.id,
+              repositoryId: regA.repository!.id,
+            },
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ENVIRONMENT",
+      );
+
+      // Spawning child via environmentId creates a coordinated 2-repo bundle child thread
+      const envChild = await host.spawnChildThread({
+        parentThreadId: parent.thread.id,
+        confirmEscalation: true,
+        spec: {
+          clientRequestId: "sub-env-multi",
+          title: "Cross-service migration",
+          prompt: "[chunks:child done]",
+          environmentId: savedEnv.environment.id,
+        },
+      });
+      assert.equal(envChild.thread.environmentKind, "git-worktree");
+      assert.equal(
+        (envChild.thread.environmentRoots ?? []).filter((r) => r.worktreePath !== null).length,
+        2,
+      );
+      await waitUntil(
+        async () =>
+          (await host!.getThreadSnapshot(envChild.thread.id)).turns[0]
+            ?.status === "completed",
+      );
+    } finally {
+      await host?.close();
+      await store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

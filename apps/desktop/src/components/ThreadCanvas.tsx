@@ -593,12 +593,15 @@ export interface SuggestedSubthreadItem {
   readonly title: string;
   readonly description: string;
   readonly prompt?: string;
+  readonly environmentId?: string | null;
   readonly repositoryId?: string | null;
+  readonly writableRepositoryIds?: readonly string[];
   readonly repoTag?: string | null;
   readonly repoName?: string | null;
   readonly useWorktree?: boolean;
   readonly branchName?: string | null;
   readonly baseRef?: string | null;
+  readonly baseRefsByRepositoryId?: Readonly<Record<string, string>>;
   readonly referenceRepositoryIds?: readonly string[];
   readonly task?: string | null;
   readonly project?: string | null;
@@ -679,14 +682,44 @@ export function buildConfirmedChildBatchSpecs(params: {
       repoTag: item.repoTag,
       repoName: item.repoName,
     });
-    const resolvedRepoId =
+    const rawWritableIds = (item.writableRepositoryIds ?? [])
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+    const resolvedPrimaryId =
       matchedRepo?.repository.id ??
-      (item.repositoryId ? item.repositoryId : null);
-    const hasWritableRepo = Boolean(resolvedRepoId);
+      (item.repositoryId ? item.repositoryId : null) ??
+      rawWritableIds[0] ??
+      null;
+    const resolvedWritableIds =
+      rawWritableIds.length > 0
+        ? Array.from(
+            new Set(
+              resolvedPrimaryId
+                ? [resolvedPrimaryId, ...rawWritableIds]
+                : rawWritableIds,
+            ),
+          )
+        : resolvedPrimaryId
+          ? [resolvedPrimaryId]
+          : [];
+    const writableEntries = resolvedWritableIds
+      .map((id) =>
+        workspaceRepositories.find((r) => r.repository.id === id) ?? null,
+      )
+      .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r));
+    const hasWritableRepo =
+      resolvedWritableIds.length > 0 || Boolean(item.environmentId);
+    const worktreeEligible =
+      writableEntries.length > 0
+        ? writableEntries.every(
+            (e) =>
+              e.repository.kind === "git" ||
+              (e.repository.kind === "folder" &&
+                (e.nestedRepositoryIds?.length ?? 0) > 0),
+          )
+        : true;
     const useWorktree = Boolean(
-      hasWritableRepo &&
-        (matchedRepo ? matchedRepo.repository.kind === "git" : true) &&
-        (item.useWorktree ?? true),
+      hasWritableRepo && worktreeEligible && (item.useWorktree ?? true),
     );
     const clampedMode = hasWritableRepo
       ? clampChildBatchApprovalMode(item.localApprovalMode)
@@ -695,13 +728,21 @@ export function buildConfirmedChildBatchSpecs(params: {
       typeof item.providerId === "string" && item.providerId.trim()
         ? item.providerId.trim()
         : (defaultProviderId ?? undefined);
+    const writableSet = new Set(resolvedWritableIds);
 
     specs.push({
       clientRequestId: `${safeBatchPrefix || "batch"}-${idx}-${(item.id ?? "sub").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 20)}`,
       title: item.title.trim() || `Subthread ${idx + 1}`,
       prompt: (item.prompt ?? item.description ?? item.title).trim(),
       ...(providerId ? { providerId } : {}),
-      ...(resolvedRepoId ? { repositoryId: resolvedRepoId } : {}),
+      ...(item.environmentId
+        ? { environmentId: item.environmentId }
+        : {
+            ...(resolvedPrimaryId ? { repositoryId: resolvedPrimaryId } : {}),
+            ...(resolvedWritableIds.length > 1
+              ? { writableRepositoryIds: resolvedWritableIds }
+              : {}),
+          }),
       useWorktree,
       ...(useWorktree && item.branchName?.trim()
         ? { branchName: item.branchName.trim() }
@@ -709,10 +750,15 @@ export function buildConfirmedChildBatchSpecs(params: {
       ...(useWorktree && item.baseRef?.trim()
         ? { baseRef: item.baseRef.trim() }
         : {}),
-      ...(item.referenceRepositoryIds && item.referenceRepositoryIds.length > 0
+      ...(useWorktree && item.baseRefsByRepositoryId
+        ? { baseRefsByRepositoryId: item.baseRefsByRepositoryId }
+        : {}),
+      ...(!item.environmentId &&
+      item.referenceRepositoryIds &&
+      item.referenceRepositoryIds.length > 0
         ? {
             referenceRepositoryIds: item.referenceRepositoryIds.filter(
-              (id) => id !== resolvedRepoId,
+              (id) => !writableSet.has(id),
             ),
           }
         : {}),
@@ -798,8 +844,18 @@ function normalizeSuggestedItems(
       description,
       ...(typeof rec["id"] === "string" ? { id: rec["id"] } : {}),
       ...(typeof rec["prompt"] === "string" ? { prompt: rec["prompt"] } : {}),
+      ...(typeof rec["environmentId"] === "string" && rec["environmentId"].trim()
+        ? { environmentId: rec["environmentId"].trim() }
+        : {}),
       ...(typeof rec["repositoryId"] === "string"
         ? { repositoryId: rec["repositoryId"] }
+        : {}),
+      ...(Array.isArray(rec["writableRepositoryIds"])
+        ? {
+            writableRepositoryIds: rec["writableRepositoryIds"].filter(
+              (s): s is string => typeof s === "string" && s.trim().length > 0,
+            ),
+          }
         : {}),
       ...(typeof rec["repoTag"] === "string"
         ? { repoTag: rec["repoTag"] }
@@ -1533,9 +1589,26 @@ export function SuggestedSubthreadsCard({
           repoTag: item.repoTag,
           repoName: item.repoName,
         });
+        const requestedWritableIds = Array.from(
+          new Set([
+            ...(matched?.repository.id
+              ? [matched.repository.id]
+              : item.repositoryId
+                ? [item.repositoryId]
+                : []),
+            ...(item.writableRepositoryIds ?? []),
+          ]),
+        );
+        const writableLabels = requestedWritableIds.map((id) => {
+          const hit = workspaceRepositories.find((r) => r.repository.id === id);
+          return hit?.repository.name ?? id;
+        });
         const repoLabel =
-          matched?.repository.name ?? item.repoName ?? item.repoTag ?? null;
-        const hasRepo = Boolean(matched || item.repositoryId);
+          writableLabels.length > 0
+            ? writableLabels.join(", ")
+            : (matched?.repository.name ?? item.repoName ?? item.repoTag ?? null);
+        const hasRepo =
+          requestedWritableIds.length > 0 || Boolean(item.environmentId);
         const isWorktree = Boolean(
           hasRepo &&
             (matched ? matched.repository.kind === "git" : true) &&
@@ -5714,6 +5787,35 @@ export function ThreadCanvas({
                     Cancel
                   </button>
                 </>
+              )}
+            {!attachError &&
+              (sendErrorCode === "MULTI_ROOT_REQUIRES_WORKTREE" ||
+                (sendError &&
+                  /MULTI_ROOT_REQUIRES_WORKTREE/i.test(sendError))) && (
+                <button
+                  type="button"
+                  className="btn small p"
+                  disabled={isRevoked}
+                  onClick={() => {
+                    if (!thread) {
+                      const nextSel = effectiveDraftSelection
+                        ? { ...effectiveDraftSelection, worktree: true }
+                        : null;
+                      onUpdateDraftComposer?.({
+                        environmentKind: "git-worktree",
+                        useWorktree: true,
+                        ...(nextSel ? { environmentSelection: nextSel } : {}),
+                      });
+                    } else {
+                      openEnvironmentModal({
+                        forceAttach: true,
+                        useWorktree: true,
+                      });
+                    }
+                  }}
+                >
+                  Switch to isolated worktrees
+                </button>
               )}
             {thread &&
               !attachError &&

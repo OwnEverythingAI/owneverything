@@ -84,6 +84,7 @@ import {
   BUILTIN_WORKSPACE_ONLY_ENV_ID,
   LOCAL_APPROVAL_MODE_RANK,
   clampLocalApprovalMode,
+  getEnvironmentWritableRepositoryIds,
   resolveEffectiveLocalApprovalMode,
 } from "./types.ts";
 import type {
@@ -5054,6 +5055,7 @@ export class ThreadHost {
     readonly localApprovalMode?: LocalApprovalMode | undefined;
     readonly executionPolicy?: ExecutionPolicy | undefined;
     readonly hasReferenceRepos?: boolean | undefined;
+    readonly scatteredMultiRootCount?: number | undefined;
     readonly namedEnvironment?: WorkspaceEnvironment | null | undefined;
     readonly confirmEscalation?: boolean | undefined;
     readonly existing?: {
@@ -5166,6 +5168,20 @@ export class ThreadHost {
           "UNSUPPORTED_PROFILE",
           `Provider '${params.providerId}' does not support reference repositories`,
         );
+      }
+      if (
+        environmentKind === "granted-folder" &&
+        (params.scatteredMultiRootCount ?? 0) > 1
+      ) {
+        const supportsMulti =
+          driver.capabilities.supportsAdditionalWritableRoots === true;
+        const maxRoots = driver.capabilities.maxWritableRoots ?? 1;
+        if (!supportsMulti || maxRoots < (params.scatteredMultiRootCount ?? 0)) {
+          throw new SidecarRpcError(
+            "MULTI_ROOT_REQUIRES_WORKTREE",
+            `Provider '${params.providerId}' does not support multiple scattered direct-checkout repositories; switch to isolated Git worktrees or use a parent folder`,
+          );
+        }
       }
     }
 
@@ -6283,6 +6299,7 @@ export class ThreadHost {
       localApprovalMode: selectedEnv.localApprovalMode,
       executionPolicy: params.executionPolicy,
       hasReferenceRepos: selectedEnv.referenceRoots.length > 0,
+      scatteredMultiRootCount: selectedEnv.writableRoots.length,
       namedEnvironment: selectedEnv.resolvedEnvironment,
       confirmEscalation: params.confirmEscalation,
     });
@@ -6579,6 +6596,193 @@ export class ThreadHost {
     return this.#spawnChildThread({ parent, conn, spec });
   }
 
+  async #normalizeSpawnChildSpec(params: {
+    readonly parent: ThreadSummary;
+    readonly conn: WorkspaceConnection;
+    readonly spec: SpawnChildThreadSpec;
+  }): Promise<{
+    readonly normalizedSpec: SpawnChildThreadSpec;
+    readonly environmentSelection: DraftEnvironmentSelection;
+    readonly effectiveApprovalMode?: LocalApprovalMode;
+  }> {
+    const { parent, conn, spec } = params;
+    const rawEnvId =
+      typeof spec.environmentId === "string" && spec.environmentId.trim()
+        ? spec.environmentId.trim()
+        : null;
+    const rawRepoId =
+      typeof spec.repositoryId === "string" && spec.repositoryId.trim()
+        ? spec.repositoryId.trim()
+        : null;
+    const rawWritableIds = Array.isArray(spec.writableRepositoryIds)
+      ? spec.writableRepositoryIds
+          .map((id) => (typeof id === "string" ? id.trim() : ""))
+          .filter((id) => id.length > 0)
+      : [];
+    const rawRefIds = Array.isArray(spec.referenceRepositoryIds)
+      ? spec.referenceRepositoryIds
+          .map((id) => (typeof id === "string" ? id.trim() : ""))
+          .filter((id) => id.length > 0)
+      : [];
+
+    if (rawEnvId) {
+      if (
+        rawRepoId !== null ||
+        rawWritableIds.length > 0 ||
+        rawRefIds.length > 0
+      ) {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          "Subthread spec cannot combine environmentId with explicit repositoryId, writableRepositoryIds, or referenceRepositoryIds",
+        );
+      }
+      const env = await this.#resolveWorkspaceEnvironmentForPrincipal({
+        workspaceConnectionId: parent.workspaceConnectionId,
+        memberId: conn.memberId,
+        environmentId: rawEnvId,
+      });
+      if (!env) {
+        throw new SidecarRpcError(
+          "NOT_FOUND",
+          `Workspace environment '${rawEnvId}' was not found or is archived`,
+        );
+      }
+      if (env.runtimeKind === "scratch") {
+        const environmentSelection: DraftEnvironmentSelection = {
+          mode: "workspace",
+          environmentId: env.id,
+          primaryRepositoryId: null,
+          writableRepositoryIds: [],
+          referenceRepositoryIds: [],
+          worktree: false,
+        };
+        return {
+          normalizedSpec: { ...spec, environmentId: env.id },
+          environmentSelection,
+        };
+      }
+      const writableIds = getEnvironmentWritableRepositoryIds(env);
+      const useWorktree =
+        spec.useWorktree !== undefined
+          ? Boolean(spec.useWorktree)
+          : env.runtimeKind === "git-worktree";
+      const requestedMode =
+        spec.localApprovalMode ?? env.defaultLocalApprovalMode;
+      const clampedMode: "standard" | "accept-edits" =
+        requestedMode === "accept-edits" &&
+        env.maxLocalApprovalMode !== "standard" &&
+        writableIds.length > 0
+          ? "accept-edits"
+          : "standard";
+      const environmentSelection: DraftEnvironmentSelection = {
+        mode: "repos",
+        environmentId: env.id,
+        primaryRepositoryId: writableIds[0] ?? null,
+        writableRepositoryIds: writableIds,
+        referenceRepositoryIds: [...env.referenceRepositoryIds],
+        worktree: useWorktree,
+        ...(spec.branchName !== undefined
+          ? { branchName: spec.branchName }
+          : {}),
+        ...(spec.baseRef !== undefined ? { baseRef: spec.baseRef } : {}),
+        ...(spec.baseRefsByRepositoryId !== undefined
+          ? { baseRefsByRepositoryId: spec.baseRefsByRepositoryId }
+          : {}),
+      };
+      return {
+        normalizedSpec: {
+          ...spec,
+          environmentId: env.id,
+          writableRepositoryIds: writableIds,
+          referenceRepositoryIds: [...env.referenceRepositoryIds],
+          useWorktree,
+          localApprovalMode: clampedMode,
+        },
+        environmentSelection,
+        effectiveApprovalMode: clampedMode,
+      };
+    }
+
+    const writableIds: string[] = [];
+    if (rawWritableIds.length > 0) {
+      const seen = new Set<string>();
+      for (const wid of rawWritableIds) {
+        if (seen.has(wid)) {
+          throw new SidecarRpcError(
+            "INVALID_ENVIRONMENT",
+            `Duplicate writable repository '${wid}' in subthread spec`,
+          );
+        }
+        seen.add(wid);
+        writableIds.push(wid);
+      }
+      if (rawRepoId && !seen.has(rawRepoId)) {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          "Subthread spec repositoryId conflicts with writableRepositoryIds",
+        );
+      }
+      if (rawRepoId && writableIds[0] !== rawRepoId) {
+        const idx = writableIds.indexOf(rawRepoId);
+        writableIds.splice(idx, 1);
+        writableIds.unshift(rawRepoId);
+      }
+    } else if (rawRepoId) {
+      writableIds.push(rawRepoId);
+    }
+
+    const writableSet = new Set(writableIds);
+    for (const refId of rawRefIds) {
+      if (writableSet.has(refId)) {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          "Subthread spec cannot attach a writable repository as a reference repository",
+        );
+      }
+    }
+
+    const hasRepo = writableIds.length > 0 || rawRefIds.length > 0;
+    const environmentSelection: DraftEnvironmentSelection = hasRepo
+      ? {
+          mode: "repos",
+          primaryRepositoryId: writableIds[0] ?? null,
+          writableRepositoryIds: writableIds,
+          worktree: Boolean(spec.useWorktree),
+          ...(spec.branchName !== undefined
+            ? { branchName: spec.branchName }
+            : {}),
+          ...(spec.baseRef !== undefined ? { baseRef: spec.baseRef } : {}),
+          ...(spec.baseRefsByRepositoryId !== undefined
+            ? { baseRefsByRepositoryId: spec.baseRefsByRepositoryId }
+            : {}),
+          referenceRepositoryIds: rawRefIds,
+        }
+      : {
+          mode: "workspace",
+          primaryRepositoryId: null,
+          writableRepositoryIds: [],
+          worktree: false,
+          referenceRepositoryIds: [],
+        };
+
+    return {
+      normalizedSpec: {
+        ...spec,
+        ...(writableIds.length > 0
+          ? {
+              repositoryId: writableIds[0]!,
+              writableRepositoryIds: writableIds,
+            }
+          : {}),
+        ...(rawRefIds.length > 0 ? { referenceRepositoryIds: rawRefIds } : {}),
+      },
+      environmentSelection,
+      ...(spec.localApprovalMode !== undefined
+        ? { effectiveApprovalMode: spec.localApprovalMode }
+        : {}),
+    };
+  }
+
   async #spawnChildThread(params: {
     readonly parent: ThreadSummary;
     readonly conn: WorkspaceConnection;
@@ -6591,26 +6795,8 @@ export class ThreadHost {
       "clientRequestId",
     );
 
-    const hasRepo =
-      Boolean(spec.repositoryId) ||
-      Boolean(spec.referenceRepositoryIds && spec.referenceRepositoryIds.length > 0);
-    const environmentSelection: DraftEnvironmentSelection = hasRepo
-      ? {
-          mode: "repos",
-          primaryRepositoryId: spec.repositoryId ?? null,
-          worktree: Boolean(spec.useWorktree),
-          ...(spec.branchName !== undefined
-            ? { branchName: spec.branchName }
-            : {}),
-          ...(spec.baseRef !== undefined ? { baseRef: spec.baseRef } : {}),
-          referenceRepositoryIds: [...(spec.referenceRepositoryIds ?? [])],
-        }
-      : {
-          mode: "workspace",
-          primaryRepositoryId: null,
-          worktree: false,
-          referenceRepositoryIds: [],
-        };
+    const { environmentSelection, effectiveApprovalMode } =
+      await this.#normalizeSpawnChildSpec({ parent, conn, spec });
 
     const childInput: CreateAndSendInput = {
       clientRequestId,
@@ -6620,8 +6806,8 @@ export class ThreadHost {
       providerId: spec.providerId ?? parent.providerId ?? this.#defaultProviderId,
       ...(spec.model !== undefined ? { model: spec.model } : {}),
       ...(spec.effort !== undefined ? { effort: spec.effort } : {}),
-      ...(spec.localApprovalMode !== undefined
-        ? { localApprovalMode: spec.localApprovalMode }
+      ...(effectiveApprovalMode !== undefined
+        ? { localApprovalMode: effectiveApprovalMode }
         : {}),
       environmentSelection,
       confirmEscalation: true,
@@ -6943,6 +7129,16 @@ export class ThreadHost {
         ? Math.max(1, Math.min(4, Math.floor(rawMaxConcurrency)))
         : 2;
 
+    const normalizedBatchSpecs: SpawnChildThreadSpec[] = [];
+    for (const rawSpec of params.specs) {
+      const { normalizedSpec } = await this.#normalizeSpawnChildSpec({
+        parent,
+        conn,
+        spec: rawSpec,
+      });
+      normalizedBatchSpecs.push(normalizedSpec);
+    }
+
     const batchChainKey = `${parent.id}:${parent.workspaceConnectionId}:${conn.memberId}:${idempotencyKey}`;
     const prevChain =
       this.#spawnBatchChains.get(batchChainKey) ?? Promise.resolve();
@@ -6953,7 +7149,7 @@ export class ThreadHost {
         readonly children: readonly CreateAndSendResult[];
       }> => {
         const specsHash = createHash("sha256")
-          .update(JSON.stringify(params.specs), "utf8")
+          .update(JSON.stringify(normalizedBatchSpecs), "utf8")
           .digest("hex");
         const { batch, existing, conflict } =
           await this.#store.createOrGetDelegationBatch({
@@ -6964,7 +7160,7 @@ export class ThreadHost {
             status: "launching",
             maxConcurrency,
             specsHash,
-            childSpecs: params.specs,
+            childSpecs: normalizedBatchSpecs,
           });
 
         if (conflict) {
@@ -7013,39 +7209,41 @@ export class ThreadHost {
           return { batch, children };
         }
 
-        const specCheckoutKeys = new Map<string, string>();
-        for (const spec of params.specs) {
-          if (spec.repositoryId && !spec.useWorktree) {
-            try {
-              const resolved = await this.#resolveRepositoryCheckoutForPrincipal({
-                workspaceConnectionId: parent.workspaceConnectionId,
-                memberId: conn.memberId,
-                repositoryId: spec.repositoryId,
-              });
-              specCheckoutKeys.set(spec.clientRequestId, resolved.canonicalPath);
-            } catch {
-              // Validation / missing repo fails per-spec cleanly during launch
+        const specCheckoutPaths = new Map<string, string[]>();
+        for (const spec of normalizedBatchSpecs) {
+          if (!spec.useWorktree) {
+            const repoIds =
+              spec.writableRepositoryIds && spec.writableRepositoryIds.length > 0
+                ? spec.writableRepositoryIds
+                : spec.repositoryId
+                  ? [spec.repositoryId]
+                  : [];
+            const paths: string[] = [];
+            for (const repoId of repoIds) {
+              try {
+                const resolved = await this.#resolveRepositoryCheckoutForPrincipal({
+                  workspaceConnectionId: parent.workspaceConnectionId,
+                  memberId: conn.memberId,
+                  repositoryId: repoId,
+                });
+                paths.push(resolved.canonicalPath);
+              } catch {
+                // Validation / missing repo fails per-spec cleanly during launch
+              }
+            }
+            if (paths.length > 0) {
+              specCheckoutPaths.set(spec.clientRequestId, paths);
             }
           }
         }
 
-        const checkoutQueues = new Map<string, Promise<void>>();
+        const batchLaunchLeases = new CheckoutLeaseManager();
         const withRepoSerialization = async <T>(
-          checkoutKey: string | null,
+          checkoutPaths: readonly string[],
           fn: () => Promise<T>,
         ): Promise<T> => {
-          if (!checkoutKey) return fn();
-          const prev = checkoutQueues.get(checkoutKey) ?? Promise.resolve();
-          let release!: () => void;
-          const gate = new Promise<void>((resolve) => {
-            release = resolve;
-          });
-          const tail = prev.then(
-            () => gate,
-            () => gate,
-          );
-          checkoutQueues.set(checkoutKey, tail);
-          await prev.catch(() => {});
+          if (checkoutPaths.length === 0) return fn();
+          const release = await batchLaunchLeases.acquire(checkoutPaths);
           try {
             return await fn();
           } finally {
@@ -7072,10 +7270,10 @@ export class ThreadHost {
         };
 
         const settled = await Promise.allSettled(
-          params.specs.map((spec) => {
-            const checkoutKey =
-              specCheckoutKeys.get(spec.clientRequestId) ?? null;
-            return withRepoSerialization(checkoutKey, () =>
+          normalizedBatchSpecs.map((spec) => {
+            const checkoutPaths =
+              specCheckoutPaths.get(spec.clientRequestId) ?? [];
+            return withRepoSerialization(checkoutPaths, () =>
               withConcurrencySlot(async () => {
                 try {
                   const res = await this.#spawnChildThread({
@@ -7124,7 +7322,7 @@ export class ThreadHost {
         const launchedEntries: Array<{
           readonly spec: SpawnChildThreadSpec;
           readonly res: CreateAndSendResult;
-          readonly checkoutKey: string | null;
+          readonly checkoutPaths: readonly string[];
         }> = [];
         let spawnFailureCount = 0;
         for (const outcome of settled) {
@@ -7134,8 +7332,8 @@ export class ThreadHost {
             launchedEntries.push({
               spec: outcome.value.spec,
               res: outcome.value.res,
-              checkoutKey:
-                specCheckoutKeys.get(outcome.value.spec.clientRequestId) ?? null,
+              checkoutPaths:
+                specCheckoutPaths.get(outcome.value.spec.clientRequestId) ?? [],
             });
           } else {
             spawnFailureCount += 1;
@@ -7161,25 +7359,13 @@ export class ThreadHost {
           };
 
         const worker = (async () => {
-          const bgCheckoutQueues = new Map<string, Promise<void>>();
+          const bgTurnLeases = new CheckoutLeaseManager();
           const withBgRepoSer = async <T>(
-            checkoutKey: string | null,
+            checkoutPaths: readonly string[],
             fn: () => Promise<T>,
           ): Promise<T> => {
-            if (!checkoutKey) return fn();
-            const prev = bgCheckoutQueues.get(checkoutKey) ?? Promise.resolve();
-            let release!: () => void;
-            const gate = new Promise<void>((resolve) => {
-              release = resolve;
-            });
-            bgCheckoutQueues.set(
-              checkoutKey,
-              prev.then(
-                () => gate,
-                () => gate,
-              ),
-            );
-            await prev.catch(() => {});
+            if (checkoutPaths.length === 0) return fn();
+            const release = await bgTurnLeases.acquire(checkoutPaths);
             try {
               return await fn();
             } finally {
@@ -7207,8 +7393,8 @@ export class ThreadHost {
           let turnFailureCount = 0;
 
           await Promise.allSettled(
-            launchedEntries.map(({ spec, res, checkoutKey }) =>
-              withBgRepoSer(checkoutKey, () =>
+            launchedEntries.map(({ spec, res, checkoutPaths }) =>
+              withBgRepoSer(checkoutPaths, () =>
                 withBgSlot(async () => {
                   const turnId = res.sendResult.turnId;
                   const starter = turnId
@@ -7432,6 +7618,7 @@ export class ThreadHost {
       localApprovalMode: selectedEnv.localApprovalMode,
       executionPolicy: params.executionPolicy,
       hasReferenceRepos: selectedEnv.referenceRoots.length > 0,
+      scatteredMultiRootCount: selectedEnv.writableRoots.length,
       namedEnvironment: selectedEnv.resolvedEnvironment,
       confirmEscalation: params.confirmEscalation,
     });
@@ -8884,6 +9071,7 @@ export class ThreadHost {
             selectedInput.capabilityProfile ?? params.capabilityProfile,
         },
         hasReferenceRepos: selectedInput.referenceRoots.length > 0,
+        scatteredMultiRootCount: selectedInput.writableRoots.length,
         namedEnvironment: selectedInput.resolvedEnvironment,
         confirmEscalation: params.confirmEscalation,
         existing: {
@@ -13709,6 +13897,27 @@ export class ThreadHost {
       await this.#store.upsertProviderSession(sessionRecord);
 
       try {
+        const isBundleWorktree =
+          params.thread.environmentKind === "git-worktree" &&
+          typeof params.thread.environmentConfig["worktreeBundleId"] ===
+            "string" &&
+          params.thread.environmentConfig["worktreeBundleId"].trim().length > 0;
+        const sessionWritableRoots: string[] = isBundleWorktree
+          ? revRoots
+              .filter(
+                (r) =>
+                  (r.role === "primary" || r.role === "writable") &&
+                  r.worktreePath !== null,
+              )
+              .map((r) => r.worktreePath!)
+          : params.thread.environmentKind === "granted-folder" &&
+              params.thread.environmentConfig["zeroPrimary"] !== true
+            ? revRoots
+                .filter((r) => r.role === "primary" || r.role === "writable")
+                .map((r) => r.resolvedRootPath)
+            : [];
+        const sessionReadableRoots = refRootsRaw.map((r) => r.resolvedRootPath);
+
         const startParams = {
           sessionId,
           threadId: params.thread.id,
@@ -13719,6 +13928,12 @@ export class ThreadHost {
           localApprovalMode: params.executionPolicy.localApprovalMode ?? "standard",
           environmentKind: params.thread.environmentKind,
           cwd: desiredCwd,
+          ...(sessionWritableRoots.length > 0
+            ? { writableRoots: sessionWritableRoots }
+            : {}),
+          ...(sessionReadableRoots.length > 0
+            ? { readableRoots: sessionReadableRoots }
+            : {}),
           model: params.model,
           effort: params.effort,
           gatewayUrl,

@@ -77,6 +77,8 @@ export interface FakeDriverOptions {
   readonly displayName?: string;
   readonly supportedProfiles?: readonly CapabilityProfile[];
   readonly supportedApprovalModes?: readonly LocalApprovalMode[];
+  readonly maxWritableRoots?: number;
+  readonly supportsAdditionalWritableRoots?: boolean;
   readonly chunkDelayMs?: number;
   readonly version?: string;
   readonly models?: readonly DriverModelOption[];
@@ -162,6 +164,9 @@ export class FakeDriver implements ProviderDriver {
         "accept-edits",
         "full-access",
       ],
+      maxWritableRoots: options.maxWritableRoots ?? 10,
+      supportsAdditionalWritableRoots:
+        options.supportsAdditionalWritableRoots ?? true,
       streaming: true,
       durableResume: true,
       cooperativeInterrupt: true,
