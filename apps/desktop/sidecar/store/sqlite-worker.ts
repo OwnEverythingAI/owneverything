@@ -809,7 +809,7 @@ const MIGRATIONS: ReadonlyArray<{
 
       CREATE TABLE IF NOT EXISTS managed_worktree_bundles (
         id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        thread_id TEXT NOT NULL,
         workspace_connection_id TEXT NOT NULL,
         member_id TEXT NOT NULL DEFAULT '',
         bundle_dir TEXT NOT NULL UNIQUE,

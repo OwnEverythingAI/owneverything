@@ -1761,6 +1761,17 @@ export function App() {
               desktopIpc.pickDirectory("Choose Clone Destination Folder")
             }
             onAddLocalRepo={handleAddLocalRepo}
+            onRefreshRepositories={() =>
+              cockpitStore.loadWorkspaceRepositories(activeWorkspaceId, {
+                refresh: true,
+              })
+            }
+            onRegisterLocalRepo={(folderPath) =>
+              cockpitStore.registerLocalRepo({
+                workspaceConnectionId: activeWorkspaceId,
+                folderPath,
+              })
+            }
             onCreateEnvironment={(params) =>
               cockpitStore.createWorkspaceEnvironment({
                 workspaceConnectionId: activeWorkspaceId,

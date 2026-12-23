@@ -1054,7 +1054,7 @@ export function CodePanel({
                 <dl className="kv">
                   <dt>Branch</dt>
                   <dd className="mono">{worktreeInspection.branchName ?? "—"}</dd>
-                  <dt>Path</dt>
+                  <dt>{worktreeInspection.bundleId ? "Bundle path" : "Path"}</dt>
                   <dd className="mono">{worktreeInspection.worktreePath ?? "—"}</dd>
                   <dt>Status</dt>
                   <dd>
@@ -1063,6 +1063,52 @@ export function CodePanel({
                     {worktreeInspection.unmergedCommitCount} unmerged commit(s)
                   </dd>
                 </dl>
+                {worktreeInspection.members &&
+                  worktreeInspection.members.length > 0 && (
+                    <div
+                      className="card"
+                      style={{ margin: "6px 0", padding: "8px 10px" }}
+                    >
+                      <div
+                        className="ct"
+                        style={{ margin: "0 0 6px", fontSize: 11.5 }}
+                      >
+                        Coordinated bundle repositories (
+                        {worktreeInspection.members.length})
+                      </div>
+                      {worktreeInspection.members.map((m) => (
+                        <div
+                          key={m.memberId}
+                          className="actions-inline"
+                          style={{
+                            justifyContent: "space-between",
+                            fontSize: 11.5,
+                            padding: "2px 0",
+                          }}
+                        >
+                          <span className="mono">{m.memberDirName}</span>
+                          <span className="muted">
+                            {m.dirtyCount} dirty · {m.untrackedCount} untracked
+                            · {m.unmergedCommitCount} unmerged
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                {worktreeInspection.looseBundleFiles &&
+                  worktreeInspection.looseBundleFiles.length > 0 && (
+                    <div
+                      className="card recovery-card"
+                      style={{ margin: "6px 0", padding: "8px 10px" }}
+                    >
+                      <div className="muted" style={{ fontSize: 11.5 }}>
+                        Loose files in bundle root:{" "}
+                        <span className="mono">
+                          {worktreeInspection.looseBundleFiles.join(", ")}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 {worktreeInspection.warnings.length > 0 && (
                   <div
                     className="card recovery-card"

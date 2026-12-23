@@ -13,6 +13,7 @@ import {
   clampLocalApprovalMode,
   deriveAutomationCommandSpecs as sharedDeriveAutomationCommandSpecs,
   buildGitTargetKey,
+  getEnvironmentWritableRepositoryIds,
   hasCodePanelCapability,
   type ThreadGitTargetOptions,
   isHiddenLegacyEmptyThread,
@@ -5788,23 +5789,36 @@ export function createCockpitStore(
       let fromProjectDefault = false;
 
       if (resolvedEnv && resolvedEnv.runtimeKind !== "scratch") {
-        const primEntry = resolvedEnv.primaryRepositoryId
-          ? (reposList.find(
-              (r) => r.repository.id === resolvedEnv.primaryRepositoryId,
-            ) ?? null)
-          : null;
+        const writableIds = getEnvironmentWritableRepositoryIds(resolvedEnv);
+        const writableEntries = writableIds
+          .map((id) => reposList.find((r) => r.repository.id === id) ?? null)
+          .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r));
+        const primEntry = writableEntries[0] ?? null;
         const primaryCheckoutPath =
           primEntry?.activeCheckout?.canonicalPath ??
           primEntry?.checkouts[0]?.canonicalPath ??
           null;
         const isZeroPrimary =
-          !primEntry && resolvedEnv.referenceRepositoryIds.length > 0;
-        const canActivate =
-          isZeroPrimary || Boolean(primEntry && primaryCheckoutPath);
+          writableIds.length === 0 &&
+          resolvedEnv.referenceRepositoryIds.length > 0;
+        const allWritablesAvailable =
+          writableIds.length > 0 &&
+          writableEntries.length === writableIds.length &&
+          writableEntries.every((e) =>
+            Boolean(e.activeCheckout?.canonicalPath ?? e.checkouts[0]?.canonicalPath),
+          );
+        const canActivate = isZeroPrimary || allWritablesAvailable;
         if (canActivate) {
-          const isGit = primEntry?.repository.kind === "git";
+          const worktreeEligible = writableEntries.every(
+            (e) =>
+              e.repository.kind === "git" ||
+              (e.repository.kind === "folder" &&
+                (e.nestedRepositoryIds?.length ?? 0) > 0),
+          );
           const useWt = Boolean(
-            isGit && resolvedEnv.runtimeKind === "git-worktree",
+            writableEntries.length > 0 &&
+              worktreeEligible &&
+              resolvedEnv.runtimeKind === "git-worktree",
           );
           environmentKind = useWt ? "git-worktree" : "granted-folder";
           folderPath = isZeroPrimary ? null : primaryCheckoutPath;
@@ -5822,6 +5836,7 @@ export function createCockpitStore(
             mode: "repos",
             environmentId: resolvedEnv.id,
             primaryRepositoryId: primEntry?.repository.id ?? null,
+            writableRepositoryIds: writableEntries.map((e) => e.repository.id),
             worktree: useWt,
             referenceRepositoryIds: [...resolvedEnv.referenceRepositoryIds],
           };
@@ -9012,6 +9027,7 @@ export function createCockpitStore(
       readonly description?: string | null;
       readonly runtimeKind: EnvironmentRuntimeKind;
       readonly primaryRepositoryId?: string | null;
+      readonly writableRepositoryIds?: readonly string[];
       readonly referenceRepositoryIds?: readonly string[];
       readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
       readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -9033,6 +9049,9 @@ export function createCockpitStore(
             runtimeKind: params.runtimeKind,
             ...(params.primaryRepositoryId !== undefined
               ? { primaryRepositoryId: params.primaryRepositoryId }
+              : {}),
+            ...(params.writableRepositoryIds !== undefined
+              ? { writableRepositoryIds: params.writableRepositoryIds }
               : {}),
             ...(params.referenceRepositoryIds !== undefined
               ? { referenceRepositoryIds: params.referenceRepositoryIds }
@@ -9067,6 +9086,7 @@ export function createCockpitStore(
       readonly description?: string | null;
       readonly runtimeKind?: EnvironmentRuntimeKind;
       readonly primaryRepositoryId?: string | null;
+      readonly writableRepositoryIds?: readonly string[];
       readonly referenceRepositoryIds?: readonly string[];
       readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
       readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -9091,6 +9111,9 @@ export function createCockpitStore(
               : {}),
             ...(params.primaryRepositoryId !== undefined
               ? { primaryRepositoryId: params.primaryRepositoryId }
+              : {}),
+            ...(params.writableRepositoryIds !== undefined
+              ? { writableRepositoryIds: params.writableRepositoryIds }
               : {}),
             ...(params.referenceRepositoryIds !== undefined
               ? { referenceRepositoryIds: params.referenceRepositoryIds }

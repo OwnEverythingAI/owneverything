@@ -8,10 +8,17 @@ import { getThreadGitDiff, getThreadGitStatus } from "./git-inspector.ts";
 import { PolicyError } from "./policy.ts";
 import {
   createGrantedWorktree,
+  deriveBundleMemberDirNames,
+  deriveReadableWorktreeBranchName,
+  inspectBundleLooseFiles,
   inspectGitRepository,
   inspectGrantedWorktree,
   removeGrantedWorktree,
+  resolveAvailableBranchNameAcrossRepos,
+  resolveManagedBundleMemberPath,
+  resolveManagedWorktreeBundleDir,
   resolveManagedWorktreePath,
+  verifyWorktreeDotGitPointer,
 } from "./worktree.ts";
 
 const tempDirs: string[] = [];
@@ -592,5 +599,109 @@ describe("worktree & repository containment", () => {
     });
     assert.equal(fs.existsSync(wt.worktreePath), false);
     assert.equal(fs.existsSync(path.join(appDataDir, "worktrees", "th-2")), false);
+  });
+
+  it("ADR 0101 Phase 3: separates worktree-bundles namespace from legacy worktrees, disambiguates member dirs case-insensitively, derives secret-safe branches, and verifies .git pointers", async () => {
+    const root = makeTempDir("wt-bundle-unit-");
+    const appDataDir = fs.realpathSync(makeTempDir("wt-bundle-app-"));
+    const repoA = initRepo(path.join(root, "AppCore"));
+    const repoB = initRepo(path.join(root, "appcore-alt"));
+
+    // Legacy worktree occupying worktrees/th-legacy does NOT collide with worktree-bundles/th-legacy/<bundleId>
+    const legacyDir = resolveManagedWorktreePath(appDataDir, "th-legacy");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, "legacy.txt"), "keep\n");
+
+    const bundleDir = resolveManagedWorktreeBundleDir(
+      appDataDir,
+      "th-legacy",
+      "wb-abc123456789",
+    );
+    assert.ok(bundleDir.includes(`${path.sep}worktree-bundles${path.sep}th-legacy${path.sep}wb-abc123456789`));
+    assert.equal(fs.existsSync(path.join(legacyDir, "legacy.txt")), true);
+
+    // Case-insensitive basename collision disambiguation
+    const dirMap = deriveBundleMemberDirNames([
+      { checkoutId: "chk_aaa111", canonicalPath: "/x/AppCore" },
+      { checkoutId: "chk_bbb222", canonicalPath: "/y/appcore" },
+      { checkoutId: "chk_ccc333", canonicalPath: "/z/Website" },
+    ]);
+    assert.notEqual(
+      dirMap.get("chk_aaa111")!.toLowerCase(),
+      dirMap.get("chk_bbb222")!.toLowerCase(),
+    );
+    assert.equal(dirMap.get("chk_ccc333"), "Website");
+
+    // Secret-safe branch derivation
+    const readable = deriveReadableWorktreeBranchName({
+      threadId: "th-secret-test-999",
+      promptText:
+        "Fix billing webhook using sk-live1234567890abcdef and ghp_superSecretToken123456 on https://secret.example/x",
+    });
+    assert.match(readable, /^oe\/fix-billing-webhook-[0-9a-f]{6}$/);
+    assert.doesNotMatch(readable, /sk-|ghp_|secret/i);
+
+    // Bare thread without prompt/custom title keeps deterministic oe/<threadId>
+    assert.equal(
+      deriveReadableWorktreeBranchName({ threadId: "th-wt-1" }),
+      "oe/th-wt-1",
+    );
+
+    // Cross-repo ref-prefix collision resolution (oe/fix/sub blocks oe/fix)
+    git(repoA, "checkout", "-b", "oe/fix/sub");
+    git(repoA, "checkout", "main");
+    git(repoB, "checkout", "-b", "oe/fix-2");
+    git(repoB, "checkout", "main");
+    const available = await resolveAvailableBranchNameAcrossRepos({
+      repoRoots: [fs.realpathSync(repoA), fs.realpathSync(repoB)],
+      preferredBranch: "oe/fix",
+      allowedRoots: [root],
+    });
+    assert.equal(available, "oe/fix-3");
+
+    // Create authorized bundle member worktree & verify .git pointer + loose files
+    fs.mkdirSync(bundleDir, { recursive: true });
+    const memberA = resolveManagedBundleMemberPath(bundleDir, "AppCore");
+    const createdA = await createGrantedWorktree({
+      repoDir: repoA,
+      worktreePath: memberA,
+      authorizedWorktreePath: memberA,
+      branchName: available,
+      appDataDir,
+      threadId: "th-legacy",
+      grantedFolders: [root],
+    });
+    const ptrOk = verifyWorktreeDotGitPointer(
+      createdA.worktreePath,
+      createdA.repoRoot,
+    );
+    assert.equal(ptrOk.ok, true);
+
+    // Loose file in bundle root is detected
+    fs.writeFileSync(path.join(bundleDir, "stray-notes.txt"), "stray\n");
+    assert.deepEqual(inspectBundleLooseFiles(bundleDir, ["AppCore"]), [
+      "stray-notes.txt",
+    ]);
+
+    // Tampered .git pointer escaping repoA/.git/worktrees is rejected
+    const origDotGit = fs.readFileSync(path.join(createdA.worktreePath, ".git"), "utf8");
+    fs.writeFileSync(path.join(createdA.worktreePath, ".git"), `gitdir: ${repoB}/.git\n`);
+    const ptrBad = verifyWorktreeDotGitPointer(
+      createdA.worktreePath,
+      createdA.repoRoot,
+    );
+    assert.equal(ptrBad.ok, false);
+    fs.writeFileSync(path.join(createdA.worktreePath, ".git"), origDotGit);
+
+    await removeGrantedWorktree({
+      repoDir: repoA,
+      worktreePath: createdA.worktreePath,
+      authorizedWorktreePath: createdA.worktreePath,
+      appDataDir,
+      threadId: "th-legacy",
+      grantedFolders: [root],
+      force: true,
+      skipPrune: true,
+    });
   });
 });

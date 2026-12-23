@@ -3112,10 +3112,24 @@ input[type="password"] {
 }
 
 .seg button.on {
-  background: var(--card);
-  color: var(--text);
-  font-weight: 500;
-  box-shadow: 0 0 0 1px rgb(16 17 26 / 0.05), var(--shadow-sm);
+  background: var(--text);
+  color: var(--card);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(16 17 26 / 0.16);
+}
+
+.seg button.on.wr {
+  background: var(--accent, #2563eb);
+  color: #fff;
+}
+
+.er-inc {
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--hover);
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
 }
 
 .seg.sm {

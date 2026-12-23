@@ -25,6 +25,7 @@ export {
   clampLocalApprovalMode,
   deriveAutomationCommandSpecs,
   deriveTitleFallback,
+  getEnvironmentWritableRepositoryIds,
   resolveEffectiveLocalApprovalMode,
   type AttentionEventKind,
   type AutomationCommandSpec,
@@ -710,6 +711,23 @@ export interface GitDiffResult {
   readonly totalBytes: number;
 }
 
+export interface WorktreeBundleMemberInspection {
+  readonly memberId: string;
+  readonly repositoryId: string | null;
+  readonly memberDirName: string;
+  readonly repoRoot: string | null;
+  readonly worktreePath: string;
+  readonly branchName: string | null;
+  readonly owned: boolean;
+  readonly exists: boolean;
+  readonly dirtyCount: number;
+  readonly untrackedCount: number;
+  readonly unmergedCommitCount: number;
+  readonly safeToRemove: boolean;
+  readonly inspectionFailed?: boolean;
+  readonly warnings: readonly string[];
+}
+
 export interface WorktreeInspection {
   readonly owned: boolean;
   readonly exists: boolean;
@@ -720,7 +738,11 @@ export interface WorktreeInspection {
   readonly untrackedCount: number;
   readonly unmergedCommitCount: number;
   readonly safeToRemove: boolean;
+  readonly inspectionFailed?: boolean;
   readonly warnings: readonly string[];
+  readonly bundleId?: string;
+  readonly looseBundleFiles?: readonly string[];
+  readonly members?: readonly WorktreeBundleMemberInspection[];
 }
 
 export function hasFolderGrant(

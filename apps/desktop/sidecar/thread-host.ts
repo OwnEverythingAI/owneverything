@@ -100,6 +100,7 @@ import type {
   GhRepoEntry,
   InteractionDecision,
   LocalRepositoryCheckout,
+  ManagedWorktreeBundle,
   MessageContentBlock,
   ProjectDefaultDismissal,
   ProjectDefaultEnvironment,
@@ -140,14 +141,24 @@ import { isActiveApprovalStatus } from "./workspace-client.ts";
 import type { WorkspaceConnectionRegistry } from "./workspace-connection.ts";
 import {
   createGrantedWorktree,
+  deriveBundleMemberDirNames,
+  deriveReadableWorktreeBranchName,
+  inspectBundleLooseFiles,
   inspectGitRepository,
   inspectGrantedWorktree,
   listRepositoryWorktrees,
   removeGrantedWorktree,
+  resolveAvailableBranchNameAcrossRepos,
+  resolveGitBranchHeadSha,
+  resolveGitCommitSha,
+  resolveManagedBundleMemberPath,
+  resolveManagedWorktreeBundleDir,
   resolveManagedWorktreePath,
   runGitCommand,
+  validateBranchOrRef,
   verifyWorktreeDotGitPointer,
   type GitRepoInspection,
+  type WorktreeBundleMemberInspection,
   type WorktreeInspection,
 } from "./worktree.ts";
 
@@ -2602,6 +2613,54 @@ export class ThreadHost {
       return this.#assertGrantedWithPins(configuredCwd, grantedFolders, grantPins);
     }
 
+    const worktreeBundleId =
+      typeof environmentConfig["worktreeBundleId"] === "string" &&
+      environmentConfig["worktreeBundleId"].trim()
+        ? environmentConfig["worktreeBundleId"].trim()
+        : null;
+    if (worktreeBundleId) {
+      const expectedBundleDir = resolveManagedWorktreeBundleDir(
+        this.#appDataDir,
+        threadId,
+        worktreeBundleId,
+        false,
+      );
+      if (!fs.existsSync(configuredCwd)) {
+        throw new PolicyError(
+          "WORKTREE_REMOVED",
+          "Managed worktree bundle directory no longer exists on disk",
+        );
+      }
+      const stat = fs.lstatSync(configuredCwd);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new PolicyError(
+          "SYMLINK_ESCAPE",
+          "Managed worktree bundle directory must be a non-symlink directory",
+        );
+      }
+      const realCwd = fs.realpathSync(configuredCwd);
+      const realExpected = fs.existsSync(expectedBundleDir)
+        ? fs.realpathSync(expectedBundleDir)
+        : path.resolve(expectedBundleDir);
+      if (realCwd !== realExpected) {
+        throw new PolicyError(
+          "WORKTREE_NOT_OWNED",
+          "Managed worktree bundle path does not match the thread's registered bundle directory",
+        );
+      }
+      if (
+        typeof environmentConfig["repoDir"] === "string" &&
+        environmentConfig["repoDir"].trim()
+      ) {
+        this.#assertGrantedWithPins(
+          environmentConfig["repoDir"].trim(),
+          grantedFolders,
+          grantPins,
+        );
+      }
+      return realCwd;
+    }
+
     const repoDir =
       typeof environmentConfig["repoDir"] === "string" &&
       environmentConfig["repoDir"].trim()
@@ -3009,6 +3068,53 @@ export class ThreadHost {
     grantedFolders: readonly string[],
   ): Promise<void> {
     if (environmentKind !== "git-worktree") return;
+    const bundleId =
+      typeof environmentConfig["worktreeBundleId"] === "string" &&
+      environmentConfig["worktreeBundleId"].trim()
+        ? environmentConfig["worktreeBundleId"].trim()
+        : null;
+    if (bundleId) {
+      const bundle = await this.#store.getManagedWorktreeBundle(bundleId);
+      if (!bundle || bundle.status !== "active") {
+        throw new PolicyError(
+          "WORKTREE_REMOVED",
+          `Managed worktree bundle '${bundleId}' is not active`,
+        );
+      }
+      if (
+        this.#resolveCanonicalComparablePath(bundle.bundleDir) !==
+        this.#resolveCanonicalComparablePath(resolvedCwd)
+      ) {
+        throw new PolicyError(
+          "WORKTREE_NOT_OWNED",
+          "Managed worktree bundle directory does not match registered bundle record",
+        );
+      }
+      for (const member of bundle.members) {
+        const ptrCheck = verifyWorktreeDotGitPointer(
+          member.worktreePath,
+          member.repoRootPath,
+        );
+        if (!ptrCheck.ok) {
+          throw new PolicyError("WORKTREE_NOT_OWNED", ptrCheck.reason);
+        }
+        const entries = await listRepositoryWorktrees(
+          member.repoRootPath,
+          grantedFolders,
+        );
+        const realMember = this.#resolveCanonicalComparablePath(
+          member.worktreePath,
+        );
+        if (!entries.some((e) => e.realPath === realMember)) {
+          throw new PolicyError(
+            "WORKTREE_NOT_OWNED",
+            `Managed worktree bundle member '${member.memberDirName}' is not registered in git worktree list`,
+          );
+        }
+      }
+      return;
+    }
+
     if (environmentConfig["managedWorktree"] !== true) return;
     const repoDir =
       typeof environmentConfig["repoDir"] === "string" &&
@@ -4105,6 +4211,15 @@ export class ThreadHost {
       readonly checkout: LocalRepositoryCheckout;
       readonly canonicalPath: string;
     }[];
+    readonly bundleMembers?: readonly {
+      readonly memberId: string;
+      readonly repositoryId: string | null;
+      readonly checkoutId: string | null;
+      readonly repoRootPath: string;
+      readonly worktreePath: string;
+      readonly branchName: string | null;
+      readonly baseRef: string | null;
+    }[];
     readonly zeroPrimary: boolean;
   }): ThreadEnvironmentRootInput[] {
     const roots: ThreadEnvironmentRootInput[] = [];
@@ -4112,79 +4227,103 @@ export class ThreadHost {
     const writeAccess: "ro" | "rw" =
       params.capabilityProfile === "folder-read" ? "ro" : "rw";
     if (params.environmentKind !== "workspace-only" && !params.zeroPrimary) {
-      const cwd =
-        typeof params.envConfig["cwd"] === "string"
-          ? params.envConfig["cwd"].trim()
-          : "";
-      if (cwd) {
-        const repoRootPath =
-          typeof params.envConfig["repoDir"] === "string" &&
-          params.envConfig["repoDir"].trim()
-            ? params.envConfig["repoDir"].trim()
-            : typeof params.envConfig["repoRoot"] === "string" &&
-                params.envConfig["repoRoot"].trim()
-              ? params.envConfig["repoRoot"].trim()
-              : null;
-        primaryPaths.push(cwd);
-        if (repoRootPath) primaryPaths.push(repoRootPath);
-        roots.push({
-          repositoryId: params.primaryRepositoryId,
-          checkoutId: params.primaryCheckoutId,
-          role: "primary",
-          access: writeAccess,
-          resolvedRootPath: cwd,
-          repoRootPath,
-          worktreePath: params.environmentKind === "git-worktree" ? cwd : null,
-          worktreeBranch:
-            typeof params.envConfig["branchName"] === "string"
-              ? params.envConfig["branchName"]
-              : null,
-          baseRef:
-            typeof params.envConfig["baseRef"] === "string"
-              ? params.envConfig["baseRef"]
-              : null,
-          managedWorktree: Boolean(params.envConfig["managedWorktree"]),
-          worktreeRemovedAt:
-            typeof params.envConfig["worktreeRemovedAt"] === "string"
-              ? params.envConfig["worktreeRemovedAt"]
-              : null,
+      if (params.bundleMembers && params.bundleMembers.length > 0) {
+        const removedAt =
+          typeof params.envConfig["worktreeRemovedAt"] === "string"
+            ? params.envConfig["worktreeRemovedAt"]
+            : null;
+        params.bundleMembers.forEach((member, idx) => {
+          primaryPaths.push(member.worktreePath, member.repoRootPath);
+          roots.push({
+            repositoryId: member.repositoryId,
+            checkoutId: member.checkoutId,
+            role: idx === 0 ? "primary" : "writable",
+            access: writeAccess,
+            resolvedRootPath: member.worktreePath,
+            repoRootPath: member.repoRootPath,
+            worktreePath: member.worktreePath,
+            worktreeBranch: member.branchName,
+            baseRef: member.baseRef,
+            managedWorktree: true,
+            worktreeRemovedAt: removedAt,
+            worktreeBundleMemberId: member.memberId,
+          });
         });
-      }
-      // Emit secondary writable roots (indices 1..N) for direct multi-writable environments
-      const secondaryWritables = (params.writableRoots ?? []).slice(1);
-      for (const sec of secondaryWritables) {
-        primaryPaths.push(sec.canonicalPath);
-        roots.push({
-          repositoryId: sec.repository.id,
-          checkoutId: sec.checkout.id,
-          role: "writable",
-          access: writeAccess,
-          resolvedRootPath: sec.canonicalPath,
-          repoRootPath: sec.repository.kind === "git" ? sec.canonicalPath : null,
-          worktreePath: null,
-          worktreeBranch: null,
-          baseRef: null,
-          managedWorktree: false,
-          worktreeRemovedAt: null,
-        });
-      }
-      // Emit depth-1 discovered nested Git roots inside direct parent folders
-      for (const nested of params.nestedRoots ?? []) {
-        primaryPaths.push(nested.canonicalPath);
-        roots.push({
-          repositoryId: nested.repository.id,
-          checkoutId: nested.checkout.id,
-          role: "nested",
-          access: writeAccess,
-          resolvedRootPath: nested.canonicalPath,
-          repoRootPath: nested.canonicalPath,
-          worktreePath: null,
-          worktreeBranch: null,
-          baseRef: null,
-          managedWorktree: false,
-          worktreeRemovedAt: null,
-          parentRootRepositoryId: nested.parentRootRepositoryId,
-        });
+      } else {
+        const cwd =
+          typeof params.envConfig["cwd"] === "string"
+            ? params.envConfig["cwd"].trim()
+            : "";
+        if (cwd) {
+          const repoRootPath =
+            typeof params.envConfig["repoDir"] === "string" &&
+            params.envConfig["repoDir"].trim()
+              ? params.envConfig["repoDir"].trim()
+              : typeof params.envConfig["repoRoot"] === "string" &&
+                  params.envConfig["repoRoot"].trim()
+                ? params.envConfig["repoRoot"].trim()
+                : null;
+          primaryPaths.push(cwd);
+          if (repoRootPath) primaryPaths.push(repoRootPath);
+          roots.push({
+            repositoryId: params.primaryRepositoryId,
+            checkoutId: params.primaryCheckoutId,
+            role: "primary",
+            access: writeAccess,
+            resolvedRootPath: cwd,
+            repoRootPath,
+            worktreePath: params.environmentKind === "git-worktree" ? cwd : null,
+            worktreeBranch:
+              typeof params.envConfig["branchName"] === "string"
+                ? params.envConfig["branchName"]
+                : null,
+            baseRef:
+              typeof params.envConfig["baseRef"] === "string"
+                ? params.envConfig["baseRef"]
+                : null,
+            managedWorktree: Boolean(params.envConfig["managedWorktree"]),
+            worktreeRemovedAt:
+              typeof params.envConfig["worktreeRemovedAt"] === "string"
+                ? params.envConfig["worktreeRemovedAt"]
+                : null,
+          });
+        }
+        // Emit secondary writable roots (indices 1..N) for direct multi-writable environments
+        const secondaryWritables = (params.writableRoots ?? []).slice(1);
+        for (const sec of secondaryWritables) {
+          primaryPaths.push(sec.canonicalPath);
+          roots.push({
+            repositoryId: sec.repository.id,
+            checkoutId: sec.checkout.id,
+            role: "writable",
+            access: writeAccess,
+            resolvedRootPath: sec.canonicalPath,
+            repoRootPath: sec.repository.kind === "git" ? sec.canonicalPath : null,
+            worktreePath: null,
+            worktreeBranch: null,
+            baseRef: null,
+            managedWorktree: false,
+            worktreeRemovedAt: null,
+          });
+        }
+        // Emit depth-1 discovered nested Git roots inside direct parent folders
+        for (const nested of params.nestedRoots ?? []) {
+          primaryPaths.push(nested.canonicalPath);
+          roots.push({
+            repositoryId: nested.repository.id,
+            checkoutId: nested.checkout.id,
+            role: "nested",
+            access: writeAccess,
+            resolvedRootPath: nested.canonicalPath,
+            repoRootPath: nested.canonicalPath,
+            worktreePath: null,
+            worktreeBranch: null,
+            baseRef: null,
+            managedWorktree: false,
+            worktreeRemovedAt: null,
+            parentRootRepositoryId: nested.parentRootRepositoryId,
+          });
+        }
       }
     }
     for (const ref of params.referenceRoots) {
@@ -4527,6 +4666,22 @@ export class ThreadHost {
           perChildStatusPatch: patch,
         })
         .catch(() => null);
+    }
+
+    // Reconcile orphaned managed worktree bundles left in 'provisioning' after a crash (ADR 0101 §3)
+    const orphanBundles = await this.#store
+      .listManagedWorktreeBundles({ status: "provisioning" })
+      .catch(() => [] as ManagedWorktreeBundle[]);
+    for (const bundle of orphanBundles) {
+      const grantedFolders = this.#getGrantedFoldersForPrincipal(
+        bundle.workspaceConnectionId,
+        bundle.memberId,
+      );
+      await this.#rollbackWorktreeBundle(
+        bundle.id,
+        grantedFolders,
+        "Recovered orphaned provisioning bundle on startup",
+      ).catch(() => {});
     }
 
     return { reconciledTurnIds, expiredInteractionIds };
@@ -5119,8 +5274,711 @@ export class ThreadHost {
     };
   }
 
+  #preserveExplicitEnvironmentRootsWithWorktreeRemoved(
+    roots: readonly ThreadEnvironmentRoot[],
+    removedAt: string,
+  ): ThreadEnvironmentRootInput[] {
+    return roots.map((r) => ({
+      repositoryId: r.repositoryId,
+      checkoutId: r.checkoutId,
+      role: r.role,
+      access: r.access,
+      resolvedRootPath: r.resolvedRootPath,
+      repoRootPath: r.repoRootPath,
+      worktreePath: r.worktreePath,
+      worktreeBranch: r.worktreeBranch,
+      baseRef: r.baseRef,
+      managedWorktree: r.managedWorktree,
+      worktreeRemovedAt: r.worktreePath ? removedAt : r.worktreeRemovedAt,
+      parentRootRepositoryId: r.parentRootRepositoryId ?? null,
+      worktreeBundleMemberId: r.worktreeBundleMemberId ?? null,
+    }));
+  }
+
+  async #expandWorktreeBundleTargets(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly writableRoots: readonly {
+      readonly repository: WorkspaceRepository;
+      readonly checkout: LocalRepositoryCheckout;
+      readonly canonicalPath: string;
+    }[];
+  }): Promise<{
+    readonly isBundle: boolean;
+    readonly targets: readonly {
+      readonly repository: WorkspaceRepository;
+      readonly checkout: LocalRepositoryCheckout;
+      readonly canonicalPath: string;
+    }[];
+  }> {
+    if (params.writableRoots.length === 0) {
+      return { isBundle: false, targets: [] };
+    }
+    const hasFolderParent = params.writableRoots.some(
+      (r) => r.repository.kind === "folder",
+    );
+    if (params.writableRoots.length === 1 && !hasFolderParent) {
+      return { isBundle: false, targets: params.writableRoots };
+    }
+
+    const nested = hasFolderParent
+      ? await this.#discoverNestedRootsForParentFolders({
+          workspaceConnectionId: params.workspaceConnectionId,
+          memberId: params.memberId,
+          parentRoots: params.writableRoots,
+        })
+      : [];
+
+    const targets: Array<{
+      readonly repository: WorkspaceRepository;
+      readonly checkout: LocalRepositoryCheckout;
+      readonly canonicalPath: string;
+    }> = [];
+    const seenPaths = new Set<string>();
+
+    for (const w of params.writableRoots) {
+      if (w.repository.kind === "folder") {
+        const children = nested.filter(
+          (n) => n.parentRootRepositoryId === w.repository.id,
+        );
+        if (children.length === 0) {
+          throw new SidecarRpcError(
+            "NOT_A_GIT_REPO",
+            `Folder '${w.repository.name}' contains no Git repositories for worktree isolation`,
+          );
+        }
+        for (const child of children) {
+          if (seenPaths.has(child.canonicalPath)) continue;
+          seenPaths.add(child.canonicalPath);
+          targets.push({
+            repository: child.repository,
+            checkout: child.checkout,
+            canonicalPath: child.canonicalPath,
+          });
+        }
+      } else {
+        if (seenPaths.has(w.canonicalPath)) continue;
+        seenPaths.add(w.canonicalPath);
+        targets.push(w);
+      }
+    }
+
+    if (targets.length === 0) {
+      throw new SidecarRpcError(
+        "NOT_A_GIT_REPO",
+        "No Git repositories were found for worktree isolation",
+      );
+    }
+    if (targets.length > MAX_ENVIRONMENT_WRITABLE_REPOS) {
+      throw new SidecarRpcError(
+        "INVALID_ENVIRONMENT",
+        `Coordinated worktree bundles support at most ${MAX_ENVIRONMENT_WRITABLE_REPOS} repositories (found ${targets.length})`,
+      );
+    }
+    return { isBundle: true, targets };
+  }
+
+  async #rollbackWorktreeBundle(
+    bundleId: string,
+    grantedFolders: readonly string[],
+    errorContext?: string,
+  ): Promise<void> {
+    const bundle = await this.#store
+      .getManagedWorktreeBundle(bundleId)
+      .catch(() => null);
+    if (!bundle) return;
+
+    const cleanupErrors: string[] = [];
+    const repoPaths = Array.from(
+      new Set(
+        bundle.members.map((m) =>
+          this.#resolveCanonicalComparablePath(m.repoRootPath),
+        ),
+      ),
+    );
+    const release = await this.#acquireCheckoutLeases(repoPaths).catch(
+      () => () => {},
+    );
+    try {
+      for (const member of bundle.members) {
+        try {
+          const wtExists = fs.existsSync(member.worktreePath);
+          const regEntries = await listRepositoryWorktrees(
+            member.repoRootPath,
+            grantedFolders,
+          ).catch(() => []);
+          const resolvedMember = wtExists
+            ? this.#resolveCanonicalComparablePath(member.worktreePath)
+            : path.resolve(member.worktreePath);
+          const isRegistered = regEntries.some(
+            (e) => e.realPath === resolvedMember,
+          );
+          if (isRegistered) {
+            await removeGrantedWorktree({
+              repoDir: member.repoRootPath,
+              worktreePath: member.worktreePath,
+              authorizedWorktreePath: member.worktreePath,
+              appDataDir: this.#appDataDir,
+              threadId: bundle.threadId,
+              grantedFolders,
+              force: true,
+              skipPrune: true,
+            });
+          } else if (wtExists) {
+            this.#safeRemoveSubtree(member.worktreePath);
+          }
+
+          // Delete branch ONLY if created by this bundle AND still pointing at baseCommitSha
+          if (
+            member.branchCreatedByBundle &&
+            member.branchName &&
+            member.baseCommitSha
+          ) {
+            const currentSha = await resolveGitBranchHeadSha(
+              member.repoRootPath,
+              member.branchName,
+              grantedFolders,
+            ).catch(() => null);
+            if (currentSha && currentSha === member.baseCommitSha) {
+              await runGitCommand(
+                member.repoRootPath,
+                ["branch", "-D", member.branchName],
+                { allowedRoots: grantedFolders },
+              ).catch(() => {});
+            }
+          }
+
+          await this.#store
+            .updateManagedWorktreeMemberStatus({
+              memberId: member.id,
+              status: "removed",
+            })
+            .catch(() => {});
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          cleanupErrors.push(`${member.memberDirName}: ${msg}`);
+          await this.#store
+            .updateManagedWorktreeMemberStatus({
+              memberId: member.id,
+              status: "failed",
+            })
+            .catch(() => {});
+        }
+      }
+
+      if (fs.existsSync(bundle.bundleDir)) {
+        try {
+          const entries = fs.readdirSync(bundle.bundleDir);
+          if (entries.length === 0) {
+            fs.rmdirSync(bundle.bundleDir);
+          }
+        } catch (err) {
+          cleanupErrors.push(
+            `bundleDir: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (cleanupErrors.length === 0) {
+        await this.#store
+          .updateManagedWorktreeBundleStatus({
+            bundleId: bundle.id,
+            status: "removed",
+            lastError: errorContext ?? null,
+          })
+          .catch(() => {});
+      } else {
+        await this.#store
+          .updateManagedWorktreeBundleStatus({
+            bundleId: bundle.id,
+            status: "failed",
+            lastError: [errorContext, ...cleanupErrors]
+              .filter(Boolean)
+              .join("; "),
+          })
+          .catch(() => {});
+      }
+    } finally {
+      release();
+    }
+  }
+
+  async #provisionWorktreeBundle(params: {
+    readonly threadId: string;
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly targets: readonly {
+      readonly repository: WorkspaceRepository;
+      readonly checkout: LocalRepositoryCheckout;
+      readonly canonicalPath: string;
+    }[];
+    readonly referenceRoots: readonly {
+      readonly repository: WorkspaceRepository;
+      readonly checkout: LocalRepositoryCheckout;
+      readonly canonicalPath: string;
+    }[];
+    readonly grantedFolders: readonly string[];
+    readonly requestedBranchName?: string | undefined;
+    readonly defaultBaseRef?: string | undefined;
+    readonly baseRefsByRepositoryId?: Readonly<Record<string, string>> | undefined;
+    readonly promptText?: string | null | undefined;
+    readonly title?: string | null | undefined;
+  }): Promise<{
+    readonly bundle: ManagedWorktreeBundle;
+    readonly memberRoots: readonly {
+      readonly memberId: string;
+      readonly repositoryId: string | null;
+      readonly checkoutId: string | null;
+      readonly repoRootPath: string;
+      readonly worktreePath: string;
+      readonly branchName: string | null;
+      readonly baseRef: string | null;
+    }[];
+    readonly branchName: string;
+  }> {
+    const preflighted: Array<{
+      readonly target: (typeof params.targets)[number];
+      readonly repoRoot: string;
+      readonly baseRef: string | null;
+      readonly baseCommitSha: string;
+    }> = [];
+    for (const target of params.targets) {
+      const repoInfo = await inspectGitRepository(
+        target.canonicalPath,
+        params.grantedFolders,
+      );
+      if (!repoInfo.isGitRepo || !repoInfo.repoRoot) {
+        throw new SidecarRpcError(
+          "NOT_A_GIT_REPO",
+          `Repository '${target.repository.name}' is not a valid Git repository`,
+        );
+      }
+      if (!repoInfo.headSha) {
+        throw new PolicyError(
+          "GIT_NO_HEAD",
+          `Repository '${target.repository.name}' has no initial commit (unborn HEAD)`,
+        );
+      }
+      const rawPerRepoRef = params.baseRefsByRepositoryId?.[target.repository.id];
+      const rawBaseRef =
+        typeof rawPerRepoRef === "string" && rawPerRepoRef.trim()
+          ? rawPerRepoRef.trim()
+          : params.defaultBaseRef?.trim() || null;
+      const validatedBaseRef = rawBaseRef
+        ? validateBranchOrRef(rawBaseRef, "baseRef")
+        : null;
+      const baseCommitSha = await resolveGitCommitSha(
+        repoInfo.repoRoot,
+        validatedBaseRef ?? "HEAD",
+        params.grantedFolders,
+      );
+      if (!baseCommitSha) {
+        throw new SidecarRpcError(
+          "INVALID_ARGUMENT",
+          `Base ref '${validatedBaseRef ?? "HEAD"}' could not be resolved in repository '${target.repository.name}'`,
+        );
+      }
+      preflighted.push({
+        target,
+        repoRoot: repoInfo.repoRoot,
+        baseRef: validatedBaseRef,
+        baseCommitSha,
+      });
+    }
+
+    if (params.referenceRoots.length > 0) {
+      this.#assertPairwiseNoRootOverlap({
+        primaryPaths: preflighted.map((p) => p.repoRoot),
+        referencePaths: params.referenceRoots.map((r) => r.canonicalPath),
+      });
+    }
+
+    const leasePaths = preflighted.map((p) => p.repoRoot);
+    const releaseLease = await this.#acquireCheckoutLeases(leasePaths);
+    let leaseReleased = false;
+    const releaseOnce = () => {
+      if (leaseReleased) return;
+      leaseReleased = true;
+      releaseLease();
+    };
+    let bundleId: string | null = null;
+    try {
+      const explicitBranch = params.requestedBranchName?.trim()
+        ? validateBranchOrRef(params.requestedBranchName.trim(), "branchName")
+        : null;
+      const branchName = explicitBranch
+        ? explicitBranch
+        : await resolveAvailableBranchNameAcrossRepos({
+            repoRoots: preflighted.map((p) => p.repoRoot),
+            preferredBranch: deriveReadableWorktreeBranchName({
+              threadId: params.threadId,
+              promptText: params.promptText,
+              title: params.title,
+            }),
+            allowedRoots: params.grantedFolders,
+          });
+
+      bundleId = `wb-${randomUUID().slice(0, 12)}`;
+      const bundleDir = resolveManagedWorktreeBundleDir(
+        this.#appDataDir,
+        params.threadId,
+        bundleId,
+        true,
+      );
+      const memberDirNames = deriveBundleMemberDirNames(
+        preflighted.map((p) => ({
+          checkoutId: p.target.checkout.id,
+          canonicalPath: p.repoRoot,
+        })),
+      );
+
+      const memberSpecs: Array<{
+        readonly id: string;
+        readonly repositoryId: string;
+        readonly checkoutId: string;
+        readonly memberDirName: string;
+        readonly repoRootPath: string;
+        readonly worktreePath: string;
+        readonly branchName: string;
+        readonly branchCreatedByBundle: boolean;
+        readonly baseCommitSha: string;
+        readonly baseRef: string | null;
+      }> = [];
+
+      for (const item of preflighted) {
+        const dirName = memberDirNames.get(item.target.checkout.id)!;
+        const memberPath = resolveManagedBundleMemberPath(bundleDir, dirName);
+        const existingSha = await resolveGitBranchHeadSha(
+          item.repoRoot,
+          branchName,
+          params.grantedFolders,
+        );
+        memberSpecs.push({
+          id: `wbm-${randomUUID().slice(0, 12)}`,
+          repositoryId: item.target.repository.id,
+          checkoutId: item.target.checkout.id,
+          memberDirName: dirName,
+          repoRootPath: item.repoRoot,
+          worktreePath: memberPath,
+          branchName,
+          branchCreatedByBundle: existingSha === null,
+          baseCommitSha: item.baseCommitSha,
+          baseRef: item.baseRef,
+        });
+      }
+
+      await this.#store.createManagedWorktreeBundle({
+        id: bundleId,
+        threadId: params.threadId,
+        workspaceConnectionId: params.workspaceConnectionId,
+        memberId: params.memberId,
+        bundleDir,
+        members: memberSpecs,
+      });
+
+      fs.mkdirSync(bundleDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(bundleDir, 0o700);
+        } catch {
+          // ignore
+        }
+      }
+      const bundleStat = fs.lstatSync(bundleDir);
+      if (bundleStat.isSymbolicLink() || !bundleStat.isDirectory()) {
+        throw new PolicyError(
+          "SYMLINK_ESCAPE",
+          "Managed worktree bundle directory must be a non-symlink directory",
+        );
+      }
+
+      const memberRoots: Array<{
+        readonly memberId: string;
+        readonly repositoryId: string | null;
+        readonly checkoutId: string | null;
+        readonly repoRootPath: string;
+        readonly worktreePath: string;
+        readonly branchName: string | null;
+        readonly baseRef: string | null;
+      }> = [];
+
+      for (const spec of memberSpecs) {
+        const created = await createGrantedWorktree({
+          repoDir: spec.repoRootPath,
+          worktreePath: spec.worktreePath,
+          authorizedWorktreePath: spec.worktreePath,
+          branchName: spec.branchName,
+          ...(spec.baseRef ? { baseRef: spec.baseRef } : {}),
+          appDataDir: this.#appDataDir,
+          threadId: params.threadId,
+          grantedFolders: params.grantedFolders,
+        });
+        await this.#store.updateManagedWorktreeMemberStatus({
+          memberId: spec.id,
+          status: "created",
+          branchName: created.branchName,
+          branchCreatedByBundle: spec.branchCreatedByBundle,
+        });
+        memberRoots.push({
+          memberId: spec.id,
+          repositoryId: spec.repositoryId,
+          checkoutId: spec.checkoutId,
+          repoRootPath: created.repoRoot,
+          worktreePath: created.worktreePath,
+          branchName: created.branchName,
+          baseRef: created.baseRef,
+        });
+      }
+
+      const hydratedBundle =
+        (await this.#store.getManagedWorktreeBundle(bundleId))!;
+      return { bundle: hydratedBundle, memberRoots, branchName };
+    } catch (err) {
+      releaseOnce();
+      if (bundleId) {
+        await this.#rollbackWorktreeBundle(
+          bundleId,
+          params.grantedFolders,
+          err instanceof Error ? err.message : String(err),
+        ).catch(() => {});
+      }
+      throw err;
+    } finally {
+      releaseOnce();
+    }
+  }
+
+  async #inspectWorktreeBundle(
+    bundle: ManagedWorktreeBundle,
+    grantedFolders: readonly string[],
+  ): Promise<WorktreeInspection> {
+    const memberInspections: WorktreeBundleMemberInspection[] = [];
+    const warnings: string[] = [];
+    let totalDirty = 0;
+    let totalUntracked = 0;
+    let totalUnmerged = 0;
+    const allUnmerged: Array<{ readonly sha: string; readonly subject: string }> = [];
+    let allOwned = bundle.members.length > 0;
+    let anyExists = fs.existsSync(bundle.bundleDir);
+    let anyInspectionFailed = false;
+    let allMembersSafe = true;
+
+    for (const member of bundle.members) {
+      let insp: WorktreeInspection;
+      try {
+        insp = await inspectGrantedWorktree({
+          repoDir: member.repoRootPath,
+          worktreePath: member.worktreePath,
+          authorizedWorktreePath: member.worktreePath,
+          appDataDir: this.#appDataDir,
+          threadId: bundle.threadId,
+          grantedFolders,
+        });
+      } catch (err) {
+        anyInspectionFailed = true;
+        allMembersSafe = false;
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`${member.memberDirName}: ${msg}`);
+        memberInspections.push({
+          memberId: member.id,
+          repositoryId: member.repositoryId,
+          memberDirName: member.memberDirName,
+          repoRoot: member.repoRootPath,
+          worktreePath: member.worktreePath,
+          branchName: member.branchName,
+          owned: false,
+          exists: fs.existsSync(member.worktreePath),
+          dirtyCount: 0,
+          untrackedCount: 0,
+          unmergedCommitCount: 0,
+          unmergedCommits: [],
+          safeToRemove: false,
+          inspectionFailed: true,
+          warnings: [msg],
+        });
+        continue;
+      }
+      if (!insp.owned) allOwned = false;
+      if (insp.exists) anyExists = true;
+      if (insp.inspectionFailed) anyInspectionFailed = true;
+      if (!insp.safeToRemove) allMembersSafe = false;
+      totalDirty += insp.dirtyCount;
+      totalUntracked += insp.untrackedCount;
+      totalUnmerged += insp.unmergedCommitCount;
+      allUnmerged.push(...insp.unmergedCommits);
+      for (const w of insp.warnings) {
+        warnings.push(`${member.memberDirName}: ${w}`);
+      }
+      memberInspections.push({
+        memberId: member.id,
+        repositoryId: member.repositoryId,
+        memberDirName: member.memberDirName,
+        repoRoot: insp.repoRoot,
+        worktreePath: insp.worktreePath,
+        branchName: insp.branchName,
+        owned: insp.owned,
+        exists: insp.exists,
+        dirtyCount: insp.dirtyCount,
+        untrackedCount: insp.untrackedCount,
+        unmergedCommitCount: insp.unmergedCommitCount,
+        unmergedCommits: insp.unmergedCommits,
+        safeToRemove: insp.safeToRemove,
+        ...(insp.inspectionFailed ? { inspectionFailed: true } : {}),
+        warnings: insp.warnings,
+      });
+    }
+
+    const looseBundleFiles = inspectBundleLooseFiles(
+      bundle.bundleDir,
+      bundle.members.map((m) => m.memberDirName),
+    );
+    if (looseBundleFiles.length > 0) {
+      totalUntracked += looseBundleFiles.length;
+      warnings.push(
+        `${looseBundleFiles.length} loose file(s) in bundle root: ${looseBundleFiles.slice(0, 5).join(", ")}`,
+      );
+    }
+
+    const safeToRemove =
+      allOwned &&
+      !anyInspectionFailed &&
+      allMembersSafe &&
+      looseBundleFiles.length === 0;
+
+    return {
+      owned: allOwned,
+      exists: anyExists,
+      repoRoot: bundle.members[0]?.repoRootPath ?? null,
+      worktreePath: bundle.bundleDir,
+      branchName: bundle.members[0]?.branchName ?? null,
+      dirtyCount: totalDirty,
+      untrackedCount: totalUntracked,
+      unmergedCommitCount: totalUnmerged,
+      unmergedCommits: allUnmerged,
+      safeToRemove,
+      ...(anyInspectionFailed ? { inspectionFailed: true } : {}),
+      warnings,
+      bundleId: bundle.id,
+      looseBundleFiles,
+      members: memberInspections,
+    };
+  }
+
+  async #removeWorktreeBundle(params: {
+    readonly bundle: ManagedWorktreeBundle;
+    readonly grantedFolders: readonly string[];
+    readonly force: boolean;
+  }): Promise<WorktreeInspection> {
+    const inspection = await this.#inspectWorktreeBundle(
+      params.bundle,
+      params.grantedFolders,
+    );
+    if (!inspection.owned && !params.force) {
+      throw new PolicyError(
+        "WORKTREE_NOT_OWNED",
+        inspection.warnings[0] ??
+          "Managed worktree bundle contains unowned worktree members",
+      );
+    }
+    if (inspection.inspectionFailed && !params.force) {
+      throw new PolicyError(
+        "WORKTREE_INSPECTION_FAILED",
+        inspection.warnings[0] ??
+          "Unable to verify bundle worktree safety before removal without force=true",
+      );
+    }
+    if (!inspection.safeToRemove && !params.force) {
+      throw new PolicyError(
+        "WORKTREE_UNSAFE_REMOVE",
+        `Refusing to remove worktree bundle with dirtyCount=${inspection.dirtyCount}, untrackedCount=${inspection.untrackedCount}, unmergedCommitCount=${inspection.unmergedCommitCount} without force=true`,
+      );
+    }
+
+    const repoPaths = Array.from(
+      new Set(
+        params.bundle.members.map((m) =>
+          this.#resolveCanonicalComparablePath(m.repoRootPath),
+        ),
+      ),
+    );
+    const release = await this.#acquireCheckoutLeases(repoPaths);
+    const errors: string[] = [];
+    try {
+      await this.#store
+        .updateManagedWorktreeBundleStatus({
+          bundleId: params.bundle.id,
+          status: "removing",
+        })
+        .catch(() => {});
+
+      for (const member of params.bundle.members) {
+        try {
+          await removeGrantedWorktree({
+            repoDir: member.repoRootPath,
+            worktreePath: member.worktreePath,
+            authorizedWorktreePath: member.worktreePath,
+            appDataDir: this.#appDataDir,
+            threadId: params.bundle.threadId,
+            grantedFolders: params.grantedFolders,
+            force: params.force,
+            skipPrune: true,
+          });
+          await this.#store.updateManagedWorktreeMemberStatus({
+            memberId: member.id,
+            status: "removed",
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`${member.memberDirName}: ${msg}`);
+          await this.#store
+            .updateManagedWorktreeMemberStatus({
+              memberId: member.id,
+              status: "failed",
+            })
+            .catch(() => {});
+        }
+      }
+
+      if (errors.length === 0 && fs.existsSync(params.bundle.bundleDir)) {
+        if (params.force) {
+          this.#safeRemoveSubtree(params.bundle.bundleDir);
+        } else {
+          const remaining = fs.readdirSync(params.bundle.bundleDir);
+          if (remaining.length === 0) {
+            fs.rmdirSync(params.bundle.bundleDir);
+          }
+        }
+      }
+
+      if (errors.length > 0) {
+        const errSummary = errors.join("; ");
+        await this.#store
+          .updateManagedWorktreeBundleStatus({
+            bundleId: params.bundle.id,
+            status: "failed",
+            lastError: errSummary,
+          })
+          .catch(() => {});
+        throw new PolicyError(
+          "GIT_WORKTREE_REMOVE_FAILED",
+          `Partial failure removing worktree bundle: ${errSummary}`,
+        );
+      }
+
+      await this.#store.updateManagedWorktreeBundleStatus({
+        bundleId: params.bundle.id,
+        status: "removed",
+      });
+      return inspection;
+    } finally {
+      release();
+    }
+  }
+
   async #prepareThreadEnvironmentConfig(params: {
     readonly threadId: string;
+    readonly workspaceConnectionId?: string | undefined;
+    readonly memberId?: string | undefined;
     readonly capabilityProfile: CapabilityProfile;
     readonly environmentKind: EnvironmentKind;
     readonly providerId: string;
@@ -5128,11 +5986,18 @@ export class ThreadHost {
     readonly environmentConfig?: Record<string, unknown> | undefined;
     readonly grantedFolders: readonly string[];
     readonly zeroPrimary?: boolean | undefined;
+    readonly writableRoots?: readonly {
+      readonly repository: WorkspaceRepository;
+      readonly checkout: LocalRepositoryCheckout;
+      readonly canonicalPath: string;
+    }[];
     readonly referenceRoots?: readonly {
       readonly repository: WorkspaceRepository;
       readonly checkout: LocalRepositoryCheckout;
       readonly canonicalPath: string;
     }[];
+    readonly promptText?: string | null | undefined;
+    readonly title?: string | null | undefined;
   }): Promise<{
     readonly envConfig: Record<string, unknown>;
     readonly createdWorktreeInfo: {
@@ -5141,6 +6006,18 @@ export class ThreadHost {
       branchName: string | null;
       repositoryId?: string | undefined;
     } | null;
+    readonly createdBundleId: string | null;
+    readonly bundleMembers:
+      | readonly {
+          readonly memberId: string;
+          readonly repositoryId: string | null;
+          readonly checkoutId: string | null;
+          readonly repoRootPath: string;
+          readonly worktreePath: string;
+          readonly branchName: string | null;
+          readonly baseRef: string | null;
+        }[]
+      | undefined;
   }> {
     const envConfig: Record<string, unknown> = {
       ...(params.environmentConfig ?? {}),
@@ -5154,6 +6031,18 @@ export class ThreadHost {
       branchName: string | null;
       repositoryId?: string | undefined;
     } | null = null;
+    let createdBundleId: string | null = null;
+    let bundleMembers:
+      | readonly {
+          readonly memberId: string;
+          readonly repositoryId: string | null;
+          readonly checkoutId: string | null;
+          readonly repoRootPath: string;
+          readonly worktreePath: string;
+          readonly branchName: string | null;
+          readonly baseRef: string | null;
+        }[]
+      | undefined;
 
     if (params.environmentKind === "granted-folder") {
       if (params.zeroPrimary || envConfig["zeroPrimary"] === true) {
@@ -5195,104 +6084,155 @@ export class ThreadHost {
         }
       }
     } else if (params.environmentKind === "git-worktree") {
-      const rawRepo =
-        typeof envConfig["repoDir"] === "string" && envConfig["repoDir"].trim()
-          ? envConfig["repoDir"].trim()
-          : typeof envConfig["cwd"] === "string"
-            ? envConfig["cwd"].trim()
-            : "";
-      const repoInfo = await inspectGitRepository(rawRepo, params.grantedFolders);
-      if (!repoInfo.isGitRepo || !repoInfo.repoRoot) {
-        throw new SidecarRpcError(
-          "NOT_A_GIT_REPO",
-          "Selected folder is not inside a Git repository",
-        );
-      }
-      const repositoryId =
-        typeof envConfig["repositoryId"] === "string" &&
-        envConfig["repositoryId"].trim()
-          ? envConfig["repositoryId"].trim()
-          : undefined;
-
-      if (
-        envConfig["createWorktree"] === false &&
-        typeof envConfig["worktreePath"] === "string" &&
-        envConfig["worktreePath"].trim()
-      ) {
-        const wtCheck = await inspectGrantedWorktree({
-          repoDir: repoInfo.repoRoot,
-          worktreePath: envConfig["worktreePath"].trim(),
-          appDataDir: this.#appDataDir,
+      const expansion = await this.#expandWorktreeBundleTargets({
+        workspaceConnectionId: params.workspaceConnectionId ?? "local",
+        memberId: params.memberId ?? "",
+        writableRoots: params.writableRoots ?? [],
+      });
+      if (expansion.isBundle) {
+        const rawBaseRefs = envConfig["baseRefsByRepositoryId"];
+        const baseRefsByRepositoryId =
+          rawBaseRefs &&
+          typeof rawBaseRefs === "object" &&
+          !Array.isArray(rawBaseRefs)
+            ? (rawBaseRefs as Record<string, string>)
+            : undefined;
+        const provisioned = await this.#provisionWorktreeBundle({
           threadId: params.threadId,
-          ...(repositoryId ? { repositoryId } : {}),
+          workspaceConnectionId: params.workspaceConnectionId ?? "local",
+          memberId: params.memberId ?? "",
+          targets: expansion.targets,
+          referenceRoots: params.referenceRoots ?? [],
           grantedFolders: params.grantedFolders,
+          requestedBranchName:
+            typeof envConfig["branchName"] === "string" &&
+            envConfig["branchName"].trim()
+              ? envConfig["branchName"].trim()
+              : undefined,
+          defaultBaseRef:
+            typeof envConfig["baseRef"] === "string" &&
+            envConfig["baseRef"].trim()
+              ? envConfig["baseRef"].trim()
+              : undefined,
+          baseRefsByRepositoryId,
+          promptText: params.promptText,
+          title: params.title,
         });
-        if (!wtCheck.owned || !wtCheck.exists) {
-          throw new PolicyError(
-            "WORKTREE_NOT_OWNED",
-            wtCheck.warnings[0] ??
-              "Provided worktreePath is not a valid worktree of repoDir",
+        createdBundleId = provisioned.bundle.id;
+        bundleMembers = provisioned.memberRoots;
+        envConfig["worktreeBundleId"] = provisioned.bundle.id;
+        envConfig["worktreeBundleDir"] = provisioned.bundle.bundleDir;
+        envConfig["cwd"] = provisioned.bundle.bundleDir;
+        envConfig["repoDir"] = provisioned.memberRoots[0]!.repoRootPath;
+        envConfig["branchName"] = provisioned.branchName;
+        envConfig["managedWorktree"] = true;
+        envConfig["isGitRepo"] = true;
+        delete envConfig["worktreeRemovedAt"];
+      } else {
+        const rawRepo =
+          typeof envConfig["repoDir"] === "string" && envConfig["repoDir"].trim()
+            ? envConfig["repoDir"].trim()
+            : typeof envConfig["cwd"] === "string"
+              ? envConfig["cwd"].trim()
+              : "";
+        const repoInfo = await inspectGitRepository(rawRepo, params.grantedFolders);
+        if (!repoInfo.isGitRepo || !repoInfo.repoRoot) {
+          throw new SidecarRpcError(
+            "NOT_A_GIT_REPO",
+            "Selected folder is not inside a Git repository",
           );
         }
-        envConfig["repoDir"] = repoInfo.repoRoot;
-        envConfig["cwd"] = wtCheck.worktreePath;
-        envConfig["branchName"] = wtCheck.branchName;
-        envConfig["managedWorktree"] = false;
-        envConfig["isGitRepo"] = true;
-      } else {
-        const branchName =
-          typeof envConfig["branchName"] === "string" &&
-          envConfig["branchName"].trim()
-            ? envConfig["branchName"].trim()
-            : `oe/${params.threadId}`;
-        const baseRef =
-          typeof envConfig["baseRef"] === "string" && envConfig["baseRef"].trim()
-            ? envConfig["baseRef"].trim()
-            : undefined;
-        const customWorktreePath =
-          typeof envConfig["worktreePath"] === "string" &&
-          envConfig["worktreePath"].trim()
-            ? envConfig["worktreePath"].trim()
+        const repositoryId =
+          typeof envConfig["repositoryId"] === "string" &&
+          envConfig["repositoryId"].trim()
+            ? envConfig["repositoryId"].trim()
             : undefined;
 
         if (
-          customWorktreePath &&
-          params.referenceRoots &&
-          params.referenceRoots.length > 0
+          envConfig["createWorktree"] === false &&
+          typeof envConfig["worktreePath"] === "string" &&
+          envConfig["worktreePath"].trim()
         ) {
-          this.#assertPairwiseNoRootOverlap({
-            primaryPaths: [repoInfo.repoRoot, customWorktreePath],
-            referencePaths: params.referenceRoots.map((r) => r.canonicalPath),
+          const wtCheck = await inspectGrantedWorktree({
+            repoDir: repoInfo.repoRoot,
+            worktreePath: envConfig["worktreePath"].trim(),
+            appDataDir: this.#appDataDir,
+            threadId: params.threadId,
+            ...(repositoryId ? { repositoryId } : {}),
+            grantedFolders: params.grantedFolders,
           });
-        }
+          if (!wtCheck.owned || !wtCheck.exists) {
+            throw new PolicyError(
+              "WORKTREE_NOT_OWNED",
+              wtCheck.warnings[0] ??
+                "Provided worktreePath is not a valid worktree of repoDir",
+            );
+          }
+          envConfig["repoDir"] = repoInfo.repoRoot;
+          envConfig["cwd"] = wtCheck.worktreePath;
+          envConfig["branchName"] = wtCheck.branchName;
+          envConfig["managedWorktree"] = false;
+          envConfig["isGitRepo"] = true;
+        } else {
+          const branchName =
+            typeof envConfig["branchName"] === "string" &&
+            envConfig["branchName"].trim()
+              ? envConfig["branchName"].trim()
+              : deriveReadableWorktreeBranchName({
+                  threadId: params.threadId,
+                  promptText: params.promptText,
+                  title: params.title,
+                });
+          const baseRef =
+            typeof envConfig["baseRef"] === "string" &&
+            envConfig["baseRef"].trim()
+              ? envConfig["baseRef"].trim()
+              : undefined;
+          const customWorktreePath =
+            typeof envConfig["worktreePath"] === "string" &&
+            envConfig["worktreePath"].trim()
+              ? envConfig["worktreePath"].trim()
+              : undefined;
 
-        const created = await createGrantedWorktree({
-          repoDir: repoInfo.repoRoot,
-          ...(customWorktreePath ? { worktreePath: customWorktreePath } : {}),
-          branchName,
-          ...(baseRef ? { baseRef } : {}),
-          appDataDir: this.#appDataDir,
-          threadId: params.threadId,
-          ...(repositoryId ? { repositoryId } : {}),
-          grantedFolders: params.grantedFolders,
-        });
-        createdWorktreeInfo = {
-          repoRoot: created.repoRoot,
-          worktreePath: created.worktreePath,
-          branchName: created.branchName,
-          ...(repositoryId ? { repositoryId } : {}),
-        };
-        envConfig["repoDir"] = created.repoRoot;
-        envConfig["cwd"] = created.worktreePath;
-        envConfig["branchName"] = created.branchName;
-        envConfig["baseRef"] = created.baseRef;
-        envConfig["managedWorktree"] = !customWorktreePath;
-        envConfig["isGitRepo"] = true;
-        delete envConfig["worktreeRemovedAt"];
+          if (
+            customWorktreePath &&
+            params.referenceRoots &&
+            params.referenceRoots.length > 0
+          ) {
+            this.#assertPairwiseNoRootOverlap({
+              primaryPaths: [repoInfo.repoRoot, customWorktreePath],
+              referencePaths: params.referenceRoots.map((r) => r.canonicalPath),
+            });
+          }
+
+          const created = await createGrantedWorktree({
+            repoDir: repoInfo.repoRoot,
+            ...(customWorktreePath ? { worktreePath: customWorktreePath } : {}),
+            branchName,
+            ...(baseRef ? { baseRef } : {}),
+            appDataDir: this.#appDataDir,
+            threadId: params.threadId,
+            ...(repositoryId ? { repositoryId } : {}),
+            grantedFolders: params.grantedFolders,
+          });
+          createdWorktreeInfo = {
+            repoRoot: created.repoRoot,
+            worktreePath: created.worktreePath,
+            branchName: created.branchName,
+            ...(repositoryId ? { repositoryId } : {}),
+          };
+          envConfig["repoDir"] = created.repoRoot;
+          envConfig["cwd"] = created.worktreePath;
+          envConfig["branchName"] = created.branchName;
+          envConfig["baseRef"] = created.baseRef;
+          envConfig["managedWorktree"] = !customWorktreePath;
+          envConfig["isGitRepo"] = true;
+          delete envConfig["worktreeRemovedAt"];
+        }
       }
     }
 
-    return { envConfig, createdWorktreeInfo };
+    return { envConfig, createdWorktreeInfo, createdBundleId, bundleMembers };
   }
 
   async createThread(params: {
@@ -5354,7 +6294,24 @@ export class ThreadHost {
       branchName: string | null;
       repositoryId?: string | undefined;
     } | null = null;
+    let createdBundleId: string | null = null;
+    let bundleMembers:
+      | readonly {
+          readonly memberId: string;
+          readonly repositoryId: string | null;
+          readonly checkoutId: string | null;
+          readonly repoRootPath: string;
+          readonly worktreePath: string;
+          readonly branchName: string | null;
+          readonly baseRef: string | null;
+        }[]
+      | undefined;
     const cleanupCreateWorktree = async (): Promise<void> => {
+      if (createdBundleId) {
+        const bid = createdBundleId;
+        createdBundleId = null;
+        await this.#rollbackWorktreeBundle(bid, grantedFolders).catch(() => {});
+      }
       if (createdWorktreeInfo) {
         await removeGrantedWorktree({
           repoDir: createdWorktreeInfo.repoRoot,
@@ -5380,6 +6337,8 @@ export class ThreadHost {
     try {
       const prepared = await this.#prepareThreadEnvironmentConfig({
         threadId: id,
+        workspaceConnectionId: params.workspaceConnectionId,
+        memberId,
         capabilityProfile: resolvedEnv.capabilityProfile,
         environmentKind: resolvedEnv.environmentKind,
         providerId,
@@ -5387,10 +6346,14 @@ export class ThreadHost {
         environmentConfig: selectedEnv.environmentConfig,
         grantedFolders,
         zeroPrimary: selectedEnv.zeroPrimary,
+        writableRoots: selectedEnv.writableRoots,
         referenceRoots: selectedEnv.referenceRoots,
+        title: params.title,
       });
       envConfig = prepared.envConfig;
       createdWorktreeInfo = prepared.createdWorktreeInfo;
+      createdBundleId = prepared.createdBundleId;
+      bundleMembers = prepared.bundleMembers;
 
       if (
         resolvedEnv.environmentKind === "git-worktree" &&
@@ -5403,6 +6366,10 @@ export class ThreadHost {
             ...(typeof envConfig["repoDir"] === "string"
               ? [String(envConfig["repoDir"])]
               : []),
+            ...(bundleMembers ?? []).flatMap((m) => [
+              m.worktreePath,
+              m.repoRootPath,
+            ]),
           ],
           referencePaths: selectedEnv.referenceRoots.map((r) => r.canonicalPath),
         });
@@ -5423,6 +6390,7 @@ export class ThreadHost {
         writableRoots: selectedEnv.writableRoots,
         nestedRoots: selectedEnv.nestedRoots,
         referenceRoots: selectedEnv.referenceRoots,
+        ...(bundleMembers ? { bundleMembers } : {}),
         zeroPrimary: selectedEnv.zeroPrimary,
       });
     } catch (err) {
@@ -5444,12 +6412,19 @@ export class ThreadHost {
           originKind: params.originKind ?? "user",
           originRef: params.originRef ?? null,
           primaryRepositoryId: selectedEnv.primaryRepositoryId,
+          ...(createdBundleId ? { worktreeBundleId: createdBundleId } : {}),
           ...(selectedEnv.resolvedSelection !== null
             ? { environmentSelection: selectedEnv.resolvedSelection }
             : {}),
           environmentRoots,
           connection,
         });
+        if (createdBundleId) {
+          await this.#store.updateManagedWorktreeBundleStatus({
+            bundleId: createdBundleId,
+            status: "active",
+          });
+        }
         this.#emitThreadEvent(created.event);
         const snapshot = await this.#store.getThreadSnapshot(id);
         this.#notifyWorkspaceThreadSummary(snapshot.thread);
@@ -6482,6 +7457,18 @@ export class ThreadHost {
       branchName: string | null;
       repositoryId?: string | undefined;
     } | null = null;
+    let createdBundleId: string | null = null;
+    let bundleMembers:
+      | readonly {
+          readonly memberId: string;
+          readonly repositoryId: string | null;
+          readonly checkoutId: string | null;
+          readonly repoRootPath: string;
+          readonly worktreePath: string;
+          readonly branchName: string | null;
+          readonly baseRef: string | null;
+        }[]
+      | undefined;
 
     const cleanupCreatedResources = async (): Promise<void> => {
       if (createdScratchDir) {
@@ -6497,6 +7484,11 @@ export class ThreadHost {
         } catch {
           // ignore
         }
+      }
+      if (createdBundleId) {
+        const bid = createdBundleId;
+        createdBundleId = null;
+        await this.#rollbackWorktreeBundle(bid, grantedFolders).catch(() => {});
       }
       if (createdWorktreeInfo) {
         await removeGrantedWorktree({
@@ -6621,6 +7613,8 @@ export class ThreadHost {
     try {
       const prepared = await this.#prepareThreadEnvironmentConfig({
         threadId,
+        workspaceConnectionId: params.workspaceConnectionId,
+        memberId: conn.memberId,
         capabilityProfile: resolvedEnv.capabilityProfile,
         environmentKind: resolvedEnv.environmentKind,
         providerId,
@@ -6628,25 +7622,38 @@ export class ThreadHost {
         environmentConfig: selectedEnv.environmentConfig,
         grantedFolders,
         zeroPrimary: selectedEnv.zeroPrimary,
+        writableRoots: selectedEnv.writableRoots,
         referenceRoots: selectedEnv.referenceRoots,
+        promptText: params.text,
+        title: params.title,
       });
       envConfig = prepared.envConfig;
       createdWorktreeInfo = prepared.createdWorktreeInfo;
+      createdBundleId = prepared.createdBundleId;
+      bundleMembers = prepared.bundleMembers;
       if (
         resolvedEnv.environmentKind === "git-worktree" &&
         typeof envConfig["cwd"] === "string" &&
         selectedEnv.referenceRoots.length > 0
       ) {
-        const wtPath = String(envConfig["cwd"]);
-        for (const ref of selectedEnv.referenceRoots) {
-          if (
-            isPathContainedWithin(wtPath, ref.canonicalPath) ||
-            isPathContainedWithin(ref.canonicalPath, wtPath)
-          ) {
-            throw new SidecarRpcError(
-              "INVALID_ENVIRONMENT",
-              "Worktree path cannot overlap an attached reference repository",
-            );
+        const wtPaths = [
+          String(envConfig["cwd"]),
+          ...(bundleMembers ?? []).flatMap((m) => [
+            m.worktreePath,
+            m.repoRootPath,
+          ]),
+        ];
+        for (const wtPath of wtPaths) {
+          for (const ref of selectedEnv.referenceRoots) {
+            if (
+              isPathContainedWithin(wtPath, ref.canonicalPath) ||
+              isPathContainedWithin(ref.canonicalPath, wtPath)
+            ) {
+              throw new SidecarRpcError(
+                "INVALID_ENVIRONMENT",
+                "Worktree path cannot overlap an attached reference repository",
+              );
+            }
           }
         }
       }
@@ -6664,6 +7671,7 @@ export class ThreadHost {
       writableRoots: selectedEnv.writableRoots,
       nestedRoots: selectedEnv.nestedRoots,
       referenceRoots: selectedEnv.referenceRoots,
+      ...(bundleMembers ? { bundleMembers } : {}),
       zeroPrimary: selectedEnv.zeroPrimary,
     });
 
@@ -6687,6 +7695,7 @@ export class ThreadHost {
           originRef: params.originRef ?? null,
           parentThreadId,
           primaryRepositoryId: selectedEnv.primaryRepositoryId,
+          ...(createdBundleId ? { worktreeBundleId: createdBundleId } : {}),
           ...(selectedEnv.resolvedSelection !== null
             ? { environmentSelection: selectedEnv.resolvedSelection }
             : {}),
@@ -6732,6 +7741,13 @@ export class ThreadHost {
           },
           idempotentHit: true,
         };
+      }
+
+      if (createdBundleId) {
+        await this.#store.updateManagedWorktreeBundleStatus({
+          bundleId: createdBundleId,
+          status: "active",
+        });
       }
 
       if (clearComposeDraft && params.draftId) {
@@ -7527,60 +8543,138 @@ export class ThreadHost {
           snap.thread.environmentKind === "git-worktree" &&
           !snap.thread.environmentConfig["worktreeRemovedAt"]
         ) {
-          const wtPath =
-            typeof snap.thread.environmentConfig["cwd"] === "string"
-              ? snap.thread.environmentConfig["cwd"]
-              : "";
-          const repoDir =
-            typeof snap.thread.environmentConfig["repoDir"] === "string" &&
-            snap.thread.environmentConfig["repoDir"].trim()
-              ? snap.thread.environmentConfig["repoDir"]
-              : wtPath;
-          const repositoryId =
-            typeof snap.thread.environmentConfig["repositoryId"] === "string" &&
-            snap.thread.environmentConfig["repositoryId"].trim()
-              ? snap.thread.environmentConfig["repositoryId"].trim()
-              : undefined;
-          if (wtPath && repoDir) {
-            const threadGrantedFolders =
-              await this.#getGrantedFoldersForThread(snap.thread);
-            const inspection = await inspectGrantedWorktree({
-              repoDir,
-              worktreePath: wtPath,
-              appDataDir: this.#appDataDir,
-              threadId,
-              ...(repositoryId ? { repositoryId } : {}),
-              grantedFolders: threadGrantedFolders,
-            });
-            worktreeInspection = inspection;
-            if (!inspection.safeToRemove) {
-              worktreeRemovalSkippedReason = "dirty_or_unmerged";
-            } else {
-              await removeGrantedWorktree({
+          const threadGrantedFolders =
+            await this.#getGrantedFoldersForThread(snap.thread);
+          const bundleId =
+            typeof snap.thread.environmentConfig["worktreeBundleId"] ===
+              "string" &&
+            snap.thread.environmentConfig["worktreeBundleId"].trim()
+              ? snap.thread.environmentConfig["worktreeBundleId"].trim()
+              : null;
+          if (bundleId) {
+            const bundle = await this.#store.getManagedWorktreeBundle(bundleId);
+            if (bundle && bundle.status === "active") {
+              const inspection = await this.#inspectWorktreeBundle(
+                bundle,
+                threadGrantedFolders,
+              );
+              worktreeInspection = inspection;
+              if (!inspection.safeToRemove) {
+                worktreeRemovalSkippedReason = "dirty_or_unmerged";
+              } else {
+                await this.#removeWorktreeBundle({
+                  bundle,
+                  grantedFolders: threadGrantedFolders,
+                  force: false,
+                });
+                const activeSess = this.#sessionsByThread.get(threadId);
+                if (activeSess) {
+                  this.#sessionsByThread.delete(threadId);
+                  await this.#closeActiveSession(activeSess, "manual");
+                }
+                const removedAt = new Date().toISOString();
+                const updatedEnv = {
+                  ...snap.thread.environmentConfig,
+                  worktreeRemovedAt: removedAt,
+                };
+                const preservedRoots =
+                  this.#preserveExplicitEnvironmentRootsWithWorktreeRemoved(
+                    snap.thread.environmentRoots ?? [],
+                    removedAt,
+                  );
+                const primaryRepoId =
+                  (snap.thread.environmentRoots ?? []).find(
+                    (r) => r.role === "primary",
+                  )?.repositoryId ??
+                  (typeof snap.thread.environmentConfig["repositoryId"] ===
+                  "string"
+                    ? snap.thread.environmentConfig["repositoryId"]
+                    : null);
+                const envRes = await this.#store.updateThreadEnvironment({
+                  threadId,
+                  executionPolicy: snap.thread.executionPolicy,
+                  environmentKind: snap.thread.environmentKind,
+                  environmentConfig: updatedEnv,
+                  primaryRepositoryId: primaryRepoId,
+                  worktreeBundleId: bundleId,
+                  environmentRoots: preservedRoots,
+                });
+                this.#emitThreadEvent(envRes.event);
+              }
+            }
+          } else {
+            const wtPath =
+              typeof snap.thread.environmentConfig["cwd"] === "string"
+                ? snap.thread.environmentConfig["cwd"]
+                : "";
+            const repoDir =
+              typeof snap.thread.environmentConfig["repoDir"] === "string" &&
+              snap.thread.environmentConfig["repoDir"].trim()
+                ? snap.thread.environmentConfig["repoDir"]
+                : wtPath;
+            const repositoryId =
+              typeof snap.thread.environmentConfig["repositoryId"] ===
+                "string" && snap.thread.environmentConfig["repositoryId"].trim()
+                ? snap.thread.environmentConfig["repositoryId"].trim()
+                : undefined;
+            if (wtPath && repoDir) {
+              const inspection = await inspectGrantedWorktree({
                 repoDir,
                 worktreePath: wtPath,
                 appDataDir: this.#appDataDir,
                 threadId,
                 ...(repositoryId ? { repositoryId } : {}),
                 grantedFolders: threadGrantedFolders,
-                force: false,
               });
-              const activeSess = this.#sessionsByThread.get(threadId);
-              if (activeSess) {
-                this.#sessionsByThread.delete(threadId);
-                await this.#closeActiveSession(activeSess, "manual");
+              worktreeInspection = inspection;
+              if (!inspection.safeToRemove) {
+                worktreeRemovalSkippedReason = "dirty_or_unmerged";
+              } else {
+                await removeGrantedWorktree({
+                  repoDir,
+                  worktreePath: wtPath,
+                  appDataDir: this.#appDataDir,
+                  threadId,
+                  ...(repositoryId ? { repositoryId } : {}),
+                  grantedFolders: threadGrantedFolders,
+                  force: false,
+                });
+                const activeSess = this.#sessionsByThread.get(threadId);
+                if (activeSess) {
+                  this.#sessionsByThread.delete(threadId);
+                  await this.#closeActiveSession(activeSess, "manual");
+                }
+                const removedAt = new Date().toISOString();
+                const updatedEnv = {
+                  ...snap.thread.environmentConfig,
+                  worktreeRemovedAt: removedAt,
+                };
+                const preservedRoots =
+                  snap.thread.environmentRoots &&
+                  snap.thread.environmentRoots.length > 0
+                    ? this.#preserveExplicitEnvironmentRootsWithWorktreeRemoved(
+                        snap.thread.environmentRoots,
+                        removedAt,
+                      )
+                    : undefined;
+                const primaryRepoId =
+                  (snap.thread.environmentRoots ?? []).find(
+                    (r) => r.role === "primary",
+                  )?.repositoryId ??
+                  (typeof snap.thread.environmentConfig["repositoryId"] ===
+                  "string"
+                    ? snap.thread.environmentConfig["repositoryId"]
+                    : null);
+                const envRes = await this.#store.updateThreadEnvironment({
+                  threadId,
+                  executionPolicy: snap.thread.executionPolicy,
+                  environmentKind: snap.thread.environmentKind,
+                  environmentConfig: updatedEnv,
+                  primaryRepositoryId: primaryRepoId,
+                  ...(preservedRoots ? { environmentRoots: preservedRoots } : {}),
+                });
+                this.#emitThreadEvent(envRes.event);
               }
-              const updatedEnv = {
-                ...snap.thread.environmentConfig,
-                worktreeRemovedAt: new Date().toISOString(),
-              };
-              const envRes = await this.#store.updateThreadEnvironment({
-                threadId,
-                executionPolicy: snap.thread.executionPolicy,
-                environmentKind: snap.thread.environmentKind,
-                environmentConfig: updatedEnv,
-              });
-              this.#emitThreadEvent(envRes.event);
             }
           }
         }
@@ -7853,7 +8947,25 @@ export class ThreadHost {
         branchName: string | null;
         repositoryId?: string | undefined;
       } | null = null;
+      let createdBundleId: string | null = null;
+      let activeBundleIdForRevision: string | null = null;
+      let bundleMembersForRevision:
+        | readonly {
+            readonly memberId: string;
+            readonly repositoryId: string | null;
+            readonly checkoutId: string | null;
+            readonly repoRootPath: string;
+            readonly worktreePath: string;
+            readonly branchName: string | null;
+            readonly baseRef: string | null;
+          }[]
+        | undefined;
       const cleanupUpdatedWorktree = async (): Promise<void> => {
+        if (createdBundleId) {
+          const bid = createdBundleId;
+          createdBundleId = null;
+          await this.#rollbackWorktreeBundle(bid, grantedFolders).catch(() => {});
+        }
         if (createdWorktreeInfo) {
           await removeGrantedWorktree({
             repoDir: createdWorktreeInfo.repoRoot,
@@ -7897,6 +9009,8 @@ export class ThreadHost {
           delete nextEnvConfig["baseRef"];
           delete nextEnvConfig["managedWorktree"];
           delete nextEnvConfig["worktreeRemovedAt"];
+          delete nextEnvConfig["worktreeBundleId"];
+          delete nextEnvConfig["worktreeBundleDir"];
         } else if (params.environmentKind === "granted-folder") {
           if (selectedInput.zeroPrimary) {
             const grantPins = this.#getGrantPinsForPrincipal(
@@ -7968,8 +9082,123 @@ export class ThreadHost {
             };
             delete nextEnvConfig["worktreeRemovedAt"];
             delete nextEnvConfig["managedWorktree"];
+            delete nextEnvConfig["worktreeBundleId"];
+            delete nextEnvConfig["worktreeBundleDir"];
           }
         } else {
+          const bundleExpansion = await this.#expandWorktreeBundleTargets({
+            workspaceConnectionId: thread.workspaceConnectionId,
+            memberId,
+            writableRoots: selectedInput.writableRoots,
+          });
+          if (bundleExpansion.isBundle) {
+            const targetRepoSetKey = bundleExpansion.targets
+              .map((t) => resolveSafeComparable(t.canonicalPath))
+              .sort()
+              .join("\n");
+            let reusedBundle: ManagedWorktreeBundle | null = null;
+            const currentBundleId =
+              typeof thread.environmentConfig["worktreeBundleId"] === "string" &&
+              thread.environmentConfig["worktreeBundleId"].trim()
+                ? thread.environmentConfig["worktreeBundleId"].trim()
+                : null;
+            if (
+              currentBundleId &&
+              incomingCfg["createWorktree"] !== true &&
+              !thread.environmentConfig["worktreeRemovedAt"]
+            ) {
+              const candidate =
+                await this.#store.getManagedWorktreeBundle(currentBundleId);
+              if (candidate && candidate.status === "active") {
+                const candidateKey = candidate.members
+                  .map((m) => resolveSafeComparable(m.repoRootPath))
+                  .sort()
+                  .join("\n");
+                if (candidateKey === targetRepoSetKey) {
+                  const allValid = candidate.members.every(
+                    (m) =>
+                      fs.existsSync(m.worktreePath) &&
+                      verifyWorktreeDotGitPointer(m.worktreePath, m.repoRootPath)
+                        .ok,
+                  );
+                  if (allValid) {
+                    reusedBundle = candidate;
+                  }
+                }
+              }
+            }
+
+            if (reusedBundle) {
+              activeBundleIdForRevision = reusedBundle.id;
+              bundleMembersForRevision = reusedBundle.members.map((m) => ({
+                memberId: m.id,
+                repositoryId: m.repositoryId,
+                checkoutId: m.checkoutId,
+                repoRootPath: m.repoRootPath,
+                worktreePath: m.worktreePath,
+                branchName: m.branchName,
+                baseRef: m.baseRef,
+              }));
+              nextEnvConfig = {
+                ...thread.environmentConfig,
+                ...preservedProviderAndModel,
+                ...incomingCfg,
+                worktreeBundleId: reusedBundle.id,
+                worktreeBundleDir: reusedBundle.bundleDir,
+                cwd: reusedBundle.bundleDir,
+                repoDir: reusedBundle.members[0]!.repoRootPath,
+                branchName: reusedBundle.members[0]!.branchName,
+                managedWorktree: true,
+                isGitRepo: true,
+              };
+              delete nextEnvConfig["retainedWorktree"];
+              delete nextEnvConfig["worktreeRemovedAt"];
+            } else {
+              const rawBaseRefs = incomingCfg["baseRefsByRepositoryId"];
+              const baseRefsByRepositoryId =
+                rawBaseRefs &&
+                typeof rawBaseRefs === "object" &&
+                !Array.isArray(rawBaseRefs)
+                  ? (rawBaseRefs as Record<string, string>)
+                  : undefined;
+              const provisioned = await this.#provisionWorktreeBundle({
+                threadId: params.threadId,
+                workspaceConnectionId: thread.workspaceConnectionId,
+                memberId,
+                targets: bundleExpansion.targets,
+                referenceRoots: selectedInput.referenceRoots,
+                grantedFolders,
+                requestedBranchName:
+                  typeof incomingCfg["branchName"] === "string" &&
+                  incomingCfg["branchName"].trim()
+                    ? incomingCfg["branchName"].trim()
+                    : undefined,
+                defaultBaseRef:
+                  typeof incomingCfg["baseRef"] === "string" &&
+                  incomingCfg["baseRef"].trim()
+                    ? incomingCfg["baseRef"].trim()
+                    : undefined,
+                baseRefsByRepositoryId,
+                title: thread.title,
+              });
+              createdBundleId = provisioned.bundle.id;
+              activeBundleIdForRevision = provisioned.bundle.id;
+              bundleMembersForRevision = provisioned.memberRoots;
+              nextEnvConfig = {
+                ...preservedProviderAndModel,
+                ...incomingCfg,
+                worktreeBundleId: provisioned.bundle.id,
+                worktreeBundleDir: provisioned.bundle.bundleDir,
+                cwd: provisioned.bundle.bundleDir,
+                repoDir: provisioned.memberRoots[0]!.repoRootPath,
+                branchName: provisioned.branchName,
+                managedWorktree: true,
+                isGitRepo: true,
+              };
+              delete nextEnvConfig["worktreeRemovedAt"];
+              delete nextEnvConfig["retainedWorktree"];
+            }
+          } else {
           const repoInfo = await inspectGitRepository(
             nextFolderRaw,
             grantedFolders,
@@ -8139,6 +9368,9 @@ export class ThreadHost {
             };
             delete nextEnvConfig["worktreeRemovedAt"];
             delete nextEnvConfig["retainedWorktree"];
+            delete nextEnvConfig["worktreeBundleId"];
+            delete nextEnvConfig["worktreeBundleDir"];
+          }
           }
         }
 
@@ -8153,6 +9385,10 @@ export class ThreadHost {
               ...(typeof nextEnvConfig["repoDir"] === "string"
                 ? [String(nextEnvConfig["repoDir"])]
                 : []),
+              ...(bundleMembersForRevision ?? []).flatMap((m) => [
+                m.worktreePath,
+                m.repoRootPath,
+              ]),
             ],
             referencePaths: selectedInput.referenceRoots.map(
               (r) => r.canonicalPath,
@@ -8179,6 +9415,9 @@ export class ThreadHost {
           writableRoots: selectedInput.writableRoots,
           nestedRoots: selectedInput.nestedRoots,
           referenceRoots: selectedInput.referenceRoots,
+          ...(bundleMembersForRevision
+            ? { bundleMembers: bundleMembersForRevision }
+            : {}),
           zeroPrimary: selectedInput.zeroPrimary,
         });
 
@@ -8191,11 +9430,20 @@ export class ThreadHost {
             : {}),
           environmentConfig: nextEnvConfig,
           primaryRepositoryId: selectedInput.primaryRepositoryId,
+          ...(activeBundleIdForRevision
+            ? { worktreeBundleId: activeBundleIdForRevision }
+            : {}),
           ...(selectedInput.resolvedSelection !== null
             ? { environmentSelection: selectedInput.resolvedSelection }
             : {}),
           environmentRoots,
         });
+        if (createdBundleId) {
+          await this.#store.updateManagedWorktreeBundleStatus({
+            bundleId: createdBundleId,
+            status: "active",
+          });
+        }
       } catch (err) {
         await cleanupUpdatedWorktree();
         throw err;
@@ -9623,24 +10871,63 @@ export class ThreadHost {
 
   async inspectWorktree(params: {
     readonly threadId: string;
+    readonly environmentRevisionId?: string | undefined;
+    readonly bundleId?: string | undefined;
+    readonly rootId?: string | undefined;
   }): Promise<WorktreeInspection> {
     const snapshot = await this.#store.getTurnLifecycleState(params.threadId, {
       includeQueued: false,
     });
     const thread = snapshot.thread;
     await this.#assertThreadAndParentAccess(thread);
-    if (thread.environmentKind !== "git-worktree") {
+    const requestedRevId = params.environmentRevisionId?.trim() || undefined;
+    if (
+      requestedRevId &&
+      requestedRevId !== (thread.activeEnvironmentRevisionId ?? "")
+    ) {
+      throw new SidecarRpcError(
+        "STALE_ENVIRONMENT_REVISION",
+        `Environment revision '${requestedRevId}' does not match active revision '${thread.activeEnvironmentRevisionId ?? "none"}'`,
+      );
+    }
+    if (thread.environmentKind !== "git-worktree" && !params.bundleId) {
       throw new SidecarRpcError(
         "INVALID_ENVIRONMENT",
         "Thread environment is not a git-worktree",
       );
     }
-    if (thread.environmentConfig["worktreeRemovedAt"]) {
+    if (thread.environmentConfig["worktreeRemovedAt"] && !params.bundleId) {
       throw new PolicyError(
         "WORKTREE_REMOVED",
         "Worktree has been removed; switch environment or create a new thread",
       );
     }
+    await this.#ensureGrantPinsHydrated();
+    const grantedFolders = await this.#getGrantedFoldersForThread(thread);
+
+    const bundleId =
+      params.bundleId?.trim() ||
+      (typeof thread.environmentConfig["worktreeBundleId"] === "string" &&
+      thread.environmentConfig["worktreeBundleId"].trim()
+        ? thread.environmentConfig["worktreeBundleId"].trim()
+        : null);
+    if (bundleId) {
+      const bundle = await this.#store.getManagedWorktreeBundle(bundleId);
+      if (!bundle || bundle.threadId !== params.threadId) {
+        throw new SidecarRpcError(
+          "NOT_FOUND",
+          `Managed worktree bundle '${bundleId}' not found for thread '${params.threadId}'`,
+        );
+      }
+      if (bundle.status === "removed") {
+        throw new PolicyError(
+          "WORKTREE_REMOVED",
+          "Worktree bundle has been removed",
+        );
+      }
+      return this.#inspectWorktreeBundle(bundle, grantedFolders);
+    }
+
     const wtPath =
       typeof thread.environmentConfig["cwd"] === "string"
         ? thread.environmentConfig["cwd"]
@@ -9650,8 +10937,6 @@ export class ThreadHost {
       thread.environmentConfig["repoDir"].trim()
         ? thread.environmentConfig["repoDir"]
         : wtPath;
-    await this.#ensureGrantPinsHydrated();
-    const grantedFolders = await this.#getGrantedFoldersForThread(thread);
     const repositoryId =
       typeof thread.environmentConfig["repositoryId"] === "string" &&
       thread.environmentConfig["repositoryId"].trim()
@@ -9669,6 +10954,8 @@ export class ThreadHost {
 
   async removeWorktree(params: {
     readonly threadId: string;
+    readonly environmentRevisionId?: string | undefined;
+    readonly bundleId?: string | undefined;
     readonly force?: boolean;
   }): Promise<{ readonly inspection: WorktreeInspection; readonly thread: ThreadSummary }> {
     return this.#enqueueThread(params.threadId, async () => {
@@ -9678,6 +10965,16 @@ export class ThreadHost {
       });
       const thread = snapshot.thread;
       await this.#assertThreadAndParentAccess(thread);
+      const requestedRevId = params.environmentRevisionId?.trim() || undefined;
+      if (
+        requestedRevId &&
+        requestedRevId !== (thread.activeEnvironmentRevisionId ?? "")
+      ) {
+        throw new SidecarRpcError(
+          "STALE_ENVIRONMENT_REVISION",
+          `Environment revision '${requestedRevId}' does not match active revision '${thread.activeEnvironmentRevisionId ?? "none"}'`,
+        );
+      }
       const activeTurn = snapshot.turns.find(
         (t) =>
           t.status === "accepted" ||
@@ -9690,6 +10987,73 @@ export class ThreadHost {
           `Cannot remove worktree while turn '${activeTurn.id}' is ${activeTurn.status}`,
         );
       }
+      const grantedFolders = await this.#getGrantedFoldersForThread(thread);
+      const activeBundleId =
+        typeof thread.environmentConfig["worktreeBundleId"] === "string" &&
+        thread.environmentConfig["worktreeBundleId"].trim()
+          ? thread.environmentConfig["worktreeBundleId"].trim()
+          : null;
+      const targetBundleId = params.bundleId?.trim() || activeBundleId;
+
+      if (targetBundleId) {
+        const bundle = await this.#store.getManagedWorktreeBundle(targetBundleId);
+        if (!bundle || bundle.threadId !== params.threadId) {
+          throw new SidecarRpcError(
+            "NOT_FOUND",
+            `Managed worktree bundle '${targetBundleId}' not found for thread '${params.threadId}'`,
+          );
+        }
+        if (bundle.status === "removed") {
+          throw new PolicyError(
+            "WORKTREE_REMOVED",
+            "Worktree bundle has already been removed",
+          );
+        }
+        const inspection = await this.#removeWorktreeBundle({
+          bundle,
+          grantedFolders,
+          force: params.force === true,
+        });
+
+        // If removing a retained/non-active historical bundle, do not mutate the active revision
+        if (targetBundleId !== activeBundleId) {
+          return { inspection, thread };
+        }
+
+        const activeSession = this.#sessionsByThread.get(params.threadId);
+        if (activeSession) {
+          this.#sessionsByThread.delete(params.threadId);
+          await this.#closeActiveSession(activeSession, "manual", true);
+        }
+
+        const removedAt = new Date().toISOString();
+        const preservedRoots =
+          this.#preserveExplicitEnvironmentRootsWithWorktreeRemoved(
+            thread.environmentRoots ?? [],
+            removedAt,
+          );
+        const primaryRepoId =
+          (thread.environmentRoots ?? []).find((r) => r.role === "primary")
+            ?.repositoryId ??
+          (typeof thread.environmentConfig["repositoryId"] === "string"
+            ? thread.environmentConfig["repositoryId"]
+            : null);
+        const updated = await this.#store.updateThreadEnvironment({
+          threadId: params.threadId,
+          executionPolicy: thread.executionPolicy,
+          environmentKind: thread.environmentKind,
+          environmentConfig: {
+            ...thread.environmentConfig,
+            worktreeRemovedAt: removedAt,
+          },
+          primaryRepositoryId: primaryRepoId,
+          worktreeBundleId: targetBundleId,
+          environmentRoots: preservedRoots,
+        });
+        this.#emitThreadEvent(updated.event);
+        return { inspection, thread: updated.thread };
+      }
+
       if (thread.environmentKind !== "git-worktree") {
         throw new SidecarRpcError(
           "INVALID_ENVIRONMENT",
@@ -9711,8 +11075,6 @@ export class ThreadHost {
         thread.environmentConfig["repoDir"].trim()
           ? thread.environmentConfig["repoDir"]
           : wtPath;
-      await this.#ensureGrantPinsHydrated();
-    const grantedFolders = await this.#getGrantedFoldersForThread(thread);
       const repositoryId =
         typeof thread.environmentConfig["repositoryId"] === "string" &&
         thread.environmentConfig["repositoryId"].trim()
@@ -9734,14 +11096,30 @@ export class ThreadHost {
         await this.#closeActiveSession(activeSession, "manual", true);
       }
 
+      const removedAt = new Date().toISOString();
+      const preservedRoots =
+        thread.environmentRoots && thread.environmentRoots.length > 0
+          ? this.#preserveExplicitEnvironmentRootsWithWorktreeRemoved(
+              thread.environmentRoots,
+              removedAt,
+            )
+          : undefined;
+      const primaryRepoId =
+        (thread.environmentRoots ?? []).find((r) => r.role === "primary")
+          ?.repositoryId ??
+        (typeof thread.environmentConfig["repositoryId"] === "string"
+          ? thread.environmentConfig["repositoryId"]
+          : null);
       const updated = await this.#store.updateThreadEnvironment({
         threadId: params.threadId,
         executionPolicy: thread.executionPolicy,
         environmentKind: thread.environmentKind,
         environmentConfig: {
           ...thread.environmentConfig,
-          worktreeRemovedAt: new Date().toISOString(),
+          worktreeRemovedAt: removedAt,
         },
+        primaryRepositoryId: primaryRepoId,
+        ...(preservedRoots ? { environmentRoots: preservedRoots } : {}),
       });
       this.#emitThreadEvent(updated.event);
       return { inspection, thread: updated.thread };

@@ -194,6 +194,45 @@ export function resolvePrimaryRepositoryForThread(
   return null;
 }
 
+export function resolveWritableRepositoriesForThread(
+  thread: ThreadSummary,
+  workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[],
+): WorkspaceRepositoryWithCheckout[] {
+  if (thread.environmentKind === "workspace-only") return [];
+  if (thread.environmentConfig["zeroPrimary"] === true) return [];
+  const ids: string[] = [];
+  if (thread.environmentRoots && thread.environmentRoots.length > 0) {
+    for (const r of thread.environmentRoots) {
+      if (
+        (r.role === "primary" || r.role === "writable") &&
+        r.repositoryId
+      ) {
+        ids.push(r.repositoryId);
+      }
+    }
+  } else if (Array.isArray(thread.environmentConfig["writableRepositoryIds"])) {
+    for (const id of thread.environmentConfig["writableRepositoryIds"]) {
+      if (typeof id === "string" && id.trim()) ids.push(id.trim());
+    }
+  }
+  const primary = resolvePrimaryRepositoryForThread(
+    thread,
+    workspaceRepositories,
+  );
+  if (primary && !ids.includes(primary.repository.id)) {
+    ids.unshift(primary.repository.id);
+  }
+  const seen = new Set<string>();
+  const out: WorkspaceRepositoryWithCheckout[] = [];
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const hit = workspaceRepositories.find((r) => r.repository.id === id);
+    if (hit) out.push(hit);
+  }
+  return out;
+}
+
 export function resolveReferenceRepositoriesForThread(
   thread: ThreadSummary,
   workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[],
@@ -488,11 +527,19 @@ function renderRepoTag(
     thread,
     workspaceRepositories,
   );
+  const writables = resolveWritableRepositoriesForThread(
+    thread,
+    workspaceRepositories,
+  );
+  const nestedCount = (thread.environmentRoots ?? []).filter(
+    (r) => r.role === "nested",
+  ).length;
   const refs = resolveReferenceRepositoriesForThread(
     thread,
     workspaceRepositories,
   );
   const isWorktree = thread.environmentKind === "git-worktree";
+  const extraWritableCount = Math.max(0, writables.length - 1);
 
   if (!primary) {
     if (refs.length === 0) {
@@ -529,15 +576,26 @@ function renderRepoTag(
     );
   }
 
+  const multiLabel =
+    extraWritableCount > 0
+      ? ` +${extraWritableCount}`
+      : nestedCount > 0
+        ? ` · ${nestedCount} repos`
+        : "";
   return (
     <span
       className="rtag"
-      title={`${primary.repository.name}${isWorktree ? " · worktree" : ""}${
-        refs.length > 0 ? ` · +${refs.length} attached` : ""
-      }`}
+      title={`${
+        writables.length > 1
+          ? writables.map((w) => w.repository.name).join(", ")
+          : primary.repository.name
+      }${nestedCount > 0 ? ` (${nestedCount} nested repos)` : ""}${
+        isWorktree ? " · worktree" : ""
+      }${refs.length > 0 ? ` · +${refs.length} attached` : ""}`}
     >
       {isWorktree && <CockpitIcon name="branch" size={9} strokeWidth={1.5} />}
       {primary.repository.shortTag}
+      {multiLabel}
       {refs.length > 0 && !compact && (
         <span className="k">+{refs.length}</span>
       )}

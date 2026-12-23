@@ -5,6 +5,7 @@ import { cockpitStore } from "../store/cockpitStore.ts";
 import {
   BUILTIN_WORKSPACE_ONLY_ENV_ID,
   formatSecretStorageBackendLabel,
+  getEnvironmentWritableRepositoryIds,
   type ByokCredentialStatus,
   type ByokProviderId,
   type CliProbeResult,
@@ -115,11 +116,14 @@ export interface SettingsViewProps {
   readonly onAddGrantedFolder: () => Promise<void>;
   readonly onRemoveGrantedFolder: (path: string) => Promise<void>;
   readonly onAddLocalRepo?: () => Promise<unknown>;
+  readonly onRefreshRepositories?: () => Promise<unknown>;
+  readonly onRegisterLocalRepo?: (folderPath: string) => Promise<unknown>;
   readonly onCreateEnvironment?: (params: {
     readonly name: string;
     readonly description?: string | null;
     readonly runtimeKind: EnvironmentRuntimeKind;
     readonly primaryRepositoryId?: string | null;
+    readonly writableRepositoryIds?: readonly string[];
     readonly referenceRepositoryIds?: readonly string[];
     readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
     readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -130,6 +134,7 @@ export interface SettingsViewProps {
     readonly description?: string | null;
     readonly runtimeKind?: EnvironmentRuntimeKind;
     readonly primaryRepositoryId?: string | null;
+    readonly writableRepositoryIds?: readonly string[];
     readonly referenceRepositoryIds?: readonly string[];
     readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
     readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -264,6 +269,8 @@ export function SettingsView({
   onAddGrantedFolder,
   onRemoveGrantedFolder,
   onAddLocalRepo,
+  onRefreshRepositories,
+  onRegisterLocalRepo,
   onCreateEnvironment,
   onUpdateEnvironment,
   onArchiveEnvironment,
@@ -323,10 +330,13 @@ export function SettingsView({
   const [editingEnvId, setEditingEnvId] = useState<string | null>(null);
   const [envFormName, setEnvFormName] = useState("");
   const [envFormDescription, setEnvFormDescription] = useState("");
-  const [envFormPrimaryRepoId, setEnvFormPrimaryRepoId] = useState<string>("");
+  const [envFormWritableRepoIds, setEnvFormWritableRepoIds] = useState<
+    readonly string[]
+  >([]);
   const [envFormRefRepoIds, setEnvFormRefRepoIds] = useState<readonly string[]>(
     [],
   );
+  const [rescanBusy, setRescanBusy] = useState(false);
   const [envFormRuntimeKind, setEnvFormRuntimeKind] =
     useState<EnvironmentRuntimeKind>("git-worktree");
   const [envFormDefaultMode, setEnvFormDefaultMode] = useState<
@@ -1281,11 +1291,62 @@ export function SettingsView({
                           )}
                         </div>
                       ) : (
-                        <div className="rl-s">Folder · no Git · no Code panel</div>
+                        <div className="rl-s">
+                          {(entry.nestedRepositoryIds?.length ?? 0) > 0
+                            ? `Folder · ${entry.nestedRepositoryIds!.length} Git ${
+                                entry.nestedRepositoryIds!.length === 1
+                                  ? "repo"
+                                  : "repos"
+                              }`
+                            : "Folder · no Git"}
+                        </div>
                       )}
                       {checkout && (
                         <div className="rl-s mono">{checkout.canonicalPath}</div>
                       )}
+                      {!isGit &&
+                        (entry.excludedChildPaths?.length ?? 0) > 0 && (
+                          <div
+                            className="rl-s"
+                            style={{ marginTop: 4, display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}
+                          >
+                            <span className="faint">Excluded:</span>
+                            {entry.excludedChildPaths!.map((exPath) => {
+                              const baseName =
+                                exPath.split(/[\\/]/).filter(Boolean).pop() ??
+                                exPath;
+                              return (
+                                <span
+                                  key={exPath}
+                                  className="actions-inline"
+                                  style={{ gap: 4 }}
+                                >
+                                  <span className="mono">{baseName}</span>
+                                  {onRegisterLocalRepo && (
+                                    <button
+                                      type="button"
+                                      className="lnk"
+                                      onClick={() => {
+                                        setRepoActionError(null);
+                                        void onRegisterLocalRepo(exPath).catch(
+                                          (err) =>
+                                            setRepoActionError(
+                                              formatIpcError(
+                                                err,
+                                                "Failed to re-include repository",
+                                              ),
+                                            ),
+                                        );
+                                      }}
+                                    >
+                                      Re-include
+                                    </button>
+                                  )}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
                     </div>
                     <div className="rl-st">
                       {isGit && checkout ? (
@@ -1428,6 +1489,27 @@ export function SettingsView({
           <h3>
             <span>Environments</span>
             <span style={{ flex: 1 }} />
+            {onRefreshRepositories &&
+              activeRepos.some((r) => r.repository.kind === "folder") && (
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={!inTauri || rescanBusy}
+                  onClick={() => {
+                    setRescanBusy(true);
+                    setRepoActionError(null);
+                    void onRefreshRepositories()
+                      .catch((err) =>
+                        setRepoActionError(
+                          formatIpcError(err, "Failed to rescan folders"),
+                        ),
+                      )
+                      .finally(() => setRescanBusy(false));
+                  }}
+                >
+                  {rescanBusy ? "Rescanning…" : "Rescan folders"}
+                </button>
+              )}
             {onCreateEnvironment && activeRepos.length > 0 && (
               <button
                 type="button"
@@ -1441,7 +1523,9 @@ export function SettingsView({
                   setEditingEnvId(null);
                   setEnvFormName("");
                   setEnvFormDescription("");
-                  setEnvFormPrimaryRepoId(firstAny?.repository.id ?? "");
+                  setEnvFormWritableRepoIds(
+                    firstAny ? [firstAny.repository.id] : [],
+                  );
                   setEnvFormRefRepoIds([]);
                   setEnvFormRuntimeKind(
                     firstAny?.repository.kind === "git"
@@ -1465,7 +1549,30 @@ export function SettingsView({
             </div>
           )}
 
-          {envFormOpen && (
+          {envFormOpen && (() => {
+            const writableEntries = envFormWritableRepoIds
+              .map((id) => activeRepos.find((r) => r.repository.id === id))
+              .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r));
+            const coveredByWritableParent = new Map<string, string>();
+            for (const entry of writableEntries) {
+              if (entry.repository.kind !== "folder") continue;
+              for (const childId of entry.nestedRepositoryIds ?? []) {
+                if (!coveredByWritableParent.has(childId)) {
+                  coveredByWritableParent.set(childId, entry.repository.name);
+                }
+              }
+            }
+            const worktreeEligible =
+              writableEntries.length > 0 &&
+              writableEntries.every(
+                (e) =>
+                  e.repository.kind === "git" ||
+                  (e.repository.kind === "folder" &&
+                    (e.nestedRepositoryIds?.length ?? 0) > 0),
+              );
+            const primaryId = writableEntries[0]?.repository.id ?? null;
+
+            return (
             <form
               className="card"
               style={{ marginBottom: 12 }}
@@ -1476,28 +1583,28 @@ export function SettingsView({
                   setEnvActionError("Environment name is required.");
                   return;
                 }
-                const primaryId = envFormPrimaryRepoId.trim() || null;
-                const refIds = envFormRefRepoIds.filter((id) => id !== primaryId);
-                if (!primaryId && refIds.length === 0) {
+                const writableIds = writableEntries.map((r) => r.repository.id);
+                const writableSet = new Set(writableIds);
+                const refIds = envFormRefRepoIds.filter(
+                  (id) =>
+                    !writableSet.has(id) && !coveredByWritableParent.has(id),
+                );
+                if (writableIds.length === 0 && refIds.length === 0) {
                   setEnvActionError(
-                    "Choose a primary repository or at least one read-only reference repository.",
+                    "Choose at least one writable repository or read-only reference repository.",
                   );
                   return;
                 }
-                const primaryRepo = primaryId
-                  ? activeRepos.find((r) => r.repository.id === primaryId)
-                  : null;
                 const effectiveRuntime: EnvironmentRuntimeKind =
-                  !primaryId || primaryRepo?.repository.kind !== "git"
+                  !worktreeEligible
                     ? "local-folder"
                     : envFormRuntimeKind === "git-worktree"
                       ? "git-worktree"
                       : "local-folder";
-                const effectiveMax: LocalApprovalMode = !primaryId
-                  ? "standard"
-                  : envFormMaxMode;
+                const effectiveMax: LocalApprovalMode =
+                  writableIds.length === 0 ? "standard" : envFormMaxMode;
                 const effectiveDefault: "standard" | "accept-edits" =
-                  !primaryId || effectiveMax === "standard"
+                  writableIds.length === 0 || effectiveMax === "standard"
                     ? "standard"
                     : envFormDefaultMode;
 
@@ -1510,6 +1617,7 @@ export function SettingsView({
                       description: envFormDescription.trim() || null,
                       runtimeKind: effectiveRuntime,
                       primaryRepositoryId: primaryId,
+                      writableRepositoryIds: writableIds,
                       referenceRepositoryIds: refIds,
                       defaultLocalApprovalMode: effectiveDefault,
                       maxLocalApprovalMode: effectiveMax,
@@ -1519,6 +1627,7 @@ export function SettingsView({
                       description: envFormDescription.trim() || null,
                       runtimeKind: effectiveRuntime,
                       primaryRepositoryId: primaryId,
+                      writableRepositoryIds: writableIds,
                       referenceRepositoryIds: refIds,
                       defaultLocalApprovalMode: effectiveDefault,
                       maxLocalApprovalMode: effectiveMax,
@@ -1555,118 +1664,182 @@ export function SettingsView({
                   Description (optional)
                   <input
                     type="text"
-                    placeholder="Primary repo plus read-only context"
+                    placeholder="Writable repos plus read-only context"
                     value={envFormDescription}
                     onChange={(e) => setEnvFormDescription(e.target.value)}
                   />
                 </label>
               </div>
-              <div className="onboarding-grid" style={{ marginTop: 8 }}>
-                <label className="field-label">
-                  Primary repository
-                  <select
-                    value={envFormPrimaryRepoId}
-                    onChange={(e) => {
-                      const nextId = e.target.value;
-                      setEnvFormPrimaryRepoId(nextId);
-                      setEnvFormRefRepoIds((prev) =>
-                        prev.filter((id) => id !== nextId),
-                      );
-                      const picked = activeRepos.find(
-                        (r) => r.repository.id === nextId,
-                      );
-                      if (!picked || picked.repository.kind !== "git") {
-                        setEnvFormRuntimeKind("local-folder");
-                      } else {
-                        setEnvFormRuntimeKind("git-worktree");
-                      }
-                      if (!nextId) {
-                        setEnvFormDefaultMode("standard");
-                        setEnvFormMaxMode("standard");
-                      }
-                    }}
-                  >
-                    <option value="">None (read-only inspection)</option>
-                    {activeRepos.map((entry) => (
-                      <option
-                        key={entry.repository.id}
-                        value={entry.repository.id}
+              <div style={{ marginTop: 10 }}>
+                <div className="field-label" style={{ marginBottom: 6 }}>
+                  Repositories &amp; folders
+                </div>
+                <div className="erl">
+                  {activeRepos.map((entry) => {
+                    const r = entry.repository;
+                    const coveredBy = coveredByWritableParent.get(r.id) ?? null;
+                    const isWritable =
+                      !coveredBy && envFormWritableRepoIds.includes(r.id);
+                    const isRef =
+                      !coveredBy &&
+                      !isWritable &&
+                      envFormRefRepoIds.includes(r.id);
+                    const nestedCount = entry.nestedRepositoryIds?.length ?? 0;
+                    return (
+                      <div
+                        key={r.id}
+                        className={`er ${isWritable ? "prim" : ""} ${
+                          !isWritable && !isRef && !coveredBy ? "off" : ""
+                        }`}
                       >
-                        {entry.repository.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                        <div className="er-b">
+                          <div className="er-n">
+                            <span className="mono">{r.name}</span>
+                            {r.kind === "folder" && nestedCount > 0 && (
+                              <span className="badge">
+                                {nestedCount} Git{" "}
+                                {nestedCount === 1 ? "repo" : "repos"}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {coveredBy ? (
+                          <span className="er-inc">
+                            Included via {coveredBy}
+                          </span>
+                        ) : (
+                          <div
+                            className="seg sm"
+                            role="group"
+                            aria-label={`Access for ${r.name}`}
+                          >
+                            <button
+                              type="button"
+                              className={!isWritable && !isRef ? "on" : ""}
+                              aria-pressed={!isWritable && !isRef}
+                              onClick={() => {
+                                setEnvFormWritableRepoIds((prev) =>
+                                  prev.filter((id) => id !== r.id),
+                                );
+                                setEnvFormRefRepoIds((prev) =>
+                                  prev.filter((id) => id !== r.id),
+                                );
+                              }}
+                            >
+                              Off
+                            </button>
+                            <button
+                              type="button"
+                              className={isRef ? "on" : ""}
+                              aria-pressed={isRef}
+                              onClick={() => {
+                                setEnvFormWritableRepoIds((prev) =>
+                                  prev.filter((id) => id !== r.id),
+                                );
+                                setEnvFormRefRepoIds((prev) =>
+                                  prev.includes(r.id) ? prev : [...prev, r.id],
+                                );
+                              }}
+                            >
+                              Read-only
+                            </button>
+                            <button
+                              type="button"
+                              className={isWritable ? "on wr" : ""}
+                              aria-pressed={isWritable}
+                              onClick={() => {
+                                const childSet = new Set(
+                                  r.kind === "folder"
+                                    ? (entry.nestedRepositoryIds ?? [])
+                                    : [],
+                                );
+                                setEnvFormRefRepoIds((prev) =>
+                                  prev.filter(
+                                    (id) => id !== r.id && !childSet.has(id),
+                                  ),
+                                );
+                                setEnvFormWritableRepoIds((prev) => {
+                                  const cleaned = prev.filter(
+                                    (id) => !childSet.has(id),
+                                  );
+                                  return cleaned.includes(r.id)
+                                    ? cleaned
+                                    : [...cleaned, r.id];
+                                });
+                              }}
+                            >
+                              Writable
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="onboarding-grid" style={{ marginTop: 8 }}>
                 <label className="field-label">
                   Runtime
                   <select
-                    value={envFormRuntimeKind}
-                    disabled={
-                      !envFormPrimaryRepoId ||
-                      activeRepos.find(
-                        (r) => r.repository.id === envFormPrimaryRepoId,
-                      )?.repository.kind !== "git"
+                    value={
+                      worktreeEligible ? envFormRuntimeKind : "local-folder"
                     }
+                    disabled={!worktreeEligible}
                     onChange={(e) =>
                       setEnvFormRuntimeKind(
                         e.target.value as EnvironmentRuntimeKind,
                       )
                     }
                   >
-                    <option value="git-worktree">Isolated Git worktree</option>
+                    <option value="git-worktree">
+                      {writableEntries.length > 1 ||
+                      writableEntries.some((e) => e.repository.kind === "folder")
+                        ? "Isolated Git worktrees (bundle)"
+                        : "Isolated Git worktree"}
+                    </option>
                     <option value="local-folder">Local folder checkout</option>
                   </select>
                 </label>
-              </div>
-              {activeRepos.some(
-                (r) => r.repository.id !== envFormPrimaryRepoId,
-              ) && (
-                <div style={{ marginTop: 8 }}>
-                  <div className="field-label" style={{ marginBottom: 4 }}>
-                    Read-only reference repositories
-                  </div>
-                  <div className="env-badge-row">
-                    {activeRepos
-                      .filter((r) => r.repository.id !== envFormPrimaryRepoId)
-                      .map((entry) => {
-                        const checked = envFormRefRepoIds.includes(
-                          entry.repository.id,
-                        );
-                        return (
-                          <button
+                {writableEntries.length > 1 &&
+                  (!worktreeEligible ||
+                    envFormRuntimeKind !== "git-worktree") && (
+                    <label className="field-label">
+                      Starting directory (cwd)
+                      <select
+                        value={primaryId ?? ""}
+                        onChange={(e) => {
+                          const nextPrimary = e.target.value;
+                          setEnvFormWritableRepoIds((prev) => [
+                            nextPrimary,
+                            ...prev.filter((id) => id !== nextPrimary),
+                          ]);
+                        }}
+                      >
+                        {writableEntries.map((entry) => (
+                          <option
                             key={entry.repository.id}
-                            type="button"
-                            className={`meta-env-btn ${checked ? "sel" : ""}`}
-                            aria-pressed={checked}
-                            onClick={() =>
-                              setEnvFormRefRepoIds((prev) =>
-                                prev.includes(entry.repository.id)
-                                  ? prev.filter(
-                                      (id) => id !== entry.repository.id,
-                                    )
-                                  : [...prev, entry.repository.id],
-                              )
-                            }
+                            value={entry.repository.id}
                           >
-                            <span>{entry.repository.name}</span>
-                            {checked && <span className="x">ro</span>}
-                          </button>
-                        );
-                      })}
-                  </div>
-                </div>
-              )}
+                            {entry.repository.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+              </div>
               <div className="onboarding-grid" style={{ marginTop: 8 }}>
                 <label className="field-label">
                   Default permission
                   <select
                     value={
-                      !envFormPrimaryRepoId || envFormMaxMode === "standard"
+                      writableEntries.length === 0 ||
+                      envFormMaxMode === "standard"
                         ? "standard"
                         : envFormDefaultMode
                     }
                     disabled={
-                      !envFormPrimaryRepoId || envFormMaxMode === "standard"
+                      writableEntries.length === 0 ||
+                      envFormMaxMode === "standard"
                     }
                     onChange={(e) =>
                       setEnvFormDefaultMode(
@@ -1681,8 +1854,10 @@ export function SettingsView({
                 <label className="field-label">
                   Max permission ceiling
                   <select
-                    value={!envFormPrimaryRepoId ? "standard" : envFormMaxMode}
-                    disabled={!envFormPrimaryRepoId}
+                    value={
+                      writableEntries.length === 0 ? "standard" : envFormMaxMode
+                    }
+                    disabled={writableEntries.length === 0}
                     onChange={(e) => {
                       const nextMax = e.target.value as LocalApprovalMode;
                       setEnvFormMaxMode(nextMax);
@@ -1723,7 +1898,8 @@ export function SettingsView({
                 </button>
               </div>
             </form>
-          )}
+            );
+          })()}
 
           <div className="rl">
             <div className="rl-row">
@@ -1747,11 +1923,12 @@ export function SettingsView({
             {workspaceEnvironments
               .filter((env) => env.source === "custom" && !env.archivedAt)
               .map((env) => {
-                const prim = env.primaryRepositoryId
-                  ? activeRepos.find(
-                      (r) => r.repository.id === env.primaryRepositoryId,
-                    )
-                  : null;
+                const writableIds = getEnvironmentWritableRepositoryIds(env);
+                const writableRepos = writableIds
+                  .map((id) => activeRepos.find((r) => r.repository.id === id))
+                  .filter(
+                    (r): r is WorkspaceRepositoryWithCheckout => Boolean(r),
+                  );
                 const refRepos = env.referenceRepositoryIds
                   .map((id) => activeRepos.find((r) => r.repository.id === id))
                   .filter(
@@ -1792,8 +1969,8 @@ export function SettingsView({
                         <div className="rl-s">{env.description}</div>
                       )}
                       <div className="rl-s mono">
-                        {prim
-                          ? `${prim.repository.name}${
+                        {writableRepos.length > 0
+                          ? `${writableRepos.map((r) => r.repository.name).join(", ")}${
                               refRepos.length > 0
                                 ? ` + ${refRepos
                                     .map((r) => `${r.repository.shortTag} (ro)`)
@@ -1818,9 +1995,7 @@ export function SettingsView({
                               setEditingEnvId(env.id);
                               setEnvFormName(env.name);
                               setEnvFormDescription(env.description ?? "");
-                              setEnvFormPrimaryRepoId(
-                                env.primaryRepositoryId ?? "",
-                              );
+                              setEnvFormWritableRepoIds(writableIds);
                               setEnvFormRefRepoIds([
                                 ...env.referenceRepositoryIds,
                               ]);
