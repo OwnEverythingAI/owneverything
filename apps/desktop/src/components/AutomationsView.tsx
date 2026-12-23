@@ -421,6 +421,19 @@ export function AutomationsView({
 
   const isEnvCheckoutHealthy = (env: WorkspaceEnvironment): boolean => {
     if (env.archivedAt !== null) return false;
+    const writableIds =
+      Array.isArray(env.writableRepositoryIds) &&
+      env.writableRepositoryIds.length > 0
+        ? env.writableRepositoryIds
+        : env.primaryRepositoryId
+          ? [env.primaryRepositoryId]
+          : [];
+    // ADR 0101 §6: unattended automations only support single-repo, read-only, or business-only environments.
+    if (writableIds.length > 1) return false;
+    if (env.runtimeKind === "git-worktree" && writableIds.length === 1) {
+      const prim = repoById.get(writableIds[0]!);
+      if (prim?.repository.kind === "folder") return false;
+    }
     if (env.id === BUILTIN_WORKSPACE_ONLY_ENV_ID || env.runtimeKind === "scratch") {
       return true;
     }

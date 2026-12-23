@@ -1,6 +1,8 @@
 import {
   BUILTIN_WORKSPACE_ONLY_ENV_ID,
   LOCAL_APPROVAL_MODE_RANK,
+  getEnvironmentWritableRepositoryIds,
+  type CapabilityProfile,
   type DraftEnvironmentSelection,
   type EnvironmentKind,
   type EnvironmentRuntimeKind,
@@ -17,6 +19,7 @@ import {
 export const REPO_ENV_ID_PREFIX = "repo:";
 export const MAX_ENVIRONMENT_NAME_LEN = 80;
 export const MAX_ENVIRONMENT_DESCRIPTION_LEN = 300;
+export const MAX_ENVIRONMENT_WRITABLE_REPOS = 10;
 export const MAX_ENVIRONMENT_REFERENCE_REPOS = 20;
 
 const VALID_RUNTIME_KINDS = new Set<EnvironmentRuntimeKind>([
@@ -100,6 +103,7 @@ export function buildBuiltinWorkspaceOnlyEnvironment(params: {
     description: "OwnEverything data only — no local files or commands",
     runtimeKind: "scratch",
     primaryRepositoryId: null,
+    writableRepositoryIds: [],
     referenceRepositoryIds: [],
     defaultLocalApprovalMode: "standard",
     maxLocalApprovalMode: "standard",
@@ -116,6 +120,7 @@ export function buildAutoRepoEnvironment(params: {
 }): WorkspaceEnvironment {
   const { repository } = params.entry;
   const isGit = repository.kind === "git";
+  const nestedCount = params.entry.nestedRepositoryIds?.length ?? 0;
   return {
     id: makeAutoRepoEnvironmentId(repository.id),
     workspaceConnectionId: repository.workspaceConnectionId,
@@ -124,9 +129,12 @@ export function buildAutoRepoEnvironment(params: {
     name: repository.name,
     description: isGit
       ? "Isolated Git worktree for this repository"
-      : "Local folder checkout",
+      : nestedCount > 0
+        ? `Multi-repo folder (${nestedCount} Git ${nestedCount === 1 ? "repo" : "repos"})`
+        : "Local folder checkout",
     runtimeKind: isGit ? "git-worktree" : "local-folder",
     primaryRepositoryId: repository.id,
+    writableRepositoryIds: [repository.id],
     referenceRepositoryIds: [],
     defaultLocalApprovalMode: "standard",
     maxLocalApprovalMode: "full-access",
@@ -169,6 +177,7 @@ export interface ValidatedWorkspaceEnvironmentInput {
   readonly description: string | null;
   readonly runtimeKind: EnvironmentRuntimeKind;
   readonly primaryRepositoryId: string | null;
+  readonly writableRepositoryIds: readonly string[];
   readonly referenceRepositoryIds: readonly string[];
   readonly defaultLocalApprovalMode: "standard" | "accept-edits";
   readonly maxLocalApprovalMode: LocalApprovalMode;
@@ -216,11 +225,13 @@ export function validateWorkspaceEnvironmentInput(params: {
   readonly description?: unknown;
   readonly runtimeKind: unknown;
   readonly primaryRepositoryId?: unknown;
+  readonly writableRepositoryIds?: unknown;
   readonly referenceRepositoryIds?: unknown;
   readonly defaultLocalApprovalMode?: unknown;
   readonly maxLocalApprovalMode?: unknown;
   readonly workspaceAuthorityOverride?: unknown;
   readonly activeRepositories: ReadonlyMap<string, WorkspaceRepository>;
+  readonly folderNestedGitRepoCounts?: ReadonlyMap<string, number>;
 }): ValidatedWorkspaceEnvironmentInput {
   if (typeof params.name !== "string") {
     throw new EnvironmentValidationError(
@@ -280,6 +291,52 @@ export function validateWorkspaceEnvironmentInput(params: {
     primaryRepositoryId = trimmed.length > 0 ? trimmed : null;
   }
 
+  let writableRepositoryIds: string[] = [];
+  if (
+    params.writableRepositoryIds !== undefined &&
+    params.writableRepositoryIds !== null
+  ) {
+    if (!Array.isArray(params.writableRepositoryIds)) {
+      throw new EnvironmentValidationError(
+        "INVALID_ARGUMENT",
+        "writableRepositoryIds must be an array of repository IDs",
+      );
+    }
+    const seenWritable = new Set<string>();
+    for (const rawId of params.writableRepositoryIds) {
+      if (typeof rawId !== "string") {
+        throw new EnvironmentValidationError(
+          "INVALID_ARGUMENT",
+          "writableRepositoryIds must contain only strings",
+        );
+      }
+      const trimmed = rawId.trim();
+      if (!trimmed || seenWritable.has(trimmed)) continue;
+      seenWritable.add(trimmed);
+      writableRepositoryIds.push(trimmed);
+    }
+    if (primaryRepositoryId !== null) {
+      if (!seenWritable.has(primaryRepositoryId)) {
+        throw new EnvironmentValidationError(
+          "INVALID_ENVIRONMENT",
+          "primaryRepositoryId must be included in writableRepositoryIds",
+        );
+      }
+    } else if (writableRepositoryIds.length > 0) {
+      primaryRepositoryId = writableRepositoryIds[0]!;
+    }
+  } else if (primaryRepositoryId !== null) {
+    writableRepositoryIds = [primaryRepositoryId];
+  }
+
+  if (writableRepositoryIds.length > MAX_ENVIRONMENT_WRITABLE_REPOS) {
+    throw new EnvironmentValidationError(
+      "INVALID_ENVIRONMENT",
+      `Environment cannot attach more than ${MAX_ENVIRONMENT_WRITABLE_REPOS} writable repositories`,
+    );
+  }
+  const writableSet = new Set(writableRepositoryIds);
+
   const referenceRepositoryIds: string[] = [];
   if (
     params.referenceRepositoryIds !== undefined &&
@@ -301,10 +358,10 @@ export function validateWorkspaceEnvironmentInput(params: {
       }
       const trimmed = rawId.trim();
       if (!trimmed) continue;
-      if (primaryRepositoryId && trimmed === primaryRepositoryId) {
+      if (writableSet.has(trimmed)) {
         throw new EnvironmentValidationError(
           "INVALID_ENVIRONMENT",
-          "Primary repository cannot also be attached as a reference repository",
+          "Primary or writable repository cannot also be attached as a reference repository",
         );
       }
       if (!seen.has(trimmed)) {
@@ -325,46 +382,61 @@ export function validateWorkspaceEnvironmentInput(params: {
   );
 
   if (runtimeKind === "scratch") {
-    if (primaryRepositoryId !== null || referenceRepositoryIds.length > 0) {
+    if (writableRepositoryIds.length > 0 || referenceRepositoryIds.length > 0) {
       throw new EnvironmentValidationError(
         "INVALID_ENVIRONMENT",
-        "Scratch environments cannot attach primary or reference repositories",
+        "Scratch environments cannot attach primary, writable, or reference repositories",
       );
     }
   } else if (runtimeKind === "git-worktree") {
-    if (!primaryRepositoryId) {
+    if (writableRepositoryIds.length === 0) {
       throw new EnvironmentValidationError(
         "INVALID_ENVIRONMENT",
-        "Git worktree environments require a primary Git repository",
+        "Git worktree environments require at least one writable Git repository or multi-repo folder",
       );
     }
-    const primaryRepo = params.activeRepositories.get(primaryRepositoryId);
-    if (!primaryRepo || primaryRepo.archivedAt !== null) {
-      throw new EnvironmentValidationError(
-        "NOT_FOUND",
-        `Primary repository '${primaryRepositoryId}' was not found in this workspace`,
-      );
+    let totalGitTargets = 0;
+    for (const repoId of writableRepositoryIds) {
+      const repo = params.activeRepositories.get(repoId);
+      if (!repo || repo.archivedAt !== null) {
+        throw new EnvironmentValidationError(
+          "NOT_FOUND",
+          `Writable repository '${repoId}' was not found in this workspace`,
+        );
+      }
+      if (repo.kind === "git") {
+        totalGitTargets += 1;
+      } else {
+        const nestedCount = params.folderNestedGitRepoCounts?.get(repoId) ?? 0;
+        if (nestedCount <= 0) {
+          throw new EnvironmentValidationError(
+            "NOT_A_GIT_REPO",
+            `Primary repository '${repo.name}' is not a Git repository`,
+          );
+        }
+        totalGitTargets += nestedCount;
+      }
     }
-    if (primaryRepo.kind !== "git") {
+    if (totalGitTargets > MAX_ENVIRONMENT_WRITABLE_REPOS) {
       throw new EnvironmentValidationError(
-        "NOT_A_GIT_REPO",
-        `Primary repository '${primaryRepo.name}' is not a Git repository`,
+        "INVALID_ENVIRONMENT",
+        `Git worktree environments support at most ${MAX_ENVIRONMENT_WRITABLE_REPOS} repositories after parent-folder expansion (found ${totalGitTargets})`,
       );
     }
   } else {
     // local-folder
-    if (!primaryRepositoryId && referenceRepositoryIds.length === 0) {
+    if (writableRepositoryIds.length === 0 && referenceRepositoryIds.length === 0) {
       throw new EnvironmentValidationError(
         "INVALID_ENVIRONMENT",
-        "Local folder environments require a primary repository or at least one reference repository",
+        "Local folder environments require a writable repository or at least one reference repository",
       );
     }
-    if (primaryRepositoryId) {
-      const primaryRepo = params.activeRepositories.get(primaryRepositoryId);
-      if (!primaryRepo || primaryRepo.archivedAt !== null) {
+    for (const repoId of writableRepositoryIds) {
+      const repo = params.activeRepositories.get(repoId);
+      if (!repo || repo.archivedAt !== null) {
         throw new EnvironmentValidationError(
           "NOT_FOUND",
-          `Primary repository '${primaryRepositoryId}' was not found in this workspace`,
+          `Writable repository '${repoId}' was not found in this workspace`,
         );
       }
     }
@@ -382,7 +454,7 @@ export function validateWorkspaceEnvironmentInput(params: {
 
   const isReadOnlyOnly =
     runtimeKind === "scratch" ||
-    (runtimeKind === "local-folder" && primaryRepositoryId === null);
+    (runtimeKind === "local-folder" && writableRepositoryIds.length === 0);
 
   let defaultLocalApprovalMode: "standard" | "accept-edits" = "standard";
   if (
@@ -456,10 +528,121 @@ export function validateWorkspaceEnvironmentInput(params: {
     description,
     runtimeKind,
     primaryRepositoryId,
+    writableRepositoryIds,
     referenceRepositoryIds,
     defaultLocalApprovalMode,
     maxLocalApprovalMode,
     workspaceAuthorityOverride,
+  };
+}
+
+/**
+ * ADR 0101 §6: Unattended scheduled automations remain strictly single-primary,
+ * read-only, or business-data-only. Multi-writable and parent-folder worktree
+ * environments fail closed so unattended runs never silently run against only
+ * the first repository or expand write consent.
+ */
+export function isAutomationSupportedEnvironment(
+  env: WorkspaceEnvironment,
+  activeRepositories?: ReadonlyMap<string, WorkspaceRepository>,
+): { readonly supported: true } | { readonly supported: false; readonly reason: string } {
+  const writableIds = getEnvironmentWritableRepositoryIds(env);
+  if (writableIds.length > 1) {
+    return {
+      supported: false,
+      reason: `Environment '${env.name}' has ${writableIds.length} writable repositories. Unattended automations only support single-repository, read-only, or business-data-only environments.`,
+    };
+  }
+  if (env.runtimeKind === "git-worktree" && writableIds.length === 1) {
+    const repo = activeRepositories?.get(writableIds[0]!);
+    if (repo && repo.kind === "folder") {
+      return {
+        supported: false,
+        reason: `Environment '${env.name}' uses coordinated multi-repo worktrees for folder '${repo.name}'. Unattended automations only support single-repository, read-only, or business-data-only environments.`,
+      };
+    }
+  }
+  return { supported: true };
+}
+
+const CAPABILITY_PROFILE_RANK: Readonly<Record<CapabilityProfile, number>> = {
+  business: 0,
+  "folder-read": 1,
+  "folder-write": 2,
+  "code-execution": 3,
+};
+
+export interface EffectiveAuthoritySnapshot {
+  readonly environmentKind: EnvironmentKind;
+  readonly capabilityProfile: CapabilityProfile;
+  readonly localApprovalMode: LocalApprovalMode;
+  readonly writablePaths: readonly string[];
+  readonly referencePaths: readonly string[];
+}
+
+/**
+ * Canonical effective-authority diff (ADR 0101 §1.2).
+ * Returns true if `next` widens local execution authority compared to `current`
+ * in ANY dimension: newly writable paths, reference->writable promotions,
+ * newly attached reference paths, broader capability profile, broader approval
+ * mode, or switching from workspace-only / worktree isolation to direct checkouts.
+ */
+export function compareEffectiveEnvironmentAuthority(
+  current: EffectiveAuthoritySnapshot,
+  next: EffectiveAuthoritySnapshot,
+): {
+  readonly isEscalation: boolean;
+  readonly reasons: readonly string[];
+} {
+  const reasons: string[] = [];
+  if (
+    CAPABILITY_PROFILE_RANK[next.capabilityProfile] >
+    CAPABILITY_PROFILE_RANK[current.capabilityProfile]
+  ) {
+    reasons.push(
+      `capability profile widened (${current.capabilityProfile} -> ${next.capabilityProfile})`,
+    );
+  }
+  if (
+    LOCAL_APPROVAL_MODE_RANK[next.localApprovalMode] >
+    LOCAL_APPROVAL_MODE_RANK[current.localApprovalMode]
+  ) {
+    reasons.push(
+      `approval mode widened (${current.localApprovalMode} -> ${next.localApprovalMode})`,
+    );
+  }
+  if (
+    current.environmentKind === "workspace-only" &&
+    next.environmentKind !== "workspace-only"
+  ) {
+    reasons.push("local filesystem attached");
+  }
+  if (
+    current.environmentKind === "git-worktree" &&
+    next.environmentKind === "granted-folder" &&
+    next.writablePaths.length > 0
+  ) {
+    reasons.push("switched from isolated worktree to direct checkout");
+  }
+  const currentWritable = new Set(current.writablePaths);
+  const currentRef = new Set(current.referencePaths);
+  for (const p of next.writablePaths) {
+    if (!currentWritable.has(p)) {
+      reasons.push(
+        currentRef.has(p)
+          ? `promoted read-only repository to writable (${p})`
+          : `added writable path (${p})`,
+      );
+    }
+  }
+  for (const p of next.referencePaths) {
+    if (!currentRef.has(p) && !currentWritable.has(p)) {
+      reasons.push(`added reference path (${p})`);
+    }
+  }
+  return {
+    isEscalation: reasons.length > 0,
+    reasons,
   };
 }
 
@@ -518,13 +701,23 @@ export function assertThreadSelectionCompatibleWithEnvironment(params: {
   readonly env: WorkspaceEnvironment;
   readonly environmentKind: EnvironmentKind;
   readonly primaryRepositoryId: string | null;
+  readonly writableRepositoryIds?: readonly string[];
   readonly referenceRepositoryIds: readonly string[];
 }): void {
   const { env, environmentKind, primaryRepositoryId, referenceRepositoryIds } =
     params;
+  const expectedWritable = getEnvironmentWritableRepositoryIds(env);
+  const selectedWritable =
+    params.writableRepositoryIds !== undefined
+      ? params.writableRepositoryIds
+      : primaryRepositoryId
+        ? [primaryRepositoryId]
+        : [];
+
   if (env.runtimeKind === "scratch") {
     if (
       environmentKind !== "workspace-only" ||
+      selectedWritable.length > 0 ||
       primaryRepositoryId !== null ||
       referenceRepositoryIds.length > 0
     ) {
@@ -547,6 +740,16 @@ export function assertThreadSelectionCompatibleWithEnvironment(params: {
       `Selected primary repository does not match environment '${env.name}'`,
     );
   }
+  const expectedWritableSet = new Set(expectedWritable);
+  if (
+    expectedWritableSet.size !== selectedWritable.length ||
+    selectedWritable.some((id) => !expectedWritableSet.has(id))
+  ) {
+    throw new EnvironmentValidationError(
+      "INVALID_ENVIRONMENT",
+      `Selected writable repositories do not match environment '${env.name}'`,
+    );
+  }
   const expectedRefs = new Set(env.referenceRepositoryIds);
   if (
     expectedRefs.size !== referenceRepositoryIds.length ||
@@ -567,14 +770,17 @@ export function buildDraftSelectionForEnvironment(
       mode: "workspace",
       environmentId: env.id,
       primaryRepositoryId: null,
+      writableRepositoryIds: [],
       worktree: false,
       referenceRepositoryIds: [],
     };
   }
+  const writableIds = [...getEnvironmentWritableRepositoryIds(env)];
   return {
     mode: "repos",
     environmentId: env.id,
-    primaryRepositoryId: env.primaryRepositoryId,
+    primaryRepositoryId: env.primaryRepositoryId ?? writableIds[0] ?? null,
+    writableRepositoryIds: writableIds,
     worktree: env.runtimeKind === "git-worktree",
     referenceRepositoryIds: [...env.referenceRepositoryIds],
   };

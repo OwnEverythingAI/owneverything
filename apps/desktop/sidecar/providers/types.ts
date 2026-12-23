@@ -71,6 +71,8 @@ export interface StartDriverSessionParams {
   readonly localApprovalMode?: LocalApprovalMode;
   readonly environmentKind: EnvironmentKind;
   readonly cwd: string;
+  readonly writableRoots?: readonly string[];
+  readonly readableRoots?: readonly string[];
   readonly model?: string | null;
   readonly effort?: string | null;
   readonly gatewayUrl?: string | null;

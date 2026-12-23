@@ -131,7 +131,7 @@ export interface DriverModelOption {
 }
 
 export type RepositoryKind = "git" | "folder";
-export type RepoRootRole = "primary" | "reference";
+export type RepoRootRole = "primary" | "writable" | "nested" | "reference";
 export type RepoRootAccess = "ro" | "rw";
 
 export interface WorkspaceRepository {
@@ -170,6 +170,7 @@ export interface LocalRepositoryCheckout {
   readonly dirtyFileCount: number;
   readonly activeWorktreeCount: number;
   readonly lastInspectedAt: string | null;
+  readonly autoDiscovered?: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -178,6 +179,8 @@ export interface WorkspaceRepositoryWithCheckout {
   readonly repository: WorkspaceRepository;
   readonly checkouts: readonly LocalRepositoryCheckout[];
   readonly activeCheckout: LocalRepositoryCheckout | null;
+  readonly nestedRepositoryIds?: readonly string[];
+  readonly excludedChildPaths?: readonly string[];
 }
 
 export interface GhRepoEntry {
@@ -308,6 +311,7 @@ export interface WorkspaceEnvironment {
   readonly description: string | null;
   readonly runtimeKind: EnvironmentRuntimeKind;
   readonly primaryRepositoryId: string | null;
+  readonly writableRepositoryIds?: readonly string[];
   readonly referenceRepositoryIds: readonly string[];
   readonly defaultLocalApprovalMode: "standard" | "accept-edits";
   readonly maxLocalApprovalMode: LocalApprovalMode;
@@ -315,6 +319,16 @@ export interface WorkspaceEnvironment {
   readonly archivedAt: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export function getEnvironmentWritableRepositoryIds(env: {
+  readonly primaryRepositoryId: string | null;
+  readonly writableRepositoryIds?: readonly string[] | null;
+}): readonly string[] {
+  if (Array.isArray(env.writableRepositoryIds) && env.writableRepositoryIds.length > 0) {
+    return env.writableRepositoryIds;
+  }
+  return env.primaryRepositoryId ? [env.primaryRepositoryId] : [];
 }
 
 export interface ProjectDefaultEnvironment {
@@ -477,6 +491,7 @@ export interface ScheduleDeviceAuthEvaluation {
     | "checkout_missing"
     | "scope_violation"
     | "mixed_environments"
+    | "unsupported_environment"
     | null;
   readonly boundEnvironmentId: string | null;
   readonly matchedGrantIds: readonly string[];
@@ -494,10 +509,63 @@ export interface DraftEnvironmentSelection {
   readonly mode: "workspace" | "repos";
   readonly environmentId?: string | null;
   readonly primaryRepositoryId: string | null;
+  readonly writableRepositoryIds?: readonly string[];
   readonly worktree: boolean;
   readonly branchName?: string | null;
   readonly baseRef?: string | null;
+  readonly baseRefsByRepositoryId?: Readonly<Record<string, string>>;
   readonly referenceRepositoryIds: readonly string[];
+}
+
+export type ManagedWorktreeBundleStatus =
+  | "provisioning"
+  | "active"
+  | "removing"
+  | "removed"
+  | "failed";
+
+export type ManagedWorktreeMemberStatus =
+  | "pending"
+  | "created"
+  | "removed"
+  | "failed";
+
+export interface ManagedWorktreeMember {
+  readonly id: string;
+  readonly bundleId: string;
+  readonly repositoryId: string | null;
+  readonly checkoutId: string | null;
+  readonly memberDirName: string;
+  readonly repoRootPath: string;
+  readonly worktreePath: string;
+  readonly branchName: string | null;
+  readonly branchCreatedByBundle: boolean;
+  readonly baseCommitSha: string | null;
+  readonly baseRef: string | null;
+  readonly status: ManagedWorktreeMemberStatus;
+  readonly createdAt: string;
+  readonly removedAt: string | null;
+}
+
+export interface ManagedWorktreeBundle {
+  readonly id: string;
+  readonly threadId: string;
+  readonly workspaceConnectionId: string;
+  readonly memberId: string;
+  readonly bundleDir: string;
+  readonly status: ManagedWorktreeBundleStatus;
+  readonly createdAt: string;
+  readonly removedAt: string | null;
+  readonly lastError: string | null;
+  readonly members: readonly ManagedWorktreeMember[];
+}
+
+export interface ParentFolderExclusion {
+  readonly workspaceConnectionId: string;
+  readonly memberId: string;
+  readonly parentCanonicalPath: string;
+  readonly childCanonicalPath: string;
+  readonly excludedAt: string;
 }
 
 export interface ThreadEnvironmentRoot {
@@ -515,6 +583,8 @@ export interface ThreadEnvironmentRoot {
   readonly baseRef: string | null;
   readonly managedWorktree: boolean;
   readonly worktreeRemovedAt: string | null;
+  readonly parentRootRepositoryId?: string | null;
+  readonly worktreeBundleMemberId?: string | null;
 }
 
 export interface ThreadEnvironmentRevision {
@@ -526,6 +596,8 @@ export interface ThreadEnvironmentRevision {
   readonly capabilityProfile: CapabilityProfile;
   readonly localApprovalMode: LocalApprovalMode;
   readonly primaryRepositoryId: string | null;
+  readonly worktreeBundleId?: string | null;
+  readonly selection?: DraftEnvironmentSelection | null;
   readonly roots: readonly ThreadEnvironmentRoot[];
   readonly createdAt: string;
 }
@@ -539,6 +611,7 @@ export interface DriverCapabilities {
   readonly supportedApprovalModes?: readonly LocalApprovalMode[];
   readonly supportsReferenceRepos?: boolean;
   readonly maxWritableRoots?: number;
+  readonly supportsAdditionalWritableRoots?: boolean;
   readonly referenceIsolation?: ReferenceIsolationKind;
   readonly shellSandboxEnforced?: boolean;
   readonly streaming: boolean;
@@ -948,10 +1021,13 @@ export interface SpawnChildThreadSpec {
   readonly providerId?: string;
   readonly model?: string | null;
   readonly effort?: string | null;
+  readonly environmentId?: string | null;
   readonly repositoryId?: string | null;
+  readonly writableRepositoryIds?: readonly string[];
   readonly useWorktree?: boolean;
   readonly branchName?: string;
   readonly baseRef?: string;
+  readonly baseRefsByRepositoryId?: Readonly<Record<string, string>>;
   readonly referenceRepositoryIds?: readonly string[];
   readonly localApprovalMode?: "standard" | "accept-edits";
   readonly linkedRecords?: readonly {
@@ -1613,6 +1689,7 @@ export interface ThreadRpcContractMap {
   "repo.list": {
     readonly params: {
       readonly workspaceConnectionId: string;
+      readonly refresh?: boolean;
     };
     readonly result: {
       readonly repositories: readonly WorkspaceRepositoryWithCheckout[];
@@ -1634,6 +1711,7 @@ export interface ThreadRpcContractMap {
       readonly description?: string | null;
       readonly runtimeKind: EnvironmentRuntimeKind;
       readonly primaryRepositoryId?: string | null;
+      readonly writableRepositoryIds?: readonly string[];
       readonly referenceRepositoryIds?: readonly string[];
       readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
       readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -1651,6 +1729,7 @@ export interface ThreadRpcContractMap {
       readonly description?: string | null;
       readonly runtimeKind?: EnvironmentRuntimeKind;
       readonly primaryRepositoryId?: string | null;
+      readonly writableRepositoryIds?: readonly string[];
       readonly referenceRepositoryIds?: readonly string[];
       readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
       readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -1987,7 +2066,10 @@ export interface ThreadRpcContractMap {
     readonly params: {
       readonly workspaceConnectionId: string;
       readonly threadId: string;
+      readonly environmentRevisionId?: string;
+      readonly rootId?: string;
       readonly repositoryId?: string;
+      readonly githubRepositoryId?: string;
       readonly headRef?: string;
     };
     readonly result: DesktopGitHubSyncThreadPrResult;

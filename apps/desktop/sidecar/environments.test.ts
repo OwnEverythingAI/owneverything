@@ -9,8 +9,10 @@ import {
   buildBuiltinWorkspaceOnlyEnvironment,
   buildDraftSelectionForEnvironment,
   clampUnattendedApprovalMode,
+  compareEffectiveEnvironmentAuthority,
   extractRepoIdFromAutoEnvironmentId,
   isAutoRepoEnvironmentId,
+  isAutomationSupportedEnvironment,
   isBuiltinEnvironmentId,
   makeAutoRepoEnvironmentId,
   synthesizeWorkspaceEnvironments,
@@ -297,6 +299,7 @@ describe("ADR 0098 named workspace environments helpers", () => {
       mode: "repos",
       environmentId: "repo:repo_oe",
       primaryRepositoryId: "repo_oe",
+      writableRepositoryIds: ["repo_oe"],
       worktree: true,
       referenceRepositoryIds: [],
     });
@@ -375,5 +378,114 @@ describe("ADR 0098 named workspace environments helpers", () => {
         err instanceof EnvironmentValidationError &&
         err.code === "INVALID_ARGUMENT",
     );
+  });
+
+  it("supports multi-writable environments, parent-folder worktrees, automation fail-closed gate, and canonical authority diffs (ADR 0101)", () => {
+    const repoA = makeRepo({ id: "repo_a", kind: "git", name: "a" });
+    const repoB = makeRepo({ id: "repo_b", kind: "git", name: "b" });
+    const parentFolder = makeRepo({ id: "repo_parent", kind: "folder", name: "stack" });
+    const emptyFolder = makeRepo({ id: "repo_empty", kind: "folder", name: "notes" });
+    const activeRepositories = new Map([
+      [repoA.id, repoA],
+      [repoB.id, repoB],
+      [parentFolder.id, parentFolder],
+      [emptyFolder.id, emptyFolder],
+    ]);
+    const folderNestedGitRepoCounts = new Map([
+      [parentFolder.id, 3],
+      [emptyFolder.id, 0],
+    ]);
+
+    const multi = validateWorkspaceEnvironmentInput({
+      name: "Full stack",
+      runtimeKind: "git-worktree",
+      writableRepositoryIds: [repoA.id, repoB.id],
+      activeRepositories,
+      folderNestedGitRepoCounts,
+    });
+    assert.equal(multi.primaryRepositoryId, repoA.id);
+    assert.deepEqual(multi.writableRepositoryIds, [repoA.id, repoB.id]);
+
+    const parentWt = validateWorkspaceEnvironmentInput({
+      name: "Parent stack",
+      runtimeKind: "git-worktree",
+      writableRepositoryIds: [parentFolder.id],
+      activeRepositories,
+      folderNestedGitRepoCounts,
+    });
+    assert.deepEqual(parentWt.writableRepositoryIds, [parentFolder.id]);
+
+    assert.throws(
+      () =>
+        validateWorkspaceEnvironmentInput({
+          name: "Empty wt",
+          runtimeKind: "git-worktree",
+          writableRepositoryIds: [emptyFolder.id],
+          activeRepositories,
+          folderNestedGitRepoCounts,
+        }),
+      (err: unknown) =>
+        err instanceof EnvironmentValidationError && err.code === "NOT_A_GIT_REPO",
+    );
+
+    const multiEnv = {
+      id: "env_multi",
+      workspaceConnectionId: "ws_1",
+      memberId: "mem_1",
+      source: "custom" as const,
+      name: "Full stack",
+      description: null,
+      runtimeKind: "git-worktree" as const,
+      primaryRepositoryId: repoA.id,
+      writableRepositoryIds: [repoA.id, repoB.id],
+      referenceRepositoryIds: [],
+      defaultLocalApprovalMode: "standard" as const,
+      maxLocalApprovalMode: "accept-edits" as const,
+      archivedAt: null,
+      createdAt: "2026-12-23T00:00:00.000Z",
+      updatedAt: "2026-12-23T00:00:00.000Z",
+    };
+    assert.equal(
+      isAutomationSupportedEnvironment(multiEnv, activeRepositories).supported,
+      false,
+    );
+    const parentWtEnv = {
+      ...multiEnv,
+      id: "env_parent_wt",
+      primaryRepositoryId: parentFolder.id,
+      writableRepositoryIds: [parentFolder.id],
+    };
+    assert.equal(
+      isAutomationSupportedEnvironment(parentWtEnv, activeRepositories).supported,
+      false,
+    );
+    const singleEnv = {
+      ...multiEnv,
+      id: "env_single",
+      writableRepositoryIds: [repoA.id],
+    };
+    assert.equal(
+      isAutomationSupportedEnvironment(singleEnv, activeRepositories).supported,
+      true,
+    );
+
+    const diff = compareEffectiveEnvironmentAuthority(
+      {
+        environmentKind: "granted-folder",
+        capabilityProfile: "folder-write",
+        localApprovalMode: "accept-edits",
+        writablePaths: ["/tmp/a"],
+        referencePaths: [],
+      },
+      {
+        environmentKind: "granted-folder",
+        capabilityProfile: "folder-write",
+        localApprovalMode: "accept-edits",
+        writablePaths: ["/tmp/a", "/tmp/b"],
+        referencePaths: [],
+      },
+    );
+    assert.equal(diff.isEscalation, true);
+    assert.ok(diff.reasons.some((r) => r.includes("/tmp/b")));
   });
 });

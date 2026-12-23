@@ -24,7 +24,12 @@ import type {
   LocalApprovalMode,
   LocalCheckoutValidationState,
   LocalRepositoryCheckout,
+  ManagedWorktreeBundle,
+  ManagedWorktreeBundleStatus,
+  ManagedWorktreeMember,
+  ManagedWorktreeMemberStatus,
   MessageRole,
+  ParentFolderExclusion,
   PausedCheckpointEntry,
   ProjectDefaultDismissal,
   ProjectDefaultEnvironment,
@@ -74,6 +79,8 @@ export interface ThreadEnvironmentRootInput {
   readonly baseRef?: string | null;
   readonly managedWorktree?: boolean;
   readonly worktreeRemovedAt?: string | null;
+  readonly parentRootRepositoryId?: string | null;
+  readonly worktreeBundleMemberId?: string | null;
 }
 
 export interface ThreadStoreOptions {
@@ -266,6 +273,8 @@ export class ThreadStore {
     readonly pinned?: boolean;
     readonly parentThreadId?: string | null;
     readonly primaryRepositoryId?: string | null;
+    readonly worktreeBundleId?: string | null;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
     readonly environmentRoots?: readonly ThreadEnvironmentRootInput[];
     readonly connection?: WorkspaceConnection | null;
   }): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
@@ -578,6 +587,8 @@ export class ThreadStore {
     readonly localApprovalMode?: LocalApprovalMode;
     readonly environmentConfig: Record<string, unknown>;
     readonly primaryRepositoryId?: string | null;
+    readonly worktreeBundleId?: string | null;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
     readonly environmentRoots?: readonly ThreadEnvironmentRootInput[];
   }): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
     return this.#call("update_thread_environment", params);
@@ -747,6 +758,8 @@ export class ThreadStore {
     readonly pinned?: boolean;
     readonly parentThreadId?: string | null;
     readonly primaryRepositoryId?: string | null;
+    readonly worktreeBundleId?: string | null;
+    readonly environmentSelection?: DraftEnvironmentSelection | null;
     readonly environmentRoots?: readonly ThreadEnvironmentRootInput[];
     readonly linkedRecords?: readonly {
       readonly workspaceId: string;
@@ -945,6 +958,7 @@ export class ThreadStore {
     readonly dirtyFileCount?: number;
     readonly activeWorktreeCount?: number;
     readonly lastInspectedAt?: string | null;
+    readonly autoDiscovered?: boolean;
   }): Promise<{
     readonly repository: WorkspaceRepository;
     readonly checkout: LocalRepositoryCheckout;
@@ -1508,6 +1522,7 @@ export class ThreadStore {
     readonly description?: string | null;
     readonly runtimeKind: EnvironmentRuntimeKind;
     readonly primaryRepositoryId?: string | null;
+    readonly writableRepositoryIds?: readonly string[];
     readonly referenceRepositoryIds?: readonly string[];
     readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
     readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -1524,6 +1539,7 @@ export class ThreadStore {
     readonly description?: string | null;
     readonly runtimeKind?: EnvironmentRuntimeKind;
     readonly primaryRepositoryId?: string | null;
+    readonly writableRepositoryIds?: readonly string[];
     readonly referenceRepositoryIds?: readonly string[];
     readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
     readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -1587,6 +1603,96 @@ export class ThreadStore {
       workspaceConnectionId,
       ...(memberId !== undefined ? { memberId } : {}),
     });
+  }
+
+  hasCheckoutTombstoneOrArchivedRepo(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly canonicalPath: string;
+    readonly normalizedRemoteUrl?: string | null;
+  }): Promise<{
+    readonly hasDeletedCheckout: boolean;
+    readonly hasArchivedRepo: boolean;
+  }> {
+    return this.#call("has_checkout_tombstone_or_archived_repo", params);
+  }
+
+  listParentFolderExclusions(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly parentCanonicalPath?: string;
+  }): Promise<ParentFolderExclusion[]> {
+    return this.#call("list_parent_folder_exclusions", params);
+  }
+
+  addParentFolderExclusion(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly parentCanonicalPath: string;
+    readonly childCanonicalPath: string;
+  }): Promise<ParentFolderExclusion> {
+    return this.#call("add_parent_folder_exclusion", params);
+  }
+
+  removeParentFolderExclusion(params: {
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly parentCanonicalPath: string;
+    readonly childCanonicalPath: string;
+  }): Promise<{ readonly ok: true; readonly removed: boolean }> {
+    return this.#call("remove_parent_folder_exclusion", params);
+  }
+
+  createManagedWorktreeBundle(params: {
+    readonly id: string;
+    readonly threadId: string;
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly bundleDir: string;
+    readonly members: readonly {
+      readonly id: string;
+      readonly repositoryId?: string | null;
+      readonly checkoutId?: string | null;
+      readonly memberDirName: string;
+      readonly repoRootPath: string;
+      readonly worktreePath: string;
+      readonly branchName?: string | null;
+      readonly branchCreatedByBundle?: boolean;
+      readonly baseCommitSha?: string | null;
+      readonly baseRef?: string | null;
+    }[];
+  }): Promise<ManagedWorktreeBundle> {
+    return this.#call("create_managed_worktree_bundle", params);
+  }
+
+  updateManagedWorktreeBundleStatus(params: {
+    readonly bundleId: string;
+    readonly status: ManagedWorktreeBundleStatus;
+    readonly lastError?: string | null;
+  }): Promise<ManagedWorktreeBundle | null> {
+    return this.#call("update_managed_worktree_bundle_status", params);
+  }
+
+  updateManagedWorktreeMemberStatus(params: {
+    readonly memberId: string;
+    readonly status: ManagedWorktreeMemberStatus;
+    readonly branchName?: string | null;
+    readonly branchCreatedByBundle?: boolean;
+  }): Promise<ManagedWorktreeMember | null> {
+    return this.#call("update_managed_worktree_member_status", params);
+  }
+
+  getManagedWorktreeBundle(
+    bundleId: string,
+  ): Promise<ManagedWorktreeBundle | null> {
+    return this.#call("get_managed_worktree_bundle", { bundleId });
+  }
+
+  listManagedWorktreeBundles(params?: {
+    readonly threadId?: string;
+    readonly status?: ManagedWorktreeBundleStatus;
+  }): Promise<ManagedWorktreeBundle[]> {
+    return this.#call("list_managed_worktree_bundles", params ?? {});
   }
 
   upsertPausedCheckpoint(

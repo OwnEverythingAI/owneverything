@@ -494,6 +494,78 @@ export function isPathInsideDotGit(targetPath: string, rootDir: string): boolean
   }
 }
 
+/**
+ * Resolve a target path EXACTLY ONCE against the session's execution `cwd`
+ * (ADR 0101 §4), preventing relative-path symlink escapes when testing against
+ * multiple authorized roots.
+ */
+export function resolveTargetAgainstExecutionCwd(
+  targetPath: string,
+  executionCwd: string,
+): string | null {
+  if (
+    typeof targetPath !== "string" ||
+    !targetPath.trim() ||
+    targetPath.includes("\0") ||
+    targetPath.split(/[/\\]+/).some((seg) => seg === "..")
+  ) {
+    return null;
+  }
+  if (path.isAbsolute(targetPath)) {
+    return path.resolve(targetPath);
+  }
+  try {
+    const realCwd = fs.realpathSync(executionCwd);
+    return path.resolve(realCwd, targetPath);
+  } catch {
+    return null;
+  }
+}
+
+export function isTargetContainedInAllowedRoots(
+  targetPath: string,
+  executionCwd: string,
+  allowedRoots?: readonly string[],
+): boolean {
+  const absoluteTarget = resolveTargetAgainstExecutionCwd(
+    targetPath,
+    executionCwd,
+  );
+  if (!absoluteTarget) {
+    return false;
+  }
+  const roots =
+    allowedRoots && allowedRoots.length > 0 ? allowedRoots : [executionCwd];
+  return roots.some((root) => isPathContainedWithin(absoluteTarget, root));
+}
+
+export function isTargetInsideAnyDotGit(
+  targetPath: string,
+  executionCwd: string,
+  allowedRoots?: readonly string[],
+): boolean {
+  if (typeof targetPath !== "string" || !targetPath.trim()) {
+    return false;
+  }
+  if (
+    targetPath
+      .split(/[/\\]+/)
+      .some((seg) => seg.trim().toLowerCase() === ".git")
+  ) {
+    return true;
+  }
+  const absoluteTarget = resolveTargetAgainstExecutionCwd(
+    targetPath,
+    executionCwd,
+  );
+  if (!absoluteTarget) {
+    return isPathInsideDotGit(targetPath, executionCwd);
+  }
+  const roots =
+    allowedRoots && allowedRoots.length > 0 ? allowedRoots : [executionCwd];
+  return roots.some((root) => isPathInsideDotGit(absoluteTarget, root));
+}
+
 function extractPathsFromUnifiedDiff(diffText: string): string[] {
   const out: string[] = [];
   const lines = diffText.split(/\r?\n/);
@@ -627,6 +699,7 @@ function isCodexFileWriteAllowedInFolderWrite(
   cwd: string,
   itemPaths?: readonly string[],
   profile: CapabilityProfile = "folder-write",
+  allowedRoots?: readonly string[],
 ): {
   readonly allowed: boolean;
   readonly missingPaths?: boolean;
@@ -640,14 +713,16 @@ function isCodexFileWriteAllowedInFolderWrite(
       reason: `File modification approval missing recognizable target paths in ${profile} profile`,
     };
   }
+  const effectiveRoots =
+    allowedRoots && allowedRoots.length > 0 ? allowedRoots : [cwd];
   for (const target of targets) {
-    if (isPathInsideDotGit(target, cwd)) {
+    if (isTargetInsideAnyDotGit(target, cwd, effectiveRoots)) {
       return {
         allowed: false,
         reason: `Writes inside .git/ are not permitted in ${profile} profile`,
       };
     }
-    if (!isPathContainedWithin(target, cwd)) {
+    if (!isTargetContainedInAllowedRoots(target, cwd, effectiveRoots)) {
       return {
         allowed: false,
         reason: `Writes outside granted folder are not permitted in ${profile} profile`,
@@ -1034,7 +1109,10 @@ function buildCodexSandboxSettings(
         readonly excludeTmpdirEnvVar: boolean;
         readonly excludeSlashTmp: boolean;
       };
-  readonly cwdForPolicy: (cwd: string) => {
+  readonly cwdForPolicy: (
+    cwd: string,
+    writableRoots?: readonly string[],
+  ) => {
     readonly type: "readOnly" | "workspaceWrite";
     readonly writableRoots?: string[];
     readonly networkAccess: false;
@@ -1042,6 +1120,17 @@ function buildCodexSandboxSettings(
     readonly excludeSlashTmp?: boolean;
   };
 } {
+  const normalizeRoots = (
+    cwd: string,
+    writableRoots?: readonly string[],
+  ): string[] => {
+    if (writableRoots && writableRoots.length > 0) {
+      return Array.from(
+        new Set(writableRoots.filter((r) => typeof r === "string" && r.trim().length > 0)),
+      );
+    }
+    return [cwd];
+  };
   switch (profile) {
     case "business":
     case "folder-read":
@@ -1062,9 +1151,9 @@ function buildCodexSandboxSettings(
           excludeTmpdirEnvVar: true,
           excludeSlashTmp: true,
         },
-        cwdForPolicy: (cwd: string) => ({
+        cwdForPolicy: (cwd: string, writableRoots?: readonly string[]) => ({
           type: "workspaceWrite",
-          writableRoots: [cwd],
+          writableRoots: normalizeRoots(cwd, writableRoots),
           networkAccess: false,
           excludeTmpdirEnvVar: true,
           excludeSlashTmp: true,
@@ -1084,9 +1173,9 @@ function buildCodexSandboxSettings(
           excludeTmpdirEnvVar: false,
           excludeSlashTmp: false,
         },
-        cwdForPolicy: (cwd: string) => ({
+        cwdForPolicy: (cwd: string, writableRoots?: readonly string[]) => ({
           type: "workspaceWrite",
-          writableRoots: [cwd],
+          writableRoots: normalizeRoots(cwd, writableRoots),
           networkAccess: false,
           excludeTmpdirEnvVar: false,
           excludeSlashTmp: false,
@@ -2362,6 +2451,7 @@ export class CodexDriver implements ProviderDriver {
               params.cwd,
               trackedPaths,
               profile,
+              params.writableRoots,
             );
             if (!check.allowed && !(profile === "code-execution" && check.missingPaths)) {
               sendServerResponse(msg.id, { decision: "decline" });
@@ -2434,6 +2524,7 @@ export class CodexDriver implements ProviderDriver {
               params.cwd,
               trackedPaths,
               profile,
+              params.writableRoots,
             );
             if (!check.allowed && !(profile === "code-execution" && check.missingPaths)) {
               sendServerResponse(msg.id, {
@@ -3315,7 +3406,10 @@ export class CodexDriver implements ProviderDriver {
               threadId: remoteThreadId,
               cwd: params.cwd,
               approvalPolicy: profileSettings.approvalPolicy,
-              sandboxPolicy: profileSettings.cwdForPolicy(params.cwd),
+              sandboxPolicy: profileSettings.cwdForPolicy(
+                params.cwd,
+                params.writableRoots,
+              ),
               ...(input.model !== undefined || currentModel !== null
                 ? { model: effectiveModel }
                 : {}),

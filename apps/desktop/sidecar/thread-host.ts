@@ -9,6 +9,7 @@ import {
   assertThreadSelectionCompatibleWithEnvironment,
   buildAutoRepoEnvironment,
   buildBuiltinWorkspaceOnlyEnvironment,
+  compareEffectiveEnvironmentAuthority,
   extractRepoIdFromAutoEnvironmentId,
   isAutoRepoEnvironmentId,
   isBuiltinEnvironmentId,
@@ -2646,15 +2647,38 @@ export class ThreadHost {
     grantedFolders: readonly string[],
     grantPins?: ReadonlyMap<string, PinnedDirectoryIdentity | Error>,
   ): string {
-    const primaryRoots = environmentRoots.filter((r) => r.role === "primary");
+    const primaryRoots: ThreadEnvironmentRoot[] = [];
+    const writableRoots: ThreadEnvironmentRoot[] = [];
+    const nestedRoots: ThreadEnvironmentRoot[] = [];
+    const refRoots: ThreadEnvironmentRoot[] = [];
+    for (const root of environmentRoots) {
+      switch (root.role) {
+        case "primary":
+          primaryRoots.push(root);
+          break;
+        case "writable":
+          writableRoots.push(root);
+          break;
+        case "nested":
+          nestedRoots.push(root);
+          break;
+        case "reference":
+          refRoots.push(root);
+          break;
+        default:
+          throw new PolicyError(
+            "INVALID_ENVIRONMENT",
+            `Unknown thread environment root role: '${String(root.role)}'`,
+          );
+      }
+    }
     if (primaryRoots.length > 1) {
       throw new PolicyError(
         "INVALID_ENVIRONMENT",
         "Thread cannot have more than one primary root",
       );
     }
-    const refRoots = environmentRoots.filter((r) => r.role === "reference");
-    if (environmentKind === "workspace-only" && (primaryRoots.length > 0 || refRoots.length > 0)) {
+    if (environmentKind === "workspace-only" && environmentRoots.length > 0) {
       throw new PolicyError(
         "INVALID_ENVIRONMENT",
         "Workspace-only threads cannot have repository roots",
@@ -2673,12 +2697,47 @@ export class ThreadHost {
         grantPins,
       );
     }
-    const primaryPaths: string[] = [];
-    for (const pRoot of primaryRoots) {
-      if (pRoot.resolvedRootPath) primaryPaths.push(pRoot.resolvedRootPath);
-      if (pRoot.repoRootPath) primaryPaths.push(pRoot.repoRootPath);
-      if (pRoot.worktreePath) primaryPaths.push(pRoot.worktreePath);
+    // Exhaustively validate every writable and nested root against workspace-scoped grants & pins
+    // so revoking a secondary writable or nested source checkout immediately aborts active turns.
+    const primaryAndWritablePaths: string[] = [];
+    for (const wRoot of [...primaryRoots, ...writableRoots]) {
+      const sourcePathToCheck = wRoot.worktreePath
+        ? (wRoot.repoRootPath ?? wRoot.resolvedRootPath)
+        : wRoot.resolvedRootPath;
+      if (sourcePathToCheck) {
+        this.#assertGrantedWithPins(
+          sourcePathToCheck,
+          grantedFolders,
+          grantPins,
+        );
+      }
+      if (wRoot.resolvedRootPath) {
+        primaryAndWritablePaths.push(wRoot.resolvedRootPath);
+      }
+      if (wRoot.repoRootPath) {
+        primaryAndWritablePaths.push(wRoot.repoRootPath);
+      }
+      if (wRoot.worktreePath) {
+        primaryAndWritablePaths.push(wRoot.worktreePath);
+      }
     }
+    for (const nRoot of nestedRoots) {
+      if (nRoot.resolvedRootPath) {
+        this.#assertGrantedWithPins(
+          nRoot.resolvedRootPath,
+          grantedFolders,
+          grantPins,
+        );
+      }
+      if (nRoot.repoRootPath && nRoot.repoRootPath !== nRoot.resolvedRootPath) {
+        this.#assertGrantedWithPins(
+          nRoot.repoRootPath,
+          grantedFolders,
+          grantPins,
+        );
+      }
+    }
+
     const cwd = this.#resolveSessionCwd(
       threadId,
       environmentKind,
@@ -2688,13 +2747,13 @@ export class ThreadHost {
       grantPins,
     );
     if (environmentKind !== "workspace-only" && environmentConfig["zeroPrimary"] !== true) {
-      primaryPaths.push(cwd);
+      primaryAndWritablePaths.push(cwd);
       if (typeof environmentConfig["repoDir"] === "string" && environmentConfig["repoDir"].trim()) {
-        primaryPaths.push(environmentConfig["repoDir"].trim());
+        primaryAndWritablePaths.push(environmentConfig["repoDir"].trim());
       }
     }
     this.#assertPairwiseNoRootOverlap({
-      primaryPaths,
+      primaryPaths: primaryAndWritablePaths,
       referencePaths: refRoots.map((r) => r.resolvedRootPath),
     });
     return cwd;
@@ -2717,6 +2776,17 @@ export class ThreadHost {
     const entryByRepoId = new Map(wsRepos.map((e) => [e.repository.id, e]));
 
     for (const root of registeredRoots) {
+      if (
+        root.role !== "primary" &&
+        root.role !== "writable" &&
+        root.role !== "nested" &&
+        root.role !== "reference"
+      ) {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          `Unknown thread environment root role: '${String(root.role)}'`,
+        );
+      }
       const repoId = root.repositoryId!;
       const entry = entryByRepoId.get(repoId);
       if (!entry) {
@@ -2725,10 +2795,12 @@ export class ThreadHost {
           `Registered repository '${repoId}' is no longer available`,
         );
       }
-      const expectedCanonicalPath =
-        root.role === "primary" && thread.environmentKind === "git-worktree"
-          ? (root.repoRootPath ?? root.resolvedRootPath)
-          : root.resolvedRootPath;
+      const isWorktreeBackedRoot =
+        (root.role === "primary" || root.role === "writable") &&
+        (thread.environmentKind === "git-worktree" || root.worktreePath !== null);
+      const expectedCanonicalPath = isWorktreeBackedRoot
+        ? (root.repoRootPath ?? root.resolvedRootPath)
+        : root.resolvedRootPath;
       const expectedNorm = this.#resolveCanonicalComparablePath(expectedCanonicalPath);
 
       if (!root.checkoutId) {
@@ -4349,11 +4421,16 @@ export class ThreadHost {
     readonly namedEnvironment?: WorkspaceEnvironment | null | undefined;
     readonly confirmEscalation?: boolean | undefined;
     readonly existing?: {
+      readonly environmentKind?: EnvironmentKind | undefined;
       readonly capabilityProfile: CapabilityProfile;
       readonly localApprovalMode?: LocalApprovalMode | undefined;
       readonly folderChanged: boolean;
       readonly environmentKindChanged: boolean;
       readonly referenceRootsAdded?: boolean | undefined;
+      readonly writablePaths?: readonly string[];
+      readonly referencePaths?: readonly string[];
+      readonly nextWritablePaths?: readonly string[];
+      readonly nextReferencePaths?: readonly string[];
     };
   }): Promise<{
     readonly environmentKind: EnvironmentKind;
@@ -4514,18 +4591,41 @@ export class ThreadHost {
           params.existing.localApprovalMode ?? "standard"
         ];
       const nextApprovalRank = LOCAL_APPROVAL_MODE_RANK[localApprovalMode];
+      const authorityDiff =
+        params.existing.writablePaths !== undefined &&
+        params.existing.nextWritablePaths !== undefined
+          ? compareEffectiveEnvironmentAuthority(
+              {
+                environmentKind:
+                  params.existing.environmentKind ?? environmentKind,
+                capabilityProfile: params.existing.capabilityProfile,
+                localApprovalMode:
+                  params.existing.localApprovalMode ?? "standard",
+                writablePaths: params.existing.writablePaths,
+                referencePaths: params.existing.referencePaths ?? [],
+              },
+              {
+                environmentKind,
+                capabilityProfile,
+                localApprovalMode,
+                writablePaths: params.existing.nextWritablePaths,
+                referencePaths: params.existing.nextReferencePaths ?? [],
+              },
+            )
+          : null;
       if (
         (nextRank > currentRank ||
           nextApprovalRank > currentApprovalRank ||
           params.existing.folderChanged ||
           params.existing.referenceRootsAdded ||
+          (authorityDiff?.isEscalation ?? false) ||
           (params.existing.environmentKindChanged &&
             environmentKind !== "workspace-only")) &&
         params.confirmEscalation !== true
       ) {
         throw new SidecarRpcError(
           "ESCALATION_CONFIRMATION_REQUIRED",
-          "Explicit user confirmation is required to widen capability profile, elevate localApprovalMode, change environment, or switch folder",
+          "Explicit user confirmation is required to widen capability profile, elevate localApprovalMode, change environment, or expand repository access",
         );
       }
     }
@@ -7655,6 +7755,7 @@ export class ThreadHost {
     readonly description?: string | null;
     readonly runtimeKind: EnvironmentRuntimeKind;
     readonly primaryRepositoryId?: string | null;
+    readonly writableRepositoryIds?: readonly string[];
     readonly referenceRepositoryIds?: readonly string[];
     readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
     readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -7671,6 +7772,7 @@ export class ThreadHost {
     const activeRepositories = new Map(
       repoEntries.map((e) => [e.repository.id, e.repository]),
     );
+    const folderNestedGitRepoCounts = this.#computeFolderNestedGitRepoCounts(repoEntries);
     let validated;
     try {
       validated = validateWorkspaceEnvironmentInput({
@@ -7678,11 +7780,13 @@ export class ThreadHost {
         description: params.description,
         runtimeKind: params.runtimeKind,
         primaryRepositoryId: params.primaryRepositoryId,
+        writableRepositoryIds: params.writableRepositoryIds,
         referenceRepositoryIds: params.referenceRepositoryIds,
         defaultLocalApprovalMode: params.defaultLocalApprovalMode,
         maxLocalApprovalMode: params.maxLocalApprovalMode,
         workspaceAuthorityOverride: params.workspaceAuthorityOverride,
         activeRepositories,
+        folderNestedGitRepoCounts,
       });
     } catch (err) {
       if (err instanceof EnvironmentValidationError) {
@@ -7697,12 +7801,42 @@ export class ThreadHost {
       description: validated.description,
       runtimeKind: validated.runtimeKind,
       primaryRepositoryId: validated.primaryRepositoryId,
+      writableRepositoryIds: validated.writableRepositoryIds,
       referenceRepositoryIds: validated.referenceRepositoryIds,
       defaultLocalApprovalMode: validated.defaultLocalApprovalMode,
       maxLocalApprovalMode: validated.maxLocalApprovalMode,
       workspaceAuthorityOverride: validated.workspaceAuthorityOverride,
     });
     return { environment };
+  }
+
+  #computeFolderNestedGitRepoCounts(
+    repoEntries: readonly WorkspaceRepositoryWithCheckout[],
+  ): Map<string, number> {
+    const counts = new Map<string, number>();
+    const gitDirs = new Set<string>();
+    for (const entry of repoEntries) {
+      if (entry.repository.kind !== "git" || entry.repository.archivedAt !== null) {
+        continue;
+      }
+      for (const checkout of entry.checkouts) {
+        if (checkout.validationState === "valid") {
+          gitDirs.add(checkout.canonicalPath);
+        }
+      }
+    }
+    for (const entry of repoEntries) {
+      if (entry.repository.kind !== "folder" || !entry.activeCheckout) continue;
+      const parentPath = entry.activeCheckout.canonicalPath;
+      let count = 0;
+      for (const childPath of gitDirs) {
+        if (path.dirname(childPath) === parentPath) {
+          count += 1;
+        }
+      }
+      counts.set(entry.repository.id, count);
+    }
+    return counts;
   }
 
   async updateWorkspaceEnvironment(params: {
@@ -7712,6 +7846,7 @@ export class ThreadHost {
     readonly description?: string | null;
     readonly runtimeKind?: EnvironmentRuntimeKind;
     readonly primaryRepositoryId?: string | null;
+    readonly writableRepositoryIds?: readonly string[];
     readonly referenceRepositoryIds?: readonly string[];
     readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
     readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -7755,14 +7890,26 @@ export class ThreadHost {
     const activeRepositories = new Map(
       repoEntries.map((e) => [e.repository.id, e.repository]),
     );
+    const folderNestedGitRepoCounts = this.#computeFolderNestedGitRepoCounts(repoEntries);
     const mergedRuntimeKind =
       params.runtimeKind !== undefined
         ? params.runtimeKind
         : existing.runtimeKind;
+    const mergedWritableIds =
+      params.writableRepositoryIds !== undefined
+        ? params.writableRepositoryIds
+        : params.primaryRepositoryId !== undefined
+          ? params.primaryRepositoryId
+            ? [params.primaryRepositoryId]
+            : []
+          : (existing.writableRepositoryIds ??
+            (existing.primaryRepositoryId ? [existing.primaryRepositoryId] : []));
     const mergedPrimaryId =
       params.primaryRepositoryId !== undefined
         ? params.primaryRepositoryId
-        : existing.primaryRepositoryId;
+        : params.writableRepositoryIds !== undefined
+          ? (mergedWritableIds[0] ?? null)
+          : existing.primaryRepositoryId;
     const mergedRefIds =
       params.referenceRepositoryIds !== undefined
         ? params.referenceRepositoryIds
@@ -7789,11 +7936,13 @@ export class ThreadHost {
             : existing.description,
         runtimeKind: mergedRuntimeKind,
         primaryRepositoryId: mergedPrimaryId,
+        writableRepositoryIds: mergedWritableIds,
         referenceRepositoryIds: mergedRefIds,
         defaultLocalApprovalMode: mergedDefaultMode,
         maxLocalApprovalMode: mergedMaxMode,
         workspaceAuthorityOverride: mergedAuthorityOverride,
         activeRepositories,
+        folderNestedGitRepoCounts,
       });
     } catch (err) {
       if (err instanceof EnvironmentValidationError) {
@@ -7809,6 +7958,7 @@ export class ThreadHost {
       description: validated.description,
       runtimeKind: validated.runtimeKind,
       primaryRepositoryId: validated.primaryRepositoryId,
+      writableRepositoryIds: validated.writableRepositoryIds,
       referenceRepositoryIds: validated.referenceRepositoryIds,
       defaultLocalApprovalMode: validated.defaultLocalApprovalMode,
       maxLocalApprovalMode: validated.maxLocalApprovalMode,
