@@ -18,6 +18,7 @@ export {
 } from "./workspace.ts";
 export { handleAction, actionErrorResponse, readJson } from "./http.ts";
 export { handleDocumentFileGet } from "./document-files.ts";
+export { handleLocalObjectStorage } from "./local-storage.ts";
 export {
   handleExternalApps,
   type ExternalAppsHandlerOptions,
@@ -129,6 +130,7 @@ export {
   healthHandlers,
   invitationHandlers,
   liveEventHandlers,
+  localStorageHandlers,
   publicUnsubscribeHandlers,
   setupHandlers,
   slackInteractionHandlers,

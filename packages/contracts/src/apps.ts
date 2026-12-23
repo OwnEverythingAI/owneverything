@@ -795,11 +795,17 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     name: "Studio",
     category: "revenue",
     description:
-      "Memory-grounded multi-channel drafting, editorial calendar, UTM link builder, manual export, and reviewed memory learnings.",
+      "Memory-grounded multi-channel drafting, media assets, editorial calendar, UTM link builder, approval-gated publishing, and reviewed memory learnings.",
     starter: false,
     defaultEnabled: false,
     pluginNames: ["studio"],
-    permissions: ["studio:read", "studio:write", "studio:promote"],
+    permissions: [
+      "studio:read",
+      "studio:write",
+      "studio:promote",
+      "studio:publish",
+      "studio:manage",
+    ],
     fields: [
       {
         key: "defaultTimeZone",

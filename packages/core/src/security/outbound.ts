@@ -3,6 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
 import { Readable } from "node:stream";
+import { scrubStorageUrls } from "@owneverything/contracts";
 
 export interface OutboundUrlOptions {
   /** Allow loopback (`127.0.0.1`, `::1`, `localhost`) for local Ollama or dev webhook receivers. */
@@ -747,5 +748,5 @@ export function scrubSecrets(
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
     .replace(/\b(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1[REDACTED]")
     .replace(/(x-api-key["':=\s]+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]");
-  return out;
+  return scrubStorageUrls(out);
 }

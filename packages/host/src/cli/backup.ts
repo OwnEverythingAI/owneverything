@@ -94,11 +94,20 @@ export const CompanionAppBackup = z.strictObject({
 });
 export type CompanionAppBackup = z.infer<typeof CompanionAppBackup>;
 
+export const ObjectStorageBackupFile = z.strictObject({
+  relativePath: safeRelativePath,
+  backupFile: safeRelativePath,
+  sha256: sha256Hex,
+  bytes: z.number().int().nonnegative(),
+});
+export type ObjectStorageBackupFile = z.infer<typeof ObjectStorageBackupFile>;
+
 export const BackupManifest = z.strictObject({
   formatVersion: z.literal(1),
   createdAt: z.string(),
   database: PrimaryDatabaseBackup.nullable().optional(),
   companionApps: z.array(CompanionAppBackup).optional(),
+  objectStorageFiles: z.array(ObjectStorageBackupFile).optional(),
 });
 export type BackupManifest = z.infer<typeof BackupManifest>;
 
@@ -463,10 +472,16 @@ interface VerifiedCompanionRestore {
   } | null;
 }
 
+interface VerifiedObjectStorageRestore {
+  relativePath: string;
+  backupFullPath: string;
+}
+
 interface VerifiedBackupManifest {
   manifest: BackupManifest;
   primaryDumpFullPath: string | null;
   companions: VerifiedCompanionRestore[];
+  objectStorageFiles: VerifiedObjectStorageRestore[];
 }
 
 async function verifyRegularBackupFile(
@@ -576,7 +591,34 @@ async function verifyBackupManifest(
     });
   }
 
-  return { manifest, primaryDumpFullPath, companions };
+  const objectStorageFiles: VerifiedObjectStorageRestore[] = [];
+  const seenObjectPaths = new Set<string>();
+  for (const obj of manifest.objectStorageFiles ?? []) {
+    if (seenObjectPaths.has(obj.relativePath)) {
+      throw new Error(
+        `Duplicate object storage path in backup manifest: ${obj.relativePath}`,
+      );
+    }
+    if (!obj.backupFile.startsWith("object-storage/")) {
+      throw new Error(
+        `Invalid object storage backup file path: ${obj.backupFile}`,
+      );
+    }
+    seenObjectPaths.add(obj.relativePath);
+    const backupFullPath = await verifyRegularBackupFile(
+      backupRoot,
+      obj.backupFile,
+      obj.sha256,
+      obj.bytes,
+      `object storage file "${obj.relativePath}"`,
+    );
+    objectStorageFiles.push({
+      relativePath: obj.relativePath,
+      backupFullPath,
+    });
+  }
+
+  return { manifest, primaryDumpFullPath, companions, objectStorageFiles };
 }
 
 async function ensureCompanionDatabase(
@@ -697,6 +739,8 @@ export interface CreateBackupOptions {
   databaseUrl?: string;
   runCommand?: CommandRunner;
   skipDatabaseDump?: boolean;
+  /** Optional local object storage directory (defaults to `OWNEVERYTHING_LOCAL_STORAGE_DIR` when set). */
+  objectStorageDir?: string;
 }
 
 /**
@@ -764,11 +808,47 @@ export async function createBackup(
     skipDatabaseDump: options.skipDatabaseDump,
   });
 
+  const objectStorageDir =
+    options.objectStorageDir?.trim() ||
+    process.env["OWNEVERYTHING_LOCAL_STORAGE_DIR"]?.trim() ||
+    undefined;
+  const objectStorageFiles: ObjectStorageBackupFile[] = [];
+  if (objectStorageDir) {
+    const storageRoot = resolve(objectStorageDir);
+    const storageExists = await lstat(storageRoot).then(
+      (st) => st.isDirectory(),
+      () => false,
+    );
+    if (storageExists) {
+      const storageEntries = (await walk(storageRoot)).sort();
+      for (const relPath of storageEntries) {
+        if (relPath.startsWith("uploads/") || relPath.includes("/uploads/")) {
+          continue;
+        }
+        const srcPath = safePath(storageRoot, relPath);
+        const st = await lstat(srcPath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const backupFile = `object-storage/${relPath}`;
+        const destPath = safePath(output, backupFile);
+        await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+        await copyFile(srcPath, destPath);
+        await chmod(destPath, 0o600);
+        objectStorageFiles.push({
+          relativePath: relPath,
+          backupFile,
+          sha256: await fileDigest(destPath),
+          bytes: st.size,
+        });
+      }
+    }
+  }
+
   const manifest = BackupManifest.parse({
     formatVersion: 1,
     createdAt: new Date().toISOString(),
     database: primaryDatabase,
     companionApps,
+    ...(objectStorageFiles.length > 0 ? { objectStorageFiles } : {}),
   });
 
   await writeFile(
@@ -796,6 +876,8 @@ export interface RestoreBackupOptions {
   databaseUrl?: string;
   runCommand?: CommandRunner;
   skipDatabaseRestore?: boolean;
+  /** Optional target directory for restoring local object storage files. */
+  objectStorageDir?: string;
 }
 
 export interface RestoreBackupResult {
@@ -803,6 +885,7 @@ export interface RestoreBackupResult {
   restoredComposeFiles: string[];
   restoredPrimaryDatabase: boolean;
   restoredCompanionDatabases: string[];
+  restoredObjectStorageFiles?: string[];
 }
 
 /**
@@ -886,11 +969,31 @@ export async function restoreBackup(
     );
   }
 
+  const restoredObjectStorageFiles: string[] = [];
+  const targetObjectStorageDir =
+    options.objectStorageDir?.trim() ||
+    process.env["OWNEVERYTHING_LOCAL_STORAGE_DIR"]?.trim() ||
+    undefined;
+  if (verified.objectStorageFiles.length > 0 && targetObjectStorageDir) {
+    const resolvedStorageDir = resolve(targetObjectStorageDir);
+    await mkdir(resolvedStorageDir, { recursive: true, mode: 0o700 });
+    for (const file of verified.objectStorageFiles) {
+      const dest = safePath(resolvedStorageDir, file.relativePath);
+      await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
+      await copyFile(file.backupFullPath, dest);
+      await chmod(dest, 0o600);
+      restoredObjectStorageFiles.push(file.relativePath);
+    }
+  }
+
   return {
     manifest: verified.manifest,
     restoredComposeFiles,
     restoredPrimaryDatabase,
     restoredCompanionDatabases,
+    ...(restoredObjectStorageFiles.length > 0
+      ? { restoredObjectStorageFiles }
+      : {}),
   };
 }
 

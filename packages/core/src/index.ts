@@ -429,3 +429,20 @@ export {
   type DispatchOutcome,
   type DispatchTransportResult,
 } from "./email/chokepoint.ts";
+export {
+  S3StorageError,
+  createLocalObjectStorageAdapter,
+  createS3ObjectStorageAdapter,
+  isLocalObjectStorageAdapter,
+  localObjectStorageManifest,
+  localObjectStoragePlugin,
+  resolveLocalObjectStorageConfig,
+  resolveS3ObjectStorageConfig,
+  s3ObjectStorageManifest,
+  s3ObjectStoragePlugin,
+  validateStorageKey,
+  type LocalObjectStorageAdapter,
+  type LocalObjectStorageConfig,
+  type S3ObjectStorageConfig,
+  type S3ResolvedCredentials,
+} from "./storage/index.ts";

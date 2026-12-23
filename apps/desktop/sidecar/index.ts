@@ -308,6 +308,8 @@ async function main(): Promise<void> {
     },
   });
 
+  let activeAppDataDir: string | null = null;
+
   const localRuntime = new LocalWorkspaceRuntime({
     onDiagnostic: logDiagnostic,
     onProcessChange(proc) {
@@ -519,6 +521,7 @@ async function main(): Promise<void> {
             );
           }
           const appDataDir = path.resolve(p.appDataDir);
+          activeAppDataDir = appDataDir;
           resolvedPath = p.resolvedPath ?? process.env["PATH"] ?? "";
           providerOverrides = { ...(p.providerOverrides ?? {}) };
 
@@ -3816,7 +3819,15 @@ async function main(): Promise<void> {
           const p = c.params as StartLocalWorkspaceParams & {
             readonly localCredentials?: LocalCredentialsPayload;
           };
-          const status = await localRuntime.start(p);
+          const localStorageDir =
+            p.localStorageDir?.trim() ||
+            (activeAppDataDir
+              ? path.join(activeAppDataDir, "local-storage")
+              : undefined);
+          const status = await localRuntime.start({
+            ...p,
+            ...(localStorageDir ? { localStorageDir } : {}),
+          });
           let bootstrappedLocalCredentials:
             | {
                 readonly installationId: string;

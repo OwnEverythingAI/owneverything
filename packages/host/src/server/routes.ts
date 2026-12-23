@@ -1,5 +1,6 @@
 import { getWorkspace } from "./workspace.ts";
 import { handleDocumentFileGet } from "./document-files.ts";
+import { handleLocalObjectStorage } from "./local-storage.ts";
 import { handleAction } from "./http.ts";
 import { handleExternalApps } from "./external-apps.ts";
 import { handleInvitation } from "./invitations.ts";
@@ -102,6 +103,19 @@ export const publicUnsubscribeHandlers: {
     handlePublicUnsubscribe(request, getWorkspace(), params.token),
   POST: ({ request, params }) =>
     handlePublicUnsubscribe(request, getWorkspace(), params.token),
+};
+
+export const localStorageHandlers: {
+  GET: TokenHandler;
+  HEAD: TokenHandler;
+  PUT: TokenHandler;
+} = {
+  GET: ({ request, params }) =>
+    handleLocalObjectStorage(request, getWorkspace(), params.token),
+  HEAD: ({ request, params }) =>
+    handleLocalObjectStorage(request, getWorkspace(), params.token),
+  PUT: ({ request, params }) =>
+    handleLocalObjectStorage(request, getWorkspace(), params.token),
 };
 
 const authHandler: Handler = async ({ request }) => {

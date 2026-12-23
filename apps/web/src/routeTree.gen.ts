@@ -51,6 +51,7 @@ import { Route as ApiMcpOauthAuthorizeRouteImport } from './routes/api.mcp.oauth
 import { Route as ApiMcpOauthRegisterRouteImport } from './routes/api.mcp.oauth.register'
 import { Route as ApiMcpOauthTokenRouteImport } from './routes/api.mcp.oauth.token'
 import { Route as ApiOpsAlertsSourceRouteImport } from './routes/api.ops.alerts.$source'
+import { Route as ApiStorageLocalTokenRouteImport } from './routes/api.storage.local.$token'
 import { Route as ApiSupportEmailAgentmailRouteImport } from './routes/api.support.email.agentmail'
 import { Route as PFSlugConfirmRouteImport } from './routes/p.f.$slug.confirm'
 import { Route as WebhooksEmailAgentmailConnectionIdRouteImport } from './routes/webhooks.email.agentmail.$connectionId'
@@ -273,6 +274,11 @@ const ApiOpsAlertsSourceRoute = ApiOpsAlertsSourceRouteImport.update({
   path: '/api/ops/alerts/$source',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiStorageLocalTokenRoute = ApiStorageLocalTokenRouteImport.update({
+  id: '/api/storage/local/$token',
+  path: '/api/storage/local/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiSupportEmailAgentmailRoute =
   ApiSupportEmailAgentmailRouteImport.update({
     id: '/api/support/email/agentmail',
@@ -340,6 +346,7 @@ export interface FileRoutesByFullPath {
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
+  '/api/storage/local/$token': typeof ApiStorageLocalTokenRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
   '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
   '/webhooks/email/agentmail/$connectionId': typeof WebhooksEmailAgentmailConnectionIdRoute
@@ -388,6 +395,7 @@ export interface FileRoutesByTo {
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
+  '/api/storage/local/$token': typeof ApiStorageLocalTokenRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
   '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
   '/webhooks/email/agentmail/$connectionId': typeof WebhooksEmailAgentmailConnectionIdRoute
@@ -437,6 +445,7 @@ export interface FileRoutesById {
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
+  '/api/storage/local/$token': typeof ApiStorageLocalTokenRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
   '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
   '/webhooks/email/agentmail/$connectionId': typeof WebhooksEmailAgentmailConnectionIdRoute
@@ -487,6 +496,7 @@ export interface FileRouteTypes {
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
+    | '/api/storage/local/$token'
     | '/api/support/email/agentmail'
     | '/p/f/$slug/confirm'
     | '/webhooks/email/agentmail/$connectionId'
@@ -535,6 +545,7 @@ export interface FileRouteTypes {
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
+    | '/api/storage/local/$token'
     | '/api/support/email/agentmail'
     | '/p/f/$slug/confirm'
     | '/webhooks/email/agentmail/$connectionId'
@@ -583,6 +594,7 @@ export interface FileRouteTypes {
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
+    | '/api/storage/local/$token'
     | '/api/support/email/agentmail'
     | '/p/f/$slug/confirm'
     | '/webhooks/email/agentmail/$connectionId'
@@ -627,6 +639,7 @@ export interface RootRouteChildren {
   ApiInboxGoogleCallbackRoute: typeof ApiInboxGoogleCallbackRoute
   ApiInternalSuppressionsReconcileRoute: typeof ApiInternalSuppressionsReconcileRoute
   ApiOpsAlertsSourceRoute: typeof ApiOpsAlertsSourceRoute
+  ApiStorageLocalTokenRoute: typeof ApiStorageLocalTokenRoute
   ApiSupportEmailAgentmailRoute: typeof ApiSupportEmailAgentmailRoute
   WebhooksEmailAgentmailConnectionIdRoute: typeof WebhooksEmailAgentmailConnectionIdRoute
   ApiInboxEmailProviderMailboxIdRoute: typeof ApiInboxEmailProviderMailboxIdRoute
@@ -928,6 +941,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiOpsAlertsSourceRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/storage/local/$token': {
+      id: '/api/storage/local/$token'
+      path: '/api/storage/local/$token'
+      fullPath: '/api/storage/local/$token'
+      preLoaderRoute: typeof ApiStorageLocalTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/support/email/agentmail': {
       id: '/api/support/email/agentmail'
       path: '/api/support/email/agentmail'
@@ -1051,6 +1071,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiInboxGoogleCallbackRoute: ApiInboxGoogleCallbackRoute,
   ApiInternalSuppressionsReconcileRoute: ApiInternalSuppressionsReconcileRoute,
   ApiOpsAlertsSourceRoute: ApiOpsAlertsSourceRoute,
+  ApiStorageLocalTokenRoute: ApiStorageLocalTokenRoute,
   ApiSupportEmailAgentmailRoute: ApiSupportEmailAgentmailRoute,
   WebhooksEmailAgentmailConnectionIdRoute:
     WebhooksEmailAgentmailConnectionIdRoute,
