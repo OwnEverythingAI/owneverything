@@ -26,6 +26,7 @@ import {
   clampUnattendedApprovalMode,
   extractRepoIdFromAutoEnvironmentId,
   isAutoRepoEnvironmentId,
+  isAutomationSupportedEnvironment,
   isBuiltinEnvironmentId,
 } from "./environments.ts";
 import type { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
@@ -2051,6 +2052,17 @@ export class PairedRunner {
         );
       }
       env = custom;
+    }
+
+    const activeRepoMap = new Map(
+      activeRepos.map((e) => [e.repository.id, e.repository]),
+    );
+    const autoSupport = isAutomationSupportedEnvironment(env, activeRepoMap);
+    if (!autoSupport.supported) {
+      throw new PolicyError(
+        "UNSUPPORTED_AUTOMATION_ENVIRONMENT",
+        autoSupport.reason,
+      );
     }
 
     let resolvedWorkingDir = "";

@@ -6,6 +6,7 @@ import readline from "node:readline";
 import {
   extractRepoIdFromAutoEnvironmentId,
   isAutoRepoEnvironmentId,
+  isAutomationSupportedEnvironment,
   isBuiltinEnvironmentId,
 } from "./environments.ts";
 import { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
@@ -820,11 +821,16 @@ async function main(): Promise<void> {
               });
               return res.repositories;
             },
-            getThreadGitContext: async (threadId, workspaceConnectionId) => {
+            getThreadGitContext: async (
+              threadId,
+              workspaceConnectionId,
+              options,
+            ) => {
               if (!threadHost) return null;
               return threadHost.getThreadGitContext(
                 threadId,
                 workspaceConnectionId,
+                options,
               );
             },
           });
@@ -1608,6 +1614,24 @@ async function main(): Promise<void> {
                     `Workspace environment '${trimmedEnvId}' was not found or is archived`,
                   );
                 }
+                const activeReposForGate = await store.listWorkspaceRepositories(
+                  params.workspaceId,
+                  resolvedMemberId,
+                  { includeArchived: false },
+                );
+                const repoMapForGate = new Map(
+                  activeReposForGate.map((r) => [r.repository.id, r.repository]),
+                );
+                const autoSupport = isAutomationSupportedEnvironment(
+                  env,
+                  repoMapForGate,
+                );
+                if (!autoSupport.supported) {
+                  throw new SidecarRpcError(
+                    "UNSUPPORTED_AUTOMATION_ENVIRONMENT",
+                    autoSupport.reason,
+                  );
+                }
                 validatedEnvironmentId = env.id;
                 resolvedPrimaryRepoId = env.primaryRepositoryId;
                 resolvedEnvIsZeroPrimaryOrScratch =
@@ -2072,7 +2096,11 @@ async function main(): Promise<void> {
               }
             | {
                 readonly ok: false;
-                readonly reason: "archived" | "checkout_missing" | "scope_violation";
+                readonly reason:
+                  | "archived"
+                  | "checkout_missing"
+                  | "scope_violation"
+                  | "unsupported_environment";
               };
           const envEvalCache = new Map<string, EvaluatedEnvResult>();
           const resolveEnvForEvaluation = async (
@@ -2153,6 +2181,18 @@ async function main(): Promise<void> {
               if (!env || env.archivedAt !== null) {
                 res = { ok: false, reason: "archived" };
               } else {
+                const activeRepoMap = new Map(
+                  activeRepos.map((r) => [r.repository.id, r.repository]),
+                );
+                const autoSupport = isAutomationSupportedEnvironment(
+                  env,
+                  activeRepoMap,
+                );
+                if (!autoSupport.supported) {
+                  res = { ok: false, reason: "unsupported_environment" };
+                  envEvalCache.set(envId, res);
+                  return res;
+                }
                 let primaryRoots: string[] | null = null;
                 let scratchOrZeroPrimary = false;
                 let failure: EvaluatedEnvResult | null = null;
@@ -2950,7 +2990,11 @@ async function main(): Promise<void> {
         case "repo.list": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "repo.list" }>;
-          const result = await host.listRepositories(c.params);
+          const refresh = assertOptionalBoolean(c.params.refresh, "refresh");
+          const result = await host.listRepositories({
+            workspaceConnectionId: c.params.workspaceConnectionId,
+            ...(refresh !== undefined ? { refresh } : {}),
+          });
           emit({
             type: "response",
             id: cmdId,

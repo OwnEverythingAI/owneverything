@@ -44,7 +44,7 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 19);
+      assert.equal(info.migrations.length, 20);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
@@ -64,6 +64,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
       assert.equal(info.migrations[18]!.version, 19);
+      assert.equal(info.migrations[19]!.version, 20);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -1888,7 +1889,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 19);
+      assert.equal(info.migrations.length, 20);
       assert.equal(info.migrations[9]!.version, 10);
       assert.equal(info.migrations[10]!.version, 11);
       assert.equal(info.migrations[11]!.version, 12);
@@ -1899,6 +1900,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
       assert.equal(info.migrations[18]!.version, 19);
+      assert.equal(info.migrations[19]!.version, 20);
     } finally {
       await store2.close();
     }
@@ -2317,7 +2319,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 19);
+      assert.equal(info.migrations.length, 20);
       assert.equal(info.migrations[10]!.version, 11);
       assert.equal(info.migrations[11]!.version, 12);
       assert.equal(info.migrations[12]!.version, 13);
@@ -2327,6 +2329,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
       assert.equal(info.migrations[18]!.version, 19);
+      assert.equal(info.migrations[19]!.version, 20);
 
       const snap = await store2.getThreadSnapshot("th-v11");
       const qOmitted = snap.queuedInputs.find((q) => q.id === "qi-legacy-omitted")!;
@@ -2479,13 +2482,13 @@ describe("ThreadStore + SQLite worker", () => {
     raw.exec("DROP TABLE IF EXISTS local_repository_checkouts;");
     raw.exec("DROP TABLE IF EXISTS workspace_repositories;");
     raw.exec("ALTER TABLE compose_drafts DROP COLUMN environment_selection_json;");
-    raw.exec("DELETE FROM schema_migrations WHERE version IN (12, 16);");
+    raw.exec("DELETE FROM schema_migrations WHERE version IN (12, 16, 20);");
     raw.close();
 
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 19);
+      assert.equal(info.migrations.length, 20);
       assert.equal(info.migrations[11]!.version, 12);
       assert.equal(info.migrations[12]!.version, 13);
       assert.equal(info.migrations[13]!.version, 14);
@@ -2494,6 +2497,7 @@ describe("ThreadStore + SQLite worker", () => {
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
       assert.equal(info.migrations[18]!.version, 19);
+      assert.equal(info.migrations[19]!.version, 20);
       assert.ok(info.tables.includes("workspace_repositories"));
       assert.ok(info.tables.includes("local_repository_checkouts"));
 
@@ -3089,13 +3093,14 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 19);
+      assert.equal(info.migrations.length, 20);
       assert.equal(info.migrations[13]!.version, 14);
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
       assert.equal(info.migrations[18]!.version, 19);
+      assert.equal(info.migrations[19]!.version, 20);
       assert.ok(info.tables.includes("delegation_batches"));
 
       const preParent = await store.getThread("th-pre14-parent");
@@ -3343,12 +3348,13 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 19);
+      assert.equal(info.migrations.length, 20);
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
       assert.equal(info.migrations[17]!.version, 18);
       assert.equal(info.migrations[18]!.version, 19);
+      assert.equal(info.migrations[19]!.version, 20);
 
       const rev = await store2.getActiveEnvironmentRevision("th-m15-fr");
       assert.equal(rev?.roots[0]?.access, "ro");
@@ -3666,8 +3672,9 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 19);
+      assert.equal(info.migrations.length, 20);
       assert.equal(info.migrations[18]!.version, 19);
+      assert.equal(info.migrations[19]!.version, 20);
       assert.ok(info.tables.includes("project_default_dismissals"));
 
       // Pre-existing draft hydrates cleanly with null/false defaults
@@ -4132,6 +4139,185 @@ describe("ThreadStore + SQLite worker", () => {
       );
     } finally {
       await store2.close();
+    }
+  });
+
+  it("Migration 20: widens thread_environment_roots roles, backfills writable_repository_ids_json, round-trips multi-writable drafts, and persists managed worktree bundles & exclusions", async () => {
+    const appDataDir = makeTempDir("oe-v20-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+    try {
+      const info = await store.getSchemaInfo();
+      assert.equal(info.migrations.length, 20);
+      assert.ok(info.tables.includes("managed_worktree_bundles"));
+      assert.ok(info.tables.includes("managed_worktree_members"));
+      assert.ok(info.tables.includes("parent_folder_exclusions"));
+
+      const r1 = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-v20",
+        memberId: "mem-1",
+        kind: "git",
+        name: "core",
+        shortTag: "core",
+        canonicalPath: "/tmp/stack/core",
+        grantRef: "/tmp/stack",
+        autoDiscovered: true,
+      });
+      const r2 = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-v20",
+        memberId: "mem-1",
+        kind: "git",
+        name: "cloud",
+        shortTag: "cloud",
+        canonicalPath: "/tmp/stack/cloud",
+        grantRef: "/tmp/stack",
+        autoDiscovered: false,
+      });
+      assert.equal(r1.checkout.autoDiscovered, true);
+      assert.equal(r2.checkout.autoDiscovered, false);
+
+      // Re-upserting an explicitly user-registered checkout as autoDiscovered preserves autoDiscovered=false
+      const r2Again = await store.upsertWorkspaceRepositoryAndCheckout({
+        workspaceConnectionId: "ws-v20",
+        memberId: "mem-1",
+        kind: "git",
+        name: "cloud",
+        shortTag: "cloud",
+        canonicalPath: "/tmp/stack/cloud",
+        grantRef: "/tmp/stack",
+        autoDiscovered: true,
+      });
+      assert.equal(r2Again.checkout.autoDiscovered, false);
+
+      // Multi-writable workspace_environments persistence
+      const env = await store.createWorkspaceEnvironment({
+        workspaceConnectionId: "ws-v20",
+        memberId: "mem-1",
+        name: "Full stack",
+        runtimeKind: "git-worktree",
+        primaryRepositoryId: r1.repository.id,
+        writableRepositoryIds: [r1.repository.id, r2.repository.id],
+      });
+      assert.deepEqual(env.writableRepositoryIds, [
+        r1.repository.id,
+        r2.repository.id,
+      ]);
+
+      // Draft environmentSelection round-trips writableRepositoryIds and baseRefsByRepositoryId
+      await store.setComposeDraft({
+        workspaceConnectionId: "ws-v20",
+        memberId: "mem-1",
+        connectionGeneration: 1,
+        draftId: "draft-v20",
+        text: "Multi-repo test",
+        environmentKind: "git-worktree",
+        environmentSelection: {
+          mode: "repos",
+          environmentId: env.id,
+          primaryRepositoryId: r1.repository.id,
+          writableRepositoryIds: [r1.repository.id, r2.repository.id],
+          worktree: true,
+          baseRefsByRepositoryId: { [r1.repository.id]: "main", [r2.repository.id]: "master" },
+          referenceRepositoryIds: [],
+        },
+      });
+      const restoredDraft = await store.getComposeDraft("ws-v20", "mem-1", 1);
+      assert.deepEqual(restoredDraft?.environmentSelection?.writableRepositoryIds, [
+        r1.repository.id,
+        r2.repository.id,
+      ]);
+      assert.deepEqual(restoredDraft?.environmentSelection?.baseRefsByRepositoryId, {
+        [r1.repository.id]: "main",
+        [r2.repository.id]: "master",
+      });
+
+      // Thread creation with primary + writable + nested roots & managed worktree bundle
+      const created = await store.createThread({
+        id: "th-v20",
+        title: "Multi-repo",
+        workspaceConnectionId: "ws-v20",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "deny",
+          },
+          capabilityProfile: "code-execution",
+          localApprovalMode: "standard",
+        },
+        environmentKind: "git-worktree",
+        environmentConfig: { cwd: "/tmp/bundles/th-v20/wb-1" },
+        originKind: "user",
+        originRef: null,
+        primaryRepositoryId: r1.repository.id,
+        environmentRoots: [
+          {
+            repositoryId: r1.repository.id,
+            checkoutId: r1.checkout.id,
+            role: "primary",
+            access: "rw",
+            resolvedRootPath: "/tmp/bundles/th-v20/wb-1/core",
+            repoRootPath: "/tmp/stack/core",
+            worktreePath: "/tmp/bundles/th-v20/wb-1/core",
+            managedWorktree: true,
+          },
+          {
+            repositoryId: r2.repository.id,
+            checkoutId: r2.checkout.id,
+            role: "writable",
+            access: "rw",
+            resolvedRootPath: "/tmp/bundles/th-v20/wb-1/cloud",
+            repoRootPath: "/tmp/stack/cloud",
+            worktreePath: "/tmp/bundles/th-v20/wb-1/cloud",
+            managedWorktree: true,
+          },
+        ],
+      });
+      assert.equal(created.thread.environmentRoots?.length, 2);
+      assert.equal(created.thread.environmentRoots?.[0]?.role, "primary");
+      assert.equal(created.thread.environmentRoots?.[1]?.role, "writable");
+
+      const bundle = await store.createManagedWorktreeBundle({
+        id: "wb-1",
+        threadId: "th-v20",
+        workspaceConnectionId: "ws-v20",
+        memberId: "mem-1",
+        bundleDir: "/tmp/bundles/th-v20/wb-1",
+        members: [
+          {
+            id: "wbm-1",
+            repositoryId: r1.repository.id,
+            checkoutId: r1.checkout.id,
+            memberDirName: "core",
+            repoRootPath: "/tmp/stack/core",
+            worktreePath: "/tmp/bundles/th-v20/wb-1/core",
+            branchName: "oe/test-123456",
+            branchCreatedByBundle: true,
+            baseCommitSha: "abc1234",
+          },
+        ],
+      });
+      assert.equal(bundle.status, "provisioning");
+      assert.equal(bundle.members.length, 1);
+
+      // Exclusions CRUD + tombstone check
+      await store.addParentFolderExclusion({
+        workspaceConnectionId: "ws-v20",
+        memberId: "mem-1",
+        parentCanonicalPath: "/tmp/stack",
+        childCanonicalPath: "/tmp/stack/ignored",
+      });
+      const excl = await store.listParentFolderExclusions({
+        workspaceConnectionId: "ws-v20",
+        memberId: "mem-1",
+        parentCanonicalPath: "/tmp/stack",
+      });
+      assert.equal(excl.length, 1);
+      assert.equal(excl[0]!.childCanonicalPath, "/tmp/stack/ignored");
+    } finally {
+      await store.close();
     }
   });
 });

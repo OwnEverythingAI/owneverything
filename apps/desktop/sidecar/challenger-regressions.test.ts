@@ -2469,9 +2469,11 @@ describe("Stage 2 Challenger Regressions", () => {
         .split(/\r?\n/)
         .map((line) => line.replace(/^[*+\s]+/, "").trim())
         .filter(Boolean);
+      const winnerBranch = String(r1.thread.environmentConfig["branchName"] ?? "");
+      assert.match(winnerBranch, /^oe\/[a-z0-9._/-]+$/);
       assert.deepEqual(
         branches,
-        [`oe/${r1.thread.id}`],
+        [winnerBranch],
         `Concurrent idempotentHit leaked orphaned git branch: ${JSON.stringify(branches)}`,
       );
     } finally {

@@ -1043,4 +1043,277 @@ describe("DesktopGitHubClient", () => {
       /Upstream revalidation network failure/,
     );
   });
+
+  it("ADR 0101: separates local rootId/repositoryId from external githubRepositoryId without false PRINCIPAL_MISMATCH", async () => {
+    const instId = "11111111-1111-4111-8111-111111111111";
+    const externalRepoId = "22222222-2222-4222-8222-222222222222";
+    const observedCtxCalls: Array<{
+      threadId: string;
+      wsId: string;
+      options: unknown;
+    }> = [];
+
+    const client = new DesktopGitHubClient({
+      getConnection: () => ({
+        id: "ws_1",
+        kind: "paired",
+        baseUrl: "https://hq.owneverything.ai",
+        status: "connected",
+        memberRole: "owner",
+      }),
+      listLocalRepositories: async () => [
+        {
+          repository: {
+            id: "wrep_local_a",
+            workspaceConnectionId: "ws_1",
+            kind: "git",
+            name: "repo-a",
+            shortTag: "repo-a",
+            normalizedRemoteUrl: "github.com/acme/repo-a",
+            scmHost: "github.com",
+            externalRepoId: "9001",
+            externalRepoFullName: "acme/repo-a",
+            archivedAt: null,
+            createdAt: "2026-12-23T00:00:00.000Z",
+            updatedAt: "2026-12-23T00:00:00.000Z",
+          },
+          checkouts: [],
+          activeCheckout: null,
+        },
+      ],
+      getThreadGitContext: (threadId, wsId, options) => {
+        observedCtxCalls.push({ threadId, wsId, options });
+        return {
+          workspaceConnectionId: wsId,
+          rootId: "root_a",
+          repositoryId: "wrep_local_a",
+          scmHost: "github.com",
+          externalRepoFullName: "acme/repo-a",
+          headRef: "feat/multi-repo",
+        };
+      },
+      getClient: () => ({
+        origin: "https://hq.owneverything.ai",
+        callAction: async <T>(action: string): Promise<T> => {
+          if (action === "github.installation.list") {
+            return [
+              {
+                id: instId,
+                githubInstallationId: "100",
+                accountLogin: "acme",
+                accountType: "Organization",
+                repositorySelection: "selected",
+                syncPrsEnabled: true,
+                suspendedAt: null,
+                createdAt: "2026-12-23T00:00:00.000Z",
+                updatedAt: "2026-12-23T00:00:00.000Z",
+                version: 1,
+              },
+            ] as T;
+          }
+          if (action === "github.repository.list") {
+            return [
+              {
+                id: externalRepoId,
+                owner: "acme",
+                name: "repo-a",
+                hookId: null,
+                enabled: true,
+                autoLink: true,
+                installationId: instId,
+                externalId: "9001",
+                version: 1,
+              },
+            ] as T;
+          }
+          if (action === "github.installation.syncPrs") {
+            return {
+              repositoryId: externalRepoId,
+              headRef: "feat/multi-repo",
+              syncedCount: 1,
+              pullRequests: [
+                {
+                  number: 42,
+                  title: "Add multi-repo support",
+                  state: "open",
+                  draft: false,
+                  headRef: "feat/multi-repo",
+                  headSha: "abcdef1234567",
+                  url: "https://github.com/acme/repo-a/pull/42",
+                  checksConclusion: "success",
+                },
+              ],
+            } as T;
+          }
+          return {} as T;
+        },
+      }),
+    });
+
+    // Separate local rootId/repositoryId + external githubRepositoryId succeeds cleanly
+    const res = await client.syncThreadPr({
+      workspaceConnectionId: "ws_1",
+      threadId: "th_multi",
+      environmentRevisionId: "rev_2",
+      rootId: "root_a",
+      repositoryId: "wrep_local_a",
+      githubRepositoryId: externalRepoId,
+      headRef: "feat/multi-repo",
+    });
+    assert.equal(res.syncedCount, 1);
+    assert.equal(res.pullRequests[0]?.number, 42);
+    assert.deepEqual(observedCtxCalls[0]?.options, {
+      environmentRevisionId: "rev_2",
+      rootId: "root_a",
+      repositoryId: "wrep_local_a",
+    });
+
+    // Legacy caller passing externalRepoId as repositoryId also succeeds without false PRINCIPAL_MISMATCH
+    const legacyRes = await client.syncThreadPr({
+      workspaceConnectionId: "ws_1",
+      threadId: "th_multi",
+      repositoryId: externalRepoId,
+      headRef: "feat/multi-repo",
+    });
+    assert.equal(legacyRes.syncedCount, 1);
+
+    // Truly mismatched unrelated repositoryId still throws PRINCIPAL_MISMATCH
+    await assert.rejects(
+      () =>
+        client.syncThreadPr({
+          workspaceConnectionId: "ws_1",
+          threadId: "th_multi",
+          repositoryId: "wrep_unrelated_other",
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string }).code === "PRINCIPAL_MISMATCH",
+    );
+
+    // Reversed GitHub repository ordering never picks an unrelated earlier repo,
+    // and conflicting explicit githubRepositoryId is rejected.
+    const ghRepoAId = "00000000-0000-4000-8000-000000000101";
+    const ghRepoBId = "00000000-0000-4000-8000-000000000102";
+    const syncedTargets: string[] = [];
+    const buildOrderedClient = (reversed: boolean) => {
+      const repos = [
+        {
+          id: ghRepoAId,
+          fullName: "acme/repo-a",
+          owner: "acme",
+          name: "repo-a",
+          defaultBranch: "main",
+          private: true,
+          hookId: null,
+          enabled: true,
+          autoLink: true,
+          installationId: instId,
+          externalId: "9001",
+          version: 1,
+        },
+        {
+          id: ghRepoBId,
+          fullName: "acme/repo-b",
+          owner: "acme",
+          name: "repo-b",
+          defaultBranch: "main",
+          private: true,
+          hookId: null,
+          enabled: true,
+          autoLink: true,
+          installationId: instId,
+          externalId: "9002",
+          version: 1,
+        },
+      ];
+      return new DesktopGitHubClient({
+        getConnection: () => ({
+          id: "ws_1",
+          kind: "paired",
+          baseUrl: "https://hq.owneverything.ai",
+          status: "connected",
+          memberRole: "owner",
+        }),
+        getEnabledApps: () => ["github"],
+        listLocalRepositories: async () => [
+          makeLocalRepo("wrep_local_a", "acme/repo-a", "/tmp/ws/repo-a"),
+          makeLocalRepo("wrep_local_b", "acme/repo-b", "/tmp/ws/repo-b"),
+        ],
+        getThreadGitContext: async () => ({
+          workspaceConnectionId: "ws_1",
+          rootId: "root_a",
+          repositoryId: "wrep_local_a",
+          scmHost: "github.com",
+          externalRepoFullName: "acme/repo-a",
+          headRef: "feat/branch-a",
+        }),
+        getClient: () => ({
+          origin: "https://hq.owneverything.ai",
+          callAction: async <T>(action: string, input: unknown): Promise<T> => {
+            if (action === "github.installation.list") {
+              return [
+                {
+                  id: instId,
+                  githubInstallationId: "900",
+                  accountLogin: "acme",
+                  accountType: "Organization",
+                  repositorySelection: "selected",
+                  syncPrsEnabled: true,
+                  suspendedAt: null,
+                  createdAt: "2026-12-23T00:00:00.000Z",
+                  updatedAt: "2026-12-23T00:00:00.000Z",
+                  version: 1,
+                },
+              ] as T;
+            }
+            if (action === "github.repository.list") {
+              return (reversed ? [...repos].reverse() : repos) as T;
+            }
+            if (action === "github.installation.syncPrs") {
+              const rec = input as { repositoryId: string };
+              syncedTargets.push(rec.repositoryId);
+              return {
+                repositoryId: rec.repositoryId,
+                headRef: "feat/branch-a",
+                syncedCount: 1,
+                pullRequests: [],
+              } as T;
+            }
+            return {} as T;
+          },
+        }),
+      });
+    };
+
+    const clientForward = buildOrderedClient(false);
+    const clientReversed = buildOrderedClient(true);
+    await clientForward.syncThreadPr({
+      workspaceConnectionId: "ws_1",
+      threadId: "th_order",
+      rootId: "root_a",
+      repositoryId: "wrep_local_a",
+      headRef: "feat/branch-a",
+    });
+    await clientReversed.syncThreadPr({
+      workspaceConnectionId: "ws_1",
+      threadId: "th_order",
+      rootId: "root_a",
+      repositoryId: "wrep_local_a",
+      headRef: "feat/branch-a",
+    });
+    assert.deepEqual(syncedTargets, [ghRepoAId, ghRepoAId]);
+
+    // Conflicting explicit githubRepositoryId pointing to repo B is rejected
+    const conflictRes = await clientReversed.syncThreadPr({
+      workspaceConnectionId: "ws_1",
+      threadId: "th_order",
+      rootId: "root_a",
+      repositoryId: "wrep_local_a",
+      githubRepositoryId: ghRepoBId,
+      headRef: "feat/branch-a",
+    });
+    assert.equal(conflictRes.syncedCount, 0);
+    assert.match(conflictRes.message ?? "", /does not match/i);
+    assert.deepEqual(syncedTargets, [ghRepoAId, ghRepoAId]);
+  });
 });

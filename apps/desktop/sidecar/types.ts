@@ -55,9 +55,14 @@ import type {
   LocalApprovalMode,
   LocalCheckoutValidationState,
   LocalRepositoryCheckout,
+  ManagedWorktreeBundle,
+  ManagedWorktreeBundleStatus,
+  ManagedWorktreeMember,
+  ManagedWorktreeMemberStatus,
   MessageBlockKind,
   MessageContentBlock,
   MessageRole,
+  ParentFolderExclusion,
   ProbedProviderEntry,
   ProviderModelDiscoveryEntry,
   ProviderSession,
@@ -143,6 +148,7 @@ export {
   clampLocalApprovalMode,
   deriveAutomationCommandSpecs,
   deriveTitleFallback,
+  getEnvironmentWritableRepositoryIds,
   resolveEffectiveLocalApprovalMode,
 } from "../shared/thread-contract.ts";
 export type {
@@ -193,9 +199,14 @@ export type {
   LocalApprovalMode,
   LocalCheckoutValidationState,
   LocalRepositoryCheckout,
+  ManagedWorktreeBundle,
+  ManagedWorktreeBundleStatus,
+  ManagedWorktreeMember,
+  ManagedWorktreeMemberStatus,
   MessageBlockKind,
   MessageContentBlock,
   MessageRole,
+  ParentFolderExclusion,
   ProbedProviderEntry,
   ProviderModelDiscoveryEntry,
   ProviderSession,
@@ -629,6 +640,9 @@ export type SidecarCommand =
       readonly method: "thread.gitStatus";
       readonly params: {
         readonly threadId: string;
+        readonly environmentRevisionId?: string;
+        readonly rootId?: string;
+        readonly repositoryId?: string;
       };
     }
   | {
@@ -636,6 +650,9 @@ export type SidecarCommand =
       readonly method: "thread.gitDiff";
       readonly params: {
         readonly threadId: string;
+        readonly environmentRevisionId?: string;
+        readonly rootId?: string;
+        readonly repositoryId?: string;
         readonly scope?: "all" | "staged" | "unstaged";
         readonly filePath?: string;
       };
@@ -645,6 +662,9 @@ export type SidecarCommand =
       readonly method: "thread.gitStage";
       readonly params: {
         readonly threadId: string;
+        readonly environmentRevisionId?: string;
+        readonly rootId?: string;
+        readonly repositoryId?: string;
         readonly filePaths?: readonly string[];
         readonly all?: boolean;
       };
@@ -654,6 +674,9 @@ export type SidecarCommand =
       readonly method: "thread.gitUnstage";
       readonly params: {
         readonly threadId: string;
+        readonly environmentRevisionId?: string;
+        readonly rootId?: string;
+        readonly repositoryId?: string;
         readonly filePaths?: readonly string[];
         readonly all?: boolean;
       };
@@ -663,6 +686,9 @@ export type SidecarCommand =
       readonly method: "thread.gitRevertFile";
       readonly params: {
         readonly threadId: string;
+        readonly environmentRevisionId?: string;
+        readonly rootId?: string;
+        readonly repositoryId?: string;
         readonly filePath: string;
         readonly includeUntracked?: boolean;
       };
@@ -672,6 +698,11 @@ export type SidecarCommand =
       readonly method: "thread.worktree.inspect";
       readonly params: {
         readonly threadId: string;
+        readonly environmentRevisionId?: string;
+        readonly bundleId?: string;
+        readonly rootId?: string;
+        readonly repositoryId?: string;
+        readonly all?: boolean;
       };
     }
   | {
@@ -679,6 +710,11 @@ export type SidecarCommand =
       readonly method: "thread.worktree.remove";
       readonly params: {
         readonly threadId: string;
+        readonly environmentRevisionId?: string;
+        readonly bundleId?: string;
+        readonly rootId?: string;
+        readonly repositoryId?: string;
+        readonly all?: boolean;
         readonly force?: boolean;
       };
     }

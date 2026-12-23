@@ -26,8 +26,13 @@ import {
   type LocalApprovalMode,
   type LocalCheckoutValidationState,
   type LocalRepositoryCheckout,
+  type ManagedWorktreeBundle,
+  type ManagedWorktreeBundleStatus,
+  type ManagedWorktreeMember,
+  type ManagedWorktreeMemberStatus,
   type MessageContentBlock,
   type MessageRole,
+  type ParentFolderExclusion,
   type PausedCheckpointEntry,
   type ProjectDefaultDismissal,
   type ProjectDefaultEnvironment,
@@ -790,6 +795,56 @@ const MIGRATIONS: ReadonlyArray<{
       -- are added idempotently in #applyMigrations via PRAGMA table_info checks.
     `,
   },
+  {
+    version: 20,
+    sql: `
+      CREATE TABLE IF NOT EXISTS parent_folder_exclusions (
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL DEFAULT '',
+        parent_canonical_path TEXT NOT NULL,
+        child_canonical_path TEXT NOT NULL,
+        excluded_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_connection_id, member_id, parent_canonical_path, child_canonical_path)
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_worktree_bundles (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        workspace_connection_id TEXT NOT NULL,
+        member_id TEXT NOT NULL DEFAULT '',
+        bundle_dir TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK(status IN ('provisioning','active','removing','removed','failed')),
+        created_at TEXT NOT NULL,
+        removed_at TEXT,
+        last_error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_wt_bundles_thread
+        ON managed_worktree_bundles(thread_id, status);
+
+      CREATE TABLE IF NOT EXISTS managed_worktree_members (
+        id TEXT PRIMARY KEY,
+        bundle_id TEXT NOT NULL REFERENCES managed_worktree_bundles(id) ON DELETE CASCADE,
+        repository_id TEXT REFERENCES workspace_repositories(id) ON DELETE SET NULL,
+        checkout_id TEXT REFERENCES local_repository_checkouts(id) ON DELETE SET NULL,
+        member_dir_name TEXT NOT NULL,
+        repo_root_path TEXT NOT NULL,
+        worktree_path TEXT NOT NULL UNIQUE,
+        branch_name TEXT,
+        branch_created_by_bundle INTEGER NOT NULL DEFAULT 0,
+        base_commit_sha TEXT,
+        base_ref TEXT,
+        status TEXT NOT NULL CHECK(status IN ('pending','created','removed','failed')),
+        created_at TEXT NOT NULL,
+        removed_at TEXT,
+        UNIQUE(bundle_id, member_dir_name)
+      );
+      CREATE INDEX IF NOT EXISTS idx_wt_members_bundle
+        ON managed_worktree_members(bundle_id);
+
+      -- Column additions and thread_environment_roots CHECK widening are applied
+      -- idempotently inside #applyMigrations with PRAGMA foreign_key_check verification.
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -1316,6 +1371,32 @@ function mapThreadRecord(row: Record<string, unknown>): ThreadRecord {
   };
 }
 
+function normalizeRepoRootRole(raw: unknown): RepoRootRole {
+  if (
+    raw === "primary" ||
+    raw === "writable" ||
+    raw === "nested" ||
+    raw === "reference"
+  ) {
+    return raw;
+  }
+  throw new Error(
+    `Invalid persisted thread_environment_roots role '${String(raw)}'`,
+  );
+}
+
+function normalizeRepoRootAccess(raw: unknown): RepoRootAccess {
+  if (raw === "ro" || raw === "rw") {
+    return raw;
+  }
+  throw new Error(
+    `Invalid persisted thread_environment_roots access '${String(raw)}'`,
+  );
+}
+
+const ROOT_ROLE_ORDER_SQL =
+  "ORDER BY CASE role WHEN 'primary' THEN 0 WHEN 'writable' THEN 1 WHEN 'nested' THEN 2 ELSE 3 END, id ASC";
+
 function mapThreadEnvironmentRoot(
   row: Record<string, unknown>,
 ): ThreadEnvironmentRoot {
@@ -1327,8 +1408,8 @@ function mapThreadEnvironmentRoot(
       row["repository_id"] != null ? String(row["repository_id"]) : null,
     checkoutId:
       row["checkout_id"] != null ? String(row["checkout_id"]) : null,
-    role: (row["role"] === "reference" ? "reference" : "primary") as RepoRootRole,
-    access: (row["access"] === "ro" ? "ro" : "rw") as RepoRootAccess,
+    role: normalizeRepoRootRole(row["role"]),
+    access: normalizeRepoRootAccess(row["access"]),
     resolvedRootPath: String(row["resolved_root_path"]),
     repoRootPath:
       row["repo_root_path"] != null ? String(row["repo_root_path"]) : null,
@@ -1341,6 +1422,14 @@ function mapThreadEnvironmentRoot(
     worktreeRemovedAt:
       row["worktree_removed_at"] != null
         ? String(row["worktree_removed_at"])
+        : null,
+    parentRootRepositoryId:
+      row["parent_root_repository_id"] != null
+        ? String(row["parent_root_repository_id"])
+        : null,
+    worktreeBundleMemberId:
+      row["worktree_bundle_member_id"] != null
+        ? String(row["worktree_bundle_member_id"])
         : null,
   };
 }
@@ -1366,6 +1455,11 @@ function mapThreadEnvironmentRevision(
       revRow["primary_repository_id"] != null
         ? String(revRow["primary_repository_id"])
         : null,
+    worktreeBundleId:
+      revRow["worktree_bundle_id"] != null
+        ? String(revRow["worktree_bundle_id"])
+        : null,
+    selection: parseDraftEnvironmentSelection(revRow["selection_json"]),
     roots: rootRows.map(mapThreadEnvironmentRoot),
     createdAt: String(revRow["created_at"]),
   };
@@ -1390,6 +1484,31 @@ function mapWorkspaceEnvironment(
   const referenceRepositoryIds = Array.isArray(refRaw)
     ? refRaw.filter((v): v is string => typeof v === "string" && v.length > 0)
     : [];
+  const primaryRepositoryId =
+    row["primary_repository_id"] != null
+      ? String(row["primary_repository_id"])
+      : null;
+  const writableRaw = safeJsonParse<unknown>(
+    row["writable_repository_ids_json"] != null
+      ? String(row["writable_repository_ids_json"])
+      : "[]",
+    [],
+  );
+  const parsedWritable = Array.isArray(writableRaw)
+    ? Array.from(
+        new Set(
+          writableRaw.filter(
+            (v): v is string => typeof v === "string" && v.length > 0,
+          ),
+        ),
+      )
+    : [];
+  const writableRepositoryIds =
+    parsedWritable.length > 0
+      ? parsedWritable
+      : primaryRepositoryId
+        ? [primaryRepositoryId]
+        : [];
   const rawDefault = row["default_local_approval_mode"];
   const defaultLocalApprovalMode: "standard" | "accept-edits" =
     rawDefault === "accept-edits" ? "accept-edits" : "standard";
@@ -1412,10 +1531,8 @@ function mapWorkspaceEnvironment(
     description:
       row["description"] != null ? String(row["description"]) : null,
     runtimeKind: normalizeEnvironmentRuntimeKind(row["runtime_kind"]),
-    primaryRepositoryId:
-      row["primary_repository_id"] != null
-        ? String(row["primary_repository_id"])
-        : null,
+    primaryRepositoryId,
+    writableRepositoryIds,
     referenceRepositoryIds,
     defaultLocalApprovalMode,
     maxLocalApprovalMode,
@@ -1434,6 +1551,10 @@ function mapProjectDefaultEnvironment(
     memberId: String(row["member_id"] ?? ""),
     projectRecordId: String(row["project_record_id"]),
     environmentId: String(row["environment_id"]),
+    consentedAuthorityFingerprint:
+      row["consented_authority_fingerprint"] != null
+        ? String(row["consented_authority_fingerprint"])
+        : null,
     updatedAt: String(row["updated_at"]),
   };
 }
@@ -1553,6 +1674,8 @@ interface ThreadEnvironmentRootInput {
   readonly baseRef?: string | null;
   readonly managedWorktree?: boolean;
   readonly worktreeRemovedAt?: string | null;
+  readonly parentRootRepositoryId?: string | null;
+  readonly worktreeBundleMemberId?: string | null;
 }
 
 function normalizeLocalApprovalMode(raw: unknown): LocalApprovalMode {
@@ -1601,6 +1724,19 @@ function parseDraftEnvironmentSelection(
     typeof obj["primaryRepositoryId"] === "string"
       ? obj["primaryRepositoryId"]
       : null;
+  const hasWritableField = Array.isArray(obj["writableRepositoryIds"]);
+  const rawWritable = hasWritableField
+    ? (obj["writableRepositoryIds"] as unknown[])
+    : null;
+  const writableRepositoryIds = rawWritable
+    ? Array.from(
+        new Set(
+          rawWritable.filter(
+            (v): v is string => typeof v === "string" && v.length > 0,
+          ),
+        ),
+      )
+    : undefined;
   const worktree = Boolean(obj["worktree"]);
   const branchName =
     typeof obj["branchName"] === "string"
@@ -1614,6 +1750,24 @@ function parseDraftEnvironmentSelection(
       : obj["baseRef"] === null
         ? null
         : undefined;
+  let baseRefsByRepositoryId: Record<string, string> | undefined;
+  if (
+    obj["baseRefsByRepositoryId"] &&
+    typeof obj["baseRefsByRepositoryId"] === "object" &&
+    !Array.isArray(obj["baseRefsByRepositoryId"])
+  ) {
+    const cleaned: Record<string, string> = {};
+    for (const [k, v] of Object.entries(
+      obj["baseRefsByRepositoryId"] as Record<string, unknown>,
+    )) {
+      if (k.trim() && typeof v === "string" && v.trim()) {
+        cleaned[k.trim()] = v.trim();
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      baseRefsByRepositoryId = cleaned;
+    }
+  }
   const rawRefs = Array.isArray(obj["referenceRepositoryIds"])
     ? obj["referenceRepositoryIds"]
     : [];
@@ -1624,9 +1778,11 @@ function parseDraftEnvironmentSelection(
     mode,
     ...(environmentId !== undefined ? { environmentId } : {}),
     primaryRepositoryId,
+    ...(writableRepositoryIds !== undefined ? { writableRepositoryIds } : {}),
     worktree,
     ...(branchName !== undefined ? { branchName } : {}),
     ...(baseRef !== undefined ? { baseRef } : {}),
+    ...(baseRefsByRepositoryId !== undefined ? { baseRefsByRepositoryId } : {}),
     referenceRepositoryIds,
   };
 }
@@ -1641,11 +1797,18 @@ function serializeDraftEnvironmentSelection(
       ? { environmentId: selection.environmentId }
       : {}),
     primaryRepositoryId: selection.primaryRepositoryId ?? null,
+    ...(selection.writableRepositoryIds !== undefined
+      ? { writableRepositoryIds: [...selection.writableRepositoryIds] }
+      : {}),
     worktree: Boolean(selection.worktree),
     ...(selection.branchName !== undefined
       ? { branchName: selection.branchName }
       : {}),
     ...(selection.baseRef !== undefined ? { baseRef: selection.baseRef } : {}),
+    ...(selection.baseRefsByRepositoryId !== undefined &&
+    Object.keys(selection.baseRefsByRepositoryId).length > 0
+      ? { baseRefsByRepositoryId: { ...selection.baseRefsByRepositoryId } }
+      : {}),
     referenceRepositoryIds: [...(selection.referenceRepositoryIds ?? [])],
   });
 }
@@ -1716,8 +1879,76 @@ function mapLocalRepositoryCheckout(
       row["last_inspected_at"] != null
         ? String(row["last_inspected_at"])
         : null,
+    autoDiscovered: Number(row["auto_discovered"] ?? 0) === 1,
     createdAt: String(row["created_at"]),
     updatedAt: String(row["updated_at"]),
+  };
+}
+
+function mapManagedWorktreeMember(
+  row: Record<string, unknown>,
+): ManagedWorktreeMember {
+  const rawStatus = String(row["status"]);
+  const status: ManagedWorktreeMemberStatus =
+    rawStatus === "created" || rawStatus === "removed" || rawStatus === "failed"
+      ? rawStatus
+      : "pending";
+  return {
+    id: String(row["id"]),
+    bundleId: String(row["bundle_id"]),
+    repositoryId:
+      row["repository_id"] != null ? String(row["repository_id"]) : null,
+    checkoutId:
+      row["checkout_id"] != null ? String(row["checkout_id"]) : null,
+    memberDirName: String(row["member_dir_name"]),
+    repoRootPath: String(row["repo_root_path"]),
+    worktreePath: String(row["worktree_path"]),
+    branchName: row["branch_name"] != null ? String(row["branch_name"]) : null,
+    branchCreatedByBundle: Number(row["branch_created_by_bundle"] ?? 0) === 1,
+    baseCommitSha:
+      row["base_commit_sha"] != null ? String(row["base_commit_sha"]) : null,
+    baseRef: row["base_ref"] != null ? String(row["base_ref"]) : null,
+    status,
+    createdAt: String(row["created_at"]),
+    removedAt: row["removed_at"] != null ? String(row["removed_at"]) : null,
+  };
+}
+
+function mapManagedWorktreeBundle(
+  row: Record<string, unknown>,
+  memberRows: readonly Record<string, unknown>[],
+): ManagedWorktreeBundle {
+  const rawStatus = String(row["status"]);
+  const status: ManagedWorktreeBundleStatus =
+    rawStatus === "active" ||
+    rawStatus === "removing" ||
+    rawStatus === "removed" ||
+    rawStatus === "failed"
+      ? rawStatus
+      : "provisioning";
+  return {
+    id: String(row["id"]),
+    threadId: String(row["thread_id"]),
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    memberId: String(row["member_id"] ?? ""),
+    bundleDir: String(row["bundle_dir"]),
+    status,
+    createdAt: String(row["created_at"]),
+    removedAt: row["removed_at"] != null ? String(row["removed_at"]) : null,
+    lastError: row["last_error"] != null ? String(row["last_error"]) : null,
+    members: memberRows.map(mapManagedWorktreeMember),
+  };
+}
+
+function mapParentFolderExclusion(
+  row: Record<string, unknown>,
+): ParentFolderExclusion {
+  return {
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    memberId: String(row["member_id"] ?? ""),
+    parentCanonicalPath: String(row["parent_canonical_path"]),
+    childCanonicalPath: String(row["child_canonical_path"]),
+    excludedAt: String(row["excluded_at"]),
   };
 }
 
@@ -2242,6 +2473,145 @@ class SqliteWorkerEngine {
               "ALTER TABLE compose_drafts ADD COLUMN from_project_default INTEGER NOT NULL DEFAULT 0",
             );
           }
+        } else if (migration.version === 20) {
+          this.#db.exec(migration.sql);
+
+          const envCols = new Set(
+            (
+              this.#db
+                .prepare("PRAGMA table_info('workspace_environments')")
+                .all() as Array<{ name: string }>
+            ).map((c) => String(c.name)),
+          );
+          if (!envCols.has("writable_repository_ids_json")) {
+            this.#db.exec(
+              "ALTER TABLE workspace_environments ADD COLUMN writable_repository_ids_json TEXT NOT NULL DEFAULT '[]'",
+            );
+          }
+          this.#db.exec(`
+            UPDATE workspace_environments
+            SET writable_repository_ids_json = json_array(primary_repository_id)
+            WHERE primary_repository_id IS NOT NULL
+              AND primary_repository_id != ''
+              AND writable_repository_ids_json = '[]';
+          `);
+
+          const checkoutCols = new Set(
+            (
+              this.#db
+                .prepare("PRAGMA table_info('local_repository_checkouts')")
+                .all() as Array<{ name: string }>
+            ).map((c) => String(c.name)),
+          );
+          if (!checkoutCols.has("auto_discovered")) {
+            this.#db.exec(
+              "ALTER TABLE local_repository_checkouts ADD COLUMN auto_discovered INTEGER NOT NULL DEFAULT 0",
+            );
+          }
+
+          const revCols = new Set(
+            (
+              this.#db
+                .prepare("PRAGMA table_info('thread_environment_revisions')")
+                .all() as Array<{ name: string }>
+            ).map((c) => String(c.name)),
+          );
+          if (!revCols.has("worktree_bundle_id")) {
+            this.#db.exec(
+              "ALTER TABLE thread_environment_revisions ADD COLUMN worktree_bundle_id TEXT REFERENCES managed_worktree_bundles(id) ON DELETE SET NULL",
+            );
+          }
+          if (!revCols.has("selection_json")) {
+            this.#db.exec(
+              "ALTER TABLE thread_environment_revisions ADD COLUMN selection_json TEXT",
+            );
+          }
+
+          const rootCols = new Set(
+            (
+              this.#db
+                .prepare("PRAGMA table_info('thread_environment_roots')")
+                .all() as Array<{ name: string }>
+            ).map((c) => String(c.name)),
+          );
+          const rootSqlRow = this.#db
+            .prepare(
+              "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'thread_environment_roots'",
+            )
+            .get() as { sql?: string } | undefined;
+          const needsRootRebuild =
+            !rootCols.has("parent_root_repository_id") ||
+            !rootCols.has("worktree_bundle_member_id") ||
+            !String(rootSqlRow?.sql ?? "").includes("'writable'");
+          if (needsRootRebuild) {
+            this.#db.exec(`
+              CREATE TABLE thread_environment_roots_v20 (
+                id TEXT PRIMARY KEY,
+                revision_id TEXT NOT NULL REFERENCES thread_environment_revisions(id) ON DELETE CASCADE,
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                repository_id TEXT REFERENCES workspace_repositories(id) ON DELETE SET NULL,
+                checkout_id TEXT REFERENCES local_repository_checkouts(id) ON DELETE SET NULL,
+                role TEXT NOT NULL CHECK(role IN ('primary','writable','nested','reference')),
+                access TEXT NOT NULL CHECK(access IN ('ro','rw')),
+                resolved_root_path TEXT NOT NULL,
+                repo_root_path TEXT,
+                worktree_path TEXT,
+                worktree_branch TEXT,
+                base_ref TEXT,
+                managed_worktree INTEGER NOT NULL DEFAULT 0,
+                worktree_removed_at TEXT,
+                parent_root_repository_id TEXT REFERENCES workspace_repositories(id) ON DELETE SET NULL,
+                worktree_bundle_member_id TEXT REFERENCES managed_worktree_members(id) ON DELETE SET NULL
+              );
+              INSERT INTO thread_environment_roots_v20
+                (id, revision_id, thread_id, repository_id, checkout_id, role, access,
+                 resolved_root_path, repo_root_path, worktree_path, worktree_branch,
+                 base_ref, managed_worktree, worktree_removed_at,
+                 parent_root_repository_id, worktree_bundle_member_id)
+              SELECT
+                id, revision_id, thread_id, repository_id, checkout_id, role, access,
+                resolved_root_path, repo_root_path, worktree_path, worktree_branch,
+                base_ref, managed_worktree, worktree_removed_at, NULL, NULL
+              FROM thread_environment_roots;
+              DROP TABLE thread_environment_roots;
+              ALTER TABLE thread_environment_roots_v20 RENAME TO thread_environment_roots;
+              CREATE INDEX IF NOT EXISTS idx_env_roots_rev
+                ON thread_environment_roots(revision_id);
+              CREATE INDEX IF NOT EXISTS idx_env_roots_thread
+                ON thread_environment_roots(thread_id);
+            `);
+          }
+
+          const projDefaultCols = new Set(
+            (
+              this.#db
+                .prepare("PRAGMA table_info('project_default_environments')")
+                .all() as Array<{ name: string }>
+            ).map((c) => String(c.name)),
+          );
+          if (!projDefaultCols.has("consented_authority_fingerprint")) {
+            this.#db.exec(
+              "ALTER TABLE project_default_environments ADD COLUMN consented_authority_fingerprint TEXT",
+            );
+          }
+
+          const v20Tables = [
+            "thread_environment_roots",
+            "thread_environment_revisions",
+            "managed_worktree_bundles",
+            "managed_worktree_members",
+            "parent_folder_exclusions",
+          ];
+          for (const tbl of v20Tables) {
+            const fkViolations = this.#db
+              .prepare(`PRAGMA foreign_key_check('${tbl}')`)
+              .all() as Array<Record<string, unknown>>;
+            if (fkViolations.length > 0) {
+              throw new Error(
+                `SQLite migration v20 foreign_key_check('${tbl}') failed with ${fkViolations.length} violation(s)`,
+              );
+            }
+          }
         } else {
           this.#db.exec(migration.sql);
         }
@@ -2378,6 +2748,8 @@ class SqliteWorkerEngine {
     readonly capabilityProfile: CapabilityProfile;
     readonly localApprovalMode: LocalApprovalMode;
     readonly primaryRepositoryId: string | null;
+    readonly worktreeBundleId?: string | null;
+    readonly selection?: DraftEnvironmentSelection | null;
     readonly roots: readonly ThreadEnvironmentRootInput[];
     readonly createdAt: string;
   }): ThreadEnvironmentRevision {
@@ -2392,8 +2764,8 @@ class SqliteWorkerEngine {
     this.#db
       .prepare(
         `INSERT INTO thread_environment_revisions
-         (id, thread_id, revision_number, environment_id, environment_kind, capability_profile, local_approval_mode, primary_repository_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, thread_id, revision_number, environment_id, environment_kind, capability_profile, local_approval_mode, primary_repository_id, worktree_bundle_id, selection_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         revisionId,
@@ -2404,13 +2776,15 @@ class SqliteWorkerEngine {
         params.capabilityProfile,
         params.localApprovalMode,
         params.primaryRepositoryId,
+        params.worktreeBundleId ?? null,
+        serializeDraftEnvironmentSelection(params.selection),
         params.createdAt,
       );
 
     const insertRoot = this.#db.prepare(
       `INSERT INTO thread_environment_roots
-       (id, revision_id, thread_id, repository_id, checkout_id, role, access, resolved_root_path, repo_root_path, worktree_path, worktree_branch, base_ref, managed_worktree, worktree_removed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, revision_id, thread_id, repository_id, checkout_id, role, access, resolved_root_path, repo_root_path, worktree_path, worktree_branch, base_ref, managed_worktree, worktree_removed_at, parent_root_repository_id, worktree_bundle_member_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const root of params.roots) {
       const rootId = root.id ?? `root_${randomUUID()}`;
@@ -2429,6 +2803,8 @@ class SqliteWorkerEngine {
         root.baseRef ?? null,
         root.managedWorktree ? 1 : 0,
         root.worktreeRemovedAt ?? null,
+        root.parentRootRepositoryId ?? null,
+        root.worktreeBundleMemberId ?? null,
       );
     }
 
@@ -2440,12 +2816,22 @@ class SqliteWorkerEngine {
       )
       .run(revisionId, params.primaryRepositoryId, params.threadId);
 
+    if (params.worktreeBundleId) {
+      this.#db
+        .prepare(
+          `UPDATE managed_worktree_bundles
+           SET status = 'active'
+           WHERE id = ? AND thread_id = ? AND status = 'provisioning'`,
+        )
+        .run(params.worktreeBundleId, params.threadId);
+    }
+
     const revRow = this.#db
       .prepare("SELECT * FROM thread_environment_revisions WHERE id = ?")
       .get(revisionId) as Record<string, unknown>;
     const rootRows = this.#db
       .prepare(
-        "SELECT * FROM thread_environment_roots WHERE revision_id = ? ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, id ASC",
+        `SELECT * FROM thread_environment_roots WHERE revision_id = ? ${ROOT_ROLE_ORDER_SQL}`,
       )
       .all(revisionId) as Array<Record<string, unknown>>;
     return mapThreadEnvironmentRevision(revRow, rootRows);
@@ -2516,11 +2902,23 @@ class SqliteWorkerEngine {
       row["active_environment_revision_id"] != null
         ? String(row["active_environment_revision_id"])
         : null;
+    const activeRevisionRow = activeEnvironmentRevisionId
+      ? (this.#db
+          .prepare(
+            "SELECT selection_json FROM thread_environment_revisions WHERE id = ?",
+          )
+          .get(activeEnvironmentRevisionId) as
+          | { selection_json: string | null }
+          | undefined)
+      : undefined;
+    const activeEnvironmentSelection = parseDraftEnvironmentSelection(
+      activeRevisionRow?.selection_json ?? null,
+    );
     const environmentRoots = activeEnvironmentRevisionId
       ? (
           this.#db
             .prepare(
-              "SELECT * FROM thread_environment_roots WHERE revision_id = ? ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, id ASC",
+              `SELECT * FROM thread_environment_roots WHERE revision_id = ? ${ROOT_ROLE_ORDER_SQL}`,
             )
             .all(activeEnvironmentRevisionId) as Array<Record<string, unknown>>
         ).map(mapThreadEnvironmentRoot)
@@ -2645,6 +3043,9 @@ class SqliteWorkerEngine {
         normalizeResolutionState(row["resolution_state"]),
       ),
       activeEnvironmentRevisionId,
+      ...(activeEnvironmentSelection !== null
+        ? { activeEnvironmentSelection }
+        : {}),
       environmentRoots,
       explicitRecords,
       aggregatedWaitingCount:
@@ -2742,6 +3143,8 @@ class SqliteWorkerEngine {
           pinned?: boolean;
           parentThreadId?: string | null;
           primaryRepositoryId?: string | null;
+          worktreeBundleId?: string | null;
+          environmentSelection?: DraftEnvironmentSelection | null;
           environmentRoots?: readonly ThreadEnvironmentRootInput[];
           connection?: WorkspaceConnection | null;
         };
@@ -2827,6 +3230,8 @@ class SqliteWorkerEngine {
               p.executionPolicy.localApprovalMode,
             ),
             primaryRepositoryId,
+            worktreeBundleId: p.worktreeBundleId ?? null,
+            selection: p.environmentSelection ?? null,
             roots: rootsToInsert,
             createdAt: ts,
           });
@@ -3604,6 +4009,8 @@ class SqliteWorkerEngine {
           localApprovalMode?: LocalApprovalMode;
           environmentConfig: Record<string, unknown>;
           primaryRepositoryId?: string | null;
+          worktreeBundleId?: string | null;
+          environmentSelection?: DraftEnvironmentSelection | null;
           environmentRoots?: readonly ThreadEnvironmentRootInput[];
         };
         const ts = nowIso();
@@ -3664,6 +4071,8 @@ class SqliteWorkerEngine {
               storedPolicy.localApprovalMode,
             ),
             primaryRepositoryId,
+            worktreeBundleId: p.worktreeBundleId ?? null,
+            selection: p.environmentSelection ?? null,
             roots: rootsToInsert,
             createdAt: ts,
           });
@@ -3713,7 +4122,7 @@ class SqliteWorkerEngine {
         if (!revRow) return null;
         const rootRows = this.#db
           .prepare(
-            "SELECT * FROM thread_environment_roots WHERE revision_id = ? ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, id ASC",
+            `SELECT * FROM thread_environment_roots WHERE revision_id = ? ${ROOT_ROLE_ORDER_SQL}`,
           )
           .all(threadRow.active_environment_revision_id) as Array<
           Record<string, unknown>
@@ -3732,7 +4141,7 @@ class SqliteWorkerEngine {
           const revId = String(revRow["id"]);
           const rootRows = this.#db
             .prepare(
-              "SELECT * FROM thread_environment_roots WHERE revision_id = ? ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, id ASC",
+              `SELECT * FROM thread_environment_roots WHERE revision_id = ? ${ROOT_ROLE_ORDER_SQL}`,
             )
             .all(revId) as Array<Record<string, unknown>>;
           return mapThreadEnvironmentRevision(revRow, rootRows);
@@ -4178,11 +4587,21 @@ class SqliteWorkerEngine {
                    AND t.workspace_connection_id = ?
                    AND (tw.member_id = ? OR (? = '' AND tw.member_id IS NULL))
                    AND (
-                     t.primary_repository_id = ?
-                     OR EXISTS (
-                       SELECT 1 FROM thread_environment_roots r
-                       WHERE r.thread_id = t.id
-                         AND (r.checkout_id = ? OR (? != '' AND r.repository_id = ?))
+                     (
+                       t.active_environment_revision_id IS NOT NULL
+                       AND EXISTS (
+                         SELECT 1 FROM thread_environment_roots r
+                         WHERE r.revision_id = t.active_environment_revision_id
+                           AND (
+                             r.checkout_id = ?
+                             OR (r.checkout_id IS NULL AND ? != '' AND r.repository_id = ?)
+                           )
+                       )
+                     )
+                     OR (
+                       t.active_environment_revision_id IS NULL
+                       AND ? != ''
+                       AND t.primary_repository_id = ?
                      )
                    )
                )
@@ -4193,8 +4612,9 @@ class SqliteWorkerEngine {
               workspaceConnectionId,
               memberId,
               memberId,
-              repositoryId,
               checkoutId,
+              repositoryId,
+              repositoryId,
               repositoryId,
               repositoryId,
             );
@@ -7026,6 +7446,8 @@ class SqliteWorkerEngine {
           pinned?: boolean;
           parentThreadId?: string | null;
           primaryRepositoryId?: string | null;
+          worktreeBundleId?: string | null;
+          environmentSelection?: DraftEnvironmentSelection | null;
           environmentRoots?: readonly ThreadEnvironmentRootInput[];
           linkedRecords?: readonly {
             readonly workspaceId: string;
@@ -7284,6 +7706,8 @@ class SqliteWorkerEngine {
               p.executionPolicy.localApprovalMode,
             ),
             primaryRepositoryId,
+            worktreeBundleId: p.worktreeBundleId ?? null,
+            selection: p.environmentSelection ?? null,
             roots: rootsToInsert,
             createdAt: ts,
           });
@@ -8240,6 +8664,7 @@ class SqliteWorkerEngine {
           dirtyFileCount?: number;
           activeWorktreeCount?: number;
           lastInspectedAt?: string | null;
+          autoDiscovered?: boolean;
         };
         const ts = nowIso();
         const normalizedRemoteUrl =
@@ -8267,19 +8692,9 @@ class SqliteWorkerEngine {
                 `Workspace repository not found: ${p.repositoryId}`,
               );
             }
-          } else if (normalizedRemoteUrl !== null) {
-            existingRepoRow = this.#db
-              .prepare(
-                `SELECT * FROM workspace_repositories
-                 WHERE workspace_connection_id = ?
-                   AND normalized_remote_url = ?
-                   AND archived_at IS NULL
-                 LIMIT 1`,
-              )
-              .get(p.workspaceConnectionId, normalizedRemoteUrl) as
-              | Record<string, unknown>
-              | undefined;
           } else {
+            // Match active checkout by exact canonical path first so re-scanning a parent
+            // never repoints an existing checkout to a different repository row.
             existingRepoRow = this.#db
               .prepare(
                 `SELECT r.* FROM local_repository_checkouts c
@@ -8296,28 +8711,80 @@ class SqliteWorkerEngine {
                 p.memberId,
                 p.canonicalPath,
               ) as Record<string, unknown> | undefined;
+            if (!existingRepoRow && normalizedRemoteUrl !== null) {
+              existingRepoRow = this.#db
+                .prepare(
+                  `SELECT * FROM workspace_repositories
+                   WHERE workspace_connection_id = ?
+                     AND normalized_remote_url = ?
+                     AND archived_at IS NULL
+                   LIMIT 1`,
+                )
+                .get(p.workspaceConnectionId, normalizedRemoteUrl) as
+                | Record<string, unknown>
+                | undefined;
+            }
           }
 
           let repositoryId: string;
           let createdRepository = false;
           if (existingRepoRow) {
             repositoryId = String(existingRepoRow["id"]);
-            this.#db
-              .prepare(
-                `UPDATE workspace_repositories
-                 SET scm_host = COALESCE(scm_host, ?),
-                     external_repo_full_name = COALESCE(external_repo_full_name, ?),
-                     external_repo_id = COALESCE(?, external_repo_id),
-                     updated_at = ?
-                 WHERE id = ?`,
-              )
-              .run(
-                p.scmHost ?? null,
-                p.externalRepoFullName ?? null,
-                p.externalRepoId ?? null,
-                ts,
-                repositoryId,
-              );
+            const wasFolderNowGit =
+              String(existingRepoRow["kind"]) === "folder" && kind === "git";
+            if (wasFolderNowGit) {
+              const conflictRemote =
+                normalizedRemoteUrl !== null
+                  ? this.#db
+                      .prepare(
+                        `SELECT id FROM workspace_repositories
+                         WHERE workspace_connection_id = ? AND normalized_remote_url = ? AND archived_at IS NULL AND id != ?
+                         LIMIT 1`,
+                      )
+                      .get(
+                        p.workspaceConnectionId,
+                        normalizedRemoteUrl,
+                        repositoryId,
+                      )
+                  : undefined;
+              this.#db
+                .prepare(
+                  `UPDATE workspace_repositories
+                   SET kind = 'git',
+                       normalized_remote_url = CASE WHEN ? IS NULL THEN normalized_remote_url ELSE ? END,
+                       scm_host = COALESCE(scm_host, ?),
+                       external_repo_full_name = COALESCE(external_repo_full_name, ?),
+                       external_repo_id = COALESCE(?, external_repo_id),
+                       updated_at = ?
+                   WHERE id = ?`,
+                )
+                .run(
+                  conflictRemote ? null : normalizedRemoteUrl,
+                  conflictRemote ? null : normalizedRemoteUrl,
+                  p.scmHost ?? null,
+                  p.externalRepoFullName ?? null,
+                  p.externalRepoId ?? null,
+                  ts,
+                  repositoryId,
+                );
+            } else {
+              this.#db
+                .prepare(
+                  `UPDATE workspace_repositories
+                   SET scm_host = COALESCE(scm_host, ?),
+                       external_repo_full_name = COALESCE(external_repo_full_name, ?),
+                       external_repo_id = COALESCE(?, external_repo_id),
+                       updated_at = ?
+                   WHERE id = ?`,
+                )
+                .run(
+                  p.scmHost ?? null,
+                  p.externalRepoFullName ?? null,
+                  p.externalRepoId ?? null,
+                  ts,
+                  repositoryId,
+                );
+            }
           } else {
             repositoryId = `wrep_${randomUUID()}`;
             createdRepository = true;
@@ -8393,11 +8860,18 @@ class SqliteWorkerEngine {
             : `lchk_${randomUUID()}`;
           const createdCheckout = !existingCheckoutRow;
 
+          const autoDiscoveredVal =
+            existingCheckoutRow && Number(existingCheckoutRow["auto_discovered"] ?? 0) === 0
+              ? 0
+              : p.autoDiscovered === true
+                ? 1
+                : 0;
+
           this.#db
             .prepare(
               `INSERT INTO local_repository_checkouts
-               (id, repository_id, workspace_connection_id, member_id, canonical_path, grant_ref, is_primary_checkout, validation_state, detected_remote_url, current_branch, head_sha, dirty_file_count, active_worktree_count, last_inspected_at, deleted_at, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+               (id, repository_id, workspace_connection_id, member_id, canonical_path, grant_ref, is_primary_checkout, validation_state, detected_remote_url, current_branch, head_sha, dirty_file_count, active_worktree_count, last_inspected_at, auto_discovered, deleted_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                ON CONFLICT(workspace_connection_id, member_id, canonical_path) WHERE deleted_at IS NULL DO UPDATE SET
                  repository_id = excluded.repository_id,
                  grant_ref = excluded.grant_ref,
@@ -8409,6 +8883,7 @@ class SqliteWorkerEngine {
                  dirty_file_count = excluded.dirty_file_count,
                  active_worktree_count = excluded.active_worktree_count,
                  last_inspected_at = excluded.last_inspected_at,
+                 auto_discovered = CASE WHEN local_repository_checkouts.auto_discovered = 0 THEN 0 ELSE excluded.auto_discovered END,
                  updated_at = excluded.updated_at`,
             )
             .run(
@@ -8426,6 +8901,7 @@ class SqliteWorkerEngine {
               p.dirtyFileCount ?? 0,
               p.activeWorktreeCount ?? 0,
               p.lastInspectedAt ?? ts,
+              autoDiscoveredVal,
               ts,
               ts,
             );
@@ -8665,6 +9141,7 @@ class SqliteWorkerEngine {
           readonly description?: string | null;
           readonly runtimeKind: EnvironmentRuntimeKind;
           readonly primaryRepositoryId?: string | null;
+          readonly writableRepositoryIds?: readonly string[];
           readonly referenceRepositoryIds?: readonly string[];
           readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
           readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -8679,15 +9156,32 @@ class SqliteWorkerEngine {
         const maxMode: LocalApprovalMode = normalizeLocalApprovalMode(
           p.maxLocalApprovalMode ?? "accept-edits",
         );
+        const writableIds =
+          p.writableRepositoryIds !== undefined
+            ? Array.from(
+                new Set(
+                  p.writableRepositoryIds.filter(
+                    (v): v is string => typeof v === "string" && v.length > 0,
+                  ),
+                ),
+              )
+            : p.primaryRepositoryId
+              ? [p.primaryRepositoryId]
+              : [];
+        const primaryId =
+          p.primaryRepositoryId !== undefined
+            ? p.primaryRepositoryId
+            : (writableIds[0] ?? null);
         return this.#withTx(() => {
           this.#db
             .prepare(
               `INSERT INTO workspace_environments (
                  id, workspace_connection_id, member_id, name, description,
-                 runtime_kind, primary_repository_id, reference_repository_ids_json,
+                 runtime_kind, primary_repository_id, writable_repository_ids_json,
+                 reference_repository_ids_json,
                  default_local_approval_mode, max_local_approval_mode,
                  workspace_authority_json, archived_at, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
             )
             .run(
               id,
@@ -8696,7 +9190,8 @@ class SqliteWorkerEngine {
               p.name,
               p.description ?? null,
               p.runtimeKind,
-              p.primaryRepositoryId ?? null,
+              primaryId,
+              JSON.stringify(writableIds),
               JSON.stringify([...(p.referenceRepositoryIds ?? [])]),
               defaultMode,
               maxMode,
@@ -8722,6 +9217,7 @@ class SqliteWorkerEngine {
           readonly description?: string | null;
           readonly runtimeKind?: EnvironmentRuntimeKind;
           readonly primaryRepositoryId?: string | null;
+          readonly writableRepositoryIds?: readonly string[];
           readonly referenceRepositoryIds?: readonly string[];
           readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
           readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -8746,10 +9242,27 @@ class SqliteWorkerEngine {
             p.description !== undefined ? p.description : current.description;
           const nextRuntime =
             p.runtimeKind !== undefined ? p.runtimeKind : current.runtimeKind;
-          const nextPrimary =
-            p.primaryRepositoryId !== undefined
-              ? p.primaryRepositoryId
-              : current.primaryRepositoryId;
+          let nextWritable: string[];
+          let nextPrimary: string | null;
+          if (p.writableRepositoryIds !== undefined) {
+            nextWritable = Array.from(
+              new Set(
+                p.writableRepositoryIds.filter(
+                  (v): v is string => typeof v === "string" && v.length > 0,
+                ),
+              ),
+            );
+            nextPrimary =
+              p.primaryRepositoryId !== undefined
+                ? p.primaryRepositoryId
+                : nextWritable[0] ?? null;
+          } else if (p.primaryRepositoryId !== undefined) {
+            nextPrimary = p.primaryRepositoryId;
+            nextWritable = nextPrimary ? [nextPrimary] : [];
+          } else {
+            nextPrimary = current.primaryRepositoryId;
+            nextWritable = [...(current.writableRepositoryIds ?? (current.primaryRepositoryId ? [current.primaryRepositoryId] : []))];
+          }
           const nextRefs =
             p.referenceRepositoryIds !== undefined
               ? [...p.referenceRepositoryIds]
@@ -8776,6 +9289,7 @@ class SqliteWorkerEngine {
                    description = ?,
                    runtime_kind = ?,
                    primary_repository_id = ?,
+                   writable_repository_ids_json = ?,
                    reference_repository_ids_json = ?,
                    default_local_approval_mode = ?,
                    max_local_approval_mode = ?,
@@ -8788,6 +9302,7 @@ class SqliteWorkerEngine {
               nextDesc,
               nextRuntime,
               nextPrimary,
+              JSON.stringify(nextWritable),
               JSON.stringify(nextRefs),
               nextDefault,
               nextMax,
@@ -8797,6 +9312,17 @@ class SqliteWorkerEngine {
               p.workspaceConnectionId,
               p.memberId,
             );
+          if (
+            (p as { readonly invalidateProjectDefaults?: boolean })
+              .invalidateProjectDefaults === true
+          ) {
+            this.#db
+              .prepare(
+                `DELETE FROM project_default_environments
+                 WHERE workspace_connection_id = ? AND member_id = ? AND environment_id = ?`,
+              )
+              .run(p.workspaceConnectionId, p.memberId, p.environmentId);
+          }
           const updated = this.#db
             .prepare("SELECT * FROM workspace_environments WHERE id = ?")
             .get(p.environmentId) as Record<string, unknown>;
@@ -8845,6 +9371,17 @@ class SqliteWorkerEngine {
               )
               .run(p.workspaceConnectionId, p.memberId, p.environmentId);
           }
+          if (
+            (p as { readonly invalidateProjectDefaults?: boolean })
+              .invalidateProjectDefaults === true
+          ) {
+            this.#db
+              .prepare(
+                `DELETE FROM project_default_environments
+                 WHERE workspace_connection_id = ? AND member_id = ? AND environment_id = ?`,
+              )
+              .run(p.workspaceConnectionId, p.memberId, p.environmentId);
+          }
           const updated = this.#db
             .prepare("SELECT * FROM workspace_environments WHERE id = ?")
             .get(p.environmentId) as Record<string, unknown>;
@@ -8873,6 +9410,7 @@ class SqliteWorkerEngine {
           readonly memberId: string;
           readonly projectRecordId: string;
           readonly environmentId: string | null;
+          readonly consentedAuthorityFingerprint?: string | null;
         };
         const ts = nowIso();
         return this.#withTx(() => {
@@ -8885,19 +9423,27 @@ class SqliteWorkerEngine {
               .run(p.workspaceConnectionId, p.memberId, p.projectRecordId);
             return null;
           }
+          const fingerprint =
+            typeof p.consentedAuthorityFingerprint === "string" &&
+            p.consentedAuthorityFingerprint.trim()
+              ? p.consentedAuthorityFingerprint.trim()
+              : null;
           this.#db
             .prepare(
               `INSERT INTO project_default_environments
-               (workspace_connection_id, member_id, project_record_id, environment_id, updated_at)
-               VALUES (?, ?, ?, ?, ?)
+               (workspace_connection_id, member_id, project_record_id, environment_id, consented_authority_fingerprint, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(workspace_connection_id, member_id, project_record_id)
-               DO UPDATE SET environment_id = excluded.environment_id, updated_at = excluded.updated_at`,
+               DO UPDATE SET environment_id = excluded.environment_id,
+                             consented_authority_fingerprint = excluded.consented_authority_fingerprint,
+                             updated_at = excluded.updated_at`,
             )
             .run(
               p.workspaceConnectionId,
               p.memberId,
               p.projectRecordId,
               p.environmentId,
+              fingerprint,
               ts,
             );
           const row = this.#db
@@ -8976,6 +9522,11 @@ class SqliteWorkerEngine {
           if (memberId !== undefined) {
             this.#db
               .prepare(
+                "DELETE FROM parent_folder_exclusions WHERE workspace_connection_id = ? AND member_id = ?",
+              )
+              .run(workspaceConnectionId, memberId);
+            this.#db
+              .prepare(
                 "DELETE FROM project_default_dismissals WHERE workspace_connection_id = ? AND member_id = ?",
               )
               .run(workspaceConnectionId, memberId);
@@ -8990,6 +9541,11 @@ class SqliteWorkerEngine {
               )
               .run(workspaceConnectionId, memberId);
           } else {
+            this.#db
+              .prepare(
+                "DELETE FROM parent_folder_exclusions WHERE workspace_connection_id = ?",
+              )
+              .run(workspaceConnectionId);
             this.#db
               .prepare(
                 "DELETE FROM project_default_dismissals WHERE workspace_connection_id = ?",
@@ -9007,6 +9563,345 @@ class SqliteWorkerEngine {
               .run(workspaceConnectionId);
           }
           return { ok: true };
+        });
+      }
+
+      case "has_checkout_tombstone_or_archived_repo": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId = String(params["memberId"] ?? "");
+        const canonicalPath = String(params["canonicalPath"]);
+        const normalizedRemoteUrl =
+          typeof params["normalizedRemoteUrl"] === "string" &&
+          params["normalizedRemoteUrl"].trim()
+            ? params["normalizedRemoteUrl"].trim()
+            : null;
+        const deletedCheckout = this.#db
+          .prepare(
+            `SELECT 1 FROM local_repository_checkouts
+             WHERE workspace_connection_id = ? AND member_id = ? AND canonical_path = ? AND deleted_at IS NOT NULL
+             LIMIT 1`,
+          )
+          .get(workspaceConnectionId, memberId, canonicalPath);
+        const archivedForPath = this.#db
+          .prepare(
+            `SELECT 1 FROM local_repository_checkouts c
+             JOIN workspace_repositories r ON r.id = c.repository_id
+             WHERE c.workspace_connection_id = ? AND c.member_id = ? AND c.canonical_path = ? AND r.archived_at IS NOT NULL
+             LIMIT 1`,
+          )
+          .get(workspaceConnectionId, memberId, canonicalPath);
+        const activeForRemote =
+          normalizedRemoteUrl !== null
+            ? this.#db
+                .prepare(
+                  `SELECT 1 FROM workspace_repositories
+                   WHERE workspace_connection_id = ? AND normalized_remote_url = ? AND archived_at IS NULL
+                   LIMIT 1`,
+                )
+                .get(workspaceConnectionId, normalizedRemoteUrl)
+            : undefined;
+        const archivedForRemote =
+          normalizedRemoteUrl !== null && !activeForRemote
+            ? this.#db
+                .prepare(
+                  `SELECT 1 FROM workspace_repositories
+                   WHERE workspace_connection_id = ? AND normalized_remote_url = ? AND archived_at IS NOT NULL
+                   LIMIT 1`,
+                )
+                .get(workspaceConnectionId, normalizedRemoteUrl)
+            : undefined;
+        return {
+          hasDeletedCheckout: Boolean(deletedCheckout),
+          hasArchivedRepo: Boolean(archivedForPath || archivedForRemote),
+        };
+      }
+
+      case "list_parent_folder_exclusions": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId = String(params["memberId"] ?? "");
+        const parentCanonicalPath =
+          typeof params["parentCanonicalPath"] === "string" &&
+          params["parentCanonicalPath"].trim()
+            ? params["parentCanonicalPath"].trim()
+            : null;
+        const rows = (
+          parentCanonicalPath
+            ? this.#db
+                .prepare(
+                  `SELECT * FROM parent_folder_exclusions
+                   WHERE workspace_connection_id = ? AND member_id = ? AND parent_canonical_path = ?
+                   ORDER BY child_canonical_path ASC`,
+                )
+                .all(workspaceConnectionId, memberId, parentCanonicalPath)
+            : this.#db
+                .prepare(
+                  `SELECT * FROM parent_folder_exclusions
+                   WHERE workspace_connection_id = ? AND member_id = ?
+                   ORDER BY parent_canonical_path ASC, child_canonical_path ASC`,
+                )
+                .all(workspaceConnectionId, memberId)
+        ) as Array<Record<string, unknown>>;
+        return rows.map(mapParentFolderExclusion);
+      }
+
+      case "add_parent_folder_exclusion": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId = String(params["memberId"] ?? "");
+        const parentCanonicalPath = String(params["parentCanonicalPath"]);
+        const childCanonicalPath = String(params["childCanonicalPath"]);
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO parent_folder_exclusions
+               (workspace_connection_id, member_id, parent_canonical_path, child_canonical_path, excluded_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(workspace_connection_id, member_id, parent_canonical_path, child_canonical_path)
+               DO UPDATE SET excluded_at = excluded.excluded_at`,
+            )
+            .run(
+              workspaceConnectionId,
+              memberId,
+              parentCanonicalPath,
+              childCanonicalPath,
+              ts,
+            );
+          const row = this.#db
+            .prepare(
+              `SELECT * FROM parent_folder_exclusions
+               WHERE workspace_connection_id = ? AND member_id = ? AND parent_canonical_path = ? AND child_canonical_path = ?`,
+            )
+            .get(
+              workspaceConnectionId,
+              memberId,
+              parentCanonicalPath,
+              childCanonicalPath,
+            ) as Record<string, unknown>;
+          return mapParentFolderExclusion(row);
+        });
+      }
+
+      case "remove_parent_folder_exclusion": {
+        const workspaceConnectionId = String(params["workspaceConnectionId"]);
+        const memberId = String(params["memberId"] ?? "");
+        const parentCanonicalPath = String(params["parentCanonicalPath"]);
+        const childCanonicalPath = String(params["childCanonicalPath"]);
+        return this.#withTx(() => {
+          const info = this.#db
+            .prepare(
+              `DELETE FROM parent_folder_exclusions
+               WHERE workspace_connection_id = ? AND member_id = ? AND parent_canonical_path = ? AND child_canonical_path = ?`,
+            )
+            .run(
+              workspaceConnectionId,
+              memberId,
+              parentCanonicalPath,
+              childCanonicalPath,
+            );
+          return { ok: true as const, removed: Number(info.changes) > 0 };
+        });
+      }
+
+      case "create_managed_worktree_bundle": {
+        const p = params as {
+          readonly id: string;
+          readonly threadId: string;
+          readonly workspaceConnectionId: string;
+          readonly memberId: string;
+          readonly bundleDir: string;
+          readonly members: readonly {
+            readonly id: string;
+            readonly repositoryId?: string | null;
+            readonly checkoutId?: string | null;
+            readonly memberDirName: string;
+            readonly repoRootPath: string;
+            readonly worktreePath: string;
+            readonly branchName?: string | null;
+            readonly branchCreatedByBundle?: boolean;
+            readonly baseCommitSha?: string | null;
+            readonly baseRef?: string | null;
+          }[];
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO managed_worktree_bundles
+               (id, thread_id, workspace_connection_id, member_id, bundle_dir, status, created_at, removed_at, last_error)
+               VALUES (?, ?, ?, ?, ?, 'provisioning', ?, NULL, NULL)`,
+            )
+            .run(
+              p.id,
+              p.threadId,
+              p.workspaceConnectionId,
+              p.memberId,
+              p.bundleDir,
+              ts,
+            );
+          const insertMember = this.#db.prepare(
+            `INSERT INTO managed_worktree_members
+             (id, bundle_id, repository_id, checkout_id, member_dir_name, repo_root_path, worktree_path, branch_name, branch_created_by_bundle, base_commit_sha, base_ref, status, created_at, removed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)`,
+          );
+          for (const m of p.members) {
+            insertMember.run(
+              m.id,
+              p.id,
+              m.repositoryId ?? null,
+              m.checkoutId ?? null,
+              m.memberDirName,
+              m.repoRootPath,
+              m.worktreePath,
+              m.branchName ?? null,
+              m.branchCreatedByBundle ? 1 : 0,
+              m.baseCommitSha ?? null,
+              m.baseRef ?? null,
+              ts,
+            );
+          }
+          const bundleRow = this.#db
+            .prepare("SELECT * FROM managed_worktree_bundles WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          const memberRows = this.#db
+            .prepare(
+              "SELECT * FROM managed_worktree_members WHERE bundle_id = ? ORDER BY member_dir_name ASC",
+            )
+            .all(p.id) as Array<Record<string, unknown>>;
+          return mapManagedWorktreeBundle(bundleRow, memberRows);
+        });
+      }
+
+      case "update_managed_worktree_bundle_status": {
+        const p = params as {
+          readonly bundleId: string;
+          readonly status: ManagedWorktreeBundleStatus;
+          readonly lastError?: string | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `UPDATE managed_worktree_bundles
+               SET status = ?,
+                   removed_at = CASE WHEN ? = 'removed' THEN COALESCE(removed_at, ?) ELSE removed_at END,
+                   last_error = ?
+               WHERE id = ?`,
+            )
+            .run(
+              p.status,
+              p.status,
+              ts,
+              p.lastError !== undefined ? p.lastError : null,
+              p.bundleId,
+            );
+          const bundleRow = this.#db
+            .prepare("SELECT * FROM managed_worktree_bundles WHERE id = ?")
+            .get(p.bundleId) as Record<string, unknown> | undefined;
+          if (!bundleRow) return null;
+          const memberRows = this.#db
+            .prepare(
+              "SELECT * FROM managed_worktree_members WHERE bundle_id = ? ORDER BY member_dir_name ASC",
+            )
+            .all(p.bundleId) as Array<Record<string, unknown>>;
+          return mapManagedWorktreeBundle(bundleRow, memberRows);
+        });
+      }
+
+      case "update_managed_worktree_member_status": {
+        const p = params as {
+          readonly memberId: string;
+          readonly status: ManagedWorktreeMemberStatus;
+          readonly branchName?: string | null;
+          readonly branchCreatedByBundle?: boolean;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `UPDATE managed_worktree_members
+               SET status = ?,
+                   branch_name = COALESCE(?, branch_name),
+                   branch_created_by_bundle = CASE WHEN ? IS NULL THEN branch_created_by_bundle ELSE ? END,
+                   removed_at = CASE WHEN ? = 'removed' THEN COALESCE(removed_at, ?) ELSE removed_at END
+               WHERE id = ?`,
+            )
+            .run(
+              p.status,
+              p.branchName !== undefined ? p.branchName : null,
+              p.branchCreatedByBundle !== undefined ? 1 : null,
+              p.branchCreatedByBundle ? 1 : 0,
+              p.status,
+              ts,
+              p.memberId,
+            );
+          const row = this.#db
+            .prepare("SELECT * FROM managed_worktree_members WHERE id = ?")
+            .get(p.memberId) as Record<string, unknown> | undefined;
+          return row ? mapManagedWorktreeMember(row) : null;
+        });
+      }
+
+      case "get_managed_worktree_bundle": {
+        const bundleId = String(params["bundleId"]);
+        const bundleRow = this.#db
+          .prepare("SELECT * FROM managed_worktree_bundles WHERE id = ?")
+          .get(bundleId) as Record<string, unknown> | undefined;
+        if (!bundleRow) return null;
+        const memberRows = this.#db
+          .prepare(
+            "SELECT * FROM managed_worktree_members WHERE bundle_id = ? ORDER BY member_dir_name ASC",
+          )
+          .all(bundleId) as Array<Record<string, unknown>>;
+        return mapManagedWorktreeBundle(bundleRow, memberRows);
+      }
+
+      case "is_managed_worktree_bundle_referenced": {
+        const bundleId = String(params["bundleId"]);
+        const row = this.#db
+          .prepare(
+            "SELECT 1 FROM thread_environment_revisions WHERE worktree_bundle_id = ? LIMIT 1",
+          )
+          .get(bundleId);
+        return Boolean(row);
+      }
+
+      case "list_managed_worktree_bundles": {
+        const threadId =
+          typeof params["threadId"] === "string" ? params["threadId"] : null;
+        const status =
+          typeof params["status"] === "string" ? params["status"] : null;
+        const bundleRows = (
+          threadId && status
+            ? this.#db
+                .prepare(
+                  "SELECT * FROM managed_worktree_bundles WHERE thread_id = ? AND status = ? ORDER BY created_at ASC",
+                )
+                .all(threadId, status)
+            : threadId
+              ? this.#db
+                  .prepare(
+                    "SELECT * FROM managed_worktree_bundles WHERE thread_id = ? ORDER BY created_at ASC",
+                  )
+                  .all(threadId)
+              : status
+                ? this.#db
+                    .prepare(
+                      "SELECT * FROM managed_worktree_bundles WHERE status = ? ORDER BY created_at ASC",
+                    )
+                    .all(status)
+                : this.#db
+                    .prepare(
+                      "SELECT * FROM managed_worktree_bundles ORDER BY created_at ASC",
+                    )
+                    .all()
+        ) as Array<Record<string, unknown>>;
+        return bundleRows.map((bundleRow) => {
+          const memberRows = this.#db
+            .prepare(
+              "SELECT * FROM managed_worktree_members WHERE bundle_id = ? ORDER BY member_dir_name ASC",
+            )
+            .all(String(bundleRow["id"])) as Array<Record<string, unknown>>;
+          return mapManagedWorktreeBundle(bundleRow, memberRows);
         });
       }
 

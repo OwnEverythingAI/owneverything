@@ -40,6 +40,16 @@ export function buildLeadCoordinatorPromptPrefix(
     (typeof thread.environmentConfig["primaryRepositoryId"] === "string"
       ? thread.environmentConfig["primaryRepositoryId"]
       : null);
+  const writableRepoIds = new Set<string>(
+    attachedRoots
+      .filter((r) => r.role === "writable" && r.repositoryId)
+      .map((r) => r.repositoryId as string),
+  );
+  const nestedRepoIds = new Set<string>(
+    attachedRoots
+      .filter((r) => r.role === "nested" && r.repositoryId)
+      .map((r) => r.repositoryId as string),
+  );
   const referenceRepoIds = new Set<string>(
     attachedRoots
       .filter((r) => r.role === "reference" && r.repositoryId)
@@ -70,9 +80,13 @@ export function buildLeadCoordinatorPromptPrefix(
       const attachState =
         primaryRepoId === r.id
           ? "attached:primary"
-          : referenceRepoIds.has(r.id)
-            ? "attached:reference(read-only)"
-            : "registered";
+          : writableRepoIds.has(r.id)
+            ? "attached:writable"
+            : nestedRepoIds.has(r.id)
+              ? "attached:nested"
+              : referenceRepoIds.has(r.id)
+                ? "attached:reference(read-only)"
+                : "registered";
       const checkout = entry.activeCheckout ?? entry.checkouts[0] ?? null;
       const branch =
         r.kind === "git" && checkout?.currentBranch
@@ -140,8 +154,8 @@ export function buildLeadCoordinatorPromptPrefix(
     "1. Status roundup card — emit an `oe-brief` fenced JSON block:",
     '   ```oe-brief\n   {"items":[{"repoTag":"<shortTag>","repoId":"<id>","repoName":"<name>","summary":"<factual finding>","refs":["PR #12","TASK-1"]}]}\n   ```',
     "2. Delegated subthread proposals — emit an `oe-subthreads` fenced JSON array so the user can review and confirm via Start N subthreads:",
-    '   ```oe-subthreads\n   [{"id":"<unique-slug>","title":"<short title>","description":"<1-2 sentence scope>","prompt":"<self-contained instructions for the child thread>","repositoryId":"<id from list above, or omit for workspace-only>","repoTag":"<shortTag>","useWorktree":true,"branchName":"oe/<short-slug>","referenceRepositoryIds":["<optional read-only repo id>"],"localApprovalMode":"standard"}]\n   ```',
-    "Rules: Never claim subthreads are already running—the user explicitly reviews and launches them. Use only real `repositoryId` values listed above (or omit `repositoryId` for workspace-only work). Set `localApprovalMode` only to \"standard\" or \"accept-edits\" (never \"full-access\"). Avoid re-suggesting work already covered by active or resolved child subthreads unless explicitly asked to reopen it.",
+    '   ```oe-subthreads\n   [{"id":"<unique-slug>","title":"<short title>","description":"<1-2 sentence scope>","prompt":"<self-contained instructions for the child thread>","repositoryId":"<id from list above, or omit for workspace-only>","writableRepositoryIds":["<optional multiple writable repo ids>"],"repoTag":"<shortTag>","useWorktree":true,"branchName":"oe/<short-slug>","referenceRepositoryIds":["<optional read-only repo id>"],"localApprovalMode":"standard"}]\n   ```',
+    "Rules: Never claim subthreads are already running—the user explicitly reviews and launches them. Use only real `repositoryId` / `writableRepositoryIds` values listed above (or omit both for workspace-only work). Set `localApprovalMode` only to \"standard\" or \"accept-edits\" (never \"full-access\"). Avoid re-suggesting work already covered by active or resolved child subthreads unless explicitly asked to reopen it.",
   );
 
   return lines.join("\n");

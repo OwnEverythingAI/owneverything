@@ -2286,7 +2286,8 @@ setTimeout(() => process.exit(0), 2500);
 
     const driver = new ClaudeCodeDriver();
     assert.equal(driver.capabilities.supportsReferenceRepos, true);
-    assert.equal(driver.capabilities.maxWritableRoots, 1);
+    assert.equal(driver.capabilities.maxWritableRoots, 10);
+    assert.equal(driver.capabilities.supportsAdditionalWritableRoots, true);
     assert.equal(driver.capabilities.referenceIsolation, "host-mediated");
     assert.equal(driver.capabilities.shellSandboxEnforced, false);
 

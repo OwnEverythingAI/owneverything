@@ -28,10 +28,17 @@ import {
 
 export interface ThreadGitContext {
   readonly workspaceConnectionId: string;
+  readonly rootId?: string | null;
   readonly repositoryId: string | null;
   readonly scmHost?: string | null;
   readonly externalRepoFullName: string | null;
   readonly headRef: string | null;
+}
+
+export interface ThreadGitContextOptions {
+  readonly environmentRevisionId?: string | undefined;
+  readonly rootId?: string | undefined;
+  readonly repositoryId?: string | undefined;
 }
 
 export interface DesktopGitHubClientDeps {
@@ -53,6 +60,7 @@ export interface DesktopGitHubClientDeps {
   readonly getThreadGitContext?: (
     threadId: string,
     workspaceConnectionId: string,
+    options?: ThreadGitContextOptions,
   ) => Promise<ThreadGitContext | null> | ThreadGitContext | null;
   readonly now?: () => string;
 }
@@ -810,7 +818,15 @@ export class DesktopGitHubClient {
 
     const threadCtx = this.#deps.getThreadGitContext
       ? await Promise.resolve(
-          this.#deps.getThreadGitContext(threadId, workspaceConnectionId),
+          this.#deps.getThreadGitContext(threadId, workspaceConnectionId, {
+            ...(params.environmentRevisionId !== undefined
+              ? { environmentRevisionId: params.environmentRevisionId }
+              : {}),
+            ...(params.rootId !== undefined ? { rootId: params.rootId } : {}),
+            ...(params.repositoryId !== undefined
+              ? { repositoryId: params.repositoryId }
+              : {}),
+          }),
         )
       : null;
 
@@ -827,15 +843,29 @@ export class DesktopGitHubClient {
           `Thread '${threadId}' does not belong to workspace '${workspaceConnectionId}'`,
         );
       }
+      const requestedParamRepoId = params.repositoryId?.trim() || null;
       if (
-        params.repositoryId?.trim() &&
+        requestedParamRepoId &&
         threadCtx.repositoryId &&
-        params.repositoryId.trim() !== threadCtx.repositoryId
+        requestedParamRepoId !== threadCtx.repositoryId
       ) {
-        throw new SidecarRpcError(
-          "PRINCIPAL_MISMATCH",
-          `Repository '${params.repositoryId}' does not match thread '${threadId}'`,
+        // Legacy callers sometimes passed the external GitHub repository ID in
+        // `repositoryId` instead of `githubRepositoryId`. Only reject when it
+        // does not match the GitHub repository linked to this thread's local repo.
+        const matchesExternalForThreadRepo = status.repositories.some(
+          (item) =>
+            item.id === requestedParamRepoId &&
+            (item.matchedLocalRepositoryId === threadCtx.repositoryId ||
+              (threadCtx.externalRepoFullName !== null &&
+                item.fullName.toLowerCase() ===
+                  threadCtx.externalRepoFullName.toLowerCase())),
         );
+        if (!matchesExternalForThreadRepo) {
+          throw new SidecarRpcError(
+            "PRINCIPAL_MISMATCH",
+            `Repository '${params.repositoryId}' does not match thread '${threadId}'`,
+          );
+        }
       }
     }
 
@@ -865,8 +895,12 @@ export class DesktopGitHubClient {
       };
     }
 
+    const requestedGitHubRepoId = params.githubRepositoryId?.trim() || null;
     const requestedRepoId =
-      params.repositoryId?.trim() || threadCtx?.repositoryId || null;
+      requestedGitHubRepoId ||
+      params.repositoryId?.trim() ||
+      threadCtx?.repositoryId ||
+      null;
     const headRef = params.headRef?.trim() || threadCtx?.headRef || null;
 
     if (!headRef) {
@@ -898,27 +932,77 @@ export class DesktopGitHubClient {
       };
     }
 
-    const matchedRepo = status.repositories.find((item) => {
-      if (requestedRepoId) {
-        if (
-          item.id === requestedRepoId ||
-          item.matchedLocalRepositoryId === requestedRepoId
-        ) {
-          return true;
-        }
-      }
-      if (
-        threadCtx?.externalRepoFullName &&
+    // Resolve the external GitHub repository strictly from the authorized local
+    // root first (never letting an unrelated repo earlier in status.repositories win).
+    let matchedRepo = null as (typeof status.repositories)[number] | null;
+    if (threadCtx) {
+      const localMatched = threadCtx.repositoryId
+        ? status.repositories.filter(
+            (item) => item.matchedLocalRepositoryId === threadCtx.repositoryId,
+          )
+        : [];
+      const fullNameMatched =
+        localMatched.length === 0 &&
+        threadCtx.externalRepoFullName &&
         (!threadCtx.scmHost ||
           threadCtx.scmHost.trim().toLowerCase() === "github.com")
-      ) {
-        return (
-          item.fullName.toLowerCase() ===
-          threadCtx.externalRepoFullName.toLowerCase()
+          ? status.repositories.filter(
+              (item) =>
+                item.fullName.toLowerCase() ===
+                threadCtx.externalRepoFullName!.toLowerCase(),
+            )
+          : [];
+      const authorizedCandidates =
+        localMatched.length > 0 ? localMatched : fullNameMatched;
+
+      if (requestedGitHubRepoId) {
+        const explicitMatch = authorizedCandidates.find(
+          (item) => item.id === requestedGitHubRepoId,
         );
+        if (!explicitMatch) {
+          return {
+            workspaceConnectionId,
+            threadId,
+            repositoryId: requestedRepoId,
+            headRef,
+            syncedCount: 0,
+            pullRequests: [],
+            available: true,
+            message:
+              "Requested GitHub repository does not match the thread's authorized local repository.",
+          };
+        }
+        matchedRepo = explicitMatch;
+      } else if (authorizedCandidates.length === 1) {
+        matchedRepo = authorizedCandidates[0]!;
+      } else if (authorizedCandidates.length > 1) {
+        return {
+          workspaceConnectionId,
+          threadId,
+          repositoryId: requestedRepoId,
+          headRef,
+          syncedCount: 0,
+          pullRequests: [],
+          available: true,
+          message:
+            "Multiple GitHub repositories match this local repository; specify githubRepositoryId.",
+        };
       }
-      return false;
-    });
+    } else {
+      if (requestedGitHubRepoId) {
+        matchedRepo =
+          status.repositories.find(
+            (item) => item.id === requestedGitHubRepoId,
+          ) ?? null;
+      } else if (requestedRepoId) {
+        matchedRepo =
+          status.repositories.find(
+            (item) =>
+              item.matchedLocalRepositoryId === requestedRepoId ||
+              item.id === requestedRepoId,
+          ) ?? null;
+      }
+    }
 
     if (!matchedRepo || !matchedRepo.enabled || !matchedRepo.installationId) {
       return {

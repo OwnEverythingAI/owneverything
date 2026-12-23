@@ -14,6 +14,8 @@ import {
   isCodexVersionSupported,
   isPathContainedWithin,
   isPathInsideDotGit,
+  isTargetContainedInAllowedRoots,
+  isTargetInsideAnyDotGit,
 } from "./codex-driver.ts";
 import { ProviderRegistry } from "./registry.ts";
 import { SessionPool, type PooledSessionEviction } from "./session-pool.ts";
@@ -2325,7 +2327,8 @@ rl.on("line", (line) => {
 
     const driver = new CodexDriver({ sourceCodexHome: path.join(base, "none") });
     assert.equal(driver.capabilities.supportsReferenceRepos, true);
-    assert.equal(driver.capabilities.maxWritableRoots, 1);
+    assert.equal(driver.capabilities.maxWritableRoots, 10);
+    assert.equal(driver.capabilities.supportsAdditionalWritableRoots, true);
     assert.equal(driver.capabilities.referenceIsolation, "host-mediated");
     assert.equal(driver.capabilities.shellSandboxEnforced, true);
 
@@ -2476,5 +2479,57 @@ rl.on("line", (line) => {
     });
     assert.match(runnerToml, /bearer_token_env_var = "OWNEVERYTHING_RUN_TOKEN"/);
     assert.doesNotMatch(runnerToml, /OE_GATEWAY_TOKEN/);
+  });
+
+  it("ADR 0101 resolve-once multi-root guard blocks relative symlink escape from cwd even when nonexistent under secondary root, and blocks nested .git", () => {
+    const base = makeTempDir("oe-multi-root-guard-");
+    const rootA = path.join(base, "repo-a");
+    const rootB = path.join(base, "repo-b");
+    const outside = path.join(base, "outside-secret");
+    fs.mkdirSync(rootA, { recursive: true });
+    fs.mkdirSync(rootB, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.mkdirSync(path.join(rootA, "child-repo", ".git"), { recursive: true });
+    fs.writeFileSync(path.join(outside, "pwn.txt"), "secret", "utf8");
+    // Escaping symlink inside rootA (cwd); rootB has no "link" entry at all!
+    fs.symlinkSync(outside, path.join(rootA, "link"));
+
+    // Relative target "link/pwn.txt" MUST resolve against cwd (rootA) once and be DENIED!
+    assert.equal(
+      isTargetContainedInAllowedRoots("link/pwn.txt", rootA, [rootA, rootB]),
+      false,
+    );
+    // Relative target "link/new-file.txt" (missing tail) MUST ALSO be DENIED!
+    assert.equal(
+      isTargetContainedInAllowedRoots("link/new-file.txt", rootA, [rootA, rootB]),
+      false,
+    );
+    // Legitimate absolute path inside rootB MUST be ALLOWED
+    assert.equal(
+      isTargetContainedInAllowedRoots(
+        path.join(rootB, "src/index.ts"),
+        rootA,
+        [rootA, rootB],
+      ),
+      true,
+    );
+    // Legitimate relative path inside cwd (rootA) MUST be ALLOWED
+    assert.equal(
+      isTargetContainedInAllowedRoots("src/app.ts", rootA, [rootA, rootB]),
+      true,
+    );
+    // Nested .git inside parent folder MUST be detected across allowedRoots
+    assert.equal(
+      isTargetInsideAnyDotGit("child-repo/.git/config", rootA, [rootA, rootB]),
+      true,
+    );
+    assert.equal(
+      isTargetInsideAnyDotGit(
+        path.join(rootB, ".git", "hooks", "pre-commit"),
+        rootA,
+        [rootA, rootB],
+      ),
+      true,
+    );
   });
 });

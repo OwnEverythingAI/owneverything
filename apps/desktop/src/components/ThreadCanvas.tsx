@@ -14,6 +14,7 @@ import {
   clampLocalApprovalMode,
   formatVetoCountdown,
   getCapabilityBadgeLabel,
+  getEnvironmentWritableRepositoryIds,
   hasCodePanelCapability,
   hasFolderGrant,
   resolveEffectiveLocalApprovalMode,
@@ -63,6 +64,7 @@ import { ModelPicker } from "./ModelPicker.tsx";
 import {
   resolvePrimaryRepositoryForThread,
   resolveReferenceRepositoriesForThread,
+  resolveWritableRepositoriesForThread,
 } from "./Sidebar.tsx";
 import { buildTimelineProjection, type TimelineToolStep } from "./timeline.ts";
 
@@ -126,6 +128,7 @@ export interface ThreadCanvasProps {
     readonly description?: string | null;
     readonly runtimeKind: EnvironmentRuntimeKind;
     readonly primaryRepositoryId?: string | null;
+    readonly writableRepositoryIds?: readonly string[];
     readonly referenceRepositoryIds?: readonly string[];
     readonly defaultLocalApprovalMode?: "standard" | "accept-edits";
     readonly maxLocalApprovalMode?: LocalApprovalMode;
@@ -590,12 +593,15 @@ export interface SuggestedSubthreadItem {
   readonly title: string;
   readonly description: string;
   readonly prompt?: string;
+  readonly environmentId?: string | null;
   readonly repositoryId?: string | null;
+  readonly writableRepositoryIds?: readonly string[];
   readonly repoTag?: string | null;
   readonly repoName?: string | null;
   readonly useWorktree?: boolean;
   readonly branchName?: string | null;
   readonly baseRef?: string | null;
+  readonly baseRefsByRepositoryId?: Readonly<Record<string, string>>;
   readonly referenceRepositoryIds?: readonly string[];
   readonly task?: string | null;
   readonly project?: string | null;
@@ -652,10 +658,328 @@ function matchWorkspaceRepo(
   return null;
 }
 
+export interface ResolvedSubthreadItemPlan {
+  readonly spec: SpawnChildThreadSpec | null;
+  readonly invalidReason: string | null;
+  readonly environmentName: string | null;
+  readonly writableLabels: readonly string[];
+  readonly referenceTags: readonly string[];
+  readonly hasWritableRepo: boolean;
+  readonly isWorktree: boolean;
+  readonly clampedMode: "standard" | "accept-edits";
+  readonly fullAccessBlocked: boolean;
+  readonly providerId?: string | undefined;
+  readonly resolvedPrompt: string;
+}
+
+export function resolveSubthreadItemPlan(params: {
+  readonly item: SuggestedSubthreadItem;
+  readonly index: number;
+  readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
+  readonly workspaceEnvironments?: readonly WorkspaceEnvironment[];
+  readonly defaultProviderId?: string | null | undefined;
+  readonly safeBatchPrefix: string;
+}): ResolvedSubthreadItemPlan {
+  const {
+    item,
+    index,
+    workspaceRepositories,
+    workspaceEnvironments = [],
+    defaultProviderId,
+    safeBatchPrefix,
+  } = params;
+
+  const rawEnvId =
+    typeof item.environmentId === "string" && item.environmentId.trim()
+      ? item.environmentId.trim()
+      : null;
+  const rawWritableIds = (item.writableRepositoryIds ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+  const rawRefIds = (item.referenceRepositoryIds ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+  const providerId =
+    typeof item.providerId === "string" && item.providerId.trim()
+      ? item.providerId.trim()
+      : (defaultProviderId ?? undefined);
+  const resolvedPrompt = (
+    item.prompt ??
+    item.description ??
+    item.title
+  ).trim();
+  const fullAccessBlocked = item.localApprovalMode === "full-access";
+  const clientRequestId = `${safeBatchPrefix || "batch"}-${index}-${(item.id ?? "sub").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 20)}`;
+
+  const isEntryWorktreeEligible = (e: WorkspaceRepositoryWithCheckout): boolean =>
+    e.repository.kind === "git" ||
+    (e.repository.kind === "folder" && (e.nestedRepositoryIds?.length ?? 0) > 0);
+
+  if (rawEnvId) {
+    const hasExplicitRepoFields =
+      Boolean(item.repositoryId?.trim()) ||
+      Boolean(item.repoTag?.trim()) ||
+      Boolean(item.repoName?.trim()) ||
+      rawWritableIds.length > 0 ||
+      rawRefIds.length > 0;
+    const matchedEnv = workspaceEnvironments.find(
+      (e) => e.id === rawEnvId && !e.archivedAt,
+    );
+    if (hasExplicitRepoFields) {
+      return {
+        spec: null,
+        invalidReason:
+          "Cannot combine environmentId with explicit repository fields",
+        environmentName: matchedEnv?.name ?? rawEnvId,
+        writableLabels: [],
+        referenceTags: [],
+        hasWritableRepo: false,
+        isWorktree: false,
+        clampedMode: "standard",
+        fullAccessBlocked,
+        providerId,
+        resolvedPrompt,
+      };
+    }
+    if (!matchedEnv) {
+      return {
+        spec: null,
+        invalidReason: `Environment '${rawEnvId}' was not found or is archived`,
+        environmentName: rawEnvId,
+        writableLabels: [],
+        referenceTags: [],
+        hasWritableRepo: false,
+        isWorktree: false,
+        clampedMode: "standard",
+        fullAccessBlocked,
+        providerId,
+        resolvedPrompt,
+      };
+    }
+
+    const envWritableIds =
+      matchedEnv.runtimeKind === "scratch"
+        ? []
+        : [...getEnvironmentWritableRepositoryIds(matchedEnv)];
+    const writableEntries = envWritableIds
+      .map(
+        (id) =>
+          workspaceRepositories.find((r) => r.repository.id === id) ?? null,
+      )
+      .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r));
+    const writableLabels = envWritableIds.map((id) => {
+      const hit = workspaceRepositories.find((r) => r.repository.id === id);
+      return hit?.repository.name ?? id;
+    });
+    const referenceTags = matchedEnv.referenceRepositoryIds.map((id) => {
+      const refEntry = workspaceRepositories.find(
+        (r) => r.repository.id === id,
+      );
+      return refEntry?.repository.shortTag ?? id;
+    });
+    const hasWritableRepo = envWritableIds.length > 0;
+    const desiredWorktree =
+      matchedEnv.runtimeKind === "scratch"
+        ? false
+        : item.useWorktree !== undefined
+          ? Boolean(item.useWorktree)
+          : matchedEnv.runtimeKind === "git-worktree";
+    const worktreeEligible =
+      writableEntries.length === envWritableIds.length &&
+      writableEntries.every(isEntryWorktreeEligible);
+    if (hasWritableRepo && desiredWorktree && !worktreeEligible) {
+      return {
+        spec: null,
+        invalidReason:
+          "Worktree isolation is unavailable for one or more repositories in this environment",
+        environmentName: matchedEnv.name,
+        writableLabels,
+        referenceTags,
+        hasWritableRepo,
+        isWorktree: true,
+        clampedMode: "standard",
+        fullAccessBlocked,
+        providerId,
+        resolvedPrompt,
+      };
+    }
+    const requestedMode =
+      item.localApprovalMode !== undefined
+        ? clampChildBatchApprovalMode(item.localApprovalMode)
+        : matchedEnv.defaultLocalApprovalMode;
+    const clampedMode: "standard" | "accept-edits" =
+      hasWritableRepo &&
+      requestedMode === "accept-edits" &&
+      matchedEnv.maxLocalApprovalMode !== "standard"
+        ? "accept-edits"
+        : "standard";
+
+    const spec: SpawnChildThreadSpec = {
+      clientRequestId,
+      title: item.title.trim() || `Subthread ${index + 1}`,
+      prompt: resolvedPrompt,
+      ...(providerId ? { providerId } : {}),
+      environmentId: matchedEnv.id,
+      ...(item.useWorktree !== undefined
+        ? { useWorktree: Boolean(item.useWorktree) }
+        : {}),
+      ...(desiredWorktree && item.branchName?.trim()
+        ? { branchName: item.branchName.trim() }
+        : {}),
+      ...(desiredWorktree && item.baseRef?.trim()
+        ? { baseRef: item.baseRef.trim() }
+        : {}),
+      ...(desiredWorktree && item.baseRefsByRepositoryId
+        ? { baseRefsByRepositoryId: item.baseRefsByRepositoryId }
+        : {}),
+      localApprovalMode: clampedMode,
+      ...(item.linkedRecords && item.linkedRecords.length > 0
+        ? { linkedRecords: item.linkedRecords }
+        : {}),
+    };
+    return {
+      spec,
+      invalidReason: null,
+      environmentName: matchedEnv.name,
+      writableLabels,
+      referenceTags,
+      hasWritableRepo,
+      isWorktree: Boolean(hasWritableRepo && desiredWorktree),
+      clampedMode,
+      fullAccessBlocked,
+      providerId,
+      resolvedPrompt,
+    };
+  }
+
+  const matchedRepo = matchWorkspaceRepo(workspaceRepositories, {
+    repositoryId: item.repositoryId,
+    repoTag: item.repoTag,
+    repoName: item.repoName,
+  });
+  const resolvedPrimaryId =
+    matchedRepo?.repository.id ??
+    (item.repositoryId ? item.repositoryId : null) ??
+    rawWritableIds[0] ??
+    null;
+  const resolvedWritableIds =
+    rawWritableIds.length > 0
+      ? Array.from(
+          new Set(
+            resolvedPrimaryId
+              ? [resolvedPrimaryId, ...rawWritableIds]
+              : rawWritableIds,
+          ),
+        )
+      : resolvedPrimaryId
+        ? [resolvedPrimaryId]
+        : [];
+  const writableEntries = resolvedWritableIds
+    .map(
+      (id) =>
+        workspaceRepositories.find((r) => r.repository.id === id) ?? null,
+    )
+    .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r));
+  const writableLabels = resolvedWritableIds.map((id) => {
+    const hit = workspaceRepositories.find((r) => r.repository.id === id);
+    return hit?.repository.name ?? id;
+  });
+  const hasWritableRepo = resolvedWritableIds.length > 0;
+  const worktreeEligible =
+    writableEntries.length > 0
+      ? writableEntries.length === resolvedWritableIds.length &&
+        writableEntries.every(isEntryWorktreeEligible)
+      : true;
+  const writableSet = new Set(resolvedWritableIds);
+  const filteredRefIds = rawRefIds.filter((id) => !writableSet.has(id));
+  const referenceTags = filteredRefIds.map((id) => {
+    const refEntry = workspaceRepositories.find(
+      (r) => r.repository.id === id,
+    );
+    return refEntry?.repository.shortTag ?? id;
+  });
+
+  // Never silently downgrade an explicitly requested multi-repo isolated worktree
+  // to direct writable checkouts when any member is ineligible for worktrees.
+  if (
+    resolvedWritableIds.length > 1 &&
+    item.useWorktree === true &&
+    !worktreeEligible
+  ) {
+    return {
+      spec: null,
+      invalidReason:
+        "Worktree isolation was requested, but one or more selected targets are plain folders without Git repositories",
+      environmentName: null,
+      writableLabels,
+      referenceTags,
+      hasWritableRepo,
+      isWorktree: true,
+      clampedMode: "standard",
+      fullAccessBlocked,
+      providerId,
+      resolvedPrompt,
+    };
+  }
+
+  const useWorktree = Boolean(
+    hasWritableRepo && worktreeEligible && (item.useWorktree ?? true),
+  );
+  // If a single non-Git folder requested worktree isolation and fell back to direct
+  // checkout, clamp approval mode to 'standard' (both preview and submission match).
+  const clampedMode =
+    hasWritableRepo && !(item.useWorktree === true && !useWorktree)
+      ? clampChildBatchApprovalMode(item.localApprovalMode)
+      : "standard";
+
+  const spec: SpawnChildThreadSpec = {
+    clientRequestId,
+    title: item.title.trim() || `Subthread ${index + 1}`,
+    prompt: resolvedPrompt,
+    ...(providerId ? { providerId } : {}),
+    ...(resolvedPrimaryId ? { repositoryId: resolvedPrimaryId } : {}),
+    ...(resolvedWritableIds.length > 1
+      ? { writableRepositoryIds: resolvedWritableIds }
+      : {}),
+    useWorktree,
+    ...(useWorktree && item.branchName?.trim()
+      ? { branchName: item.branchName.trim() }
+      : {}),
+    ...(useWorktree && item.baseRef?.trim()
+      ? { baseRef: item.baseRef.trim() }
+      : {}),
+    ...(useWorktree && item.baseRefsByRepositoryId
+      ? { baseRefsByRepositoryId: item.baseRefsByRepositoryId }
+      : {}),
+    ...(filteredRefIds.length > 0
+      ? { referenceRepositoryIds: filteredRefIds }
+      : {}),
+    localApprovalMode: clampedMode,
+    ...(item.linkedRecords && item.linkedRecords.length > 0
+      ? { linkedRecords: item.linkedRecords }
+      : {}),
+  };
+
+  return {
+    spec,
+    invalidReason: null,
+    environmentName: null,
+    writableLabels,
+    referenceTags,
+    hasWritableRepo,
+    isWorktree: useWorktree,
+    clampedMode,
+    fullAccessBlocked,
+    providerId,
+    resolvedPrompt,
+  };
+}
+
 export function buildConfirmedChildBatchSpecs(params: {
   readonly suggestions: readonly SuggestedSubthreadItem[];
   readonly selectedIndices: readonly boolean[];
   readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
+  readonly workspaceEnvironments?: readonly WorkspaceEnvironment[];
   readonly defaultProviderId?: string | null;
   readonly batchKey: string;
 }): SpawnChildThreadSpec[] {
@@ -663,6 +987,7 @@ export function buildConfirmedChildBatchSpecs(params: {
     suggestions,
     selectedIndices,
     workspaceRepositories,
+    workspaceEnvironments = [],
     defaultProviderId,
     batchKey,
   } = params;
@@ -671,53 +996,17 @@ export function buildConfirmedChildBatchSpecs(params: {
 
   suggestions.forEach((item, idx) => {
     if (!selectedIndices[idx]) return;
-    const matchedRepo = matchWorkspaceRepo(workspaceRepositories, {
-      repositoryId: item.repositoryId,
-      repoTag: item.repoTag,
-      repoName: item.repoName,
+    const plan = resolveSubthreadItemPlan({
+      item,
+      index: idx,
+      workspaceRepositories,
+      workspaceEnvironments,
+      defaultProviderId,
+      safeBatchPrefix,
     });
-    const resolvedRepoId =
-      matchedRepo?.repository.id ??
-      (item.repositoryId ? item.repositoryId : null);
-    const hasWritableRepo = Boolean(resolvedRepoId);
-    const useWorktree = Boolean(
-      hasWritableRepo &&
-        (matchedRepo ? matchedRepo.repository.kind === "git" : true) &&
-        (item.useWorktree ?? true),
-    );
-    const clampedMode = hasWritableRepo
-      ? clampChildBatchApprovalMode(item.localApprovalMode)
-      : "standard";
-    const providerId =
-      typeof item.providerId === "string" && item.providerId.trim()
-        ? item.providerId.trim()
-        : (defaultProviderId ?? undefined);
-
-    specs.push({
-      clientRequestId: `${safeBatchPrefix || "batch"}-${idx}-${(item.id ?? "sub").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 20)}`,
-      title: item.title.trim() || `Subthread ${idx + 1}`,
-      prompt: (item.prompt ?? item.description ?? item.title).trim(),
-      ...(providerId ? { providerId } : {}),
-      ...(resolvedRepoId ? { repositoryId: resolvedRepoId } : {}),
-      useWorktree,
-      ...(useWorktree && item.branchName?.trim()
-        ? { branchName: item.branchName.trim() }
-        : {}),
-      ...(useWorktree && item.baseRef?.trim()
-        ? { baseRef: item.baseRef.trim() }
-        : {}),
-      ...(item.referenceRepositoryIds && item.referenceRepositoryIds.length > 0
-        ? {
-            referenceRepositoryIds: item.referenceRepositoryIds.filter(
-              (id) => id !== resolvedRepoId,
-            ),
-          }
-        : {}),
-      localApprovalMode: clampedMode,
-      ...(item.linkedRecords && item.linkedRecords.length > 0
-        ? { linkedRecords: item.linkedRecords }
-        : {}),
-    });
+    if (plan.spec) {
+      specs.push(plan.spec);
+    }
   });
 
   return specs;
@@ -795,8 +1084,18 @@ function normalizeSuggestedItems(
       description,
       ...(typeof rec["id"] === "string" ? { id: rec["id"] } : {}),
       ...(typeof rec["prompt"] === "string" ? { prompt: rec["prompt"] } : {}),
+      ...(typeof rec["environmentId"] === "string" && rec["environmentId"].trim()
+        ? { environmentId: rec["environmentId"].trim() }
+        : {}),
       ...(typeof rec["repositoryId"] === "string"
         ? { repositoryId: rec["repositoryId"] }
+        : {}),
+      ...(Array.isArray(rec["writableRepositoryIds"])
+        ? {
+            writableRepositoryIds: rec["writableRepositoryIds"].filter(
+              (s): s is string => typeof s === "string" && s.trim().length > 0,
+            ),
+          }
         : {}),
       ...(typeof rec["repoTag"] === "string"
         ? { repoTag: rec["repoTag"] }
@@ -1349,6 +1648,7 @@ export function SuggestedSubthreadsCard({
   parentThread,
   suggestions,
   workspaceRepositories,
+  workspaceEnvironments = [],
   childThreads,
   defaultProviderId,
   disabled = false,
@@ -1359,6 +1659,7 @@ export function SuggestedSubthreadsCard({
   readonly parentThread: ThreadSummary;
   readonly suggestions: readonly SuggestedSubthreadItem[];
   readonly workspaceRepositories: readonly WorkspaceRepositoryWithCheckout[];
+  readonly workspaceEnvironments?: readonly WorkspaceEnvironment[];
   readonly childThreads: readonly ThreadSummary[];
   readonly defaultProviderId?: string | null;
   readonly disabled?: boolean;
@@ -1380,29 +1681,53 @@ export function SuggestedSubthreadsCard({
     [suggestions, workspaceRepositories, childThreads, startedByIndex],
   );
 
+  const resolvedPlans = useMemo(
+    () =>
+      suggestions.map((item, idx) =>
+        resolveSubthreadItemPlan({
+          item,
+          index: idx,
+          workspaceRepositories,
+          workspaceEnvironments,
+          defaultProviderId: defaultProviderId ?? parentThread.providerId,
+          safeBatchPrefix: "preview",
+        }),
+      ),
+    [
+      suggestions,
+      workspaceRepositories,
+      workspaceEnvironments,
+      defaultProviderId,
+      parentThread.providerId,
+    ],
+  );
+
   const [selected, setSelected] = useState<boolean[]>(() =>
-    effectiveStarted.map((c) => !c),
+    effectiveStarted.map((c, idx) => !c && resolvedPlans[idx]?.invalidReason === null),
   );
   const [launching, setLaunching] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
 
-  // Sync selection array length and uncheck rows that are now persisted as started
+  // Sync selection array length and uncheck rows that are now started or invalid
   useEffect(() => {
     setSelected((prev) =>
       suggestions.map((_, idx) =>
-        effectiveStarted[idx]
+        effectiveStarted[idx] || resolvedPlans[idx]?.invalidReason !== null
           ? false
           : prev[idx] !== undefined
             ? prev[idx]!
             : true,
       ),
     );
-  }, [suggestions.length, effectiveStarted]);
+  }, [suggestions.length, effectiveStarted, resolvedPlans]);
   const unstartedIndices = suggestions
     .map((_, idx) => idx)
     .filter((idx) => !effectiveStarted[idx]);
   const selectedUnstarted = selected.map(
-    (isChecked, idx) => Boolean(isChecked) && !effectiveStarted[idx],
+    (isChecked, idx) =>
+      Boolean(isChecked) &&
+      !effectiveStarted[idx] &&
+      resolvedPlans[idx]?.invalidReason === null,
   );
   const selectedCount = selectedUnstarted.filter(Boolean).length;
   const startedList = effectiveStarted.filter(
@@ -1429,6 +1754,7 @@ export function SuggestedSubthreadsCard({
         suggestions,
         selectedIndices: selectedUnstarted,
         workspaceRepositories,
+        workspaceEnvironments,
         defaultProviderId: defaultProviderId ?? parentThread.providerId,
         batchKey: launchIdempotencyKey,
       });
@@ -1524,39 +1850,18 @@ export function SuggestedSubthreadsCard({
       )}
       {suggestions.map((item, idx) => {
         if (effectiveStarted[idx]) return null;
-        const isSelected = Boolean(selectedUnstarted[idx]);
-        const matched = matchWorkspaceRepo(workspaceRepositories, {
-          repositoryId: item.repositoryId,
-          repoTag: item.repoTag,
-          repoName: item.repoName,
-        });
+        const plan = resolvedPlans[idx]!;
+        const isInvalid = plan.invalidReason !== null;
+        const isSelected = Boolean(selectedUnstarted[idx]) && !isInvalid;
         const repoLabel =
-          matched?.repository.name ?? item.repoName ?? item.repoTag ?? null;
-        const hasRepo = Boolean(matched || item.repositoryId);
-        const isWorktree = Boolean(
-          hasRepo &&
-            (matched ? matched.repository.kind === "git" : true) &&
-            (item.useWorktree ?? true),
-        );
-        const clampedMode = hasRepo
-          ? clampChildBatchApprovalMode(item.localApprovalMode)
-          : "standard";
-        const fullAccessBlocked = item.localApprovalMode === "full-access";
-        const provId =
-          item.providerId ?? defaultProviderId ?? parentThread.providerId;
-        const resolvedPrompt = (
-          item.prompt ??
-          item.description ??
-          item.title
-        ).trim();
-        const refTags = (item.referenceRepositoryIds ?? [])
-          .filter((id) => id !== (matched?.repository.id ?? item.repositoryId))
-          .map((id) => {
-            const refEntry = workspaceRepositories.find(
-              (r) => r.repository.id === id,
-            );
-            return refEntry?.repository.shortTag ?? id;
-          });
+          plan.writableLabels.length > 0 ? plan.writableLabels.join(", ") : null;
+        const hasRepo = plan.hasWritableRepo;
+        const isWorktree = plan.isWorktree;
+        const clampedMode = plan.clampedMode;
+        const fullAccessBlocked = plan.fullAccessBlocked;
+        const provId = plan.providerId;
+        const resolvedPrompt = plan.resolvedPrompt;
+        const refTags = plan.referenceTags;
 
         return (
           <button
@@ -1564,8 +1869,9 @@ export function SuggestedSubthreadsCard({
             type="button"
             className={`sug-row ${isSelected ? "" : "off"}`}
             aria-pressed={isSelected}
-            disabled={launching || disabled}
+            disabled={launching || disabled || isInvalid}
             onClick={() => {
+              if (isInvalid) return;
               setSelected((prev) =>
                 prev.map((v, i) => (i === idx ? !v : v)),
               );
@@ -1582,7 +1888,19 @@ export function SuggestedSubthreadsCard({
               <span className="sug-prompt" title={resolvedPrompt}>
                 <span className="faint">Prompt:</span> {resolvedPrompt}
               </span>
+              {isInvalid && (
+                <span
+                  className="tk warn"
+                  role="alert"
+                  style={{ marginBottom: 4 }}
+                >
+                  Unavailable: {plan.invalidReason}
+                </span>
+              )}
               <span className="sug-m">
+                {plan.environmentName && (
+                  <span className="tk">Env: {plan.environmentName}</span>
+                )}
                 {repoLabel ? (
                   <span className="rtag">
                     {isWorktree && (
@@ -2223,7 +2541,13 @@ export function ThreadCanvas({
   const [envAttachKind, setEnvAttachKind] = useState<
     "workspace-only" | "local-folder"
   >("workspace-only");
-  const [envPrimaryRepoId, setEnvPrimaryRepoId] = useState<string | null>(null);
+  const [envWritableRepoIds, setEnvWritableRepoIds] = useState<readonly string[]>(
+    [],
+  );
+  const envPrimaryRepoId: string | null = envWritableRepoIds[0] ?? null;
+  const setEnvPrimaryRepoId = (nextId: string | null) => {
+    setEnvWritableRepoIds(nextId ? [nextId] : []);
+  };
   const [envRefRepoIds, setEnvRefRepoIds] = useState<readonly string[]>([]);
   const [envSelectedEnvironmentId, setEnvSelectedEnvironmentId] = useState<
     string | null
@@ -2788,14 +3112,25 @@ export function ThreadCanvas({
       ? "standard"
       : clampLocalApprovalMode(effectiveProfile, effectiveDraftMode);
 
-  const effectivePrimaryRepo: WorkspaceRepositoryWithCheckout | null = thread
-    ? resolvePrimaryRepositoryForThread(thread, activeWorkspaceRepos)
-    : effectiveDraftSelection?.mode === "repos" &&
-        effectiveDraftSelection.primaryRepositoryId
-      ? (activeWorkspaceRepos.find(
-          (r) => r.repository.id === effectiveDraftSelection.primaryRepositoryId,
-        ) ?? null)
-      : null;
+  const effectiveWritableRepos: readonly WorkspaceRepositoryWithCheckout[] =
+    thread
+      ? resolveWritableRepositoriesForThread(thread, activeWorkspaceRepos)
+      : effectiveDraftSelection?.mode === "repos"
+        ? (
+            effectiveDraftSelection.writableRepositoryIds &&
+            effectiveDraftSelection.writableRepositoryIds.length > 0
+              ? effectiveDraftSelection.writableRepositoryIds
+              : effectiveDraftSelection.primaryRepositoryId
+                ? [effectiveDraftSelection.primaryRepositoryId]
+                : []
+          )
+            .map((id) =>
+              activeWorkspaceRepos.find((r) => r.repository.id === id),
+            )
+            .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r))
+        : [];
+  const effectivePrimaryRepo: WorkspaceRepositoryWithCheckout | null =
+    effectiveWritableRepos[0] ?? null;
   const effectiveReferenceRepos: readonly WorkspaceRepositoryWithCheckout[] =
     thread
       ? resolveReferenceRepositoriesForThread(thread, activeWorkspaceRepos)
@@ -3006,6 +3341,19 @@ export function ThreadCanvas({
   const effectiveEnvId =
     activeNamedEnvironment?.id ?? explicitEnvironmentId ?? null;
 
+  const projectDefaultFingerprintMatches = Boolean(
+    currentProjectDefault &&
+      (currentProjectDefault.consentedAuthorityFingerprint !== undefined ||
+      currentProjectDefault.currentAuthorityFingerprint !== undefined
+        ? Boolean(
+            currentProjectDefault.consentedAuthorityFingerprint &&
+              currentProjectDefault.currentAuthorityFingerprint &&
+              currentProjectDefault.consentedAuthorityFingerprint ===
+                currentProjectDefault.currentAuthorityFingerprint,
+          )
+        : true),
+  );
+
   const isFromProjectDefault = Boolean(
     !thread &&
       activeProject &&
@@ -3013,7 +3361,8 @@ export function ThreadCanvas({
       currentProjectDefault &&
       draftComposer?.fromProjectDefault === true &&
       effectiveEnvId !== null &&
-      currentProjectDefault.environmentId === effectiveEnvId,
+      currentProjectDefault.environmentId === effectiveEnvId &&
+      projectDefaultFingerprintMatches,
   );
 
   const isProjectDefaultConsented = Boolean(
@@ -3024,7 +3373,8 @@ export function ThreadCanvas({
       currentProjectDefault &&
       draftComposer?.fromProjectDefault === true &&
       effectiveEnvId !== null &&
-      currentProjectDefault.environmentId === effectiveEnvId,
+      currentProjectDefault.environmentId === effectiveEnvId &&
+      projectDefaultFingerprintMatches,
   );
 
   const isDraftEscalationConfirmed = Boolean(
@@ -3464,12 +3814,20 @@ export function ThreadCanvas({
       opts?.forceAttach || effectiveEnvKind !== "workspace-only"
         ? "local-folder"
         : "workspace-only";
-    const initialPrimaryRepoId = opts?.folder
-      ? (activeWorkspaceRepos.find((r) =>
-          r.checkouts.some((c) => c.canonicalPath === opts.folder),
-        )?.repository.id ?? null)
-      : (effectivePrimaryRepo?.repository.id ?? null);
-    const initialRefIds = effectiveReferenceRepos.map((r) => r.repository.id);
+    const initialWritableRepoIds: string[] = opts?.folder
+      ? (() => {
+          const hit = activeWorkspaceRepos.find((r) =>
+            r.checkouts.some((c) => c.canonicalPath === opts.folder),
+          );
+          return hit ? [hit.repository.id] : [];
+        })()
+      : effectiveWritableRepos.map((r) => r.repository.id);
+    const initialPrimaryRepoId = initialWritableRepoIds[0] ?? null;
+    const initialRefIds =
+      !opts?.folder &&
+      thread?.activeEnvironmentSelection?.mode === "repos"
+        ? [...thread.activeEnvironmentSelection.referenceRepositoryIds]
+        : effectiveReferenceRepos.map((r) => r.repository.id);
     const initialFolder =
       opts?.folder ??
       (initialPrimaryRepoId
@@ -3490,7 +3848,7 @@ export function ThreadCanvas({
         : effectiveApprovalMode;
 
     setEnvAttachKind(initialAttachKind);
-    setEnvPrimaryRepoId(initialPrimaryRepoId);
+    setEnvWritableRepoIds(initialWritableRepoIds);
     setEnvRefRepoIds(initialRefIds);
     setEnvSelectedEnvironmentId(
       opts?.folder ? null : (explicitEnvironmentId ?? null),
@@ -3643,39 +4001,58 @@ export function ThreadCanvas({
       return;
     }
 
-    const primEntry = env.primaryRepositoryId
-      ? activeWorkspaceRepos.find(
-          (r) => r.repository.id === env.primaryRepositoryId,
-        ) ?? null
-      : null;
-    if (env.primaryRepositoryId && !primEntry) {
+    const envWritableIds = getEnvironmentWritableRepositoryIds(env);
+    const writableEntries = envWritableIds
+      .map(
+        (id) =>
+          activeWorkspaceRepos.find((r) => r.repository.id === id) ?? null,
+      )
+      .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r));
+    if (envWritableIds.length > writableEntries.length) {
       setPermError(
-        `Repository for "${env.name}" is no longer registered in this workspace.`,
+        `One or more repositories for "${env.name}" are no longer registered in this workspace.`,
       );
       return;
     }
+    const primEntry = writableEntries[0] ?? null;
     const primaryCheckoutPath =
       primEntry?.activeCheckout?.canonicalPath ??
       primEntry?.checkouts[0]?.canonicalPath ??
       null;
-    if (primEntry && !primaryCheckoutPath) {
+    const missingCheckout = writableEntries.find(
+      (e) => !(e.activeCheckout?.canonicalPath ?? e.checkouts[0]?.canonicalPath),
+    );
+    if (missingCheckout) {
       setPermError(
-        `"${primEntry.repository.name}" has no valid local checkout on this device.`,
+        `"${missingCheckout.repository.name}" has no valid local checkout on this device.`,
       );
       return;
     }
 
-    const isGit = primEntry?.repository.kind === "git";
-    const useWt = Boolean(
-      isGit &&
-        (overrides?.useWorktree !== undefined
-          ? overrides.useWorktree
-          : env.runtimeKind === "git-worktree"),
-    );
+    const worktreeEligible =
+      writableEntries.length > 0 &&
+      writableEntries.every(
+        (e) =>
+          e.repository.kind === "git" ||
+          (e.repository.kind === "folder" &&
+            (e.nestedRepositoryIds?.length ?? 0) > 0),
+      );
+    const wantsWorktree =
+      overrides?.useWorktree !== undefined
+        ? overrides.useWorktree
+        : env.runtimeKind === "git-worktree";
+    if (writableEntries.length > 0 && wantsWorktree && !worktreeEligible) {
+      setPermError(
+        `Cannot start isolated Git worktrees for "${env.name}": no eligible Git repositories were found. Refresh repositories or switch to direct checkout explicitly.`,
+      );
+      return;
+    }
+    const useWt = Boolean(writableEntries.length > 0 && wantsWorktree);
     const nextEnvKind: EnvironmentKind = useWt
       ? "git-worktree"
       : "granted-folder";
-    const isZeroPrimary = !primEntry && env.referenceRepositoryIds.length > 0;
+    const isZeroPrimary =
+      writableEntries.length === 0 && env.referenceRepositoryIds.length > 0;
     const requestedMode: LocalApprovalMode = isZeroPrimary
       ? "standard"
       : LOCAL_APPROVAL_MODE_RANK[env.defaultLocalApprovalMode] <=
@@ -3693,6 +4070,7 @@ export function ThreadCanvas({
       mode: "repos",
       environmentId: env.id,
       primaryRepositoryId: primEntry?.repository.id ?? null,
+      writableRepositoryIds: writableEntries.map((e) => e.repository.id),
       worktree: useWt,
       referenceRepositoryIds: [...env.referenceRepositoryIds],
     };
@@ -3710,6 +4088,13 @@ export function ThreadCanvas({
             ? { repoDir: primaryCheckoutPath ?? "" }
             : { folderPath: primaryCheckoutPath ?? "" }),
           ...(primEntry ? { repositoryId: primEntry.repository.id } : {}),
+          ...(writableEntries.length > 1
+            ? {
+                writableRepositoryIds: writableEntries.map(
+                  (e) => e.repository.id,
+                ),
+              }
+            : {}),
           ...(env.referenceRepositoryIds.length > 0
             ? { referenceRepositoryIds: [...env.referenceRepositoryIds] }
             : {}),
@@ -3773,6 +4158,12 @@ export function ThreadCanvas({
     const refsAdded = env.referenceRepositoryIds.some(
       (id) => !curRefSet.has(id),
     );
+    const curWritableSet = new Set(
+      effectiveWritableRepos.map((r) => r.repository.id),
+    );
+    const writablesAdded = writableEntries.some(
+      (e) => !curWritableSet.has(e.repository.id),
+    );
     const needsConfirm =
       PROFILE_RANK[resolved.capabilityProfile] >
         PROFILE_RANK[thread.executionPolicy.capabilityProfile] ||
@@ -3782,11 +4173,12 @@ export function ThreadCanvas({
         ] ||
       (!isZeroPrimary && Boolean(primaryCheckoutPath) && primaryCheckoutPath !== curFolder) ||
       nextEnvKind !== thread.environmentKind ||
+      writablesAdded ||
       refsAdded;
 
     if (needsConfirm) {
       setEnvAttachKind("local-folder");
-      setEnvPrimaryRepoId(primEntry?.repository.id ?? null);
+      setEnvWritableRepoIds(writableEntries.map((e) => e.repository.id));
       setEnvRefRepoIds([...env.referenceRepositoryIds]);
       setEnvSelectedEnvironmentId(env.id);
       setEnvSaveAsNamed(false);
@@ -3844,20 +4236,37 @@ export function ThreadCanvas({
       };
     }
 
-    const selectedPrimaryRepo = envPrimaryRepoId
-      ? activeWorkspaceRepos.find((r) => r.repository.id === envPrimaryRepoId) ??
-        null
-      : null;
+    const selectedWritableRepos = envWritableRepoIds
+      .map(
+        (id) =>
+          activeWorkspaceRepos.find((r) => r.repository.id === id) ?? null,
+      )
+      .filter((r): r is WorkspaceRepositoryWithCheckout => Boolean(r));
+    const selectedWritableSet = new Set(
+      selectedWritableRepos.map((r) => r.repository.id),
+    );
+    const coveredNestedChildIds = new Set<string>();
+    for (const w of selectedWritableRepos) {
+      if (w.repository.kind === "folder") {
+        for (const cid of w.nestedRepositoryIds ?? []) {
+          coveredNestedChildIds.add(cid);
+        }
+      }
+    }
+    const selectedPrimaryRepo = selectedWritableRepos[0] ?? null;
     const filteredRefIds = envRefRepoIds.filter(
       (id) =>
-        id !== envPrimaryRepoId &&
+        !selectedWritableSet.has(id) &&
+        !coveredNestedChildIds.has(id) &&
         activeWorkspaceRepos.some((r) => r.repository.id === id),
     );
     const matchingEnvId =
       envSelectedEnvironmentId &&
       envSelectedEnvironmentId !== BUILTIN_WORKSPACE_ONLY_ENV_ID
         ? envSelectedEnvironmentId
-        : selectedPrimaryRepo && filteredRefIds.length === 0
+        : selectedWritableRepos.length === 1 &&
+            selectedPrimaryRepo &&
+            filteredRefIds.length === 0
           ? `repo:${selectedPrimaryRepo.repository.id}`
           : undefined;
 
@@ -3866,8 +4275,13 @@ export function ThreadCanvas({
         selectedPrimaryRepo.activeCheckout?.canonicalPath ??
         selectedPrimaryRepo.checkouts[0]?.canonicalPath ??
         envFolder;
-      const isGit = selectedPrimaryRepo.repository.kind === "git";
-      const useWt = Boolean(envUseWorktree && isGit);
+      const worktreeEligible = selectedWritableRepos.every(
+        (e) =>
+          e.repository.kind === "git" ||
+          (e.repository.kind === "folder" &&
+            (e.nestedRepositoryIds?.length ?? 0) > 0),
+      );
+      const useWt = Boolean(envUseWorktree && worktreeEligible);
       const nextEnvKind: EnvironmentKind = useWt
         ? "git-worktree"
         : "granted-folder";
@@ -3875,6 +4289,7 @@ export function ThreadCanvas({
         nextEnvKind,
         envApprovalMode,
       );
+      const writableIds = selectedWritableRepos.map((r) => r.repository.id);
       return {
         capabilityProfile: resolved.capabilityProfile,
         environmentKind: nextEnvKind,
@@ -3892,6 +4307,9 @@ export function ThreadCanvas({
               }
             : { folderPath: primaryPath }),
           repositoryId: selectedPrimaryRepo.repository.id,
+          ...(writableIds.length > 1
+            ? { writableRepositoryIds: writableIds }
+            : {}),
           ...(filteredRefIds.length > 0
             ? { referenceRepositoryIds: filteredRefIds }
             : {}),
@@ -3900,6 +4318,7 @@ export function ThreadCanvas({
           mode: "repos",
           ...(matchingEnvId ? { environmentId: matchingEnvId } : {}),
           primaryRepositoryId: selectedPrimaryRepo.repository.id,
+          writableRepositoryIds: writableIds,
           worktree: useWt,
           ...(useWt && envBranchName.trim()
             ? { branchName: envBranchName.trim() }
@@ -4029,6 +4448,13 @@ export function ThreadCanvas({
           : "";
       if (nextPrimaryCwd && nextPrimaryCwd !== curFolder) return true;
       if (selection.environmentKind !== thread.environmentKind) return true;
+      const curWritableIds = effectiveWritableRepos
+        .map((r) => r.repository.id)
+        .join(",");
+      const nextWritableIds = (
+        selection.environmentSelection.writableRepositoryIds ?? []
+      ).join(",");
+      if (curWritableIds !== nextWritableIds) return true;
       const curRefIds = effectiveReferenceRepos
         .map((r) => r.repository.id)
         .join(",");
@@ -4098,6 +4524,9 @@ export function ThreadCanvas({
         capabilityProfile: nextEnv.capabilityProfile,
         environmentKind: thread.environmentKind,
         environmentConfig: thread.environmentConfig,
+        ...(thread.activeEnvironmentSelection
+          ? { environmentSelection: thread.activeEnvironmentSelection }
+          : {}),
         localApprovalMode: nextEnv.localApprovalMode,
         confirmEscalation: true,
       });
@@ -4172,6 +4601,9 @@ export function ThreadCanvas({
               ? "git-worktree"
               : "local-folder",
           primaryRepositoryId: envPrimaryRepoId,
+          writableRepositoryIds:
+            selection.environmentSelection.writableRepositoryIds ??
+            (envPrimaryRepoId ? [envPrimaryRepoId] : []),
           referenceRepositoryIds: selection.environmentSelection.referenceRepositoryIds,
           defaultLocalApprovalMode: defaultMode,
           maxLocalApprovalMode: maxMode,
@@ -4968,6 +5400,7 @@ export function ThreadCanvas({
                                 parentThread={thread}
                                 suggestions={seg.suggestions}
                                 workspaceRepositories={activeWorkspaceRepos}
+                                workspaceEnvironments={effectiveEnvironments}
                                 childThreads={activeChildren}
                                 defaultProviderId={activeProvider.id}
                                 disabled={isRevoked}
@@ -5624,6 +6057,35 @@ export function ThreadCanvas({
                     Cancel
                   </button>
                 </>
+              )}
+            {!attachError &&
+              (sendErrorCode === "MULTI_ROOT_REQUIRES_WORKTREE" ||
+                (sendError &&
+                  /MULTI_ROOT_REQUIRES_WORKTREE/i.test(sendError))) && (
+                <button
+                  type="button"
+                  className="btn small p"
+                  disabled={isRevoked}
+                  onClick={() => {
+                    if (!thread) {
+                      const nextSel = effectiveDraftSelection
+                        ? { ...effectiveDraftSelection, worktree: true }
+                        : null;
+                      onUpdateDraftComposer?.({
+                        environmentKind: "git-worktree",
+                        useWorktree: true,
+                        ...(nextSel ? { environmentSelection: nextSel } : {}),
+                      });
+                    } else {
+                      openEnvironmentModal({
+                        forceAttach: true,
+                        useWorktree: true,
+                      });
+                    }
+                  }}
+                >
+                  Switch to isolated worktrees
+                </button>
               )}
             {thread &&
               !attachError &&
@@ -6745,228 +7207,447 @@ export function ThreadCanvas({
                                 </div>
                               </div>
                             )}
-                          <div className="erl">
-                            {activeWorkspaceRepos.map((entry) => {
-                              const r = entry.repository;
-                              const checkout =
-                                entry.activeCheckout ?? entry.checkouts[0] ?? null;
-                              const isPrimary = envPrimaryRepoId === r.id;
-                              const isRef =
-                                !isPrimary && envRefRepoIds.includes(r.id);
-                              const isGit = r.kind === "git";
-                              const existingSameRepoBranch =
-                                thread?.environmentKind === "git-worktree" &&
-                                thread.environmentConfig["primaryRepositoryId"] ===
-                                  r.id &&
-                                typeof thread.environmentConfig["branchName"] ===
-                                  "string" &&
-                                thread.environmentConfig["branchName"].trim()
-                                  ? thread.environmentConfig["branchName"].trim()
-                                  : null;
-                              const defaultAutoBranchPreview = thread
-                                ? existingSameRepoBranch ??
-                                  `oe/${thread.id}-<suffix>`
-                                : "oe/<threadId>";
-                              const previewBranch =
-                                envBranchName.trim() || defaultAutoBranchPreview;
-                              const curBranch =
-                                checkout?.currentBranch ?? "current HEAD";
+                          {(() => {
+                            const writableEntries = envWritableRepoIds
+                              .map((id) =>
+                                activeWorkspaceRepos.find(
+                                  (e) => e.repository.id === id,
+                                ),
+                              )
+                              .filter(
+                                (e): e is WorkspaceRepositoryWithCheckout =>
+                                  Boolean(e),
+                              );
+                            const coveredByParent = new Map<string, string>();
+                            for (const w of writableEntries) {
+                              if (w.repository.kind !== "folder") continue;
+                              for (const cid of w.nestedRepositoryIds ?? []) {
+                                if (!coveredByParent.has(cid)) {
+                                  coveredByParent.set(cid, w.repository.name);
+                                }
+                              }
+                            }
+                            const worktreeEligible =
+                              writableEntries.length > 0 &&
+                              writableEntries.every(
+                                (e) =>
+                                  e.repository.kind === "git" ||
+                                  (e.repository.kind === "folder" &&
+                                    (e.nestedRepositoryIds?.length ?? 0) > 0),
+                              );
+                            const expandedGitCount = writableEntries.reduce(
+                              (sum, e) =>
+                                sum +
+                                (e.repository.kind === "git"
+                                  ? 1
+                                  : (e.nestedRepositoryIds?.length ?? 0)),
+                              0,
+                            );
+                            const hasWritableParentFolder = writableEntries.some(
+                              (e) => e.repository.kind === "folder",
+                            );
+                            const existingBranch =
+                              thread?.environmentKind === "git-worktree" &&
+                              typeof thread.environmentConfig["branchName"] ===
+                                "string" &&
+                              thread.environmentConfig["branchName"].trim()
+                                ? thread.environmentConfig["branchName"].trim()
+                                : null;
+                            const defaultAutoBranchPreview =
+                              existingBranch ?? "oe/<auto-from-first-message>";
+                            const previewBranch =
+                              envBranchName.trim() || defaultAutoBranchPreview;
+                            const primaryCheckout =
+                              writableEntries[0]?.activeCheckout ??
+                              writableEntries[0]?.checkouts[0] ??
+                              null;
+                            const curBranch =
+                              primaryCheckout?.currentBranch ?? "current HEAD";
 
-                              return (
-                                <div key={r.id}>
+                            return (
+                              <>
+                                <div className="erl">
+                                  {activeWorkspaceRepos.map((entry) => {
+                                    const r = entry.repository;
+                                    const checkout =
+                                      entry.activeCheckout ??
+                                      entry.checkouts[0] ??
+                                      null;
+                                    const coveredBy =
+                                      coveredByParent.get(r.id) ?? null;
+                                    const isWritable =
+                                      !coveredBy &&
+                                      envWritableRepoIds.includes(r.id);
+                                    const isPrimary =
+                                      isWritable && envPrimaryRepoId === r.id;
+                                    const isRef =
+                                      !coveredBy &&
+                                      !isWritable &&
+                                      envRefRepoIds.includes(r.id);
+                                    const isGit = r.kind === "git";
+                                    const nestedCount =
+                                      entry.nestedRepositoryIds?.length ?? 0;
+
+                                    return (
+                                      <div key={r.id}>
+                                        <div
+                                          className={`er ${
+                                            isWritable ? "prim" : ""
+                                          } ${
+                                            !isWritable && !isRef && !coveredBy
+                                              ? "off"
+                                              : ""
+                                          }`}
+                                        >
+                                          <div className="er-b">
+                                            <div className="er-n">
+                                              <span className="mono">
+                                                {r.name}
+                                              </span>
+                                              {isPrimary &&
+                                                writableEntries.length > 1 &&
+                                                !envUseWorktree && (
+                                                  <span className="badge acc">
+                                                    Start dir
+                                                  </span>
+                                                )}
+                                              {!isGit && nestedCount > 0 && (
+                                                <span className="badge">
+                                                  Folder · {nestedCount} Git{" "}
+                                                  {nestedCount === 1
+                                                    ? "repo"
+                                                    : "repos"}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <div className="er-s">
+                                              {isGit && checkout
+                                                ? `${
+                                                    checkout.currentBranch ??
+                                                    "detached"
+                                                  } · ${
+                                                    checkout.headSha?.slice(
+                                                      0,
+                                                      7,
+                                                    ) ?? "git"
+                                                  } · ${
+                                                    checkout.dirtyFileCount
+                                                  } uncommitted`
+                                                : isGit
+                                                  ? "Git repository"
+                                                  : nestedCount > 0
+                                                    ? `${nestedCount} nested Git ${
+                                                        nestedCount === 1
+                                                          ? "repository"
+                                                          : "repositories"
+                                                      } detected`
+                                                    : "Folder · no Git"}
+                                            </div>
+                                          </div>
+                                          {coveredBy ? (
+                                            <span className="er-inc">
+                                              Included via {coveredBy}
+                                            </span>
+                                          ) : (
+                                            <div
+                                              className="seg sm"
+                                              role="group"
+                                              aria-label={`Access for ${r.name}`}
+                                            >
+                                              <button
+                                                type="button"
+                                                className={
+                                                  !isWritable && !isRef
+                                                    ? "on"
+                                                    : ""
+                                                }
+                                                aria-pressed={
+                                                  !isWritable && !isRef
+                                                }
+                                                onClick={() => {
+                                                  setEnvSelectedEnvironmentId(
+                                                    null,
+                                                  );
+                                                  setEnvWritableRepoIds(
+                                                    (prev) => {
+                                                      const next = prev.filter(
+                                                        (id) => id !== r.id,
+                                                      );
+                                                      if (next.length === 0) {
+                                                        setEnvFolder("");
+                                                        setEnvUseWorktree(false);
+                                                        setEnvApprovalMode(
+                                                          "standard",
+                                                        );
+                                                      }
+                                                      return next;
+                                                    },
+                                                  );
+                                                  setEnvRefRepoIds((prev) =>
+                                                    prev.filter(
+                                                      (id) => id !== r.id,
+                                                    ),
+                                                  );
+                                                }}
+                                              >
+                                                Off
+                                              </button>
+                                              <button
+                                                type="button"
+                                                className={isRef ? "on" : ""}
+                                                aria-pressed={isRef}
+                                                onClick={() => {
+                                                  setEnvSelectedEnvironmentId(
+                                                    null,
+                                                  );
+                                                  setEnvWritableRepoIds(
+                                                    (prev) => {
+                                                      const next = prev.filter(
+                                                        (id) => id !== r.id,
+                                                      );
+                                                      if (next.length === 0) {
+                                                        setEnvFolder("");
+                                                        setEnvUseWorktree(false);
+                                                        setEnvApprovalMode(
+                                                          "standard",
+                                                        );
+                                                      }
+                                                      return next;
+                                                    },
+                                                  );
+                                                  setEnvRefRepoIds((prev) =>
+                                                    prev.includes(r.id)
+                                                      ? prev
+                                                      : [...prev, r.id],
+                                                  );
+                                                }}
+                                              >
+                                                Read-only
+                                              </button>
+                                              <button
+                                                type="button"
+                                                className={
+                                                  isWritable ? "on wr" : ""
+                                                }
+                                                aria-pressed={isWritable}
+                                                onClick={() => {
+                                                  setEnvSelectedEnvironmentId(
+                                                    null,
+                                                  );
+                                                  const childSet = new Set(
+                                                    !isGit
+                                                      ? (entry.nestedRepositoryIds ??
+                                                          [])
+                                                      : [],
+                                                  );
+                                                  setEnvRefRepoIds((prev) =>
+                                                    prev.filter(
+                                                      (id) =>
+                                                        id !== r.id &&
+                                                        !childSet.has(id),
+                                                    ),
+                                                  );
+                                                  setEnvWritableRepoIds(
+                                                    (prev) => {
+                                                      const cleaned =
+                                                        prev.filter(
+                                                          (id) =>
+                                                            !childSet.has(id),
+                                                        );
+                                                      const next =
+                                                        cleaned.includes(r.id)
+                                                          ? cleaned
+                                                          : [...cleaned, r.id];
+                                                      if (next.length === 1) {
+                                                        setEnvFolder(
+                                                          checkout?.canonicalPath ??
+                                                            "",
+                                                        );
+                                                        if (!envTouchedWt) {
+                                                          setEnvUseWorktree(
+                                                            isGit,
+                                                          );
+                                                        }
+                                                      } else if (
+                                                        !isGit &&
+                                                        nestedCount === 0
+                                                      ) {
+                                                        setEnvUseWorktree(false);
+                                                      }
+                                                      return next;
+                                                    },
+                                                  );
+                                                }}
+                                              >
+                                                Writable
+                                              </button>
+                                            </div>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+
+                                {worktreeEligible && (
                                   <div
-                                    className={`er ${isPrimary ? "prim" : ""} ${
-                                      !isPrimary && !isRef ? "off" : ""
-                                    }`}
+                                    className="er-x prim"
+                                    style={{ marginTop: 8 }}
                                   >
-                                    <button
-                                      type="button"
-                                      className={`rad ${isPrimary ? "on" : ""}`}
-                                      aria-label={`Set ${r.name} as primary`}
-                                      aria-pressed={isPrimary}
-                                      title={
-                                        isPrimary
-                                          ? "Primary: working directory. Click to demote to Read-only (0-primary)."
-                                          : "Set as primary"
-                                      }
-                                      onClick={() => {
-                                        setEnvSelectedEnvironmentId(null);
-                                        if (isPrimary) {
-                                          setEnvPrimaryRepoId(null);
-                                          setEnvRefRepoIds((prev) =>
-                                            prev.includes(r.id)
-                                              ? prev
-                                              : [...prev, r.id],
-                                          );
-                                          setEnvFolder("");
-                                          setEnvUseWorktree(false);
-                                          setEnvApprovalMode("standard");
-                                        } else {
-                                          const priorPrimary = envPrimaryRepoId;
-                                          setEnvPrimaryRepoId(r.id);
-                                          setEnvRefRepoIds((prev) => {
-                                            const withoutNext = prev.filter(
-                                              (id) => id !== r.id,
-                                            );
-                                            return priorPrimary &&
-                                              priorPrimary !== r.id &&
-                                              !withoutNext.includes(
-                                                priorPrimary,
-                                              )
-                                              ? [...withoutNext, priorPrimary]
-                                              : withoutNext;
-                                          });
-                                          setEnvFolder(
-                                            checkout?.canonicalPath ?? "",
-                                          );
-                                          if (!isGit) {
-                                            setEnvUseWorktree(false);
-                                          } else if (!envTouchedWt) {
-                                            setEnvUseWorktree(true);
-                                          }
-                                        }
+                                    <div
+                                      className="actions-inline"
+                                      style={{
+                                        width: "100%",
+                                        justifyContent: "space-between",
+                                        flexWrap: "wrap",
                                       }}
-                                    />
-                                    <div className="er-b">
-                                      <div className="er-n">
-                                        <span className="mono">{r.name}</span>
-                                        {isPrimary && (
-                                          <span className="badge acc">
-                                            Primary
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="er-s">
-                                        {isGit && checkout
-                                          ? `${checkout.currentBranch ?? "detached"} · ${
-                                              checkout.headSha?.slice(0, 7) ??
-                                              "git"
-                                            } · ${checkout.dirtyFileCount} uncommitted`
-                                          : isGit
-                                            ? "Git repository"
-                                            : "Folder · no Git"}
-                                      </div>
-                                    </div>
-                                    {isPrimary ? (
-                                      <span className="er-fixed">
-                                        Working directory
-                                      </span>
-                                    ) : (
-                                      <div
-                                        className="seg sm"
-                                        role="group"
-                                        aria-label={`Reference access for ${r.name}`}
+                                    >
+                                      <button
+                                        type="button"
+                                        className="ckl"
+                                        aria-pressed={envUseWorktree}
+                                        onClick={() => {
+                                          setEnvTouchedWt(true);
+                                          setEnvUseWorktree((prev) => !prev);
+                                        }}
                                       >
-                                        <button
-                                          type="button"
-                                          className={!isRef ? "on" : ""}
-                                          aria-pressed={!isRef}
-                                          onClick={() => {
-                                            setEnvSelectedEnvironmentId(null);
-                                            setEnvRefRepoIds((prev) =>
-                                              prev.filter((id) => id !== r.id),
-                                            );
-                                          }}
+                                        <span
+                                          className={`ck ${
+                                            envUseWorktree ? "on" : ""
+                                          }`}
                                         >
-                                          Off
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className={isRef ? "on" : ""}
-                                          aria-pressed={isRef}
-                                          onClick={() => {
-                                            setEnvSelectedEnvironmentId(null);
-                                            setEnvRefRepoIds((prev) =>
-                                              prev.includes(r.id)
-                                                ? prev
-                                                : [...prev, r.id],
-                                            );
-                                          }}
-                                        >
-                                          Read-only
-                                        </button>
+                                          <CockpitIcon
+                                            name="check"
+                                            size={11}
+                                            strokeWidth={2}
+                                          />
+                                        </span>
+                                        <span>
+                                          {expandedGitCount > 1
+                                            ? `Use isolated Git worktrees (${expandedGitCount} repos)`
+                                            : "Use isolated Git worktree"}
+                                        </span>
+                                      </button>
+                                      <span
+                                        className="mono"
+                                        style={{ fontSize: 11 }}
+                                      >
+                                        {envUseWorktree
+                                          ? `${curBranch} → ${previewBranch}`
+                                          : expandedGitCount > 1
+                                            ? "edits checkouts directly"
+                                            : `edits ${curBranch} in your checkout`}
+                                      </span>
+                                    </div>
+                                    {hasWritableParentFolder && (
+                                      <div
+                                        className="muted"
+                                        style={{
+                                          fontSize: 11.5,
+                                          marginTop: 4,
+                                        }}
+                                      >
+                                        {envUseWorktree
+                                          ? `Creates coordinated worktrees for all ${expandedGitCount} Git repositories in a bundle. Loose non-repo files in the parent folder are only editable in direct-folder mode.`
+                                          : `Runs directly inside the parent folder with all ${expandedGitCount} nested Git repositories visible in Changes.`}
+                                      </div>
+                                    )}
+                                    {envUseWorktree && (
+                                      <div
+                                        className="onboarding-grid"
+                                        style={{ width: "100%", marginTop: 6 }}
+                                      >
+                                        <label className="field-label">
+                                          Branch name (optional)
+                                          <input
+                                            type="text"
+                                            placeholder={
+                                              defaultAutoBranchPreview
+                                            }
+                                            value={envBranchName}
+                                            onChange={(e) =>
+                                              setEnvBranchName(e.target.value)
+                                            }
+                                          />
+                                        </label>
+                                        <label className="field-label">
+                                          Base ref
+                                          <input
+                                            type="text"
+                                            placeholder="HEAD"
+                                            value={envBaseRef}
+                                            onChange={(e) =>
+                                              setEnvBaseRef(e.target.value)
+                                            }
+                                          />
+                                        </label>
                                       </div>
                                     )}
                                   </div>
-                                  {isPrimary && isGit && (
-                                    <div className="er-x prim">
-                                      <div className="actions-inline" style={{ width: "100%", justifyContent: "space-between", flexWrap: "wrap" }}>
-                                        <button
-                                          type="button"
-                                          className="ckl"
-                                          aria-pressed={envUseWorktree}
-                                          onClick={() => {
-                                            setEnvTouchedWt(true);
-                                            setEnvUseWorktree((prev) => !prev);
+                                )}
+
+                                {writableEntries.length > 1 &&
+                                  (!worktreeEligible || !envUseWorktree) && (
+                                    <div style={{ marginTop: 8 }}>
+                                      <label className="field-label">
+                                        Starting directory (cwd)
+                                        <select
+                                          value={envPrimaryRepoId ?? ""}
+                                          onChange={(e) => {
+                                            const nextPrimary = e.target.value;
+                                            setEnvSelectedEnvironmentId(null);
+                                            setEnvWritableRepoIds((prev) => [
+                                              nextPrimary,
+                                              ...prev.filter(
+                                                (id) => id !== nextPrimary,
+                                              ),
+                                            ]);
+                                            const hit =
+                                              activeWorkspaceRepos.find(
+                                                (r) =>
+                                                  r.repository.id ===
+                                                  nextPrimary,
+                                              );
+                                            setEnvFolder(
+                                              hit?.activeCheckout
+                                                ?.canonicalPath ?? "",
+                                            );
                                           }}
                                         >
-                                          <span
-                                            className={`ck ${
-                                              envUseWorktree ? "on" : ""
-                                            }`}
-                                          >
-                                            <CockpitIcon
-                                              name="check"
-                                              size={11}
-                                              strokeWidth={2}
-                                            />
-                                          </span>
-                                          <span>Use isolated Git worktree</span>
-                                        </button>
-                                        <span
-                                          className="mono"
-                                          style={{ fontSize: 11 }}
-                                        >
-                                          {envUseWorktree
-                                            ? `${curBranch} → ${previewBranch}`
-                                            : `edits ${curBranch} in your checkout`}
-                                        </span>
-                                      </div>
-                                      {envUseWorktree && (
-                                        <div className="onboarding-grid" style={{ width: "100%", marginTop: 6 }}>
-                                          <label className="field-label">
-                                            Branch name (optional)
-                                            <input
-                                              type="text"
-                                              placeholder={defaultAutoBranchPreview}
-                                              value={envBranchName}
-                                              onChange={(e) =>
-                                                setEnvBranchName(e.target.value)
-                                              }
-                                            />
-                                          </label>
-                                          <label className="field-label">
-                                            Base ref
-                                            <input
-                                              type="text"
-                                              placeholder="HEAD"
-                                              value={envBaseRef}
-                                              onChange={(e) =>
-                                                setEnvBaseRef(e.target.value)
-                                              }
-                                            />
-                                          </label>
-                                        </div>
-                                      )}
+                                          {writableEntries.map((entry) => (
+                                            <option
+                                              key={entry.repository.id}
+                                              value={entry.repository.id}
+                                            >
+                                              {entry.repository.name}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </label>
                                     </div>
                                   )}
-                                  {isPrimary && !isGit && (
-                                    <div className="er-x prim">
-                                      No Git here, so no worktree and no Code
-                                      panel.
+
+                                {writableEntries.length > 0 &&
+                                  !worktreeEligible && (
+                                    <div
+                                      className="er-x prim"
+                                      style={{ marginTop: 6 }}
+                                    >
+                                      Plain folder without Git repositories — no
+                                      worktree isolation available.
                                     </div>
                                   )}
-                                </div>
-                              );
-                            })}
-                          </div>
-                          {!envPrimaryRepoId && (
-                            <div className="perm-d">
-                              {envRefRepoIds.length > 0
-                                ? "No primary. The thread runs in a scratch folder and can only read the repos you turned on."
-                                : "Nothing attached yet. Pick a primary or turn a repo on."}
-                            </div>
-                          )}
+
+                                {writableEntries.length === 0 && (
+                                  <div className="perm-d">
+                                    {envRefRepoIds.length > 0
+                                      ? "Read-only mode. The thread runs in a scratch folder and can only read the repos marked Read-only."
+                                      : "Nothing attached yet. Mark one or more repos Writable or Read-only."}
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
                         </>
                       ) : (
                         <>
@@ -7182,7 +7863,7 @@ export function ThreadCanvas({
                           </svg>
                           <span>
                             {activeProvider.shellSandboxEnforced === true
-                              ? "Reference tools read only the attached repos; Codex's OS sandbox prevents writes outside your primary repo/worktree (with temp-dir and Full-access escalation caveats)."
+                              ? "Reference tools read only the attached repos; Codex's OS sandbox prevents writes outside your writable repos/worktrees and protects attached .git directories (with temp-dir and Full-access escalation caveats)."
                               : `Read-only is enforced on file tools. ${activeProvider.displayName} runs shell commands as your OS user, so treat read-only here as a guardrail and not a sandbox.`}
                           </span>
                         </div>

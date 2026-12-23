@@ -25,6 +25,7 @@ export {
   clampLocalApprovalMode,
   deriveAutomationCommandSpecs,
   deriveTitleFallback,
+  getEnvironmentWritableRepositoryIds,
   resolveEffectiveLocalApprovalMode,
   type AttentionEventKind,
   type AutomationCommandSpec,
@@ -710,6 +711,23 @@ export interface GitDiffResult {
   readonly totalBytes: number;
 }
 
+export interface WorktreeBundleMemberInspection {
+  readonly memberId: string;
+  readonly repositoryId: string | null;
+  readonly memberDirName: string;
+  readonly repoRoot: string | null;
+  readonly worktreePath: string;
+  readonly branchName: string | null;
+  readonly owned: boolean;
+  readonly exists: boolean;
+  readonly dirtyCount: number;
+  readonly untrackedCount: number;
+  readonly unmergedCommitCount: number;
+  readonly safeToRemove: boolean;
+  readonly inspectionFailed?: boolean;
+  readonly warnings: readonly string[];
+}
+
 export interface WorktreeInspection {
   readonly owned: boolean;
   readonly exists: boolean;
@@ -720,7 +738,11 @@ export interface WorktreeInspection {
   readonly untrackedCount: number;
   readonly unmergedCommitCount: number;
   readonly safeToRemove: boolean;
+  readonly inspectionFailed?: boolean;
   readonly warnings: readonly string[];
+  readonly bundleId?: string;
+  readonly looseBundleFiles?: readonly string[];
+  readonly members?: readonly WorktreeBundleMemberInspection[];
 }
 
 export function hasFolderGrant(
@@ -734,17 +756,45 @@ export function hasFolderGrant(
   );
 }
 
+export interface ThreadGitTargetOptions {
+  readonly environmentRevisionId?: string | undefined;
+  readonly rootId?: string | undefined;
+  readonly repositoryId?: string | undefined;
+  readonly bundleId?: string | undefined;
+}
+
+export function buildGitTargetKey(
+  threadId: string,
+  rootId?: string | null,
+): string {
+  const trimmed = rootId?.trim();
+  return trimmed ? `${threadId}::root::${trimmed}` : threadId;
+}
+
 export function hasCodePanelCapability(
   thread: ThreadSummary | null | undefined,
 ): boolean {
   if (!thread) return false;
-  if (thread.executionPolicy.capabilityProfile !== "code-execution") {
+  if (
+    thread.environmentKind === "workspace-only" ||
+    thread.executionPolicy.capabilityProfile === "business" ||
+    thread.environmentConfig["zeroPrimary"] === true
+  ) {
     return false;
   }
-  return (
-    thread.environmentKind === "git-worktree" ||
-    (thread.environmentKind === "granted-folder" &&
-      Boolean(thread.environmentConfig["isGitRepo"]))
+  if (thread.environmentKind === "git-worktree") {
+    return true;
+  }
+  if (thread.environmentKind !== "granted-folder") {
+    return false;
+  }
+  if (Boolean(thread.environmentConfig["isGitRepo"])) {
+    return true;
+  }
+  return (thread.environmentRoots ?? []).some(
+    (r) =>
+      (r.role === "primary" || r.role === "writable" || r.role === "nested") &&
+      (r.repoRootPath !== null || r.worktreePath !== null),
   );
 }
 

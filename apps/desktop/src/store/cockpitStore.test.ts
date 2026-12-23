@@ -2929,7 +2929,7 @@ describe("cockpitStore", () => {
     }
   });
 
-  it("Phase 5: hasCodePanelCapability is strictly gated to code-execution git-worktree or git granted-folder", () => {
+  it("Phase 5 / ADR 0101 §5: hasCodePanelCapability allows git-worktree and git-backed granted-folder across folder-read, folder-write, and code-execution while excluding workspace-only and non-git folders", () => {
     const base = makeThread();
     assert.equal(hasCodePanelCapability(base), false);
 
@@ -2938,14 +2938,14 @@ describe("cockpitStore", () => {
       environmentKind: "granted-folder",
       environmentConfig: { folderPath: "/repo", isGitRepo: true },
     });
-    assert.equal(hasCodePanelCapability(folderRead), false);
+    assert.equal(hasCodePanelCapability(folderRead), true);
 
     const folderWrite = makeThread({
       executionPolicy: { ...base.executionPolicy, capabilityProfile: "folder-write" },
       environmentKind: "granted-folder",
       environmentConfig: { folderPath: "/repo", isGitRepo: true },
     });
-    assert.equal(hasCodePanelCapability(folderWrite), false);
+    assert.equal(hasCodePanelCapability(folderWrite), true);
 
     const nonGitCode = makeThread({
       executionPolicy: { ...base.executionPolicy, capabilityProfile: "code-execution" },

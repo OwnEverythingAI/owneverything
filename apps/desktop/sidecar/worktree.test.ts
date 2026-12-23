@@ -8,10 +8,20 @@ import { getThreadGitDiff, getThreadGitStatus } from "./git-inspector.ts";
 import { PolicyError } from "./policy.ts";
 import {
   createGrantedWorktree,
+  deleteBranchIfAtSha,
+  deriveBundleMemberDirNames,
+  deriveReadableWorktreeBranchName,
+  inspectBundleLooseFiles,
+  inspectBundleLooseFilesDetailed,
   inspectGitRepository,
   inspectGrantedWorktree,
   removeGrantedWorktree,
+  resolveAvailableBranchNameAcrossRepos,
+  resolveGitCommitSha,
+  resolveManagedBundleMemberPath,
+  resolveManagedWorktreeBundleDir,
   resolveManagedWorktreePath,
+  verifyWorktreeDotGitPointer,
 } from "./worktree.ts";
 
 const tempDirs: string[] = [];
@@ -592,5 +602,218 @@ describe("worktree & repository containment", () => {
     });
     assert.equal(fs.existsSync(wt.worktreePath), false);
     assert.equal(fs.existsSync(path.join(appDataDir, "worktrees", "th-2")), false);
+  });
+
+  it("ADR 0101 Phase 3: separates worktree-bundles namespace from legacy worktrees, disambiguates member dirs case-insensitively, derives secret-safe branches, and verifies .git pointers", async () => {
+    const root = makeTempDir("wt-bundle-unit-");
+    const appDataDir = fs.realpathSync(makeTempDir("wt-bundle-app-"));
+    const repoA = initRepo(path.join(root, "AppCore"));
+    const repoB = initRepo(path.join(root, "appcore-alt"));
+
+    // Legacy worktree occupying worktrees/th-legacy does NOT collide with worktree-bundles/th-legacy/<bundleId>
+    const legacyDir = resolveManagedWorktreePath(appDataDir, "th-legacy");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, "legacy.txt"), "keep\n");
+
+    const bundleDir = resolveManagedWorktreeBundleDir(
+      appDataDir,
+      "th-legacy",
+      "wb-abc123456789",
+    );
+    assert.ok(bundleDir.includes(`${path.sep}worktree-bundles${path.sep}th-legacy${path.sep}wb-abc123456789`));
+    assert.equal(fs.existsSync(path.join(legacyDir, "legacy.txt")), true);
+
+    // Case-insensitive basename collision disambiguation
+    const dirMap = deriveBundleMemberDirNames([
+      { checkoutId: "chk_aaa111", canonicalPath: "/x/AppCore" },
+      { checkoutId: "chk_bbb222", canonicalPath: "/y/appcore" },
+      { checkoutId: "chk_ccc333", canonicalPath: "/z/Website" },
+    ]);
+    assert.notEqual(
+      dirMap.get("chk_aaa111")!.toLowerCase(),
+      dirMap.get("chk_bbb222")!.toLowerCase(),
+    );
+    assert.equal(dirMap.get("chk_ccc333"), "Website");
+
+    // Secret-safe branch derivation
+    const readable = deriveReadableWorktreeBranchName({
+      threadId: "th-secret-test-999",
+      promptText:
+        "Fix billing webhook using sk-live1234567890abcdef and ghp_superSecretToken123456 on https://secret.example/x",
+    });
+    assert.match(readable, /^oe\/fix-billing-webhook-[0-9a-f]{6}$/);
+    assert.doesNotMatch(readable, /sk-|ghp_|secret/i);
+
+    // Bare thread without prompt/custom title keeps deterministic oe/<threadId>
+    assert.equal(
+      deriveReadableWorktreeBranchName({ threadId: "th-wt-1" }),
+      "oe/th-wt-1",
+    );
+
+    // Cross-repo ref-prefix collision resolution (oe/fix/sub blocks oe/fix)
+    git(repoA, "checkout", "-b", "oe/fix/sub");
+    git(repoA, "checkout", "main");
+    git(repoB, "checkout", "-b", "oe/fix-2");
+    git(repoB, "checkout", "main");
+    const available = await resolveAvailableBranchNameAcrossRepos({
+      repoRoots: [fs.realpathSync(repoA), fs.realpathSync(repoB)],
+      preferredBranch: "oe/fix",
+      allowedRoots: [root],
+    });
+    assert.equal(available, "oe/fix-3");
+
+    // Create authorized bundle member worktree & verify .git pointer + loose files
+    fs.mkdirSync(bundleDir, { recursive: true });
+    const memberA = resolveManagedBundleMemberPath(bundleDir, "AppCore");
+    const createdA = await createGrantedWorktree({
+      repoDir: repoA,
+      worktreePath: memberA,
+      authorizedWorktreePath: memberA,
+      branchName: available,
+      appDataDir,
+      threadId: "th-legacy",
+      grantedFolders: [root],
+    });
+    const ptrOk = verifyWorktreeDotGitPointer(
+      createdA.worktreePath,
+      createdA.repoRoot,
+    );
+    assert.equal(ptrOk.ok, true);
+
+    // Loose file in bundle root is detected
+    fs.writeFileSync(path.join(bundleDir, "stray-notes.txt"), "stray\n");
+    assert.deepEqual(inspectBundleLooseFiles(bundleDir, ["AppCore"]), [
+      "stray-notes.txt",
+    ]);
+
+    // Tampered .git pointer escaping repoA/.git/worktrees is rejected
+    const origDotGit = fs.readFileSync(path.join(createdA.worktreePath, ".git"), "utf8");
+    fs.writeFileSync(path.join(createdA.worktreePath, ".git"), `gitdir: ${repoB}/.git\n`);
+    const ptrBad = verifyWorktreeDotGitPointer(
+      createdA.worktreePath,
+      createdA.repoRoot,
+    );
+    assert.equal(ptrBad.ok, false);
+    fs.writeFileSync(path.join(createdA.worktreePath, ".git"), origDotGit);
+
+    await removeGrantedWorktree({
+      repoDir: repoA,
+      worktreePath: createdA.worktreePath,
+      authorizedWorktreePath: createdA.worktreePath,
+      appDataDir,
+      threadId: "th-legacy",
+      grantedFolders: [root],
+      force: true,
+      skipPrune: true,
+    });
+  });
+
+  it("supports linked-worktree source repos, rejects cross-worktree metadata redirect and symlinks, and deletes branches atomically at expected SHA", async () => {
+    const root = makeTempDir("oe-wt-linked-");
+    const appDataDir = makeTempDir("oe-wt-linked-app-");
+    const mainRepo = path.join(root, "main-repo");
+    const linkedSource = path.join(root, "linked-source");
+    const wtA = path.join(root, "wt-a");
+    const wtB = path.join(root, "wt-b");
+    const symlinkWt = path.join(root, "wt-symlink");
+    const symlinkBundle = path.join(root, "bundle-symlink");
+    initRepo(mainRepo);
+
+    // 1. Source repo that is itself a linked worktree (.git is a file with commondir)
+    git(mainRepo, "worktree", "add", "-b", "source-branch", linkedSource);
+    const createdFromLinked = await createGrantedWorktree({
+      repoDir: linkedSource,
+      worktreePath: wtA,
+      branchName: "oe/from-linked",
+      appDataDir,
+      threadId: "th-linked",
+      grantedFolders: [root],
+    });
+    const ptrLinked = verifyWorktreeDotGitPointer(
+      createdFromLinked.worktreePath,
+      linkedSource,
+    );
+    assert.equal(ptrLinked.ok, true);
+
+    // 2. Cross-worktree metadata redirect (A's .git rewritten to point to B's metadata) MUST FAIL
+    const createdB = await createGrantedWorktree({
+      repoDir: mainRepo,
+      worktreePath: wtB,
+      branchName: "oe/sibling-b",
+      appDataDir,
+      threadId: "th-sibling",
+      grantedFolders: [root],
+    });
+    const origDotGitA = fs.readFileSync(path.join(wtA, ".git"), "utf8");
+    const dotGitB = fs.readFileSync(path.join(wtB, ".git"), "utf8");
+    fs.writeFileSync(path.join(wtA, ".git"), dotGitB, "utf8");
+    const ptrRedirected = verifyWorktreeDotGitPointer(wtA, mainRepo);
+    assert.equal(ptrRedirected.ok, false);
+    assert.match(ptrRedirected.reason, /different worktree/i);
+    fs.writeFileSync(path.join(wtA, ".git"), origDotGitA, "utf8");
+
+    // 3. Symlinked worktree directory MUST FAIL
+    fs.symlinkSync(wtA, symlinkWt);
+    const ptrSym = verifyWorktreeDotGitPointer(symlinkWt, mainRepo);
+    assert.equal(ptrSym.ok, false);
+
+    // 4. inspectBundleLooseFilesDetailed fails explicitly on symlinked bundle dir
+    fs.symlinkSync(mainRepo, symlinkBundle);
+    const looseSym = inspectBundleLooseFilesDetailed(symlinkBundle, ["app"]);
+    assert.equal(looseSym.ok, false);
+
+    // 5. deleteBranchIfAtSha refuses while checked out, refuses after commit advances, and deletes when SHA matches
+    const baseSha = await resolveGitCommitSha(mainRepo, "oe/sibling-b", [root]);
+    assert.ok(baseSha);
+    const stillCheckedOut = await deleteBranchIfAtSha({
+      repoDir: mainRepo,
+      branchName: "oe/sibling-b",
+      expectedSha: baseSha!,
+      grantedFolders: [root],
+    });
+    assert.equal(stillCheckedOut.deleted, false);
+    assert.equal(stillCheckedOut.reason, "branch_still_checked_out");
+
+    // Advance branch by 1 commit then remove worktree -> atomic update-ref -d MUST refuse stale SHA
+    fs.writeFileSync(path.join(wtB, "advance.txt"), "new commit\n");
+    git(wtB, "add", "advance.txt");
+    git(wtB, "commit", "-m", "advance");
+    await removeGrantedWorktree({
+      repoDir: mainRepo,
+      worktreePath: createdB.worktreePath,
+      appDataDir,
+      threadId: "th-sibling",
+      grantedFolders: [root],
+      force: true,
+      skipPrune: true,
+    });
+    const staleDelete = await deleteBranchIfAtSha({
+      repoDir: mainRepo,
+      branchName: "oe/sibling-b",
+      expectedSha: baseSha!,
+      grantedFolders: [root],
+    });
+    assert.equal(staleDelete.deleted, false);
+
+    // Matching new SHA deletes cleanly
+    const advancedSha = await resolveGitCommitSha(mainRepo, "oe/sibling-b", [root]);
+    assert.ok(advancedSha && advancedSha !== baseSha);
+    const cleanDelete = await deleteBranchIfAtSha({
+      repoDir: mainRepo,
+      branchName: "oe/sibling-b",
+      expectedSha: advancedSha!,
+      grantedFolders: [root],
+    });
+    assert.equal(cleanDelete.deleted, true);
+
+    await removeGrantedWorktree({
+      repoDir: mainRepo,
+      worktreePath: createdFromLinked.worktreePath,
+      appDataDir,
+      threadId: "th-linked",
+      grantedFolders: [root],
+      force: true,
+      skipPrune: true,
+    });
   });
 });

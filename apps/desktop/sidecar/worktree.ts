@@ -1,4 +1,5 @@
 import childProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -29,6 +30,7 @@ export interface WorktreeListEntry {
 export interface WorktreeRequest {
   readonly repoDir: string;
   readonly worktreePath?: string | undefined;
+  readonly authorizedWorktreePath?: string | undefined;
   readonly branchName?: string | undefined;
   readonly baseRef?: string | undefined;
   readonly appDataDir?: string | undefined;
@@ -50,6 +52,24 @@ export interface UnmergedCommitSummary {
   readonly subject: string;
 }
 
+export interface WorktreeBundleMemberInspection {
+  readonly memberId: string;
+  readonly repositoryId: string | null;
+  readonly memberDirName: string;
+  readonly repoRoot: string | null;
+  readonly worktreePath: string;
+  readonly branchName: string | null;
+  readonly owned: boolean;
+  readonly exists: boolean;
+  readonly dirtyCount: number;
+  readonly untrackedCount: number;
+  readonly unmergedCommitCount: number;
+  readonly unmergedCommits: readonly UnmergedCommitSummary[];
+  readonly safeToRemove: boolean;
+  readonly inspectionFailed?: boolean;
+  readonly warnings: readonly string[];
+}
+
 export interface WorktreeInspection {
   readonly owned: boolean;
   readonly exists: boolean;
@@ -63,11 +83,15 @@ export interface WorktreeInspection {
   readonly safeToRemove: boolean;
   readonly inspectionFailed?: boolean;
   readonly warnings: readonly string[];
+  readonly bundleId?: string;
+  readonly looseBundleFiles?: readonly string[];
+  readonly members?: readonly WorktreeBundleMemberInspection[];
 }
 
 export interface InspectWorktreeRequest {
   readonly repoDir: string;
   readonly worktreePath: string;
+  readonly authorizedWorktreePath?: string | undefined;
   readonly appDataDir?: string | undefined;
   readonly threadId?: string | undefined;
   readonly repositoryId?: string | undefined;
@@ -76,6 +100,7 @@ export interface InspectWorktreeRequest {
 
 export interface RemoveWorktreeRequest extends InspectWorktreeRequest {
   readonly force?: boolean | undefined;
+  readonly skipPrune?: boolean | undefined;
 }
 
 const SAFE_BRANCH_PATTERN = /^[a-zA-Z0-9._/-]{1,120}$/;
@@ -1304,7 +1329,19 @@ export async function createGrantedWorktree(
   let safeWorktreePath: string;
   if (req.worktreePath && req.worktreePath.trim().length > 0) {
     const trimmed = req.worktreePath.trim();
-    if (req.appDataDir && req.threadId) {
+    if (
+      req.authorizedWorktreePath &&
+      req.appDataDir &&
+      req.threadId &&
+      isAuthorizedBundleMemberPath(
+        trimmed,
+        req.authorizedWorktreePath,
+        req.appDataDir,
+        req.threadId,
+      )
+    ) {
+      safeWorktreePath = path.resolve(trimmed);
+    } else if (req.appDataDir && req.threadId) {
       const managed = resolveManagedWorktreePath(
         req.appDataDir,
         req.threadId,
@@ -1393,6 +1430,7 @@ function isAuthorizedWorktreeTarget(
   appDataDir?: string,
   threadId?: string,
   repositoryId?: string,
+  authorizedWorktreePath?: string,
 ): { authorized: boolean; exists: boolean; resolvedPath: string } {
   if (typeof worktreePath !== "string" || !worktreePath.trim() || worktreePath.includes("\0")) {
     return { authorized: false, exists: false, resolvedPath: "" };
@@ -1420,7 +1458,21 @@ function isAuthorizedWorktreeTarget(
     const childChecked = assertGrantedNewChildPath(resolvedPath, grantedFolders);
     return { authorized: true, exists: false, resolvedPath: childChecked };
   } catch {
-    // Check exact managed worktree path if supplied
+    // Check exact managed worktree path or registered bundle member path if supplied
+  }
+
+  if (
+    authorizedWorktreePath &&
+    appDataDir &&
+    threadId &&
+    isAuthorizedBundleMemberPath(
+      resolvedPath,
+      authorizedWorktreePath,
+      appDataDir,
+      threadId,
+    )
+  ) {
+    return { authorized: true, exists, resolvedPath };
   }
 
   if (appDataDir && threadId) {
@@ -1460,6 +1512,7 @@ export async function inspectGrantedWorktree(
     req.appDataDir,
     req.threadId,
     req.repositoryId,
+    req.authorizedWorktreePath,
   );
   if (!target.authorized) {
     return {
@@ -1519,6 +1572,28 @@ export async function inspectGrantedWorktree(
       safeToRemove: false,
       warnings: ["Target directory is not registered as a worktree of this repository"],
     };
+  }
+
+  if (target.exists) {
+    const ptrCheck = verifyWorktreeDotGitPointer(
+      req.worktreePath,
+      repoInfo.repoRoot,
+    );
+    if (!ptrCheck.ok) {
+      return {
+        owned: false,
+        exists: true,
+        repoRoot: repoInfo.repoRoot,
+        worktreePath: target.resolvedPath,
+        branchName: null,
+        dirtyCount: 0,
+        untrackedCount: 0,
+        unmergedCommitCount: 0,
+        unmergedCommits: [],
+        safeToRemove: false,
+        warnings: [ptrCheck.reason],
+      };
+    }
   }
 
   if (!target.exists) {
@@ -1703,13 +1778,23 @@ export async function removeGrantedWorktree(
         out.stderr || out.stdout || `git worktree remove failed (${out.code})`,
       );
     }
+  } else if (req.skipPrune) {
+    // Missing directory with skipPrune: deregister ONLY this specific worktree
+    // without running repository-wide `git worktree prune --expire=now`.
+    await runGitCommand(
+      inspection.repoRoot,
+      ["worktree", "remove", "--force", "--", inspection.worktreePath],
+      { allowedRoots: req.grantedFolders },
+    ).catch(() => undefined);
   }
 
-  await runGitCommand(
-    inspection.repoRoot,
-    ["worktree", "prune", "--expire=now"],
-    { allowedRoots: req.grantedFolders },
-  ).catch(() => undefined);
+  if (!req.skipPrune) {
+    await runGitCommand(
+      inspection.repoRoot,
+      ["worktree", "prune", "--expire=now"],
+      { allowedRoots: req.grantedFolders },
+    ).catch(() => undefined);
+  }
 
   if (req.appDataDir && req.threadId) {
     try {
@@ -1741,4 +1826,764 @@ export async function removeGrantedWorktree(
   }
 
   return inspection;
+}
+
+/**
+ * Atomically deletes `refs/heads/<branchName>` ONLY if the branch is not checked
+ * out in any registered worktree AND its current ref value matches `expectedSha`.
+ * Uses `git update-ref -d <ref> <oldoid>` so a concurrent commit cannot be lost.
+ */
+export async function deleteBranchIfAtSha(params: {
+  readonly repoDir: string;
+  readonly branchName: string;
+  readonly expectedSha: string;
+  readonly grantedFolders: readonly string[];
+}): Promise<{ readonly deleted: boolean; readonly reason?: string }> {
+  const safeBranch = validateBranchOrRef(params.branchName, "branchName");
+  const expectedSha = params.expectedSha.trim();
+  if (!/^[0-9a-f]{40}$/i.test(expectedSha)) {
+    return { deleted: false, reason: "invalid_expected_sha" };
+  }
+  const fullRef = `refs/heads/${safeBranch}`;
+  let registered: Awaited<ReturnType<typeof listRepositoryWorktrees>>;
+  try {
+    registered = await listRepositoryWorktrees(
+      params.repoDir,
+      params.grantedFolders,
+    );
+  } catch (err) {
+    return {
+      deleted: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (registered.some((entry) => entry.branchRef === fullRef)) {
+    return { deleted: false, reason: "branch_still_checked_out" };
+  }
+  const out = await runGitCommand(
+    params.repoDir,
+    ["update-ref", "-d", fullRef, expectedSha],
+    { allowedRoots: params.grantedFolders },
+  );
+  if (out.code !== 0) {
+    return {
+      deleted: false,
+      reason: out.stderr.trim() || out.stdout.trim() || `update-ref failed (${out.code})`,
+    };
+  }
+  return { deleted: true };
+}
+
+function resolveSourceRepoCommonGitDir(
+  realRepoRoot: string,
+): { readonly ok: true; readonly commonGitDir: string } | { readonly ok: false; readonly reason: string } {
+  const repoDotGit = path.join(realRepoRoot, ".git");
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(repoDotGit);
+  } catch {
+    return { ok: false, reason: "Source repository .git entry is missing" };
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, reason: "Source repository .git must not be a symlink" };
+  }
+  if (st.isDirectory()) {
+    try {
+      return { ok: true, commonGitDir: fs.realpathSync(repoDotGit) };
+    } catch {
+      return { ok: false, reason: "Unable to resolve source repository .git directory" };
+    }
+  }
+  if (st.isFile()) {
+    // Support source repositories that are themselves linked worktrees or submodules.
+    let raw: string;
+    try {
+      raw = fs.readFileSync(repoDotGit, "utf8");
+    } catch (err) {
+      return {
+        ok: false,
+        reason: `Unable to read source repository .git file: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    const match = /^\s*gitdir:\s*(.+?)\s*$/im.exec(raw);
+    if (!match || !match[1]) {
+      return { ok: false, reason: "Malformed source repository .git pointer file" };
+    }
+    let realSourceGitDir: string;
+    try {
+      realSourceGitDir = fs.realpathSync(path.resolve(realRepoRoot, match[1]));
+    } catch {
+      return { ok: false, reason: "Source repository .git pointer target does not exist" };
+    }
+    const commondirFile = path.join(realSourceGitDir, "commondir");
+    try {
+      const commondirStat = fs.lstatSync(commondirFile);
+      if (commondirStat.isSymbolicLink()) {
+        return { ok: false, reason: "Source repository commondir must not be a symlink" };
+      }
+      if (commondirStat.isFile()) {
+        const relCommon = fs.readFileSync(commondirFile, "utf8").trim();
+        if (!relCommon) {
+          return { ok: false, reason: "Empty commondir file in source repository metadata" };
+        }
+        return {
+          ok: true,
+          commonGitDir: fs.realpathSync(path.resolve(realSourceGitDir, relCommon)),
+        };
+      }
+    } catch {
+      // No commondir file -> sourceGitDir itself is the common git directory (e.g., submodule)
+    }
+    return { ok: true, commonGitDir: realSourceGitDir };
+  }
+  return { ok: false, reason: "Unsupported source repository .git file type" };
+}
+
+/**
+ * Verifies that a linked worktree directory is a non-symlink directory whose `.git`
+ * pointer is a regular (non-symlink) file pointing strictly inside the source
+ * repository's `<commonGitDir>/worktrees/` AND whose metadata `gitdir` backlink
+ * resolves strictly back to this exact worktree's `.git` file (ADR 0101 §4).
+ */
+export function verifyWorktreeDotGitPointer(
+  worktreePath: string,
+  repoRootPath: string,
+): { readonly ok: true; readonly gitDir: string } | { readonly ok: false; readonly reason: string } {
+  let wtStat: fs.Stats;
+  try {
+    wtStat = fs.lstatSync(worktreePath);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Worktree directory is missing or unreadable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) {
+    return {
+      ok: false,
+      reason: "Worktree directory must be a non-symlink directory",
+    };
+  }
+
+  let realWorktree: string;
+  let realRepoRoot: string;
+  try {
+    realWorktree = fs.realpathSync(worktreePath);
+    realRepoRoot = fs.realpathSync(repoRootPath);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Failed to resolve worktree or repository path: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const dotGitPath = path.join(realWorktree, ".git");
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(dotGitPath);
+  } catch {
+    return { ok: false, reason: "Worktree .git pointer file is missing" };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return {
+      ok: false,
+      reason: "Worktree .git must be a regular pointer file, not a symlink or directory",
+    };
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(dotGitPath, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Unable to read worktree .git pointer: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  const match = /^\s*gitdir:\s*(.+?)\s*$/im.exec(raw);
+  if (!match || !match[1]) {
+    return { ok: false, reason: "Malformed worktree .git pointer file" };
+  }
+  const candidateGitDir = path.resolve(realWorktree, match[1]);
+  let realGitDir: string;
+  try {
+    realGitDir = fs.realpathSync(candidateGitDir);
+  } catch {
+    return { ok: false, reason: "Worktree .git pointer target does not exist" };
+  }
+
+  const commonGitRes = resolveSourceRepoCommonGitDir(realRepoRoot);
+  if (!commonGitRes.ok) {
+    return commonGitRes;
+  }
+
+  const expectedWorktreesDir = path.join(commonGitRes.commonGitDir, "worktrees");
+  let realExpectedWorktreesDir: string;
+  try {
+    realExpectedWorktreesDir = fs.realpathSync(expectedWorktreesDir);
+  } catch {
+    return { ok: false, reason: "Repository .git/worktrees metadata directory is missing" };
+  }
+  if (
+    realGitDir === realExpectedWorktreesDir ||
+    !isPathContainedWithin(realGitDir, realExpectedWorktreesDir)
+  ) {
+    return {
+      ok: false,
+      reason: "Worktree .git pointer escapes the source repository's .git/worktrees directory",
+    };
+  }
+
+  // Verify the metadata directory's reverse `gitdir` backlink resolves strictly
+  // back to this exact worktree's `.git` pointer file so one worktree cannot
+  // redirect host Git operations to another worktree's index/metadata.
+  const backlinkFile = path.join(realGitDir, "gitdir");
+  let backlinkStat: fs.Stats;
+  try {
+    backlinkStat = fs.lstatSync(backlinkFile);
+  } catch {
+    return { ok: false, reason: "Worktree metadata gitdir backlink file is missing" };
+  }
+  if (backlinkStat.isSymbolicLink() || !backlinkStat.isFile()) {
+    return { ok: false, reason: "Worktree metadata gitdir backlink must be a regular file" };
+  }
+  let backlinkRaw: string;
+  try {
+    backlinkRaw = fs.readFileSync(backlinkFile, "utf8").trim();
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Unable to read worktree metadata gitdir backlink: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!backlinkRaw) {
+    return { ok: false, reason: "Worktree metadata gitdir backlink is empty" };
+  }
+  let realBacklink: string;
+  let realDotGit: string;
+  try {
+    realBacklink = fs.realpathSync(path.resolve(realGitDir, backlinkRaw));
+    realDotGit = fs.realpathSync(dotGitPath);
+  } catch {
+    return { ok: false, reason: "Worktree metadata gitdir backlink target does not exist" };
+  }
+  if (realBacklink !== realDotGit) {
+    return {
+      ok: false,
+      reason: "Worktree .git pointer redirects to metadata belonging to a different worktree",
+    };
+  }
+
+  return { ok: true, gitDir: realGitDir };
+}
+
+const RESERVED_BUNDLE_MEMBER_NAMES = new Set([
+  ".",
+  "..",
+  ".git",
+  "con",
+  "prn",
+  "aux",
+  "nul",
+  "com1",
+  "com2",
+  "com3",
+  "com4",
+  "com5",
+  "com6",
+  "com7",
+  "com8",
+  "com9",
+  "lpt1",
+  "lpt2",
+  "lpt3",
+  "lpt4",
+  "lpt5",
+  "lpt6",
+  "lpt7",
+  "lpt8",
+  "lpt9",
+]);
+
+const SAFE_BUNDLE_MEMBER_PATTERN = /^[a-zA-Z0-9._-]+$/;
+const MAX_BUNDLE_MEMBER_DIR_LEN = 64;
+
+export function assertSafeBundleMemberDirName(name: string): string {
+  if (
+    typeof name !== "string" ||
+    name.length === 0 ||
+    name.length > MAX_BUNDLE_MEMBER_DIR_LEN ||
+    name.includes("\0") ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    name.startsWith(".") ||
+    RESERVED_BUNDLE_MEMBER_NAMES.has(name.toLowerCase()) ||
+    !SAFE_BUNDLE_MEMBER_PATTERN.test(name)
+  ) {
+    throw new PolicyError(
+      "INVALID_PATH",
+      `Invalid worktree bundle member directory name: "${String(name)}"`,
+    );
+  }
+  return name;
+}
+
+/**
+ * Resolves and ensures `<realAppDataDir>/worktree-bundles`, strictly separate
+ * from legacy `<realAppDataDir>/worktrees/<threadId>` checkouts (ADR 0101 §1).
+ */
+export function resolveManagedWorktreeBundlesRoot(
+  appDataDir: string,
+  createIfMissing = true,
+): string {
+  if (
+    typeof appDataDir !== "string" ||
+    !appDataDir.trim() ||
+    appDataDir.includes("\0")
+  ) {
+    throw new PolicyError(
+      "INVALID_PATH",
+      "appDataDir is required for managed worktree bundles",
+    );
+  }
+  const realAppData = fs.realpathSync(path.resolve(appDataDir));
+  const bundlesRoot = path.join(realAppData, "worktree-bundles");
+  if (fs.existsSync(bundlesRoot)) {
+    const st = fs.lstatSync(bundlesRoot);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        "Managed worktree-bundles directory must be a non-symlink directory",
+      );
+    }
+  } else if (createIfMissing) {
+    fs.mkdirSync(bundlesRoot, { recursive: true, mode: 0o700 });
+  } else {
+    return bundlesRoot;
+  }
+  if (createIfMissing && process.platform !== "win32") {
+    try {
+      fs.chmodSync(bundlesRoot, 0o700);
+    } catch {
+      // ignore if unsupported
+    }
+  }
+  return fs.realpathSync(bundlesRoot);
+}
+
+/**
+ * Resolves `<realAppDataDir>/worktree-bundles/<safeThreadId>/<safeBundleId>`.
+ */
+export function resolveManagedWorktreeBundleDir(
+  appDataDir: string,
+  threadId: string,
+  bundleId: string,
+  createParentIfMissing = true,
+): string {
+  const safeThreadId = assertSafeWorktreeSegment(threadId, "threadId");
+  const safeBundleId = assertSafeWorktreeSegment(bundleId, "bundleId");
+  const bundlesRoot = resolveManagedWorktreeBundlesRoot(
+    appDataDir,
+    createParentIfMissing,
+  );
+  const threadDir = path.join(bundlesRoot, safeThreadId);
+  if (fs.existsSync(threadDir)) {
+    const st = fs.lstatSync(threadDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        "Thread worktree-bundles directory must be a non-symlink directory",
+      );
+    }
+  } else if (createParentIfMissing) {
+    fs.mkdirSync(threadDir, { recursive: true, mode: 0o700 });
+  }
+  const realThreadDir = fs.existsSync(threadDir)
+    ? fs.realpathSync(threadDir)
+    : threadDir;
+  const bundleDir = path.join(realThreadDir, safeBundleId);
+  if (
+    path.dirname(bundleDir) !== realThreadDir ||
+    !isPathContainedWithin(bundleDir, bundlesRoot)
+  ) {
+    throw new PolicyError(
+      "SYMLINK_ESCAPE",
+      "Managed worktree bundle path escapes worktree-bundles root",
+    );
+  }
+  if (fs.existsSync(bundleDir)) {
+    const st = fs.lstatSync(bundleDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        "Managed worktree bundle directory must be a non-symlink directory",
+      );
+    }
+  }
+  return bundleDir;
+}
+
+export function resolveManagedBundleMemberPath(
+  bundleDir: string,
+  memberDirName: string,
+): string {
+  const safeMember = assertSafeBundleMemberDirName(memberDirName);
+  const memberPath = path.join(bundleDir, safeMember);
+  if (path.dirname(memberPath) !== bundleDir) {
+    throw new PolicyError(
+      "SYMLINK_ESCAPE",
+      "Bundle member path escapes bundle directory",
+    );
+  }
+  return memberPath;
+}
+
+export function isAuthorizedBundleMemberPath(
+  candidatePath: string,
+  authorizedPath: string,
+  appDataDir: string,
+  threadId: string,
+): boolean {
+  try {
+    const safeThreadId = assertSafeWorktreeSegment(threadId, "threadId");
+    const bundlesRoot = resolveManagedWorktreeBundlesRoot(appDataDir, false);
+    const expectedThreadBundlesPrefix = path.join(bundlesRoot, safeThreadId);
+    const resolvedCandidate = fs.existsSync(candidatePath)
+      ? fs.realpathSync(candidatePath)
+      : path.resolve(candidatePath);
+    const resolvedAuthorized = fs.existsSync(authorizedPath)
+      ? fs.realpathSync(authorizedPath)
+      : path.resolve(authorizedPath);
+    if (resolvedCandidate !== resolvedAuthorized) {
+      return false;
+    }
+    if (!isPathContainedWithin(resolvedCandidate, expectedThreadBundlesPrefix)) {
+      return false;
+    }
+    // Must be at depth 2 below <bundlesRoot>/<threadId>: <bundleId>/<memberDirName>
+    const rel = path.relative(expectedThreadBundlesPrefix, resolvedCandidate);
+    const parts = rel.split(path.sep).filter(Boolean);
+    if (parts.length !== 2) {
+      return false;
+    }
+    assertSafeWorktreeSegment(parts[0]!, "bundleId");
+    assertSafeBundleMemberDirName(parts[1]!);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Derives collision-free, case-insensitively unique member directory names from
+ * each checkout's on-disk directory basename (preserving relative `../sibling`
+ * paths across repositories in a coordinated bundle).
+ */
+export function deriveBundleMemberDirNames(
+  members: readonly {
+    readonly checkoutId: string;
+    readonly canonicalPath: string;
+  }[],
+): Map<string, string> {
+  const sanitizeBase = (rawPath: string): string => {
+    const rawBase = path.basename(rawPath).trim();
+    const cleaned = rawBase
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^\.+/, "")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+    const candidate = cleaned.slice(0, MAX_BUNDLE_MEMBER_DIR_LEN);
+    if (
+      !candidate ||
+      RESERVED_BUNDLE_MEMBER_NAMES.has(candidate.toLowerCase())
+    ) {
+      return "repo";
+    }
+    return candidate;
+  };
+
+  const baseCounts = new Map<string, number>();
+  const initialBases = members.map((m) => {
+    const base = sanitizeBase(m.canonicalPath);
+    const lower = base.toLowerCase();
+    baseCounts.set(lower, (baseCounts.get(lower) ?? 0) + 1);
+    return { checkoutId: m.checkoutId, base, lower };
+  });
+
+  const usedLower = new Set<string>();
+  const out = new Map<string, string>();
+  for (const item of initialBases) {
+    let chosen = item.base;
+    if ((baseCounts.get(item.lower) ?? 0) > 1 || usedLower.has(item.lower)) {
+      const shortId = item.checkoutId
+        .replace(/[^a-zA-Z0-9]/g, "")
+        .slice(-6)
+        .toLowerCase() || "1";
+      const maxBaseLen = MAX_BUNDLE_MEMBER_DIR_LEN - shortId.length - 1;
+      const truncated = item.base.slice(0, Math.max(1, maxBaseLen)).replace(/-+$/, "");
+      chosen = `${truncated}-${shortId}`;
+      let suffix = 2;
+      while (usedLower.has(chosen.toLowerCase())) {
+        const extra = `-${suffix}`;
+        chosen = `${truncated.slice(0, Math.max(1, maxBaseLen - extra.length))}-${shortId}${extra}`;
+        suffix += 1;
+      }
+    }
+    assertSafeBundleMemberDirName(chosen);
+    usedLower.add(chosen.toLowerCase());
+    out.set(item.checkoutId, chosen);
+  }
+  return out;
+}
+
+/**
+ * Inspects `<bundleDir>` for any loose files or directories sitting outside
+ * the known managed worktree member directories, returning explicit failure
+ * when the directory is a symlink, wrong type, or unreadable.
+ */
+export function inspectBundleLooseFilesDetailed(
+  bundleDir: string,
+  memberDirNames: readonly string[],
+):
+  | { readonly ok: true; readonly files: string[] }
+  | { readonly ok: false; readonly reason: string } {
+  if (!fs.existsSync(bundleDir)) {
+    return { ok: true, files: [] };
+  }
+  try {
+    const st = fs.lstatSync(bundleDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return {
+        ok: false,
+        reason: "Managed worktree bundle directory is a symlink or not a directory",
+      };
+    }
+    const isCaseInsensitiveFs =
+      process.platform === "darwin" || process.platform === "win32";
+    const expectedExact = new Set(memberDirNames);
+    const expectedLower = new Set(memberDirNames.map((n) => n.toLowerCase()));
+    const entries = fs.readdirSync(bundleDir);
+    const files = entries
+      .filter((name) =>
+        isCaseInsensitiveFs
+          ? !expectedLower.has(name.toLowerCase())
+          : !expectedExact.has(name),
+      )
+      .sort((a, b) => a.localeCompare(b));
+    return { ok: true, files };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Unable to inspect bundle root directory: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function inspectBundleLooseFiles(
+  bundleDir: string,
+  memberDirNames: readonly string[],
+): string[] {
+  const res = inspectBundleLooseFilesDetailed(bundleDir, memberDirNames);
+  return res.ok ? res.files : [];
+}
+
+const BRANCH_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "and",
+  "or",
+  "for",
+  "to",
+  "of",
+  "in",
+  "on",
+  "at",
+  "by",
+  "with",
+  "from",
+  "into",
+  "this",
+  "that",
+  "please",
+  "can",
+  "you",
+  "help",
+  "me",
+  "we",
+  "need",
+  "want",
+  "make",
+  "let",
+  "lets",
+  "using",
+]);
+
+function looksSecretLikeToken(raw: string): boolean {
+  if (raw.length >= 20) return true;
+  if (/^(sk-|pk_|ghp_|gho_|ghu_|ghs_|github_pat_|oe_|xox[baprs]-|akia|eyj)/i.test(raw)) {
+    return true;
+  }
+  if (/^[0-9a-f]{12,}$/i.test(raw)) return true;
+  if (raw.includes("://") || raw.includes("@") || raw.includes("=")) return true;
+  const hasUpper = /[A-Z]/.test(raw);
+  const hasLower = /[a-z]/.test(raw);
+  const hasDigit = /[0-9]/.test(raw);
+  if (raw.length >= 10 && hasUpper && hasLower && hasDigit) return true;
+  return false;
+}
+
+/**
+ * Derives a readable, secret-safe Git branch name from prompt/title text with
+ * a stable hash suffix of the full threadId, validated through `validateBranchOrRef`.
+ * Falls back to `oe/<threadId>` when no prompt or custom title is given so
+ * existing callers that create bare threads keep deterministic names.
+ */
+export function deriveReadableWorktreeBranchName(params: {
+  readonly threadId: string;
+  readonly promptText?: string | null | undefined;
+  readonly title?: string | null | undefined;
+}): string {
+  const source =
+    (typeof params.promptText === "string" && params.promptText.trim()) ||
+    (typeof params.title === "string" &&
+      params.title.trim() &&
+      params.title.trim().toLowerCase() !== "new thread" &&
+      params.title.trim()) ||
+    "";
+  if (!source) {
+    const legacyCandidate = `oe/${params.threadId}`;
+    try {
+      return validateBranchOrRef(legacyCandidate, "branchName");
+    } catch {
+      const hash = createHash("sha256")
+        .update(params.threadId)
+        .digest("hex")
+        .slice(0, 8);
+      return validateBranchOrRef(`oe/thread-${hash}`, "branchName");
+    }
+  }
+
+  const rawTokens = source
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const words: string[] = [];
+  for (const rawTok of rawTokens) {
+    if (looksSecretLikeToken(rawTok)) continue;
+    for (const part of rawTok.split(/[/\\,;:()[\]{}"'<>|!?]+/).filter(Boolean)) {
+      if (looksSecretLikeToken(part)) continue;
+      const cleaned = part.toLowerCase().replace(/[^a-z0-9]+/g, "");
+      if (cleaned.length < 2 || cleaned.length > 16) continue;
+      if (BRANCH_STOP_WORDS.has(cleaned)) continue;
+      words.push(cleaned);
+      if (words.length >= 4) break;
+    }
+    if (words.length >= 4) break;
+  }
+
+  const hashSuffix = createHash("sha256")
+    .update(params.threadId)
+    .digest("hex")
+    .slice(0, 6);
+  const rawSlug = words.join("-").slice(0, 36).replace(/-+$/g, "");
+  const candidate = rawSlug
+    ? `oe/${rawSlug}-${hashSuffix}`
+    : `oe/work-${hashSuffix}`;
+  return validateBranchOrRef(candidate, "branchName");
+}
+
+export async function resolveGitCommitSha(
+  repoRoot: string,
+  ref: string,
+  allowedRoots: readonly string[],
+): Promise<string | null> {
+  const out = await runGitCommand(
+    repoRoot,
+    ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+    { allowedRoots },
+  );
+  if (out.code !== 0) return null;
+  const sha = out.stdout.trim();
+  return sha || null;
+}
+
+export async function resolveGitBranchHeadSha(
+  repoRoot: string,
+  branchName: string,
+  allowedRoots: readonly string[],
+): Promise<string | null> {
+  const out = await runGitCommand(
+    repoRoot,
+    ["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`],
+    { allowedRoots },
+  );
+  if (out.code !== 0) return null;
+  const sha = out.stdout.trim();
+  return sha || null;
+}
+
+/**
+ * Checks whether `branchName` collides with any existing local branch OR any
+ * ref-prefix (`foo` vs `foo/bar`) in a repository.
+ */
+async function branchCollidesInRepo(
+  repoRoot: string,
+  branchName: string,
+  allowedRoots: readonly string[],
+): Promise<boolean> {
+  const out = await runGitCommand(
+    repoRoot,
+    ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    { allowedRoots },
+  );
+  if (out.code !== 0) return false;
+  const existing = out.stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const ref of existing) {
+    if (
+      ref === branchName ||
+      ref.startsWith(`${branchName}/`) ||
+      branchName.startsWith(`${ref}/`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves a branch name free of exact or ref-prefix collisions across ALL
+ * repositories in a coordinated worktree bundle.
+ */
+export async function resolveAvailableBranchNameAcrossRepos(params: {
+  readonly repoRoots: readonly string[];
+  readonly preferredBranch: string;
+  readonly allowedRoots: readonly string[];
+}): Promise<string> {
+  const base = validateBranchOrRef(params.preferredBranch, "branchName");
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    const candidate =
+      attempt === 0
+        ? base
+        : validateBranchOrRef(`${base}-${attempt + 1}`, "branchName");
+    let collided = false;
+    for (const repoRoot of params.repoRoots) {
+      if (await branchCollidesInRepo(repoRoot, candidate, params.allowedRoots)) {
+        collided = true;
+        break;
+      }
+    }
+    if (!collided) {
+      return candidate;
+    }
+  }
+  throw new PolicyError(
+    "CONFLICT",
+    `Unable to find an unused branch name derived from "${base}" across bundle repositories`,
+  );
 }

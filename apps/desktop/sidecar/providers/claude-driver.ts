@@ -32,6 +32,8 @@ import {
   isPathContainedWithin,
   isPathInsideDotGit,
   isSemverAtLeast,
+  isTargetContainedInAllowedRoots,
+  isTargetInsideAnyDotGit,
   parseSemver,
   prepareHostReadAttachments,
   resolveThreadAttachmentsRoot,
@@ -602,10 +604,13 @@ function isReadOnlyFolderToolContained(
   input: Record<string, unknown>,
   options: Parameters<CanUseTool>[2],
   cwd: string,
+  allowedReadRoots?: readonly string[],
 ): boolean {
   if (options.blockedPath) {
     return false;
   }
+  const effectiveReadRoots =
+    allowedReadRoots && allowedReadRoots.length > 0 ? allowedReadRoots : [cwd];
   if (toolName === "Read") {
     const target =
       typeof input["file_path"] === "string"
@@ -614,7 +619,7 @@ function isReadOnlyFolderToolContained(
           ? input["path"]
           : null;
     if (!target) return false;
-    return isPathContainedWithin(target, cwd);
+    return isTargetContainedInAllowedRoots(target, cwd, effectiveReadRoots);
   }
   if (toolName === "Glob" || toolName === "Grep") {
     if (!isPatternSafeForFolderScope(input["pattern"])) {
@@ -625,7 +630,7 @@ function isReadOnlyFolderToolContained(
       return true;
     }
     if (typeof targetPath !== "string") return false;
-    return isPathContainedWithin(targetPath, cwd);
+    return isTargetContainedInAllowedRoots(targetPath, cwd, effectiveReadRoots);
   }
   return false;
 }
@@ -645,22 +650,29 @@ function isWriteFolderToolContained(
   input: Record<string, unknown>,
   options: Parameters<CanUseTool>[2],
   cwd: string,
+  allowedWriteRoots?: readonly string[],
 ): boolean {
   if (options.blockedPath || !CLAUDE_FOLDER_WRITE_TOOLS.has(toolName)) {
     return false;
   }
   const target = extractToolFilePath(input);
   if (!target) return false;
-  if (isPathInsideDotGit(target, cwd)) {
+  const effectiveWriteRoots =
+    allowedWriteRoots && allowedWriteRoots.length > 0
+      ? allowedWriteRoots
+      : [cwd];
+  if (isTargetInsideAnyDotGit(target, cwd, effectiveWriteRoots)) {
     return false;
   }
-  return isPathContainedWithin(target, cwd);
+  return isTargetContainedInAllowedRoots(target, cwd, effectiveWriteRoots);
 }
 
 export async function evaluateClaudeCanUseTool(params: {
   readonly capabilityProfile: CapabilityProfile;
   readonly localApprovalMode?: LocalApprovalMode;
   readonly cwd: string;
+  readonly writableRoots?: readonly string[];
+  readonly readableRoots?: readonly string[];
   readonly toolName: string;
   readonly input: Record<string, unknown>;
   readonly options: Parameters<CanUseTool>[2];
@@ -676,6 +688,14 @@ export async function evaluateClaudeCanUseTool(params: {
   ) => Promise<DriverInteractionResolution>;
 }): Promise<PermissionResult> {
   const { capabilityProfile, cwd, toolName, input, options } = params;
+  const allowedWriteRoots =
+    params.writableRoots && params.writableRoots.length > 0
+      ? params.writableRoots
+      : [cwd];
+  const allowedReadRoots =
+    params.readableRoots && params.readableRoots.length > 0
+      ? Array.from(new Set([...allowedWriteRoots, ...params.readableRoots]))
+      : allowedWriteRoots;
   const hasMcpServer = params.hasMcpServer ?? true;
   const mode = params.localApprovalMode ?? "standard";
 
@@ -692,7 +712,15 @@ export async function evaluateClaudeCanUseTool(params: {
   }
 
   if (capabilityProfile === "folder-read") {
-    if (isReadOnlyFolderToolContained(toolName, input, options, cwd)) {
+    if (
+      isReadOnlyFolderToolContained(
+        toolName,
+        input,
+        options,
+        cwd,
+        allowedReadRoots,
+      )
+    ) {
       return { behavior: "allow", toolUseID: options.toolUseID };
     }
     return {
@@ -702,13 +730,27 @@ export async function evaluateClaudeCanUseTool(params: {
     };
   }
 
-  if (isReadOnlyFolderToolContained(toolName, input, options, cwd)) {
+  if (
+    isReadOnlyFolderToolContained(
+      toolName,
+      input,
+      options,
+      cwd,
+      allowedReadRoots,
+    )
+  ) {
     return { behavior: "allow", toolUseID: options.toolUseID };
   }
 
   if (
     capabilityProfile === "folder-write" &&
-    !isWriteFolderToolContained(toolName, input, options, cwd)
+    !isWriteFolderToolContained(
+      toolName,
+      input,
+      options,
+      cwd,
+      allowedWriteRoots,
+    )
   ) {
     return {
       behavior: "deny",
@@ -731,7 +773,13 @@ export async function evaluateClaudeCanUseTool(params: {
   if (
     capabilityProfile === "code-execution" &&
     CLAUDE_FOLDER_WRITE_TOOLS.has(toolName) &&
-    !isWriteFolderToolContained(toolName, input, options, cwd)
+    !isWriteFolderToolContained(
+      toolName,
+      input,
+      options,
+      cwd,
+      allowedWriteRoots,
+    )
   ) {
     return {
       behavior: "deny",
@@ -742,7 +790,13 @@ export async function evaluateClaudeCanUseTool(params: {
 
   if (
     CLAUDE_FOLDER_WRITE_TOOLS.has(toolName) &&
-    isWriteFolderToolContained(toolName, input, options, cwd) &&
+    isWriteFolderToolContained(
+      toolName,
+      input,
+      options,
+      cwd,
+      allowedWriteRoots,
+    ) &&
     (mode === "accept-edits" ||
       (capabilityProfile === "code-execution" && mode === "full-access") ||
       params.sessionApprovedEditTools?.has(toolName))
@@ -810,7 +864,13 @@ export async function evaluateClaudeCanUseTool(params: {
     if (res.input?.["scope"] === "session") {
       if (
         CLAUDE_FOLDER_WRITE_TOOLS.has(toolName) &&
-        isWriteFolderToolContained(toolName, input, options, cwd)
+        isWriteFolderToolContained(
+          toolName,
+          input,
+          options,
+          cwd,
+          allowedWriteRoots,
+        )
       ) {
         params.sessionApprovedEditTools?.add(toolName);
       }
@@ -1050,7 +1110,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
       ],
       supportedApprovalModes: ["standard", "accept-edits", "full-access"],
       supportsReferenceRepos: true,
-      maxWritableRoots: 1,
+      maxWritableRoots: 10,
+      supportsAdditionalWritableRoots: true,
       referenceIsolation: "host-mediated",
       shellSandboxEnforced: false,
       streaming: true,
@@ -1971,6 +2032,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
         capabilityProfile: params.capabilityProfile,
         localApprovalMode: activeTurn?.localApprovalMode ?? "standard",
         cwd: params.cwd,
+        ...(params.writableRoots ? { writableRoots: params.writableRoots } : {}),
+        ...(params.readableRoots ? { readableRoots: params.readableRoots } : {}),
         toolName,
         input,
         options,
@@ -2350,8 +2413,24 @@ export class ClaudeCodeDriver implements ProviderDriver {
         hasMcpServer,
       );
 
+      const resolvedCwd = path.resolve(params.cwd);
+      const extraClaudeDirs = Array.from(
+        new Set([
+          ...(params.writableRoots ?? []),
+          ...(params.readableRoots ?? []),
+        ]),
+      ).filter(
+        (dir) =>
+          typeof dir === "string" &&
+          dir.trim().length > 0 &&
+          !isPathContainedWithin(path.resolve(dir), resolvedCwd),
+      );
+
       const sdkOptions: ClaudeSdkOptions = {
         cwd: params.cwd,
+        ...(extraClaudeDirs.length > 0
+          ? { additionalDirectories: extraClaudeDirs }
+          : {}),
         pathToClaudeCodeExecutable: binaryPath,
         ...profileOpts,
         ...(remoteSessionId ? { resume: remoteSessionId } : {}),

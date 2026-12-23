@@ -7,6 +7,7 @@ import { afterEach, describe, it } from "node:test";
 import { PolicyError } from "./policy.ts";
 import {
   deriveShortTag,
+  discoverNestedGitRepositories,
   normalizeGitRemoteUrl,
   registerLocalRepository,
   validateCheckoutState,
@@ -317,6 +318,84 @@ describe("repo-registry", () => {
         grantedFolders: [grantRoot],
       });
       assert.equal(missingState.validationState, "missing");
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("discovers depth-1 nested git repos while skipping linked worktrees, escaping .git pointers, tombstones, and preserving user-registered autoDiscovered=false", async () => {
+    const tmp = makeTempDir("oe-rr-nested-");
+    const grantRoot = fs.realpathSync(tmp);
+    const parentDir = path.join(grantRoot, "OwnEverything");
+    const childA = path.join(parentDir, "repo-a");
+    const childB = path.join(parentDir, "repo-b");
+    const childEscaping = path.join(parentDir, "repo-escaping");
+    const childWorktree = path.join(parentDir, "repo-wt");
+    const childMultiRemote = path.join(parentDir, "repo-multi");
+    fs.mkdirSync(childA, { recursive: true });
+    fs.mkdirSync(childB, { recursive: true });
+    fs.mkdirSync(childEscaping, { recursive: true });
+    fs.mkdirSync(childMultiRemote, { recursive: true });
+
+    for (const dir of [childA, childB, childMultiRemote]) {
+      git(dir, "init", "-b", "main");
+      fs.writeFileSync(path.join(dir, "README.md"), "hello\n");
+      git(dir, "add", "README.md");
+      git(dir, "commit", "-m", "init");
+    }
+    git(childA, "remote", "add", "origin", "https://github.com/acme/repo-a.git");
+    git(childMultiRemote, "remote", "add", "origin", "https://github.com/acme/one.git");
+    git(childMultiRemote, "remote", "add", "upstream", "https://github.com/acme/two.git");
+
+    // Linked worktree under parent should be skipped cleanly
+    git(childA, "worktree", "add", "-b", "wt-branch", childWorktree);
+    // Escaping .git pointer file should be skipped & classified as escaping
+    fs.writeFileSync(path.join(childEscaping, ".git"), "gitdir: /tmp/nonexistent-outside-git\n");
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(tmp, "threads.sqlite"),
+    });
+    try {
+      // Pre-register childA manually so autoDiscovered=false is preserved
+      const manual = await registerLocalRepository({
+        store,
+        workspaceConnectionId: "local",
+        memberId: "m1",
+        grantedFolders: [grantRoot],
+        folderPath: childA,
+      });
+      assert.equal(manual.checkout?.autoDiscovered, false);
+
+      // Add exclusion tombstone for childB
+      await store.addParentFolderExclusion({
+        workspaceConnectionId: "local",
+        memberId: "m1",
+        parentCanonicalPath: parentDir,
+        childCanonicalPath: childB,
+      });
+
+      const res = await discoverNestedGitRepositories({
+        store,
+        workspaceConnectionId: "local",
+        memberId: "m1",
+        parentFolderPath: parentDir,
+        grantedFolders: [grantRoot],
+      });
+
+      const discoveredPaths = res.discovered.map((d) => d.checkout.canonicalPath).sort();
+      assert.deepEqual(discoveredPaths, [childA, childMultiRemote].sort());
+      assert.deepEqual(res.skippedExcluded, [childB]);
+      assert.deepEqual(res.skippedLinkedWorktrees, [childWorktree]);
+      assert.deepEqual(res.skippedEscapingGit, [childEscaping]);
+
+      const discoveredA = res.discovered.find((d) => d.checkout.canonicalPath === childA);
+      assert.equal(discoveredA?.checkout.autoDiscovered, false);
+      const discoveredMulti = res.discovered.find(
+        (d) => d.checkout.canonicalPath === childMultiRemote,
+      );
+      assert.equal(discoveredMulti?.checkout.autoDiscovered, true);
+      // Ambiguous multi-remote child does not auto-bind normalizedRemoteUrl
+      assert.equal(discoveredMulti?.repository.normalizedRemoteUrl, null);
     } finally {
       await store.close();
     }

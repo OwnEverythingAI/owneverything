@@ -31,6 +31,8 @@ import {
   isPathContainedWithin,
   isPathInsideDotGit,
   isSemverAtLeast,
+  isTargetContainedInAllowedRoots,
+  isTargetInsideAnyDotGit,
   parseSemver,
   prepareHostReadAttachments,
   resolveThreadAttachmentsRoot,
@@ -380,7 +382,10 @@ export type StartGeminiAcpSessionParams = StartDriverSessionParams & {
   readonly fallbackHistorySummary?: string | null;
 };
 
-type AcpDriverErrorCode = DriverErrorCode | "RESUME_FAILED";
+type AcpDriverErrorCode =
+  | DriverErrorCode
+  | "RESUME_FAILED"
+  | "MULTI_ROOT_REQUIRES_WORKTREE";
 
 function makeDriverError(
   code: AcpDriverErrorCode,
@@ -590,20 +595,29 @@ function asRecord(value: unknown): Record<string, unknown> {
 function areToolLocationsContained(
   req: RequestPermissionRequest,
   cwd: string,
+  allowedRoots?: readonly string[],
 ): boolean {
   const locations = req.toolCall?.locations ?? [];
   if (locations.length === 0) {
     return false;
   }
+  const effectiveRoots =
+    allowedRoots && allowedRoots.length > 0 ? allowedRoots : [cwd];
   for (const loc of locations) {
-    if (typeof loc.path !== "string" || !isPathContainedWithin(loc.path, cwd)) {
+    if (
+      typeof loc.path !== "string" ||
+      !isTargetContainedInAllowedRoots(loc.path, cwd, effectiveRoots)
+    ) {
       return false;
     }
   }
   const rawInput = asRecord(req.toolCall?.rawInput);
   for (const key of RAW_INPUT_PATH_KEYS) {
     const val = rawInput[key];
-    if (typeof val === "string" && !isPathContainedWithin(val, cwd)) {
+    if (
+      typeof val === "string" &&
+      !isTargetContainedInAllowedRoots(val, cwd, effectiveRoots)
+    ) {
       return false;
     }
   }
@@ -613,17 +627,26 @@ function areToolLocationsContained(
 function hasDotGitToolLocation(
   req: RequestPermissionRequest,
   cwd: string,
+  allowedRoots?: readonly string[],
 ): boolean {
+  const effectiveRoots =
+    allowedRoots && allowedRoots.length > 0 ? allowedRoots : [cwd];
   const locations = req.toolCall?.locations ?? [];
   for (const loc of locations) {
-    if (typeof loc.path === "string" && isPathInsideDotGit(loc.path, cwd)) {
+    if (
+      typeof loc.path === "string" &&
+      isTargetInsideAnyDotGit(loc.path, cwd, effectiveRoots)
+    ) {
       return true;
     }
   }
   const rawInput = asRecord(req.toolCall?.rawInput);
   for (const key of RAW_INPUT_PATH_KEYS) {
     const val = rawInput[key];
-    if (typeof val === "string" && isPathInsideDotGit(val, cwd)) {
+    if (
+      typeof val === "string" &&
+      isTargetInsideAnyDotGit(val, cwd, effectiveRoots)
+    ) {
       return true;
     }
   }
@@ -810,7 +833,7 @@ function signalProcessGroup(
 }
 
 export class GeminiAcpDriver implements ProviderDriver {
-  readonly capabilities: DriverCapabilities;
+  #capabilities: DriverCapabilities;
   readonly #kind: GeminiAcpBackendKind;
   readonly #processLedger?: ProcessLedger | undefined;
   readonly #sessionPool?: SessionPool | undefined;
@@ -832,7 +855,7 @@ export class GeminiAcpDriver implements ProviderDriver {
   constructor(options: GeminiAcpDriverOptions = {}) {
     const kind: GeminiAcpBackendKind = options.kind ?? "agy";
     this.#kind = kind;
-    this.capabilities = {
+    this.#capabilities = {
       id: kind,
       displayName: kind === "agy" ? "Antigravity (agy)" : "Gemini CLI",
       // Fail-closed per ADR 0092 & ADR 0099:
@@ -853,6 +876,7 @@ export class GeminiAcpDriver implements ProviderDriver {
       supportedApprovalModes: ["standard", "accept-edits", "full-access"],
       supportsReferenceRepos: true,
       maxWritableRoots: 1,
+      supportsAdditionalWritableRoots: false,
       referenceIsolation: "host-mediated",
       shellSandboxEnforced: false,
       streaming: true,
@@ -889,6 +913,25 @@ export class GeminiAcpDriver implements ProviderDriver {
       options.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
     this.#inactivityTimeoutMs =
       options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
+  }
+
+  get capabilities(): DriverCapabilities {
+    return this.#capabilities;
+  }
+
+  #syncAdditionalDirectoriesCapability(supported: boolean): void {
+    const nextMax = supported ? 10 : 1;
+    if (
+      this.#capabilities.supportsAdditionalWritableRoots === supported &&
+      this.#capabilities.maxWritableRoots === nextMax
+    ) {
+      return;
+    }
+    this.#capabilities = {
+      ...this.#capabilities,
+      supportsAdditionalWritableRoots: supported,
+      maxWritableRoots: nextMax,
+    };
   }
 
   getUsageSnapshot(): ProviderUsageSnapshot | null {
@@ -1288,7 +1331,7 @@ export class GeminiAcpDriver implements ProviderDriver {
         }, timeoutMs);
 
         (async () => {
-          await connection.initialize({
+          const initRes = await connection.initialize({
             protocolVersion: PROTOCOL_VERSION,
             clientInfo: { name: "owneverything-desktop", version: "0.9.0" },
             clientCapabilities: {
@@ -1296,6 +1339,18 @@ export class GeminiAcpDriver implements ProviderDriver {
               terminal: false,
             },
           });
+          const advertisedAdditionalDirs = Boolean(
+            (
+              initRes.agentCapabilities as
+                | {
+                    readonly sessionCapabilities?: {
+                      readonly additionalDirectories?: unknown;
+                    };
+                  }
+                | undefined
+            )?.sessionCapabilities?.additionalDirectories,
+          );
+          this.#syncAdditionalDirectoriesCapability(advertisedAdditionalDirs);
           const created = await connection.newSession({
             cwd: tempScratchCwd,
             mcpServers: [],
@@ -1862,6 +1917,15 @@ export class GeminiAcpDriver implements ProviderDriver {
         }
       };
 
+      const allowedWriteRoots =
+        params.writableRoots && params.writableRoots.length > 0
+          ? params.writableRoots
+          : [params.cwd];
+      const allowedReadRoots =
+        params.readableRoots && params.readableRoots.length > 0
+          ? Array.from(new Set([...allowedWriteRoots, ...params.readableRoots]))
+          : allowedWriteRoots;
+
       const handlePermissionRequest = async (
         req: RequestPermissionRequest,
       ): Promise<RequestPermissionResponse> => {
@@ -1881,7 +1945,7 @@ export class GeminiAcpDriver implements ProviderDriver {
           }
           if (
             (kind === "read" || kind === "search") &&
-            areToolLocationsContained(req, params.cwd)
+            areToolLocationsContained(req, params.cwd, allowedReadRoots)
           ) {
             return selectAllowOnceOption(req);
           }
@@ -1895,18 +1959,16 @@ export class GeminiAcpDriver implements ProviderDriver {
           if (kind === "execute" || kind === "fetch") {
             return selectDenyOption(req);
           }
-          if (!areToolLocationsContained(req, params.cwd)) {
-            return selectDenyOption(req);
-          }
-          if (
-            kind !== "read" &&
-            kind !== "search" &&
-            hasDotGitToolLocation(req, params.cwd)
-          ) {
-            return selectDenyOption(req);
-          }
           if (kind === "read" || kind === "search") {
-            return selectAllowOnceOption(req);
+            return areToolLocationsContained(req, params.cwd, allowedReadRoots)
+              ? selectAllowOnceOption(req)
+              : selectDenyOption(req);
+          }
+          if (!areToolLocationsContained(req, params.cwd, allowedWriteRoots)) {
+            return selectDenyOption(req);
+          }
+          if (hasDotGitToolLocation(req, params.cwd, allowedWriteRoots)) {
+            return selectDenyOption(req);
           }
           const currentTurn = activeTurn;
           if (!currentTurn || currentTurn.terminated) {
@@ -1925,7 +1987,7 @@ export class GeminiAcpDriver implements ProviderDriver {
           }
           if (
             (kind === "read" || kind === "search") &&
-            areToolLocationsContained(req, params.cwd)
+            areToolLocationsContained(req, params.cwd, allowedReadRoots)
           ) {
             return selectAllowOnceOption(req);
           }
@@ -1938,8 +2000,8 @@ export class GeminiAcpDriver implements ProviderDriver {
               (req.toolCall?.locations?.length ?? 0) > 0);
           if (isNonExecuteFsTool) {
             const fsContainedNonGit =
-              areToolLocationsContained(req, params.cwd) &&
-              !hasDotGitToolLocation(req, params.cwd);
+              areToolLocationsContained(req, params.cwd, allowedWriteRoots) &&
+              !hasDotGitToolLocation(req, params.cwd, allowedWriteRoots);
             if (!fsContainedNonGit) {
               return selectDenyOption(req);
             }
@@ -2395,6 +2457,41 @@ export class GeminiAcpDriver implements ProviderDriver {
               ]
             : [];
 
+        const resolvedCwd = path.resolve(params.cwd);
+        const extraAcpDirs = Array.from(
+          new Set([
+            ...(params.writableRoots ?? []),
+            ...(params.readableRoots ?? []),
+          ]),
+        ).filter(
+          (r) =>
+            typeof r === "string" &&
+            r.trim().length > 0 &&
+            !isPathContainedWithin(path.resolve(r), resolvedCwd),
+        );
+        const supportsAdditionalDirs = Boolean(
+          (
+            initRes.agentCapabilities as
+              | {
+                  readonly sessionCapabilities?: {
+                    readonly additionalDirectories?: unknown;
+                  };
+                }
+              | undefined
+          )?.sessionCapabilities?.additionalDirectories,
+        );
+        this.#syncAdditionalDirectoriesCapability(supportsAdditionalDirs);
+        if (extraAcpDirs.length > 0 && !supportsAdditionalDirs) {
+          throw makeDriverError(
+            "MULTI_ROOT_REQUIRES_WORKTREE",
+            `${this.#kind} ACP agent does not advertise sessionCapabilities.additionalDirectories for scattered multi-root checkouts; switch to isolated Git worktrees`,
+          );
+        }
+        const extraSessionFields =
+          extraAcpDirs.length > 0 && supportsAdditionalDirs
+            ? { additionalDirectories: extraAcpDirs }
+            : {};
+
         let initialSessionResp: unknown = null;
         if (params.remoteSessionId) {
           if (initRes.agentCapabilities?.loadSession) {
@@ -2404,6 +2501,7 @@ export class GeminiAcpDriver implements ProviderDriver {
                   sessionId: params.remoteSessionId,
                   cwd: params.cwd,
                   mcpServers,
+                  ...extraSessionFields,
                 }),
                 "loadSession",
               );
@@ -2424,6 +2522,7 @@ export class GeminiAcpDriver implements ProviderDriver {
                 connection.newSession({
                   cwd: params.cwd,
                   mcpServers,
+                  ...extraSessionFields,
                 }),
                 "newSession",
               );
@@ -2440,6 +2539,7 @@ export class GeminiAcpDriver implements ProviderDriver {
               connection.newSession({
                 cwd: params.cwd,
                 mcpServers,
+                ...extraSessionFields,
               }),
               "newSession",
             );
@@ -2451,6 +2551,7 @@ export class GeminiAcpDriver implements ProviderDriver {
             connection.newSession({
               cwd: params.cwd,
               mcpServers,
+              ...extraSessionFields,
             }),
             "newSession",
           );

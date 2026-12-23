@@ -8,6 +8,7 @@ import { formatIpcError } from "../ipc.ts";
 import { isAttentionThread } from "../store/cockpitStore.ts";
 import type { StreamingDeltaState } from "../store/cockpitStore.ts";
 import {
+  buildGitTargetKey,
   hasCodePanelCapability,
   hasThreadChangesPanel,
   type ChildOutcomeSummary,
@@ -17,6 +18,7 @@ import {
   type GitStatusResult,
   type OperationState,
   type SpawnChildThreadSpec,
+  type ThreadGitTargetOptions,
   type ThreadInteraction,
   type ThreadMessage,
   type ThreadRecord,
@@ -68,7 +70,10 @@ export interface ContextRailProps {
   >;
   readonly onSyncThreadGitHubPr?: (params: {
     readonly threadId: string;
+    readonly environmentRevisionId?: string;
+    readonly rootId?: string;
     readonly repositoryId?: string;
+    readonly githubRepositoryId?: string;
     readonly headRef?: string;
   }) => void | Promise<unknown>;
   readonly onOpenExternalUrl?: (url: string) => void;
@@ -105,11 +110,22 @@ export interface ContextRailProps {
   ) => Promise<void>;
   readonly onOpenRecord: (record: ThreadRecord) => void;
   readonly onRefreshGit?: () => void;
-  readonly onRefreshThreadGit?: (threadId: string) => void;
+  readonly onRefreshThreadGit?: (
+    threadId: string,
+    target?: ThreadGitTargetOptions,
+  ) => void;
   readonly onStageFile?: (filePath: string) => Promise<void>;
-  readonly onStageThreadFile?: (threadId: string, filePath: string) => Promise<void>;
+  readonly onStageThreadFile?: (
+    threadId: string,
+    filePath: string,
+    target?: ThreadGitTargetOptions,
+  ) => Promise<void>;
   readonly onUnstageFile?: (filePath: string) => Promise<void>;
-  readonly onUnstageThreadFile?: (threadId: string, filePath: string) => Promise<void>;
+  readonly onUnstageThreadFile?: (
+    threadId: string,
+    filePath: string,
+    target?: ThreadGitTargetOptions,
+  ) => Promise<void>;
   readonly onRevertFile?: (
     filePath: string,
     includeUntracked?: boolean,
@@ -118,15 +134,18 @@ export interface ContextRailProps {
     threadId: string,
     filePath: string,
     includeUntracked?: boolean,
+    target?: ThreadGitTargetOptions,
   ) => Promise<void>;
   readonly onInspectWorktree?: () => Promise<WorktreeInspection>;
   readonly onInspectThreadWorktree?: (
     threadId: string,
+    target?: ThreadGitTargetOptions,
   ) => Promise<WorktreeInspection>;
   readonly onRemoveWorktree?: (force?: boolean) => Promise<void>;
   readonly onRemoveThreadWorktree?: (
     threadId: string,
     force?: boolean,
+    target?: ThreadGitTargetOptions,
   ) => Promise<void>;
 }
 
@@ -581,59 +600,207 @@ const DEFAULT_NEW_SUB_FORM: NewSubthreadFormState = {
         authoringThreads.push(child);
       }
     }
-    return authoringThreads.map((by) => {
-      const repoMeta = getRepoMetaForThread(by, workspaceRepositories);
+    const repoById = new Map(
+      workspaceRepositories.map((r) => [r.repository.id, r]),
+    );
+    const sets: CodePanelChangeSet[] = [];
+    for (const by of authoringThreads) {
       const isOwn = by.id === thread.id;
-      const status =
-        gitStatusByThread[by.id] ?? (isOwn ? gitStatus : null);
+      const revId = by.activeEnvironmentRevisionId ?? null;
+      const gitCapableRoots = (by.environmentRoots ?? []).filter(
+        (r) =>
+          (r.role === "primary" ||
+            r.role === "writable" ||
+            r.role === "nested") &&
+          (r.repoRootPath !== null || r.worktreePath !== null),
+      );
+      if (gitCapableRoots.length > 0) {
+        const baseNameCounts = new Map<string, number>();
+        for (const root of gitCapableRoots) {
+          const entry = root.repositoryId
+            ? repoById.get(root.repositoryId)
+            : undefined;
+          const base =
+            entry?.repository.name ??
+            (root.repoRootPath ?? root.resolvedRootPath)
+              .split(/[\\/]/)
+              .filter(Boolean)
+              .pop() ??
+            "Repository";
+          baseNameCounts.set(base, (baseNameCounts.get(base) ?? 0) + 1);
+        }
+        for (const root of gitCapableRoots) {
+          const entry = root.repositoryId
+            ? repoById.get(root.repositoryId)
+            : undefined;
+          const rawPath = root.repoRootPath ?? root.resolvedRootPath;
+          const dirBase =
+            rawPath.split(/[\\/]/).filter(Boolean).pop() ?? "Repository";
+          const baseName = entry?.repository.name ?? dirBase;
+          const displayName =
+            (baseNameCounts.get(baseName) ?? 0) > 1
+              ? `${baseName} (${dirBase})`
+              : baseName;
+          const storageKey = buildGitTargetKey(by.id, root.id);
+          const singleRootFallback = gitCapableRoots.length === 1;
+          const status =
+            gitStatusByThread[storageKey] ??
+            (singleRootFallback
+              ? (gitStatusByThread[by.id] ?? (isOwn ? gitStatus : null))
+              : null);
+          const diff =
+            gitDiffByThread[storageKey] ??
+            (singleRootFallback
+              ? (gitDiffByThread[by.id] ?? (isOwn ? gitDiff : null))
+              : null);
+          const op =
+            operationsByKey[`git:thread:${by.id}:${root.id}`] ??
+            (singleRootFallback
+              ? operationsByKey[`git:thread:${by.id}`]
+              : undefined);
+          const busy =
+            op?.busy ?? (singleRootFallback && isOwn ? gitBusy : false);
+          const err =
+            op?.error ?? (singleRootFallback && isOwn ? gitError : null);
+          const target: ThreadGitTargetOptions = {
+            ...(revId ? { environmentRevisionId: revId } : {}),
+            rootId: root.id,
+            ...(root.repositoryId ? { repositoryId: root.repositoryId } : {}),
+          };
+          const readOnly =
+            by.executionPolicy.capabilityProfile === "folder-read" ||
+            root.access === "ro";
+          sets.push({
+            key: buildChangeSetKey(by.id, root.id),
+            authoringThread: by,
+            rootId: root.id,
+            environmentRevisionId: revId,
+            repositoryId: root.repositoryId ?? root.id,
+            repositoryName: displayName,
+            readOnly,
+            gitStatus: status,
+            gitDiff: diff,
+            busy,
+            error: err,
+            ...(onRefreshThreadGit
+              ? { onRefresh: () => onRefreshThreadGit(by.id, target) }
+              : isOwn && singleRootFallback && onRefreshGit
+                ? { onRefresh: onRefreshGit }
+                : {}),
+            ...(!readOnly && onStageThreadFile
+              ? {
+                  onStageFile: (p: string) =>
+                    onStageThreadFile(by.id, p, target),
+                }
+              : !readOnly && isOwn && singleRootFallback && onStageFile
+                ? { onStageFile }
+                : {}),
+            ...(!readOnly && onUnstageThreadFile
+              ? {
+                  onUnstageFile: (p: string) =>
+                    onUnstageThreadFile(by.id, p, target),
+                }
+              : !readOnly && isOwn && singleRootFallback && onUnstageFile
+                ? { onUnstageFile }
+                : {}),
+            ...(!readOnly && onRevertThreadFile
+              ? {
+                  onRevertFile: (p: string, inc?: boolean) =>
+                    onRevertThreadFile(by.id, p, inc, target),
+                }
+              : !readOnly && isOwn && singleRootFallback && onRevertFile
+                ? { onRevertFile }
+                : {}),
+            ...(onInspectThreadWorktree
+              ? {
+                  onInspectWorktree: () =>
+                    onInspectThreadWorktree(by.id, target),
+                }
+              : isOwn && onInspectWorktree
+                ? { onInspectWorktree }
+                : {}),
+            ...(onRemoveThreadWorktree
+              ? {
+                  onRemoveWorktree: (force?: boolean) =>
+                    onRemoveThreadWorktree(by.id, force, target),
+                }
+              : isOwn && onRemoveWorktree
+                ? { onRemoveWorktree }
+                : {}),
+          });
+        }
+        continue;
+      }
+
+      const repoMeta = getRepoMetaForThread(by, workspaceRepositories);
+      const status = gitStatusByThread[by.id] ?? (isOwn ? gitStatus : null);
       const diff = gitDiffByThread[by.id] ?? (isOwn ? gitDiff : null);
       const op = operationsByKey[`git:thread:${by.id}`];
       const busy = op?.busy ?? (isOwn ? gitBusy : false);
       const err = op?.error ?? (isOwn ? gitError : null);
-      return {
+      const readOnly = by.executionPolicy.capabilityProfile === "folder-read";
+      const legacyTarget: ThreadGitTargetOptions = {
+        ...(revId ? { environmentRevisionId: revId } : {}),
+      };
+      sets.push({
         key: buildChangeSetKey(by.id, repoMeta.id),
         authoringThread: by,
+        environmentRevisionId: revId,
         repositoryId: repoMeta.id,
         repositoryName: repoMeta.name,
+        readOnly,
         gitStatus: status,
         gitDiff: diff,
         busy,
         error: err,
         ...(onRefreshThreadGit
-          ? { onRefresh: () => onRefreshThreadGit(by.id) }
+          ? { onRefresh: () => onRefreshThreadGit(by.id, legacyTarget) }
           : isOwn && onRefreshGit
             ? { onRefresh: onRefreshGit }
             : {}),
-        ...(onStageThreadFile
-          ? { onStageFile: (p: string) => onStageThreadFile(by.id, p) }
-          : isOwn && onStageFile
+        ...(!readOnly && onStageThreadFile
+          ? {
+              onStageFile: (p: string) =>
+                onStageThreadFile(by.id, p, legacyTarget),
+            }
+          : !readOnly && isOwn && onStageFile
             ? { onStageFile }
             : {}),
-        ...(onUnstageThreadFile
-          ? { onUnstageFile: (p: string) => onUnstageThreadFile(by.id, p) }
-          : isOwn && onUnstageFile
+        ...(!readOnly && onUnstageThreadFile
+          ? {
+              onUnstageFile: (p: string) =>
+                onUnstageThreadFile(by.id, p, legacyTarget),
+            }
+          : !readOnly && isOwn && onUnstageFile
             ? { onUnstageFile }
             : {}),
-        ...(onRevertThreadFile
+        ...(!readOnly && onRevertThreadFile
           ? {
               onRevertFile: (p: string, inc?: boolean) =>
-                onRevertThreadFile(by.id, p, inc),
+                onRevertThreadFile(by.id, p, inc, legacyTarget),
             }
-          : isOwn && onRevertFile
+          : !readOnly && isOwn && onRevertFile
             ? { onRevertFile }
             : {}),
         ...(onInspectThreadWorktree
-          ? { onInspectWorktree: () => onInspectThreadWorktree(by.id) }
+          ? {
+              onInspectWorktree: () =>
+                onInspectThreadWorktree(by.id, legacyTarget),
+            }
           : isOwn && onInspectWorktree
             ? { onInspectWorktree }
             : {}),
         ...(onRemoveThreadWorktree
-          ? { onRemoveWorktree: (force?: boolean) => onRemoveThreadWorktree(by.id, force) }
+          ? {
+              onRemoveWorktree: (force?: boolean) =>
+                onRemoveThreadWorktree(by.id, force, legacyTarget),
+            }
           : isOwn && onRemoveWorktree
             ? { onRemoveWorktree }
             : {}),
-      };
-    });
+      });
+    }
+    return sets;
   }, [
     thread,
     activeChildren,

@@ -16,10 +16,13 @@ import {
 } from "../../types.ts";
 
 export interface CodePanelChangeSet {
-  readonly key: string; // `${authoringThread.id}:${repositoryId}`
+  readonly key: string; // `${authoringThread.id}:${rootIdOrRepoId}`
   readonly authoringThread: ThreadSummary;
+  readonly rootId?: string;
+  readonly environmentRevisionId?: string | null;
   readonly repositoryId: string;
   readonly repositoryName: string;
+  readonly readOnly?: boolean;
   readonly gitStatus?: GitStatusResult | null;
   readonly gitDiff?: GitDiffResult | null;
   readonly busy?: boolean;
@@ -51,7 +54,10 @@ export interface CodePanelProps {
   >;
   readonly onSyncThreadGitHubPr?: (params: {
     readonly threadId: string;
+    readonly environmentRevisionId?: string;
+    readonly rootId?: string;
     readonly repositoryId?: string;
+    readonly githubRepositoryId?: string;
     readonly headRef?: string;
   }) => void | Promise<unknown>;
   readonly onOpenExternalUrl?: (url: string) => void;
@@ -272,12 +278,20 @@ export function CodePanel({
 }: CodePanelProps) {
   const [uncontrolledKey, setUncontrolledKey] = useState<string | null>(null);
   const [openFileIdx, setOpenFileIdx] = useState<number>(0);
-  const [revertTarget, setRevertTarget] = useState<MergedCodeFileEntry | null>(
-    null,
-  );
+  const [revertTarget, setRevertTarget] = useState<{
+    readonly file: MergedCodeFileEntry;
+    readonly threadId: string;
+    readonly environmentRevisionId: string | null;
+    readonly rootId: string | null;
+  } | null>(null);
   const [revertBusy, setRevertBusy] = useState(false);
   const [prSyncBusy, setPrSyncBusy] = useState(false);
-  const [worktreeModalOpen, setWorktreeModalOpen] = useState(false);
+  const [worktreeModalContext, setWorktreeModalContext] = useState<{
+    readonly threadId: string;
+    readonly environmentRevisionId: string | null;
+    readonly rootId: string | null;
+  } | null>(null);
+  const worktreeModalOpen = worktreeModalContext !== null;
   const [worktreeInspection, setWorktreeInspection] =
     useState<WorktreeInspection | null>(null);
   const [worktreeLoading, setWorktreeLoading] = useState(false);
@@ -293,12 +307,15 @@ export function CodePanel({
       return [];
     }
     const repoId = inferRepositoryKeyPart(thread);
+    const readOnly = thread.executionPolicy.capabilityProfile === "folder-read";
     return [
       {
         key: buildChangeSetKey(thread.id, repoId),
         authoringThread: thread,
+        environmentRevisionId: thread.activeEnvironmentRevisionId ?? null,
         repositoryId: repoId,
         repositoryName: inferRepositoryDisplayName(thread),
+        readOnly,
         gitStatus,
         gitDiff,
         busy,
@@ -346,16 +363,54 @@ export function CodePanel({
   };
 
   const activeThread = activeChangeSet?.authoringThread ?? thread;
+  const activeRevisionId =
+    activeChangeSet?.environmentRevisionId ??
+    activeThread.activeEnvironmentRevisionId ??
+    null;
+  const activeRootId = activeChangeSet?.rootId ?? null;
+  const activeReadOnly =
+    activeChangeSet?.readOnly === true ||
+    activeThread.executionPolicy.capabilityProfile === "folder-read";
   const activeGitStatus = activeChangeSet?.gitStatus ?? null;
   const activeGitDiff = activeChangeSet?.gitDiff ?? null;
   const activeBusy = activeChangeSet?.busy ?? false;
   const activeError = activeChangeSet?.error ?? null;
   const activeOnRefresh = activeChangeSet?.onRefresh;
-  const activeOnStageFile = activeChangeSet?.onStageFile;
-  const activeOnUnstageFile = activeChangeSet?.onUnstageFile;
-  const activeOnRevertFile = activeChangeSet?.onRevertFile;
+  const activeOnStageFile = activeReadOnly
+    ? undefined
+    : activeChangeSet?.onStageFile;
+  const activeOnUnstageFile = activeReadOnly
+    ? undefined
+    : activeChangeSet?.onUnstageFile;
+  const activeOnRevertFile = activeReadOnly
+    ? undefined
+    : activeChangeSet?.onRevertFile;
   const activeOnInspectWorktree = activeChangeSet?.onInspectWorktree;
   const activeOnRemoveWorktree = activeChangeSet?.onRemoveWorktree;
+
+  const [worktreeInspectedTarget, setWorktreeInspectedTarget] = useState<{
+    readonly threadId: string;
+    readonly environmentRevisionId: string | null;
+    readonly rootId: string | null;
+  } | null>(null);
+  const worktreeInspectSeqRef = useRef(0);
+
+  const resetWorktreeModalState = () => {
+    worktreeInspectSeqRef.current += 1;
+    setWorktreeModalContext(null);
+    setWorktreeInspection(null);
+    setWorktreeInspectedTarget(null);
+    setWorktreeLoading(false);
+    setWorktreeError(null);
+    setForceRemoveConfirmed(false);
+  };
+
+  // Cancel any open confirmation modal & drop pending inspection results if
+  // the user switches changeSet/thread/revision.
+  useEffect(() => {
+    setRevertTarget(null);
+    resetWorktreeModalState();
+  }, [activeChangeSet?.key, activeThread.id, activeRevisionId]);
 
   const onRefreshRef = useRef(activeOnRefresh);
   onRefreshRef.current = activeOnRefresh;
@@ -398,6 +453,8 @@ export function CodePanel({
   }, [
     eligible,
     worktreeRemovedAt,
+    activeChangeSet?.key,
+    activeRevisionId,
     activeThread.id,
     activeThread.status,
     activeThread.lastSeq,
@@ -451,28 +508,41 @@ export function CodePanel({
           r.matchedLocalRepositoryId === activeChangeSet.repositoryId,
       ) ?? null)
     : null;
-  const prLookupCandidates: readonly string[] = [
-    buildChangeSetKey(activeThread.id, activeChangeSet.repositoryId),
-    ...(matchedGitHubRepo &&
-    matchedGitHubRepo.id !== activeChangeSet.repositoryId
-      ? [buildChangeSetKey(activeThread.id, matchedGitHubRepo.id)]
-      : []),
-  ];
   const rawPrBadges: readonly DesktopGitHubPrBadge[] = githubSyncActive &&
     githubPrsByThreadRepo
     ? (() => {
-        for (const candidate of prLookupCandidates) {
-          const hit = githubPrsByThreadRepo[candidate];
-          if (hit && hit.length > 0) return hit;
+        if (activeRootId) {
+          // For root-aware views, check revision+root and root keys first and treat
+          // an existing empty array as authoritative (never leaking another clone's PRs).
+          if (activeRevisionId) {
+            const revRootKey = `${activeThread.id}:${activeRevisionId}:${activeRootId}`;
+            if (revRootKey in githubPrsByThreadRepo) {
+              return githubPrsByThreadRepo[revRootKey] ?? [];
+            }
+          }
+          const rootKey = buildChangeSetKey(activeThread.id, activeRootId);
+          if (rootKey in githubPrsByThreadRepo) {
+            return githubPrsByThreadRepo[rootKey] ?? [];
+          }
+        }
+        const fallbackCandidates: readonly string[] = [
+          buildChangeSetKey(activeThread.id, activeChangeSet.repositoryId),
+          ...(matchedGitHubRepo &&
+          matchedGitHubRepo.id !== activeChangeSet.repositoryId
+            ? [buildChangeSetKey(activeThread.id, matchedGitHubRepo.id)]
+            : []),
+        ];
+        for (const candidate of fallbackCandidates) {
+          if (candidate in githubPrsByThreadRepo) {
+            return githubPrsByThreadRepo[candidate] ?? [];
+          }
         }
         return [];
       })()
     : [];
-  const activePrBadges = branch
+  const visiblePrBadges = branch
     ? rawPrBadges.filter((pr) => pr.headRef === branch)
     : rawPrBadges;
-  const visiblePrBadges =
-    activePrBadges.length > 0 ? activePrBadges : rawPrBadges;
 
   async function handleSyncPr() {
     if (!onSyncThreadGitHubPr || !branch || prSyncBusy) return;
@@ -480,7 +550,12 @@ export function CodePanel({
     try {
       await onSyncThreadGitHubPr({
         threadId: activeThread.id,
-        repositoryId: matchedGitHubRepo?.id ?? activeChangeSet!.repositoryId,
+        ...(activeRevisionId ? { environmentRevisionId: activeRevisionId } : {}),
+        ...(activeRootId ? { rootId: activeRootId } : {}),
+        repositoryId: activeChangeSet!.repositoryId,
+        ...(matchedGitHubRepo?.id
+          ? { githubRepositoryId: matchedGitHubRepo.id }
+          : {}),
         headRef: branch,
       });
     } finally {
@@ -490,42 +565,87 @@ export function CodePanel({
 
   async function openWorktreeModal() {
     if (!activeOnInspectWorktree) return;
-    setWorktreeModalOpen(true);
+    const seq = ++worktreeInspectSeqRef.current;
+    const target = {
+      threadId: activeThread.id,
+      environmentRevisionId: activeRevisionId,
+      rootId: activeRootId,
+    };
+    setWorktreeModalContext(target);
+    setWorktreeInspection(null);
+    setWorktreeInspectedTarget(null);
     setWorktreeLoading(true);
     setWorktreeError(null);
     setForceRemoveConfirmed(false);
     try {
       const inspected = await activeOnInspectWorktree();
+      if (worktreeInspectSeqRef.current !== seq) {
+        return;
+      }
       setWorktreeInspection(inspected);
+      setWorktreeInspectedTarget(target);
     } catch (err) {
+      if (worktreeInspectSeqRef.current !== seq) {
+        return;
+      }
       setWorktreeError(formatIpcError(err, "Failed to inspect worktree"));
     } finally {
-      setWorktreeLoading(false);
+      if (worktreeInspectSeqRef.current === seq) {
+        setWorktreeLoading(false);
+      }
     }
   }
 
   async function handleConfirmRevert() {
     if (!revertTarget || !activeOnRevertFile) return;
+    if (
+      revertTarget.threadId !== activeThread.id ||
+      revertTarget.environmentRevisionId !== activeRevisionId ||
+      revertTarget.rootId !== activeRootId
+    ) {
+      setRevertTarget(null);
+      return;
+    }
     setRevertBusy(true);
     try {
       const needsIncludeUntracked =
-        revertTarget.untracked || revertTarget.isBrandNewStaged;
-      await activeOnRevertFile(revertTarget.path, needsIncludeUntracked);
+        revertTarget.file.untracked || revertTarget.file.isBrandNewStaged;
+      await activeOnRevertFile(revertTarget.file.path, needsIncludeUntracked);
       setRevertTarget(null);
     } finally {
       setRevertBusy(false);
     }
   }
 
+  const inspectionMatchesActiveTarget = Boolean(
+    worktreeInspection &&
+      worktreeModalContext &&
+      worktreeInspectedTarget &&
+      worktreeModalContext.threadId === activeThread.id &&
+      worktreeModalContext.environmentRevisionId === activeRevisionId &&
+      worktreeModalContext.rootId === activeRootId &&
+      worktreeInspectedTarget.threadId === worktreeModalContext.threadId &&
+      worktreeInspectedTarget.environmentRevisionId ===
+        worktreeModalContext.environmentRevisionId &&
+      worktreeInspectedTarget.rootId === worktreeModalContext.rootId,
+  );
+
   async function handleRemoveWorktree() {
-    if (!activeOnRemoveWorktree || !worktreeInspection) return;
+    if (
+      !activeOnRemoveWorktree ||
+      !worktreeInspection ||
+      !inspectionMatchesActiveTarget
+    ) {
+      resetWorktreeModalState();
+      return;
+    }
     const requiresForce = !worktreeInspection.safeToRemove;
     if (requiresForce && !forceRemoveConfirmed) return;
     setWorktreeLoading(true);
     setWorktreeError(null);
     try {
       await activeOnRemoveWorktree(requiresForce);
-      setWorktreeModalOpen(false);
+      resetWorktreeModalState();
     } catch (err) {
       setWorktreeError(formatIpcError(err, "Failed to remove worktree"));
     } finally {
@@ -809,7 +929,14 @@ export function CodePanel({
                           type="button"
                           className="btn small danger"
                           disabled={activeBusy}
-                          onClick={() => setRevertTarget(file)}
+                          onClick={() =>
+                            setRevertTarget({
+                              file,
+                              threadId: activeThread.id,
+                              environmentRevisionId: activeRevisionId,
+                              rootId: activeRootId,
+                            })
+                          }
                         >
                           Revert…
                         </button>
@@ -917,17 +1044,18 @@ export function CodePanel({
           <div className="modal-card">
             <h3 style={{ margin: "0 0 8px" }}>Revert file changes?</h3>
             <p className="muted" style={{ marginBottom: 10 }}>
-              {revertTarget.untracked || revertTarget.isBrandNewStaged ? (
+              {revertTarget.file.untracked ||
+              revertTarget.file.isBrandNewStaged ? (
                 <>
                   This will delete new file{" "}
-                  <code className="mono">{revertTarget.path}</code> from disk.
-                  This cannot be undone.
+                  <code className="mono">{revertTarget.file.path}</code> from
+                  disk. This cannot be undone.
                 </>
               ) : (
                 <>
                   This will discard uncommitted changes to{" "}
-                  <code className="mono">{revertTarget.path}</code> and restore
-                  it to <code className="mono">HEAD</code>.
+                  <code className="mono">{revertTarget.file.path}</code> and
+                  restore it to <code className="mono">HEAD</code>.
                 </>
               )}
             </p>
@@ -969,7 +1097,7 @@ export function CodePanel({
               <button
                 type="button"
                 className="btn"
-                onClick={() => setWorktreeModalOpen(false)}
+                onClick={resetWorktreeModalState}
               >
                 Close
               </button>
@@ -981,7 +1109,7 @@ export function CodePanel({
                 <dl className="kv">
                   <dt>Branch</dt>
                   <dd className="mono">{worktreeInspection.branchName ?? "—"}</dd>
-                  <dt>Path</dt>
+                  <dt>{worktreeInspection.bundleId ? "Bundle path" : "Path"}</dt>
                   <dd className="mono">{worktreeInspection.worktreePath ?? "—"}</dd>
                   <dt>Status</dt>
                   <dd>
@@ -990,6 +1118,52 @@ export function CodePanel({
                     {worktreeInspection.unmergedCommitCount} unmerged commit(s)
                   </dd>
                 </dl>
+                {worktreeInspection.members &&
+                  worktreeInspection.members.length > 0 && (
+                    <div
+                      className="card"
+                      style={{ margin: "6px 0", padding: "8px 10px" }}
+                    >
+                      <div
+                        className="ct"
+                        style={{ margin: "0 0 6px", fontSize: 11.5 }}
+                      >
+                        Coordinated bundle repositories (
+                        {worktreeInspection.members.length})
+                      </div>
+                      {worktreeInspection.members.map((m) => (
+                        <div
+                          key={m.memberId}
+                          className="actions-inline"
+                          style={{
+                            justifyContent: "space-between",
+                            fontSize: 11.5,
+                            padding: "2px 0",
+                          }}
+                        >
+                          <span className="mono">{m.memberDirName}</span>
+                          <span className="muted">
+                            {m.dirtyCount} dirty · {m.untrackedCount} untracked
+                            · {m.unmergedCommitCount} unmerged
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                {worktreeInspection.looseBundleFiles &&
+                  worktreeInspection.looseBundleFiles.length > 0 && (
+                    <div
+                      className="card recovery-card"
+                      style={{ margin: "6px 0", padding: "8px 10px" }}
+                    >
+                      <div className="muted" style={{ fontSize: 11.5 }}>
+                        Loose files in bundle root:{" "}
+                        <span className="mono">
+                          {worktreeInspection.looseBundleFiles.join(", ")}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 {worktreeInspection.warnings.length > 0 && (
                   <div
                     className="card recovery-card"
@@ -1031,16 +1205,17 @@ export function CodePanel({
                 type="button"
                 className="btn"
                 disabled={worktreeLoading}
-                onClick={() => setWorktreeModalOpen(false)}
+                onClick={resetWorktreeModalState}
               >
                 Keep worktree
               </button>
-              {worktreeInspection?.owned && (
+              {worktreeInspection?.owned && inspectionMatchesActiveTarget && (
                 <button
                   type="button"
                   className="btn danger"
                   disabled={
                     worktreeLoading ||
+                    !inspectionMatchesActiveTarget ||
                     (!worktreeInspection.safeToRemove && !forceRemoveConfirmed)
                   }
                   onClick={() => void handleRemoveWorktree()}
