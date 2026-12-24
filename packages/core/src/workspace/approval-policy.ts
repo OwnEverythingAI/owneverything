@@ -862,7 +862,7 @@ function evaluateApprovalPolicyInner(
     input.actor.requesterKind === "agent" &&
     input.action.alwaysRequireAgentApproval;
   const lockedExternalSendRequiresApproval =
-    isAiRequester &&
+    input.actor.requesterKind === "personal_ai" &&
     input.action.externalSend &&
     input.action.alwaysRequireAgentApproval &&
     !input.action.allowPolicyGrant;
