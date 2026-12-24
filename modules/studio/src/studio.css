@@ -413,3 +413,142 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+/* Media asset carousel strip & visual review */
+.studio-media-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 10px;
+  background: var(--sidebar);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.studio-publish-box {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.studio-media-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.studio-media-strip.compact {
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+}
+
+.studio-media-tile {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+}
+
+.studio-media-stage {
+  aspect-ratio: 16 / 10;
+  background: var(--sidebar);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.studio-media-stage img,
+.studio-media-stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.studio-media-open-link {
+  font-size: var(--text-xs);
+  margin-top: 2px;
+}
+
+.studio-section-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.studio-section-row textarea {
+  flex: 1;
+}
+
+.studio-media-stage audio {
+  width: 92%;
+}
+
+.studio-media-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  padding: 8px;
+  text-align: center;
+}
+
+.studio-media-caption {
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.studio-media-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  font-size: var(--text-xs);
+}
+
+.studio-media-meta strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-media-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.studio-dest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.studio-dest-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.studio-receipt-list {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-sm);
+}

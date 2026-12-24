@@ -17,6 +17,7 @@ export interface StartLocalWorkspaceParams {
   readonly authSecret: string;
   readonly agentEncryptionKey: string;
   readonly preferredPort?: number | null | undefined;
+  readonly localStorageDir?: string | null | undefined;
 }
 
 export interface LocalCommandSpec {
@@ -128,6 +129,7 @@ export function buildLocalWorkspaceEnv(params: {
   readonly agentEncryptionKey: string;
   readonly port: number;
   readonly webRoot?: string | undefined;
+  readonly localStorageDir?: string | null | undefined;
   readonly baseEnv?: NodeJS.ProcessEnv | undefined;
 }): NodeJS.ProcessEnv {
   const sourceEnv = params.baseEnv ?? process.env;
@@ -167,6 +169,9 @@ export function buildLocalWorkspaceEnv(params: {
     OWNEVERYTHING_OPS_ENCRYPTION_KEY: params.agentEncryptionKey,
     OWNEVERYTHING_REMOTE_PLUGINS_ENCRYPTION_KEY: params.agentEncryptionKey,
     OWNEVERYTHING_EMBEDDED_WORKER: "1",
+    ...(params.localStorageDir?.trim()
+      ? { OWNEVERYTHING_LOCAL_STORAGE_DIR: params.localStorageDir.trim() }
+      : {}),
     ...(hasBundledMigrationsDir
       ? { OWNEVERYTHING_MIGRATIONS_DIR: bundledMigrationsDir }
       : {}),
@@ -718,6 +723,7 @@ export class LocalWorkspaceRuntime {
         agentEncryptionKey,
         port,
         webRoot,
+        localStorageDir: params.localStorageDir,
       });
 
       const defaults = this.#options.serverCommand

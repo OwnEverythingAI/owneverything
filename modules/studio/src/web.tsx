@@ -12,6 +12,7 @@ import { LinkSimple } from "@phosphor-icons/react/LinkSimple";
 import { Megaphone } from "@phosphor-icons/react/Megaphone";
 import { NotePencil } from "@phosphor-icons/react/NotePencil";
 import { PaperPlaneTilt } from "@phosphor-icons/react/PaperPlaneTilt";
+import { PlugsConnected } from "@phosphor-icons/react/PlugsConnected";
 import { Plus } from "@phosphor-icons/react/Plus";
 import { Trash } from "@phosphor-icons/react/Trash";
 import { Warning } from "@phosphor-icons/react/Warning";
@@ -31,12 +32,14 @@ import {
   StudioCampaignRecord,
   StudioCampaignStatus,
   StudioChannel,
+  StudioConfigResult,
   StudioDraftRecord,
   StudioDraftStatus,
   StudioExportFormat,
   StudioFormat,
   StudioLearningPromotionRecord,
   StudioPromotionStatus,
+  StudioPublicationRecord,
   StudioUtmDestinationType,
   type MemoryEntry,
   type StudioMemoryRefInput,
@@ -55,13 +58,34 @@ import {
 import { exportDraft } from "./export.ts";
 import { manifest } from "./index.ts";
 import { assembleUtmUrl } from "./utm-shared.ts";
+import {
+  ConnectionsView,
+  DraftMediaAndPublishPanel,
+  PublicationRecordView,
+  PublicationsView,
+} from "./web-publishing.tsx";
 
-type ViewKey = "calendar" | "drafts" | "campaigns" | "utm" | "learnings";
+type ViewKey =
+  | "calendar"
+  | "drafts"
+  | "publications"
+  | "connections"
+  | "campaigns"
+  | "utm"
+  | "learnings";
 type CalendarMode = "month" | "week";
 
 const StudioView = z.object({
   view: z
-    .enum(["calendar", "drafts", "campaigns", "utm", "learnings"])
+    .enum([
+      "calendar",
+      "drafts",
+      "publications",
+      "connections",
+      "campaigns",
+      "utm",
+      "learnings",
+    ])
     .catch("calendar"),
 });
 
@@ -126,7 +150,21 @@ const VIEW_META: Record<
     title: "Multi-channel drafts",
     icon: Kanban,
     description:
-      "Draft memory-grounded content, preview channel formatting, and copy or export manually.",
+      "Draft memory-grounded content, attach media, preview channel formatting, and prepare publications.",
+  },
+  publications: {
+    label: "Publications",
+    title: "Publishing queue",
+    icon: PaperPlaneTilt,
+    description:
+      "Review frozen publication snapshots, monitor approval-gated delivery, and resolve uncertain outcomes.",
+  },
+  connections: {
+    label: "Connections",
+    title: "Publisher connections",
+    icon: PlugsConnected,
+    description:
+      "Connect owner-managed publisher adapters, discover channels, and promote destinations from Dry Run to Live.",
   },
   campaigns: {
     label: "Campaigns",
@@ -289,11 +327,17 @@ function LiveStudio({
 
   const canRead = actions.permissions.includes("studio:read");
   const canWrite = actions.permissions.includes("studio:write");
+  const canPublish = actions.permissions.includes("studio:publish");
+  const canManage = actions.permissions.includes("studio:manage");
   const canPromote =
     actions.permissions.includes("studio:promote") &&
     actions.permissions.includes("memory:write");
   const canReadMemory = actions.permissions.includes("memory:read");
   const canReadCapture = actions.permissions.includes("capture:read");
+
+  const [studioConfig, setStudioConfig] = useState<StudioConfigResult | null>(
+    null,
+  );
 
   const [today, setToday] = useState("2026-12-13");
   useEffect(() => setToday(toIsoDay(new Date())), []);
@@ -375,13 +419,17 @@ function LiveStudio({
 
     const load = async () => {
       try {
-        const [campRes, utmRes] = await Promise.all([
+        const [campRes, utmRes, cfgRes] = await Promise.all([
           actions.execute("studio.campaign.list", { limit: 100 }),
           actions.execute("studio.utmLink.list", { limit: 100 }),
+          actions.execute("studio.config.get", {}).catch(() => null),
         ]);
         if (cancelled) return;
         setCampaigns(ListStudioCampaignsResult.parse(campRes).rows);
         setUtmLinks(ListStudioUtmLinksResult.parse(utmRes).rows);
+        if (cfgRes) {
+          setStudioConfig(StudioConfigResult.parse(cfgRes));
+        }
 
         if (view === "calendar") {
           const firstDay = calendarDays[0] ?? today;
@@ -609,7 +657,15 @@ function LiveStudio({
       <div className="side-nav-group">
         <p className="side-nav-label">Content Studio</p>
         {(
-          ["calendar", "drafts", "campaigns", "utm", "learnings"] as const
+          [
+            "calendar",
+            "drafts",
+            "publications",
+            "connections",
+            "campaigns",
+            "utm",
+            "learnings",
+          ] as const
         ).map((key) => {
           const item = VIEW_META[key];
           const Icon = item.icon;
@@ -924,7 +980,10 @@ function LiveStudio({
               </div>
             ) : (
               <div className="studio-board">
-                {BOARD_STATUSES.map((colStatus) => {
+                {(statusFilter === "archived"
+                  ? (["archived"] as const)
+                  : BOARD_STATUSES
+                ).map((colStatus) => {
                   const colDrafts = drafts.filter(
                     (d) => d.status === colStatus,
                   );
@@ -1002,6 +1061,28 @@ function LiveStudio({
           </>
         )}
 
+        {view === "publications" && (
+          <PublicationsView
+            actions={actions}
+            canWrite={canWrite}
+            canPublish={canPublish}
+            refreshKey={revision + (records?.revision ?? 0)}
+            onOpenRecord={(id) =>
+              records?.open({ module: "studio", type: "publication", id })
+            }
+            onStatusNotice={setStatusNotice}
+          />
+        )}
+
+        {view === "connections" && (
+          <ConnectionsView
+            actions={actions}
+            canManage={canManage}
+            refreshKey={revision + (records?.revision ?? 0)}
+            onStatusNotice={setStatusNotice}
+          />
+        )}
+
         {view === "campaigns" && (
           <>
             {campaigns.length === 0 && !busy ? (
@@ -1028,6 +1109,13 @@ function LiveStudio({
                       <p className="studio-muted">
                         Default <code>utm_campaign</code>:{" "}
                         <code>{camp.defaultUtmCampaign}</code>
+                      </p>
+                    )}
+                    {(camp.startDate || camp.endDate) && (
+                      <p className="studio-muted">
+                        Dates:{" "}
+                        {camp.startDate ? formatDay(camp.startDate) : "Open"} →{" "}
+                        {camp.endDate ? formatDay(camp.endDate) : "Open"}
                       </p>
                     )}
                     {canWrite && (
@@ -1224,13 +1312,20 @@ function LiveStudio({
           actions={actions}
           draft={editingDraft.draft}
           defaultDay={editingDraft.defaultDay}
+          defaultTimeZone={studioConfig?.defaultTimeZone ?? null}
+          storageConfigured={studioConfig?.storageConfigured ?? false}
           campaigns={campaigns}
           utmLinks={utmLinks}
           memoryEntries={memoryEntries}
           canWrite={canWrite}
+          canPublish={canPublish}
           busy={dialogBusy}
           setBusy={setDialogBusy}
           onStatusNotice={setStatusNotice}
+          onOpenPublications={() => {
+            draftDialogRef.current?.close();
+            selectView("publications");
+          }}
           onDone={(saved) => {
             draftDialogRef.current?.close();
             if (saved) setRevision((r) => r + 1);
@@ -1271,6 +1366,7 @@ function LiveStudio({
           key={editingUtm.opened}
           actions={actions}
           link={editingUtm.link}
+          defaultUtmSource={studioConfig?.defaultUtmSource ?? null}
           campaigns={campaigns}
           captureForms={captureForms}
           busy={dialogBusy}
@@ -1314,25 +1410,33 @@ function DraftEditorDialog({
   actions,
   draft,
   defaultDay,
+  defaultTimeZone,
+  storageConfigured,
   campaigns,
   utmLinks,
   memoryEntries,
   canWrite,
+  canPublish,
   busy,
   setBusy,
   onStatusNotice,
+  onOpenPublications,
   onDone,
 }: {
   actions: ActionClient;
   draft: StudioDraftRecord | null;
   defaultDay?: string | undefined;
+  defaultTimeZone?: string | null | undefined;
+  storageConfigured?: boolean | undefined;
   campaigns: readonly StudioCampaignRecord[];
   utmLinks: readonly StudioUtmLinkRecord[];
   memoryEntries: readonly MemoryEntry[];
   canWrite: boolean;
+  canPublish: boolean;
   busy: boolean;
   setBusy(value: boolean): void;
   onStatusNotice(message: string): void;
+  onOpenPublications?(): void;
   onDone(saved: boolean): void;
 }) {
   const [title, setTitle] = useState(draft?.title ?? "");
@@ -1353,10 +1457,30 @@ function DraftEditorDialog({
         : "",
   );
   const [timeZone, setTimeZone] = useState(
-    () => draft?.timeZone ?? browserTimeZone(),
+    () => draft?.timeZone ?? defaultTimeZone ?? browserTimeZone(),
   );
+  const [batchTag, setBatchTag] = useState(draft?.batchTag ?? "");
   const [hook, setHook] = useState(draft?.bodyJson.hook ?? "");
   const [bodyText, setBodyText] = useState(draft?.bodyText ?? "");
+  const deriveBodySections = (text: string) =>
+    text
+      .split(/\r?\n\s*\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  // Enter explicit structured-sections mode ONLY when stored sections diverge from bodyText paragraphs.
+  const [hasStructuredSections, setHasStructuredSections] = useState(() => {
+    const stored = draft?.bodyJson.sections ?? [];
+    if (stored.length === 0) return false;
+    const derived = deriveBodySections(draft?.bodyText ?? "");
+    if (stored.length !== derived.length) return true;
+    return stored.some((val, idx) => val !== derived[idx]);
+  });
+  const [sectionsList, setSectionsList] = useState<string[]>(() =>
+    draft?.bodyJson.sections && draft.bodyJson.sections.length > 0
+      ? [...draft.bodyJson.sections]
+      : [],
+  );
   const [cta, setCta] = useState(draft?.bodyJson.cta ?? "");
   const [hashtagsRaw, setHashtagsRaw] = useState(
     draft?.bodyJson.hashtags.join(", ") ?? "",
@@ -1371,6 +1495,63 @@ function DraftEditorDialog({
   const [retryKey, setRetryKey] = useState(() => crypto.randomUUID());
 
   const selectedUtm = utmLinks.find((u) => u.id === utmLinkId) ?? null;
+
+  const resolvedSections = useMemo(() => {
+    if (hasStructuredSections) {
+      return sectionsList.map((s) => s.trim()).filter(Boolean);
+    }
+    return deriveBodySections(bodyText);
+  }, [hasStructuredSections, sectionsList, bodyText]);
+
+  const isDirty = useMemo(() => {
+    if (!draft) return true;
+    const initialScheduled = draft.scheduledFor
+      ? toLocalDateTimeInput(draft.scheduledFor)
+      : "";
+    const initialHashtags = draft.bodyJson.hashtags.join(", ");
+    const initialMem = (draft.memoryRefs ?? [])
+      .map((r) => `${r.kind}:${r.id}`)
+      .join("|");
+    const currentMem = memoryRefs.map((r) => `${r.kind}:${r.id}`).join("|");
+    const initialSections = (draft.bodyJson.sections ?? []).join("\u0000");
+    const currentSections = resolvedSections.join("\u0000");
+    return (
+      title !== draft.title ||
+      channel !== draft.channel ||
+      format !== draft.format ||
+      status !== draft.status ||
+      campaignId !== (draft.campaignId ?? "") ||
+      utmLinkId !== (draft.utmLinkId ?? "") ||
+      scheduledLocal !== initialScheduled ||
+      timeZone !== draft.timeZone ||
+      batchTag !== (draft.batchTag ?? "") ||
+      hook !== (draft.bodyJson.hook ?? "") ||
+      bodyText !== draft.bodyText ||
+      currentSections !== initialSections ||
+      cta !== (draft.bodyJson.cta ?? "") ||
+      hashtagsRaw !== initialHashtags ||
+      notes !== (draft.bodyJson.notes ?? "") ||
+      currentMem !== initialMem
+    );
+  }, [
+    draft,
+    title,
+    channel,
+    format,
+    status,
+    campaignId,
+    utmLinkId,
+    scheduledLocal,
+    timeZone,
+    batchTag,
+    hook,
+    bodyText,
+    resolvedSections,
+    cta,
+    hashtagsRaw,
+    notes,
+    memoryRefs,
+  ]);
 
   const previewDraft: StudioDraftRecord = useMemo(() => {
     const hashtags = hashtagsRaw
@@ -1387,10 +1568,7 @@ function DraftEditorDialog({
       bodyText,
       bodyJson: {
         ...(hook.trim() ? { hook: hook.trim() } : {}),
-        sections: bodyText
-          .split(/\r?\n\s*\r?\n/)
-          .map((s) => s.trim())
-          .filter(Boolean),
+        sections: resolvedSections,
         ...(cta.trim() ? { cta: cta.trim() } : {}),
         hashtags,
         ...(notes.trim() ? { notes: notes.trim() } : {}),
@@ -1399,8 +1577,10 @@ function DraftEditorDialog({
       utmLinkId: utmLinkId || null,
       utmUrl: selectedUtm?.builtUrl ?? draft?.utmUrl ?? null,
       scheduledFor: fromLocalDateTimeInput(scheduledLocal),
-      timeZone: timeZone.trim() || "UTC",
+      timeZone: timeZone.trim() || defaultTimeZone || "UTC",
       status,
+      externalKey: draft?.externalKey ?? null,
+      batchTag: batchTag.trim() || null,
       exportedAt: draft?.exportedAt ?? null,
       version: draft?.version ?? 1,
       createdBy: draft?.createdBy ?? "preview",
@@ -1415,6 +1595,7 @@ function DraftEditorDialog({
     format,
     title,
     bodyText,
+    resolvedSections,
     hook,
     cta,
     hashtagsRaw,
@@ -1423,7 +1604,9 @@ function DraftEditorDialog({
     selectedUtm,
     scheduledLocal,
     timeZone,
+    defaultTimeZone,
     status,
+    batchTag,
   ]);
 
   const exportPreview = useMemo(
@@ -1469,10 +1652,7 @@ function DraftEditorDialog({
             bodyText,
             bodyJson: {
               ...(hook.trim() ? { hook: hook.trim() } : {}),
-              sections: bodyText
-                .split(/\r?\n\s*\r?\n/)
-                .map((s) => s.trim())
-                .filter(Boolean),
+              sections: resolvedSections,
               ...(cta.trim() ? { cta: cta.trim() } : {}),
               hashtags,
               ...(notes.trim() ? { notes: notes.trim() } : {}),
@@ -1480,8 +1660,9 @@ function DraftEditorDialog({
             memoryRefs,
             utmLinkId: utmLinkId || null,
             scheduledFor,
-            timeZone: timeZone.trim() || "UTC",
+            timeZone: timeZone.trim() || defaultTimeZone || "UTC",
             status,
+            batchTag: batchTag.trim() || null,
           };
 
           if (draft) {
@@ -1644,6 +1825,87 @@ function DraftEditorDialog({
               disabled={!canWrite}
             />
           </div>
+          <div>
+            <label className="studio-muted">
+              <input
+                type="checkbox"
+                checked={hasStructuredSections}
+                disabled={!canWrite}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setHasStructuredSections(next);
+                  if (next && sectionsList.length === 0) {
+                    const derived = deriveBodySections(bodyText);
+                    setSectionsList(derived.length > 0 ? derived : [""]);
+                  }
+                }}
+              />{" "}
+              Use explicit structured sections (overrides blank-line body splitting)
+            </label>
+            {hasStructuredSections && (
+              <div className="studio-form-grid">
+                {sectionsList.map((sec, idx) => (
+                  <div key={idx} className="studio-section-row">
+                    <textarea
+                      aria-label={`Structured section ${idx + 1}`}
+                      rows={2}
+                      value={sec}
+                      onChange={(e) =>
+                        setSectionsList((prev) =>
+                          prev.map((v, i) => (i === idx ? e.target.value : v)),
+                        )
+                      }
+                      disabled={!canWrite}
+                    />
+                    {canWrite && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        aria-label={`Remove section ${idx + 1}`}
+                        onClick={() =>
+                          setSectionsList((prev) =>
+                            prev.filter((_, i) => i !== idx),
+                          )
+                        }
+                      >
+                        <X size={12} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {canWrite && (
+                  <button
+                    type="button"
+                    className="quiet"
+                    onClick={() => setSectionsList((prev) => [...prev, ""])}
+                  >
+                    + Add section
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="studio-form-row">
+            <div>
+              <label htmlFor="sd-batch-tag">Batch tag (optional)</label>
+              <input
+                id="sd-batch-tag"
+                value={batchTag}
+                onChange={(e) => setBatchTag(e.target.value)}
+                disabled={!canWrite}
+                placeholder="weekly-drop-2026-w52"
+              />
+            </div>
+            <div>
+              <label htmlFor="sd-notes">Internal notes</label>
+              <input
+                id="sd-notes"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                disabled={!canWrite}
+              />
+            </div>
+          </div>
           <div className="studio-form-row">
             <div>
               <label htmlFor="sd-cta">Call to action</label>
@@ -1664,15 +1926,6 @@ function DraftEditorDialog({
                 placeholder="growth, b2b"
               />
             </div>
-          </div>
-          <div>
-            <label htmlFor="sd-notes">Internal notes</label>
-            <input
-              id="sd-notes"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              disabled={!canWrite}
-            />
           </div>
 
           <div>
@@ -1757,6 +2010,18 @@ function DraftEditorDialog({
                   );
                 })}
               </div>
+            )}
+            {draft && (
+              <DraftMediaAndPublishPanel
+                actions={actions}
+                draft={draft}
+                isDirty={isDirty}
+                storageConfigured={Boolean(storageConfigured)}
+                canWrite={canWrite}
+                canPublish={canPublish}
+                onStatusNotice={onStatusNotice}
+                onOpenPublications={onOpenPublications}
+              />
             )}
           </div>
         </div>
@@ -1912,6 +2177,10 @@ function CampaignEditorDialog({
         const status = String(
           fd.get("status") ?? "planning",
         ) as StudioCampaignStatus;
+        const startDate = fromLocalDateTimeInput(
+          String(fd.get("startDate") ?? ""),
+        );
+        const endDate = fromLocalDateTimeInput(String(fd.get("endDate") ?? ""));
 
         setBusy(true);
         setError("");
@@ -1927,6 +2196,8 @@ function CampaignEditorDialog({
                 goal,
                 defaultUtmCampaign,
                 status,
+                startDate,
+                endDate,
               },
               retryKey,
             );
@@ -1939,6 +2210,8 @@ function CampaignEditorDialog({
                 goal,
                 defaultUtmCampaign,
                 status,
+                startDate,
+                endDate,
               },
               retryKey,
             );
@@ -2004,6 +2277,26 @@ function CampaignEditorDialog({
           placeholder="q4-launch"
         />
       </div>
+      <div className="studio-form-row">
+        <div>
+          <label htmlFor="sc-start">Start date (optional)</label>
+          <input
+            id="sc-start"
+            name="startDate"
+            type="datetime-local"
+            defaultValue={toLocalDateTimeInput(campaign?.startDate ?? null)}
+          />
+        </div>
+        <div>
+          <label htmlFor="sc-end">End date (optional)</label>
+          <input
+            id="sc-end"
+            name="endDate"
+            type="datetime-local"
+            defaultValue={toLocalDateTimeInput(campaign?.endDate ?? null)}
+          />
+        </div>
+      </div>
       {error && (
         <p className="notice danger" role="alert">
           {error}
@@ -2029,6 +2322,7 @@ function CampaignEditorDialog({
 function UtmEditorDialog({
   actions,
   link,
+  defaultUtmSource,
   campaigns,
   captureForms,
   busy,
@@ -2037,6 +2331,7 @@ function UtmEditorDialog({
 }: {
   actions: ActionClient;
   link: StudioUtmLinkRecord | null;
+  defaultUtmSource?: string | null | undefined;
   campaigns: readonly StudioCampaignRecord[];
   captureForms: readonly CaptureFormRecord[];
   busy: boolean;
@@ -2055,7 +2350,9 @@ function UtmEditorDialog({
   const [landingUrl, setLandingUrl] = useState(
     link?.destinationType === "landing_url" ? link.baseUrl : "",
   );
-  const [utmSource, setUtmSource] = useState(link?.utmSource ?? "newsletter");
+  const [utmSource, setUtmSource] = useState(
+    link?.utmSource ?? defaultUtmSource ?? "newsletter",
+  );
   const [utmMedium, setUtmMedium] = useState(link?.utmMedium ?? "email");
   const [utmCampaign, setUtmCampaign] = useState(link?.utmCampaign ?? "");
   const [utmTerm, setUtmTerm] = useState(link?.utmTerm ?? "");
@@ -2892,6 +3189,22 @@ export const webModule = {
           title: learning.title,
           status: PROMOTION_STATUS_LABELS[learning.status],
           subtitle: learning.scopeLabel ?? learning.scopeKind,
+        };
+      },
+    },
+    {
+      type: "publication",
+      title: "Studio publication",
+      component: PublicationRecordView,
+      async resolve({ reference, actions }) {
+        if (!actions.permissions.includes("studio:read")) return null;
+        const pub = StudioPublicationRecord.parse(
+          await actions.execute("studio.publication.get", { id: reference.id }),
+        );
+        return {
+          title: pub.payloadSnapshot.title,
+          status: pub.status,
+          subtitle: pub.batchTag ?? pub.pinnedExternalChannelId,
         };
       },
     },

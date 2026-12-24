@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
+import { scrubStorageUrls } from "@owneverything/contracts";
 import { assertGrantedWorkingDir, pinDirectoryIdentity } from "../policy.ts";
 import type { ExecutionPolicy, RiskTier, TierDecision } from "../providers/types.ts";
 import {
@@ -30,6 +31,41 @@ const VALID_RISK_TIERS = new Set<RiskTier>([
 ]);
 
 const VALID_TIER_DECISIONS = new Set<TierDecision>(["allow", "confirm", "deny"]);
+
+const EPHEMERAL_STORAGE_RESULT_KEYS = new Set([
+  "uploadUrl",
+  "uploadHeaders",
+]);
+
+function redactToolReceiptValue(
+  canonicalAction: string,
+  value: unknown,
+  depth = 0,
+): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === "string") return scrubStorageUrls(value);
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      redactToolReceiptValue(canonicalAction, item, depth + 1),
+    );
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (EPHEMERAL_STORAGE_RESULT_KEYS.has(k)) {
+        out[k] = "[REDACTED]";
+        continue;
+      }
+      if (canonicalAction === "studio.asset.previewUrl" && k === "url") {
+        out[k] = "[REDACTED]";
+        continue;
+      }
+      out[k] = redactToolReceiptValue(canonicalAction, v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
 
 class GatewayAuthError extends Error {
   constructor(message: string) {
@@ -3407,7 +3443,10 @@ export class SemanticMcpGateway {
           receipt: {
             retryKey,
             canonicalAction: resolvedMeta.canonicalName,
-            result: toolResult,
+            result: redactToolReceiptValue(
+              resolvedMeta.canonicalName,
+              toolResult,
+            ),
           },
         });
 

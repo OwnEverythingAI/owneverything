@@ -10,6 +10,7 @@ export * from "./events.ts";
 export * from "./plugin.ts";
 export * from "./records.ts";
 export * from "./ports.ts";
+export * from "./storage.ts";
 export * from "./crm.ts";
 export * from "./crm-workspace.ts";
 export * from "./projects.ts";

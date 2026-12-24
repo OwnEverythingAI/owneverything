@@ -8,6 +8,18 @@ import {
   MemoryTag,
 } from "./memory.ts";
 
+import {
+  StudioAssetKind,
+  StudioAssetStatus,
+  StudioDestinationStatus,
+  StudioPublicationStatus,
+  StudioPublisherConnectionStatus,
+  StudioPublisherProvider,
+  StudioTargetPlatform,
+} from "./studio-publishing.ts";
+
+export * from "./studio-publishing.ts";
+
 const StudioRecordId = z.uuid();
 const OffsetDateTime = z.iso.datetime({ offset: true });
 
@@ -257,6 +269,8 @@ export const StudioDraftRecord = z.strictObject({
   scheduledFor: OffsetDateTime.nullable(),
   timeZone: z.string(),
   status: StudioDraftStatus,
+  externalKey: z.string().max(200).nullable().default(null),
+  batchTag: z.string().max(120).nullable().default(null),
   exportedAt: OffsetDateTime.nullable(),
   version: z.number().int().positive(),
   createdBy: z.string(),
@@ -277,8 +291,10 @@ export const CreateStudioDraft = z
     memoryRefs: z.array(StudioMemoryRefInput).max(10).default([]),
     utmLinkId: StudioRecordId.nullable().optional(),
     scheduledFor: OffsetDateTime.nullable().optional(),
-    timeZone: z.string().trim().min(1).max(100).default("UTC"),
+    timeZone: z.string().trim().min(1).max(100).optional(),
     status: StudioDraftStatus.default("idea"),
+    externalKey: z.string().trim().min(1).max(200).nullable().optional(),
+    batchTag: z.string().trim().min(1).max(120).nullable().optional(),
   })
   .refine(
     (v) =>
@@ -287,6 +303,32 @@ export const CreateStudioDraft = z
     "scheduledFor is required when status is scheduled",
   );
 export type CreateStudioDraft = z.infer<typeof CreateStudioDraft>;
+
+export const UpsertStudioDraftByExternalKey = z
+  .strictObject({
+    externalKey: z.string().trim().min(1).max(200),
+    campaignId: StudioRecordId.nullable().optional(),
+    channel: StudioChannel,
+    format: StudioFormat.default("post"),
+    title: z.string().trim().min(1).max(200),
+    bodyText: z.string().max(40000).default(""),
+    bodyJson: StudioDraftBodyJson.optional(),
+    memoryRefs: z.array(StudioMemoryRefInput).max(10).optional(),
+    utmLinkId: StudioRecordId.nullable().optional(),
+    scheduledFor: OffsetDateTime.nullable().optional(),
+    timeZone: z.string().trim().min(1).max(100).optional(),
+    status: StudioDraftStatus.default("draft"),
+    batchTag: z.string().trim().min(1).max(120).nullable().optional(),
+  })
+  .refine(
+    (v) =>
+      v.status !== "scheduled" ||
+      (v.scheduledFor !== undefined && v.scheduledFor !== null),
+    "scheduledFor is required when status is scheduled",
+  );
+export type UpsertStudioDraftByExternalKey = z.infer<
+  typeof UpsertStudioDraftByExternalKey
+>;
 
 export const UpdateStudioDraft = z.strictObject({
   id: StudioRecordId,
@@ -302,6 +344,8 @@ export const UpdateStudioDraft = z.strictObject({
   scheduledFor: OffsetDateTime.nullable().optional(),
   timeZone: z.string().trim().min(1).max(100).optional(),
   status: StudioDraftStatus.optional(),
+  externalKey: z.string().trim().min(1).max(200).nullable().optional(),
+  batchTag: z.string().trim().min(1).max(120).nullable().optional(),
 });
 export type UpdateStudioDraft = z.infer<typeof UpdateStudioDraft>;
 
@@ -314,6 +358,7 @@ export const ListStudioDrafts = z.strictObject({
   campaignId: StudioRecordId.optional(),
   channel: StudioChannel.optional(),
   status: StudioDraftStatus.optional(),
+  batchTag: z.string().trim().min(1).max(120).optional(),
   limit: z.number().int().min(1).max(100).default(50),
   after: StudioRecordId.optional(),
 });
@@ -540,6 +585,77 @@ export const studioEvents = [
     z.strictObject({
       id: StudioRecordId,
       draftId: StudioRecordId.nullable(),
+      version: z.number().int().positive(),
+    }),
+  ),
+  defineEvent(
+    "studio.asset.changed",
+    z.strictObject({
+      id: StudioRecordId,
+      kind: StudioAssetKind,
+      status: StudioAssetStatus,
+      version: z.number().int().positive(),
+    }),
+  ),
+  defineEvent(
+    "studio.connection.changed",
+    z.strictObject({
+      id: StudioRecordId,
+      provider: StudioPublisherProvider,
+      status: StudioPublisherConnectionStatus,
+      authorizationGeneration: z.number().int().positive(),
+      version: z.number().int().positive(),
+    }),
+  ),
+  defineEvent(
+    "studio.destination.changed",
+    z.strictObject({
+      id: StudioRecordId,
+      connectionId: StudioRecordId,
+      targetPlatform: StudioTargetPlatform,
+      enabled: z.boolean(),
+      dryRunOnly: z.boolean(),
+      status: StudioDestinationStatus,
+      version: z.number().int().positive(),
+    }),
+  ),
+  defineEvent(
+    "studio.publication.changed",
+    z.strictObject({
+      id: StudioRecordId,
+      draftId: StudioRecordId,
+      destinationId: StudioRecordId,
+      status: StudioPublicationStatus,
+      version: z.number().int().positive(),
+    }),
+  ),
+  defineEvent(
+    "studio.publication.published",
+    z.strictObject({
+      id: StudioRecordId,
+      draftId: StudioRecordId,
+      destinationId: StudioRecordId,
+      externalPostId: z.string().nullable(),
+      version: z.number().int().positive(),
+    }),
+  ),
+  defineEvent(
+    "studio.publication.failed",
+    z.strictObject({
+      id: StudioRecordId,
+      draftId: StudioRecordId,
+      destinationId: StudioRecordId,
+      errorCode: z.string().nullable(),
+      version: z.number().int().positive(),
+    }),
+  ),
+  defineEvent(
+    "studio.publication.uncertain",
+    z.strictObject({
+      id: StudioRecordId,
+      draftId: StudioRecordId,
+      destinationId: StudioRecordId,
+      errorCode: z.string().nullable(),
       version: z.number().int().positive(),
     }),
   ),

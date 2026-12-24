@@ -78,6 +78,8 @@ test("studio catalog entry and role permissions enforce least privilege and safe
     "studio:read",
     "studio:write",
     "studio:promote",
+    "studio:publish",
+    "studio:manage",
   ]);
 
   const safeKeys = entry.fields
@@ -88,11 +90,17 @@ test("studio catalog entry and role permissions enforce least privilege and safe
 
   assert.deepEqual(
     rolePermissions.owner.filter((p) => p.startsWith("studio:")).sort(),
-    ["studio:promote", "studio:read", "studio:write"],
+    [
+      "studio:manage",
+      "studio:promote",
+      "studio:publish",
+      "studio:read",
+      "studio:write",
+    ],
   );
   assert.deepEqual(
     rolePermissions.editor.filter((p) => p.startsWith("studio:")).sort(),
-    ["studio:promote", "studio:read", "studio:write"],
+    ["studio:promote", "studio:publish", "studio:read", "studio:write"],
   );
   assert.deepEqual(
     rolePermissions.viewer.filter((p) => p.startsWith("studio:")).sort(),
@@ -145,12 +153,11 @@ test(
         assert.equal(enabled.enabled, true);
       }
 
-      // Verify Studio registers zero worker loops and zero scheduled jobs.
+      // Verify Studio registers exactly one idle-safe publish worker loop.
       const workerStatuses = await f.platform.workers.inspect(f.organizationId);
-      assert.equal(
-        workerStatuses.filter((w) => w.plugin === "studio").length,
-        0,
-      );
+      const studioWorkers = workerStatuses.filter((w) => w.plugin === "studio");
+      assert.equal(studioWorkers.length, 1);
+      assert.equal(studioWorkers[0]?.id, "publish");
 
       // Gate 2: Real memory grounding (entry + approved brief) + cross-tenant / unauthorized agent checks.
       const memoryEntry = MemoryEntry.parse(

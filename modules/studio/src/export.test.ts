@@ -43,6 +43,8 @@ function makeDraft(
     scheduledFor: "2026-12-20T15:00:00Z",
     timeZone: "America/New_York",
     status: "ready_for_export",
+    externalKey: null,
+    batchTag: null,
     exportedAt: null,
     version: 3,
     createdBy: "user_1",
