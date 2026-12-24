@@ -11,6 +11,37 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.10.0] - 2026-12-24
+
+### Added
+
+- **Desktop multi-repo environments, parent-folder discovery, and coordinated
+  worktree bundles (ADR 0101).** Added multi-writable repository environments,
+  depth-1 parent-folder Git discovery, isolated coordinated worktree bundles,
+  resolve-once path containment guards, revision-aware Git targeting, canonical
+  effective-authority escalation diffs, and fail-closed unattended automation
+  scoping.
+- **Vendor-neutral `ObjectStoragePort` and backup parity (ADR 0102).** Added
+  `ObjectStoragePort` in `@owneverything/contracts` with zero-dependency SigV4
+  S3/R2/Tigris (`OWNEVERYTHING_S3_*`) and loopback local filesystem
+  (`OWNEVERYTHING_LOCAL_STORAGE_DIR`) adapters, `uploads/` staging isolation,
+  single-use PUT nonces, symlink-safe local reads with HTTP `Range` support,
+  S3 `CopyObject` XML error and ETag verification, local object storage
+  backup/export/restore parity in `pnpm backup`, and a single-FD Desktop
+  sidecar artifact upload bridge with signed-URL receipt scrubbing.
+- **Content Studio v3: immutable media assets, visual approvals, and resumable
+  approval-gated publishing (ADR 0103).** Added `studio.config.get`,
+  `defaultTimeZone` inheritance, advisory-locked `externalKey`/`batchTag`
+  draft upserts, two-phase direct-to-storage immutable media assets with
+  server-side magic-byte/brand verification and ephemeral preview URLs,
+  owner-only AES-256-GCM publisher connections (`studio:manage`,
+  `governanceExcluded: true`), dry-run-by-default destinations with drift
+  protection, frozen outbound publication snapshots (excluding internal notes),
+  mandatory human approval across delegated callers including Personal AI,
+  resumable `studio.publish.worker` with Emergency Pause and send-barrier
+  enforcement, signed HTTPS Webhook Bridge and Buffer GraphQL BYOS adapters,
+  and uncropped visual review in Approvals Inbox (`PublicationRecordView`).
+
 ## [0.9.0] - 2026-12-22
 
 ### Added
