@@ -188,13 +188,17 @@ pub fn build_binary_set(major_version: u32, bin_dir: &Path) -> Result<PgBinarySe
 }
 
 pub fn verify_pg_ctl_version(pg_ctl_path: &Path, expected_major: u32) -> Result<(), PgBinaryError> {
-    let output = Command::new(pg_ctl_path)
-        .arg("--version")
-        .output()
-        .map_err(|e| PgBinaryError::ExecutionFailed {
-            path: pg_ctl_path.to_path_buf(),
-            reason: e.to_string(),
-        })?;
+    let mut cmd = Command::new(pg_ctl_path);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().map_err(|e| PgBinaryError::ExecutionFailed {
+        path: pg_ctl_path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

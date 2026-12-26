@@ -397,12 +397,20 @@ pub fn resolve_pg_locale_env(
     (lc_all, lang)
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub(crate) fn pg_command(program: &Path) -> Command {
     let process_lc_all = env::var("LC_ALL").ok();
     let process_lang = env::var("LANG").ok();
     let (lc_all, lang) = resolve_pg_locale_env(process_lc_all.as_deref(), process_lang.as_deref());
     let mut cmd = Command::new(program);
     cmd.env("LC_ALL", lc_all).env("LANG", lang);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 
@@ -1035,10 +1043,11 @@ fn kill_cancellable_pg_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-fn run_pg_command_cancellable(
+fn run_pg_command_cancellable_with_stdio(
     mut cmd: Command,
     shutting_down: Option<&AtomicBool>,
     poll_interval: Duration,
+    capture_stderr: bool,
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
     use std::sync::mpsc;
@@ -1054,7 +1063,11 @@ fn run_pg_command_cancellable(
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .map_err(|e| format!("Failed to spawn PostgreSQL command: {e}"))?;
 
@@ -1091,6 +1104,14 @@ fn run_pg_command_cancellable(
             }
         }
     }
+}
+
+fn run_pg_command_cancellable(
+    cmd: Command,
+    shutting_down: Option<&AtomicBool>,
+    poll_interval: Duration,
+) -> Result<std::process::Output, String> {
+    run_pg_command_cancellable_with_stdio(cmd, shutting_down, poll_interval, true)
 }
 
 pub fn is_cluster_running_cancellable(
@@ -1281,7 +1302,15 @@ pub(crate) fn start_pg_cluster_cancellable(
         .arg("start")
         .env("PGPASSWORD", password.expose());
 
-    let out = match run_pg_command_cancellable(start_cmd, shutting_down, Duration::from_millis(25))
+    // On Windows, `postgres.exe` spawned by `pg_ctl start` can inherit open stderr
+    // pipes and hold them open indefinitely; use `Stdio::null()` and inspect `log_path`
+    // for diagnostics on failure instead.
+    let out = match run_pg_command_cancellable_with_stdio(
+        start_cmd,
+        shutting_down,
+        Duration::from_millis(25),
+        !cfg!(windows),
+    )
     {
         Ok(out) => out,
         Err(err) => {
@@ -1305,7 +1334,16 @@ pub(crate) fn start_pg_cluster_cancellable(
             let _ = stop_pg_cluster_bounded(&bins.pg_ctl, cluster_dir, Duration::from_secs(3));
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("pg_ctl start failed: {}", stderr.trim()));
+        let detail = if stderr.trim().is_empty() {
+            fs::read_to_string(log_path)
+                .ok()
+                .map(|s| s.trim().chars().rev().take(500).collect::<String>().chars().rev().collect::<String>())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("exit status {}", out.status))
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(format!("pg_ctl start failed: {detail}"));
     }
 
     if is_shutting_down() {

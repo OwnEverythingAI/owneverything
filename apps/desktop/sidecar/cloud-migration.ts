@@ -185,10 +185,46 @@ function parsePgConnection(databaseUrl: string): ParsedPgConnection {
   };
 }
 
+function lookupProcessEnvCaseInsensitive(
+  sourceEnv: NodeJS.ProcessEnv,
+  targetKey: string,
+): string | undefined {
+  if (sourceEnv[targetKey] !== undefined) return sourceEnv[targetKey];
+  const lower = targetKey.toLowerCase();
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (k.toLowerCase() === lower && v !== undefined) return v;
+  }
+  return undefined;
+}
+
+const PG_CLI_WINDOWS_ENV_KEYS = [
+  "SYSTEMROOT",
+  "COMSPEC",
+  "USERPROFILE",
+  "TEMP",
+  "TMP",
+  "PATHEXT",
+  "WINDIR",
+  "SYSTEMDRIVE",
+  "APPDATA",
+  "LOCALAPPDATA",
+] as const;
+
 function buildPgCliEnv(conn: ParsedPgConnection): NodeJS.ProcessEnv {
+  const winEnv: NodeJS.ProcessEnv = {};
+  for (const key of PG_CLI_WINDOWS_ENV_KEYS) {
+    const val = lookupProcessEnvCaseInsensitive(process.env, key);
+    if (val !== undefined) winEnv[key] = val;
+  }
   return {
-    PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
-    HOME: process.env["HOME"] ?? os.tmpdir(),
+    ...winEnv,
+    PATH:
+      lookupProcessEnvCaseInsensitive(process.env, "PATH") ??
+      (process.platform === "win32" ? "" : "/usr/local/bin:/usr/bin:/bin"),
+    HOME:
+      process.env["HOME"] ??
+      lookupProcessEnvCaseInsensitive(process.env, "USERPROFILE") ??
+      os.tmpdir(),
     LANG: process.env["LANG"] ?? "en_US.UTF-8",
     TERM: "dumb",
     ...(conn.password ? { PGPASSWORD: conn.password } : {}),
@@ -216,6 +252,7 @@ async function defaultRunPgCommand(
     const child = spawn(input.command, [...input.args], {
       env: input.env,
       shell: false,
+      windowsHide: true,
       stdio: [input.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
     let stdout = "";

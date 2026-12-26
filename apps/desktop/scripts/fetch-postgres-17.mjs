@@ -44,7 +44,12 @@ export const FORBIDDEN_MACHO_PREFIXES = [
   "/opt/homebrew/",
   "/usr/local/",
   "/Users/runner/",
+  "/nix/store/",
 ];
+
+const PRUNED_LIB_DIRS = new Set(["pgxs", "pkgconfig", "bitcode"]);
+const PRUNED_LIB_EXTENSIONS = new Set([".a", ".la", ".lib"]);
+const PRUNED_SHARE_DIRS = new Set(["doc", "man"]);
 
 const OPENSSL_LIB_DIRS = [
   "/opt/homebrew/opt/openssl@3/lib",
@@ -195,28 +200,49 @@ function resolveOpenSslDylibSource(dylibName, referencedPath) {
   return null;
 }
 
+export function collectMachoFilesRecursive(rootDir) {
+  const results = [];
+  if (!fs.existsSync(rootDir)) return results;
+
+  const walk = (dir) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile() && isMachOBinary(fullPath)) {
+        results.push(fullPath);
+      }
+    }
+  };
+  walk(rootDir);
+  return results;
+}
+
+function relativeLoaderPath(fromMachoPath, toTargetPath) {
+  const rel = path
+    .relative(path.dirname(fromMachoPath), toTargetPath)
+    .split(path.sep)
+    .join("/");
+  return `@loader_path/${rel}`;
+}
+
 export async function relocateDarwinPostgresDylibs(
   outputDir,
-  { execCmd = defaultExecCmd } = {},
+  { execCmd = defaultExecCmd, adhocSign = true } = {},
 ) {
   const binDir = path.join(outputDir, "bin");
   const libDir = path.join(outputDir, "lib");
 
   const collectMachoTargets = () => {
     const files = [];
-    if (fs.existsSync(binDir)) {
-      for (const entry of fs.readdirSync(binDir, { withFileTypes: true })) {
-        if (!entry.isFile()) continue;
-        const full = path.join(binDir, entry.name);
-        if (isMachOBinary(full)) files.push({ path: full, isBin: true });
-      }
+    for (const full of collectMachoFilesRecursive(binDir)) {
+      files.push({ path: full, inBin: true });
     }
-    if (fs.existsSync(libDir)) {
-      for (const entry of fs.readdirSync(libDir, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith(".dylib")) continue;
-        const full = path.join(libDir, entry.name);
-        if (isMachOBinary(full)) files.push({ path: full, isBin: false });
-      }
+    for (const full of collectMachoFilesRecursive(libDir)) {
+      files.push({ path: full, inBin: false });
     }
     return files;
   };
@@ -258,7 +284,7 @@ export async function relocateDarwinPostgresDylibs(
     let modified = false;
     const baseName = path.basename(target.path);
 
-    if (!target.isBin) {
+    if (!target.inBin) {
       const currentId = parseOtoolId(execCmd("otool", ["-D", target.path]));
       const desiredId = `@loader_path/${baseName}`;
       if (
@@ -278,14 +304,12 @@ export async function relocateDarwinPostgresDylibs(
     for (const dep of deps) {
       if (!isForbiddenMachoRef(dep)) continue;
       const depBase = path.basename(dep);
-      const replacement = target.isBin
-        ? `@loader_path/../lib/${depBase}`
-        : `@loader_path/${depBase}`;
+      const replacement = relativeLoaderPath(target.path, path.join(libDir, depBase));
       execCmd("install_name_tool", ["-change", dep, replacement, target.path]);
       modified = true;
     }
 
-    if (modified) {
+    if (modified && adhocSign) {
       execCmd("codesign", ["--force", "--sign", "-", target.path]);
     }
   }
@@ -303,27 +327,29 @@ export function auditDarwinPostgresMacho(
   { execCmd = defaultExecCmd } = {},
 ) {
   const violations = [];
-  const dirs = [
-    { dir: path.join(outputDir, "bin"), filter: () => true },
-    { dir: path.join(outputDir, "lib"), filter: (name) => name.endsWith(".dylib") },
-  ];
-  for (const { dir, filter } of dirs) {
-    if (!fs.existsSync(dir)) continue;
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isFile() || !filter(entry.name)) continue;
-      const fullPath = path.join(dir, entry.name);
-      if (!isMachOBinary(fullPath)) continue;
+  const resolvedRoot = path.resolve(outputDir);
+  const scanDirs = [path.join(outputDir, "bin"), path.join(outputDir, "lib")];
+  for (const dir of scanDirs) {
+    for (const fullPath of collectMachoFilesRecursive(dir)) {
       const rel = path.relative(outputDir, fullPath);
       const deps = parseOtoolDeps(execCmd("otool", ["-L", fullPath]));
+      const selfId = parseOtoolId(execCmd("otool", ["-D", fullPath]));
+      if (selfId && isForbiddenMachoRef(selfId)) {
+        violations.push(`${rel}: forbidden install name ${selfId}`);
+      }
       for (const dep of deps) {
+        if (dep === selfId) continue;
         if (isForbiddenMachoRef(dep)) {
           violations.push(`${rel}: forbidden dependency ${dep}`);
-        }
-      }
-      if (entry.name.endsWith(".dylib")) {
-        const dylibId = parseOtoolId(execCmd("otool", ["-D", fullPath]));
-        if (dylibId && isForbiddenMachoRef(dylibId)) {
-          violations.push(`${rel}: forbidden install name ${dylibId}`);
+        } else if (dep.startsWith("@loader_path/")) {
+          const suffix = dep.slice("@loader_path/".length);
+          const resolvedDep = path.resolve(path.dirname(fullPath), suffix);
+          const withinRoot =
+            resolvedDep === resolvedRoot ||
+            resolvedDep.startsWith(`${resolvedRoot}${path.sep}`);
+          if (!withinRoot || !fs.existsSync(resolvedDep)) {
+            violations.push(`${rel}: unresolved @loader_path dependency ${dep}`);
+          }
         }
       }
     }
@@ -345,6 +371,15 @@ export async function inspectInstalledPg17(
     const candidate = path.join(binDir, `${bin}${exeSuffix}`);
     if (!fs.existsSync(candidate)) {
       missing.push(path.relative(outputDir, candidate));
+    }
+  }
+  if (exeSuffix === ".exe" && fs.existsSync(binDir)) {
+    const binEntries = fs.readdirSync(binDir);
+    const dlls = binEntries.filter((name) => name.toLowerCase().endsWith(".dll"));
+    if (dlls.length === 0) {
+      missing.push("bin/*.dll");
+    } else if (!dlls.some((name) => name.toLowerCase() === "libpq.dll")) {
+      missing.push("bin/libpq.dll");
     }
   }
   if (!fs.existsSync(libDir)) {
@@ -380,6 +415,72 @@ function findExtractedRoot(stagingDir) {
   throw new Error("Extracted PostgreSQL archive does not contain a bin/ directory");
 }
 
+async function copyPrunedLibTree(srcLib, targetLib) {
+  const copyDir = async (srcDir, dstDir) => {
+    await fsp.mkdir(dstDir, { recursive: true });
+    const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (srcDir === srcLib && PRUNED_LIB_DIRS.has(entry.name)) {
+        continue;
+      }
+      const srcPath = path.join(srcDir, entry.name);
+      const dstPath = path.join(dstDir, entry.name);
+      const ext = path.extname(entry.name).toLowerCase();
+      if (PRUNED_LIB_EXTENSIONS.has(ext)) {
+        continue;
+      }
+
+      if (entry.isSymbolicLink()) {
+        // Skip unversioned linker aliases (e.g. libpq.dylib -> libpq.5.dylib) whose real target
+        // lives in the same directory so we don't ship duplicate Mach-O dylibs or stray symlinks.
+        let resolved;
+        try {
+          resolved = fs.realpathSync(srcPath);
+        } catch {
+          continue;
+        }
+        if (
+          path.dirname(resolved) === fs.realpathSync(srcDir) &&
+          path.basename(resolved) !== entry.name &&
+          (ext === ".dylib" || ext === ".so")
+        ) {
+          continue;
+        }
+        const resolvedStat = fs.statSync(resolved);
+        if (resolvedStat.isDirectory()) {
+          await copyDir(resolved, dstPath);
+        } else if (resolvedStat.isFile()) {
+          await fsp.copyFile(resolved, dstPath);
+          await fsp.chmod(dstPath, resolvedStat.mode & 0o777);
+        }
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        await copyDir(srcPath, dstPath);
+      } else if (entry.isFile()) {
+        const st = fs.statSync(srcPath);
+        await fsp.copyFile(srcPath, dstPath);
+        await fsp.chmod(dstPath, st.mode & 0o777);
+      }
+    }
+  };
+
+  await copyDir(srcLib, targetLib);
+}
+
+async function copyPrunedShareTree(srcShare, targetShare) {
+  const entries = fs.readdirSync(srcShare, { withFileTypes: true });
+  for (const entry of entries) {
+    if (PRUNED_SHARE_DIRS.has(entry.name)) continue;
+    await fsp.cp(path.join(srcShare, entry.name), path.join(targetShare, entry.name), {
+      recursive: true,
+      dereference: true,
+    });
+  }
+}
+
 async function copyFilteredPostgresTree(extractedRoot, outputDir, exeSuffix) {
   const targetBin = path.join(outputDir, "bin");
   const targetLib = path.join(outputDir, "lib");
@@ -390,9 +491,10 @@ async function copyFilteredPostgresTree(extractedRoot, outputDir, exeSuffix) {
   await fsp.mkdir(targetLib, { recursive: true });
   await fsp.mkdir(targetShare, { recursive: true });
 
+  const extractedBinDir = path.join(extractedRoot, "bin");
   for (const bin of REQUIRED_BINARIES) {
     const fileName = `${bin}${exeSuffix}`;
-    const src = path.join(extractedRoot, "bin", fileName);
+    const src = path.join(extractedBinDir, fileName);
     if (!fs.existsSync(src)) {
       throw new Error(`Required PostgreSQL binary missing from archive: bin/${fileName}`);
     }
@@ -403,20 +505,33 @@ async function copyFilteredPostgresTree(extractedRoot, outputDir, exeSuffix) {
     }
   }
 
+  // On Windows, PostgreSQL executables load required runtime DLLs (libpq.dll, OpenSSL,
+  // ICU, zlib, libxml2, etc.) from the same bin/ directory.
+  if (exeSuffix === ".exe" && fs.existsSync(extractedBinDir)) {
+    for (const entry of fs.readdirSync(extractedBinDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      if (!entry.name.toLowerCase().endsWith(".dll")) continue;
+      await fsp.copyFile(
+        path.join(extractedBinDir, entry.name),
+        path.join(targetBin, entry.name),
+      );
+    }
+  }
+
   const srcLib = path.join(extractedRoot, "lib");
   if (!fs.existsSync(srcLib)) {
     throw new Error("Required PostgreSQL lib/ directory missing from archive");
   }
-  await fsp.cp(srcLib, targetLib, { recursive: true, dereference: true });
+  await copyPrunedLibTree(srcLib, targetLib);
 
   const srcShareDirect = path.join(extractedRoot, "share");
   const srcSharePg = path.join(extractedRoot, "share", "postgresql");
   if (fs.existsSync(path.join(srcShareDirect, "postgres.bki"))) {
-    await fsp.cp(srcShareDirect, targetShare, { recursive: true, dereference: true });
+    await copyPrunedShareTree(srcShareDirect, targetShare);
   } else if (fs.existsSync(path.join(srcSharePg, "postgres.bki"))) {
-    await fsp.cp(srcSharePg, targetShare, { recursive: true, dereference: true });
+    await copyPrunedShareTree(srcSharePg, targetShare);
   } else if (fs.existsSync(srcShareDirect)) {
-    await fsp.cp(srcShareDirect, targetShare, { recursive: true, dereference: true });
+    await copyPrunedShareTree(srcShareDirect, targetShare);
   } else {
     throw new Error("Required PostgreSQL share/ directory missing from archive");
   }

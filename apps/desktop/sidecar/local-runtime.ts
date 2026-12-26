@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { OE_LEDGER_MARKER, type ProcessLedger } from "./process-ledger.ts";
@@ -123,6 +124,37 @@ export async function findFreeLoopbackPort(
   return tryBindLoopbackPort(0);
 }
 
+const WINDOWS_RUNTIME_ENV_KEYS = [
+  "SYSTEMROOT",
+  "COMSPEC",
+  "USERPROFILE",
+  "TEMP",
+  "TMP",
+  "PATHEXT",
+  "WINDIR",
+  "SYSTEMDRIVE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "HOMEDRIVE",
+  "HOMEPATH",
+] as const;
+
+function lookupEnvCaseInsensitive(
+  sourceEnv: NodeJS.ProcessEnv,
+  targetKey: string,
+): string | undefined {
+  if (sourceEnv[targetKey] !== undefined) {
+    return sourceEnv[targetKey];
+  }
+  const lower = targetKey.toLowerCase();
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (k.toLowerCase() === lower && v !== undefined) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
 export function buildLocalWorkspaceEnv(params: {
   readonly databaseUrl: string;
   readonly authSecret: string;
@@ -139,12 +171,30 @@ export function buildLocalWorkspaceEnv(params: {
     : null;
   const hasBundledMigrationsDir =
     bundledMigrationsDir !== null && existsSync(bundledMigrationsDir);
+  const pathVal =
+    lookupEnvCaseInsensitive(sourceEnv, "PATH") ??
+    (process.platform === "win32" ? "" : "/usr/local/bin:/usr/bin:/bin");
+  const windowsEnv: NodeJS.ProcessEnv = {};
+  for (const winKey of WINDOWS_RUNTIME_ENV_KEYS) {
+    const val = lookupEnvCaseInsensitive(sourceEnv, winKey);
+    if (val !== undefined) {
+      windowsEnv[winKey] = val;
+    }
+  }
   const cleanEnv: NodeJS.ProcessEnv = {
-    PATH: sourceEnv["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
-    HOME: sourceEnv["HOME"] ?? "",
+    ...windowsEnv,
+    PATH: pathVal,
+    HOME:
+      sourceEnv["HOME"] ??
+      lookupEnvCaseInsensitive(sourceEnv, "USERPROFILE") ??
+      "",
     LANG: sourceEnv["LANG"] ?? "en_US.UTF-8",
     TERM: sourceEnv["TERM"] ?? "dumb",
-    TMPDIR: sourceEnv["TMPDIR"] ?? "/tmp",
+    TMPDIR:
+      sourceEnv["TMPDIR"] ??
+      lookupEnvCaseInsensitive(sourceEnv, "TEMP") ??
+      lookupEnvCaseInsensitive(sourceEnv, "TMP") ??
+      os.tmpdir(),
     ...(sourceEnv["TZ"] ? { TZ: sourceEnv["TZ"] } : {}),
     ...(sourceEnv["SSL_CERT_FILE"]
       ? { SSL_CERT_FILE: sourceEnv["SSL_CERT_FILE"] }
@@ -351,6 +401,7 @@ async function runMigrationStep(
         [OE_LEDGER_MARKER]: migrateMarker,
       },
       shell: false,
+      windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -758,6 +809,7 @@ export class LocalWorkspaceRuntime {
           [OE_LEDGER_MARKER]: webMarker,
         },
         shell: false,
+        windowsHide: true,
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
       });

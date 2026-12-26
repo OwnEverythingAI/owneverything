@@ -40,6 +40,8 @@
     "allow-desktop-set-byok-credential",
     "allow-desktop-delete-byok-credential",
     "allow-desktop-import-legacy-keychain-secrets",
-    "allow-desktop-reset-secret-storage-recovery"
+    "allow-desktop-reset-secret-storage-recovery",
+    "allow-desktop-check-for-update",
+    "allow-desktop-install-update"
   ]
 }

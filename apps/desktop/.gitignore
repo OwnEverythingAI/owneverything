@@ -8,5 +8,7 @@ src-tauri/binaries/*
 !src-tauri/binaries/.gitkeep
 src-tauri/resources/postgres/*
 !src-tauri/resources/postgres/.gitkeep
+src-tauri/tauri.release.conf.json
+bundle-manifest.json
 *.dump
 *.tsbuildinfo

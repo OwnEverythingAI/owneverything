@@ -1,7 +1,9 @@
 name: Release
 
-# Push a tag such as v0.1.0 on a commit already on main. The tag must match the
-# version in package.json. See CONTRIBUTING.md and deploy/README.md.
+# Push a tag such as v0.10.0 (or v0.10.0-rc.1 for a prerelease dry-run) on a commit
+# already on main. The tag must match package.json, apps/desktop/package.json,
+# apps/desktop/src-tauri/tauri.conf.json, Cargo.toml, and Cargo.lock.
+# See docs/desktop-release-signing.md, CONTRIBUTING.md, and deploy/README.md.
 on:
   push:
     tags: ["v*"]
@@ -40,13 +42,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Require a tag on main that matches package.json
+      - name: Require a tag on main that matches all monorepo and desktop versions
         run: |
-          version="$(node -p "require('./package.json').version")"
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
-            exit 1
-          fi
+          node apps/desktop/scripts/verify-release-versions.mjs --tag "$GITHUB_REF_NAME"
           git fetch --no-tags origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::Release tags must point at a commit on main"
@@ -55,7 +53,7 @@ jobs:
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -76,7 +74,7 @@ jobs:
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
           registry-url: https://registry.npmjs.org
       - name: Install dependencies
@@ -98,14 +96,16 @@ jobs:
           fi
           pnpm -r --filter './packages/*' --filter './modules/*' publish --no-git-checks --access public
 
-  publish:
-    name: Publish image and release
+  publish-images:
+    name: Publish container images
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
       packages: write
+    outputs:
+      image_name: ${{ steps.image.outputs.name }}
     steps:
       - uses: actions/checkout@v7
       - name: Derive image name and tags
@@ -156,12 +156,638 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Create the GitHub release
+
+  build-desktop-macos:
+    name: Build & sign desktop macOS (${{ matrix.arch_label }})
+    needs: verify
+    environment: desktop-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            arch_label: arm64
+            macos_arch: arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            arch_label: x64
+            macos_arch: x86_64
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - name: Verify required macOS signing, Tier 3 provisioning, notarization, and updater secrets
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APPLE_PROVISIONING_PROFILE TAURI_SIGNING_PRIVATE_KEY TAURI_UPDATER_PUBKEY; do
+            if [ -z "${!var:-}" ]; then missing+=("$var"); fi
+          done
+          has_api_key=0
+          if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_KEY_P8:-}" ]; then
+            has_api_key=1
+          fi
+          has_apple_id=0
+          if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ]; then
+            has_apple_id=1
+          fi
+          if [ "$has_api_key" -eq 0 ] && [ "$has_apple_id" -eq 0 ]; then
+            missing+=("APPLE_API_KEY+APPLE_API_ISSUER+APPLE_API_KEY_P8 or APPLE_ID+APPLE_PASSWORD")
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required desktop-release secrets: ${missing[*]}"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri"
+          key: desktop-macos-${{ matrix.target }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Import Apple Developer ID certificate and Tier 3 provisioning profile
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/oe-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="$RUNNER_TEMP/developer-id.p12"
+          CA_PATH="$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          PROFILE_PATH="$RUNNER_TEMP/desktop.provisionprofile"
+
+          # Download and SHA-256 verify Apple's Developer ID G2 intermediate CA.
+          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$CA_PATH"
+          ACTUAL_CA_SHA="$(shasum -a 256 "$CA_PATH" | awk '{print $1}')"
+          EXPECTED_CA_SHA="f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a"
+          if [ "$ACTUAL_CA_SHA" != "$EXPECTED_CA_SHA" ]; then
+            echo "::error::DeveloperIDG2CA.cer SHA-256 mismatch (got $ACTUAL_CA_SHA)"
+            exit 1
+          fi
+
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$P12_PATH"
+          printf '%s' "$APPLE_PROVISIONING_PROFILE" | base64 --decode > "$PROFILE_PATH"
+          chmod 600 "$P12_PATH" "$PROFILE_PATH"
+
+          if [ -n "${APPLE_API_KEY_P8:-}" ]; then
+            P8_PATH="$RUNNER_TEMP/apple-notary-key.p8"
+            if printf '%s' "$APPLE_API_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$APPLE_API_KEY_P8" > "$P8_PATH"
+            else
+              printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$P8_PATH"
+            fi
+            chmod 600 "$P8_PATH"
+            echo "NOTARY_P8_PATH=$P8_PATH" >> "$GITHUB_ENV"
+          fi
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CA_PATH" -k "$KEYCHAIN_PATH" -A
+          security import "$P12_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          # Keep the ephemeral keychain ahead of login/system keychains.
+          EXISTING_KEYCHAINS="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
+
+          if ! security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -F "$APPLE_SIGNING_IDENTITY"; then
+            echo "::error::Signing identity '$APPLE_SIGNING_IDENTITY' not found in ephemeral keychain"
+            exit 1
+          fi
+          rm -f "$P12_PATH" "$CA_PATH"
+          echo "SIGNING_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "PROVISIONING_PROFILE_PATH=$PROFILE_PATH" >> "$GITHUB_ENV"
+
+      - name: Stage PG17, Node 24, desktop frontend, sidecar, and local web assets
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: |
+          node apps/desktop/scripts/prepare-release-bundle.mjs \
+            --target "${{ matrix.target }}" \
+            --updater-pubkey "$TAURI_UPDATER_PUBKEY"
+
+      - name: Run desktop TypeScript and Rust tests
+        run: |
+          pnpm --filter @owneverything/desktop typecheck
+          pnpm --filter @owneverything/desktop test
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Build unsigned macOS .app bundle
+        run: |
+          pnpm --filter @owneverything/desktop exec tauri build \
+            --target "${{ matrix.target }}" \
+            --bundles app \
+            --no-sign \
+            --config src-tauri/tauri.release.conf.json
+
+      - name: Inside-out Tier 3 code signing, notarization, and stapling (.app)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/OwnEverything Desktop.app"
+          test -d "$APP_PATH"
+
+          node apps/desktop/scripts/sign-macos-app.mjs \
+            --app "$APP_PATH" \
+            --identity "$APPLE_SIGNING_IDENTITY" \
+            --team-id "$APPLE_TEAM_ID" \
+            --provisioning-profile "$PROVISIONING_PROFILE_PATH" \
+            --keychain "$SIGNING_KEYCHAIN_PATH"
+
+          NOTARY_ZIP="$RUNNER_TEMP/app-notary-${{ matrix.arch_label }}.zip"
+          ditto -c -k --keepParent "$APP_PATH" "$NOTARY_ZIP"
+
+          notary_submit() {
+            local artifact="$1"
+            local out_json="$RUNNER_TEMP/notary-result.json"
+            if [ -n "${NOTARY_P8_PATH:-}" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+              xcrun notarytool submit "$artifact" \
+                --key "$NOTARY_P8_PATH" \
+                --key-id "$APPLE_API_KEY" \
+                --issuer "$APPLE_API_ISSUER" \
+                --wait --output-format json > "$out_json"
+            else
+              xcrun notarytool submit "$artifact" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait --output-format json > "$out_json"
+            fi
+            cat "$out_json"
+            local status
+            status="$(node -p "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).status" "$out_json")"
+            local sub_id
+            sub_id="$(node -p "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).id || ''" "$out_json")"
+            if [ "$status" != "Accepted" ]; then
+              echo "::error::Apple notarization failed with status '$status' (id=$sub_id)"
+              if [ -n "$sub_id" ]; then
+                if [ -n "${NOTARY_P8_PATH:-}" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+                  xcrun notarytool log "$sub_id" --key "$NOTARY_P8_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" || true
+                else
+                  xcrun notarytool log "$sub_id" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+                fi
+              fi
+              exit 1
+            fi
+          }
+
+          notary_submit "$NOTARY_ZIP"
+          rm -f "$NOTARY_ZIP"
+
+          xcrun stapler staple -v "$APP_PATH"
+          xcrun stapler validate -v "$APP_PATH"
+
+          node apps/desktop/scripts/audit-macos-app.mjs \
+            --app "$APP_PATH" \
+            --tier3 \
+            --check-notarized \
+            --team-id "$APPLE_TEAM_ID" \
+            --arch "${{ matrix.macos_arch }}"
+
+      - name: Smoke test signed and notarized .app on clean PATH
+        run: |
+          set -euo pipefail
+          APP_SRC="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/OwnEverything Desktop.app"
+          TMP_ROOT="$(mktemp -d)"
+          PG_DATA="$TMP_ROOT/pgdata"
+          PG_SOCK="$TMP_ROOT/pgsock"
+          PG_PW="$TMP_ROOT/pgpw"
+          SERVER_PID=""
+          cleanup() {
+            if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" >/dev/null 2>&1 || true; fi
+            if [ -n "${APP_DST:-}" ] && [ -x "${APP_DST}/Contents/Resources/postgres/17/bin/pg_ctl" ] && [ -d "$PG_DATA" ]; then
+              "${APP_DST}/Contents/Resources/postgres/17/bin/pg_ctl" -D "$PG_DATA" -m immediate stop >/dev/null 2>&1 || true
+            fi
+            rm -rf "$TMP_ROOT"
+          }
+          trap cleanup EXIT
+          TMP_HOME="$TMP_ROOT/home"
+          TMP_DATA="$TMP_ROOT/data"
+          mkdir -p "$TMP_HOME" "$TMP_DATA" "$PG_SOCK"
+          APP_DST="$TMP_ROOT/OwnEverything Desktop.app"
+          cp -R "$APP_SRC" "$APP_DST"
+
+          SMOKE_OUT="$(
+            env -i \
+              HOME="$TMP_HOME" \
+              PATH="/usr/bin:/bin" \
+              OWNEVERYTHING_DESKTOP_DATA_DIR="$TMP_DATA" \
+              OWNEVERYTHING_SMOKE_CHECK=1 \
+              "$APP_DST/Contents/MacOS/owneverything-desktop"
+          )"
+          echo "$SMOKE_OUT"
+          printf '%s' "$SMOKE_OUT" | "$APP_DST/Contents/MacOS/node" -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (data.ok !== true) process.exit(1);
+          '
+
+          PG_BIN="$APP_DST/Contents/Resources/postgres/17/bin"
+          NODE_BIN="$APP_DST/Contents/MacOS/node"
+          WEB_ROOT="$APP_DST/Contents/Resources/web"
+          PG_PORT="$("$NODE_BIN" -e 'const n=require("node:net");const s=n.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')"
+          WEB_PORT="$("$NODE_BIN" -e 'const n=require("node:net");const s=n.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')"
+          printf '%s' 'smoke-pg-pass-123' > "$PG_PW"
+          chmod 600 "$PG_PW"
+          env -i HOME="$TMP_HOME" PATH="/usr/bin:/bin" LC_ALL=C LANG=C \
+            "$PG_BIN/initdb" -D "$PG_DATA" -U owneverything --auth=scram-sha-256 --pwfile="$PG_PW" -E UTF8 --locale=C
+          env -i HOME="$TMP_HOME" PATH="/usr/bin:/bin" LC_ALL=C LANG=C \
+            "$PG_BIN/pg_ctl" -D "$PG_DATA" -l "$TMP_ROOT/pg.log" \
+            -o "-k $PG_SOCK -p $PG_PORT -h 127.0.0.1" -w start
+
+          DB_URL="postgres://owneverything:smoke-pg-pass-123@127.0.0.1:${PG_PORT}/postgres"
+          AUTH_SECRET="$(openssl rand -hex 32)"
+          ENC_KEY="$(openssl rand -base64 32)"
+
+          env -i HOME="$TMP_HOME" PATH="/usr/bin:/bin" \
+            DATABASE_URL="$DB_URL" OWNEVERYTHING_AUTH_MODE=local \
+            OWNEVERYTHING_PUBLIC_URL="http://127.0.0.1:${WEB_PORT}" \
+            OWNEVERYTHING_ORGANIZATION_ID=local OWNEVERYTHING_AUTH_SECRET="$AUTH_SECRET" \
+            OWNEVERYTHING_MIGRATIONS_DIR="$WEB_ROOT/.output-migrate/migrations" \
+            "$NODE_BIN" "$WEB_ROOT/.output-migrate/migrate.mjs"
+
+          env -i HOME="$TMP_HOME" PATH="/usr/bin:/bin" NODE_ENV=production \
+            HOST=127.0.0.1 PORT="$WEB_PORT" NITRO_HOST=127.0.0.1 NITRO_PORT="$WEB_PORT" \
+            DATABASE_URL="$DB_URL" OWNEVERYTHING_AUTH_MODE=local \
+            OWNEVERYTHING_PUBLIC_URL="http://127.0.0.1:${WEB_PORT}" \
+            OWNEVERYTHING_ORGANIZATION_ID=local OWNEVERYTHING_AUTH_SECRET="$AUTH_SECRET" \
+            OWNEVERYTHING_AGENT_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_APP_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_CONNECTION_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_INBOX_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_OPS_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_REMOTE_PLUGINS_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_EMBEDDED_WORKER=1 \
+            "$NODE_BIN" "$WEB_ROOT/.output/server/index.mjs" >"$TMP_ROOT/web.log" 2>&1 &
+          SERVER_PID="$!"
+
+          for _ in $(seq 1 40); do
+            if curl -fsS "http://127.0.0.1:${WEB_PORT}/api/health" | grep -q '"database":"ok"'; then
+              exit 0
+            fi
+            sleep 0.5
+          done
+          cat "$TMP_ROOT/pg.log" || true
+          cat "$TMP_ROOT/web.log" || true
+          exit 1
+
+      - name: Package updater tarball (.app.tar.gz + .sig) and signed/notarized .dmg
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/OwnEverything Desktop.app"
+          OUT_DIR="$RUNNER_TEMP/release-macos-${{ matrix.arch_label }}"
+          mkdir -p "$OUT_DIR"
+
+          APP_VERSION="${GITHUB_REF_NAME#v}"
+          TARBALL_PATH="$OUT_DIR/OwnEverything-Desktop-macos-${{ matrix.arch_label }}.app.tar.gz"
+          tar -czf "$TARBALL_PATH" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
+
+          pnpm --filter @owneverything/desktop exec tauri signer sign \
+            --app-version "$APP_VERSION" \
+            "$TARBALL_PATH"
+          test -s "${TARBALL_PATH}.sig"
+
+          # Create DMG deterministically with hdiutil (avoids Finder/AppleScript hangs).
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage-${{ matrix.arch_label }}"
+          DMG_PATH="$OUT_DIR/OwnEverything-Desktop-macos-${{ matrix.arch_label }}.dmg"
+          rm -rf "$DMG_STAGE" "$DMG_PATH"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_PATH" "$DMG_STAGE/OwnEverything Desktop.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "OwnEverything Desktop" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::hdiutil create failed after 3 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp --keychain "$SIGNING_KEYCHAIN_PATH" "$DMG_PATH"
+
+          OUT_JSON="$RUNNER_TEMP/dmg-notary-result.json"
+          if [ -n "${NOTARY_P8_PATH:-}" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+            xcrun notarytool submit "$DMG_PATH" \
+              --key "$NOTARY_P8_PATH" \
+              --key-id "$APPLE_API_KEY" \
+              --issuer "$APPLE_API_ISSUER" \
+              --wait --output-format json > "$OUT_JSON"
+          else
+            xcrun notarytool submit "$DMG_PATH" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait --output-format json > "$OUT_JSON"
+          fi
+          cat "$OUT_JSON"
+          STATUS="$(node -p "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).status" "$OUT_JSON")"
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "::error::DMG notarization failed with status '$STATUS'"
+            exit 1
+          fi
+
+          xcrun stapler staple -v "$DMG_PATH"
+          xcrun stapler validate -v "$DMG_PATH"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG_PATH"
+          rm -rf "$DMG_STAGE"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-${{ matrix.arch_label }}
+          path: ${{ runner.temp }}/release-macos-${{ matrix.arch_label }}/*
+          if-no-files-found: error
+
+      - name: Clean up ephemeral signing keychain and credentials
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN_PATH:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN_PATH" >/dev/null 2>&1 || true
+          fi
+          rm -f "${PROVISIONING_PROFILE_PATH:-}" "${NOTARY_P8_PATH:-}" "$RUNNER_TEMP/developer-id.p12" || true
+
+  build-desktop-windows:
+    name: Build & sign desktop Windows (x64)
+    needs: verify
+    if: vars.WINDOWS_SIGNING_ENABLED == 'true'
+    environment: desktop-release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - name: Verify required Windows signing and updater secrets
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: |
+          $required = @(
+            "AZURE_CLIENT_ID",
+            "AZURE_TENANT_ID",
+            "AZURE_SUBSCRIPTION_ID",
+            "AZURE_SIGNING_ENDPOINT",
+            "AZURE_SIGNING_ACCOUNT",
+            "AZURE_SIGNING_CERT_PROFILE",
+            "TAURI_SIGNING_PRIVATE_KEY",
+            "TAURI_UPDATER_PUBKEY"
+          )
+          $missing = @()
+          foreach ($name in $required) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              $missing += $name
+            }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Missing required Windows desktop-release secrets: $($missing -join ', ')"
+          }
+
+      - uses: actions/checkout@v7
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri"
+          key: desktop-windows-x86_64-pc-windows-msvc
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Microsoft Artifact Signing dlib
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "trusted-signing"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          nuget install Microsoft.Trusted.Signing.Client -OutputDirectory $outDir -NonInteractive
+          $dlib = Get-ChildItem -Path $outDir -Recurse -Filter "Azure.CodeSigning.Dlib.dll" |
+            Where-Object { $_.FullName -match "\\x64\\" } |
+            Select-Object -First 1
+          if (-not $dlib) {
+            throw "Unable to locate x64 Azure.CodeSigning.Dlib.dll after NuGet install"
+          }
+          "AZURE_SIGNING_DLIB_PATH=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Stage PG17, Node 24, desktop frontend, sidecar, and local web assets
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: |
+          $signScript = (Resolve-Path "apps/desktop/scripts/sign-windows-artifact.ps1").Path
+          node apps/desktop/scripts/prepare-release-bundle.mjs `
+            --target x86_64-pc-windows-msvc `
+            --create-updater-artifacts `
+            --updater-pubkey "$env:TAURI_UPDATER_PUBKEY" `
+            --windows-sign-script "$signScript"
+
+      - name: Pre-sign bundled PostgreSQL and Node executables
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+        run: |
+          $signScript = (Resolve-Path "apps/desktop/scripts/sign-windows-artifact.ps1").Path
+          $targets = @(
+            (Get-ChildItem "apps/desktop/src-tauri/resources/postgres/17/bin/*.exe" | ForEach-Object { $_.FullName }),
+            (Resolve-Path "apps/desktop/src-tauri/binaries/node-x86_64-pc-windows-msvc.exe").Path
+          )
+          foreach ($file in $targets) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript $file
+            if ($LASTEXITCODE -ne 0) { throw "Failed to sign bundled executable: $file" }
+          }
+
+      - name: Run desktop TypeScript and Rust tests
+        shell: pwsh
+        run: |
+          pnpm --filter @owneverything/desktop typecheck
+          pnpm --filter @owneverything/desktop test
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Build and sign Windows NSIS installer
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          pnpm --filter @owneverything/desktop exec tauri build `
+            --target x86_64-pc-windows-msvc `
+            --bundles nsis `
+            --config src-tauri/tauri.release.conf.json
+
+          $nsisDir = "apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          $installer = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Built NSIS installer not found in $nsisDir" }
+          $sig = "$($installer.FullName).sig"
+          if (-not (Test-Path -LiteralPath $sig)) { throw "Updater signature not found: $sig" }
+
+          $outDir = Join-Path $env:RUNNER_TEMP "release-windows-x64"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $destExe = Join-Path $outDir "OwnEverything-Desktop-windows-x64-setup.exe"
+          $destSig = Join-Path $outDir "OwnEverything-Desktop-windows-x64-setup.exe.sig"
+          Copy-Item -LiteralPath $installer.FullName -Destination $destExe -Force
+          Copy-Item -LiteralPath $sig -Destination $destSig -Force
+
+          # Verify Authenticode signature on final installer.
+          $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $signTool = Get-ChildItem -Path $kitsRoot -Recurse -Filter "signtool.exe" |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          & $signTool.FullName verify /pa /v $destExe
+          if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed on $destExe" }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x64
+          path: ${{ runner.temp }}/release-windows-x64/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release & updater manifest
+    needs: [verify, publish-images, build-desktop-macos, build-desktop-windows]
+    if: >-
+      always() &&
+      needs.verify.result == 'success' &&
+      needs.publish-images.result == 'success' &&
+      needs.build-desktop-macos.result == 'success' &&
+      (needs.build-desktop-windows.result == 'success' || needs.build-desktop-windows.result == 'skipped')
+    environment: desktop-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Download desktop build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Verify Ed25519 signatures and generate latest.json + SHA256SUMS.txt
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          WINDOWS_BUILT: ${{ needs.build-desktop-windows.result }}
+        run: |
+          set -euo pipefail
+          REQ_FLAGS=(--require-platform darwin-aarch64 --require-platform darwin-x86_64)
+          if [ "$WINDOWS_BUILT" = "success" ]; then
+            REQ_FLAGS+=(--require-platform windows-x86_64)
+          fi
+          node apps/desktop/scripts/generate-latest-json.mjs \
+            --tag "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --artifacts-dir release-assets \
+            --pubkey "$TAURI_UPDATER_PUBKEY" \
+            "${REQ_FLAGS[@]}"
+          ls -la release-assets
+      - name: Create or update draft release, upload all assets, and publish atomically
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE: ${{ steps.image.outputs.name }}
+          IMAGE: ${{ needs.publish-images.outputs.image_name }}
         run: |
-          prerelease=""
-          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes $prerelease \
-            --notes "Images: \`$IMAGE:$GITHUB_REF_NAME\` (web) and \`$IMAGE:$GITHUB_REF_NAME-tools\` (migrations, operator CLI, worker). See CHANGELOG.md and deploy/README.md for the upgrade procedure."
+          set -euo pipefail
+          CURRENT_LATEST="$(gh release view --json tagName -q .tagName 2>/dev/null || true)"
+          DECISION_JSON="$(node apps/desktop/scripts/verify-release-versions.mjs --decide-latest --tag "$GITHUB_REF_NAME" --current-latest "$CURRENT_LATEST")"
+          echo "Promotion decision: $DECISION_JSON"
+          IS_PRERELEASE="$(node -p "JSON.parse(process.argv[1]).prerelease" "$DECISION_JSON")"
+          PROMOTE_LATEST="$(node -p "JSON.parse(process.argv[1]).promoteLatest" "$DECISION_JSON")"
+
+          NOTES="Container images: \`$IMAGE:$GITHUB_REF_NAME\` (web) and \`$IMAGE:$GITHUB_REF_NAME-tools\` (migrations, operator CLI, worker). Signed Desktop installers, auto-updater manifest (\`latest.json\`), and \`SHA256SUMS.txt\` are attached below. See CHANGELOG.md and deploy/README.md for upgrade details."
+
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" \
+              --verify-tag \
+              --draft \
+              --generate-notes \
+              --notes "$NOTES"
+          fi
+
+          gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+
+          EDIT_FLAGS=(--draft=false)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            EDIT_FLAGS+=(--prerelease=true --latest=false)
+          elif [ "$PROMOTE_LATEST" = "true" ]; then
+            EDIT_FLAGS+=(--prerelease=false --latest=true)
+          else
+            EDIT_FLAGS+=(--prerelease=false --latest=false)
+          fi
+          gh release edit "$GITHUB_REF_NAME" "${EDIT_FLAGS[@]}"
