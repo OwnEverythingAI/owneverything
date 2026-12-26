@@ -3,6 +3,17 @@
  * the design system; these rules cover what is specific to this module.
  */
 
+/* The list may sit in a narrow pane even on a wide screen. */
+.automations-page .automations-filters {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-block: 4px;
+}
+.automations-filters .segmented {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 /* A badge or quiet note that follows other content in the same cell or fact. */
 .automations-page :is(td, dd) > * + :is(.badge, small) {
   margin-left: 4px;

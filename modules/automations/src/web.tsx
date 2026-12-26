@@ -4,6 +4,7 @@ import { Check } from "@phosphor-icons/react/Check";
 import { ClockCounterClockwise } from "@phosphor-icons/react/ClockCounterClockwise";
 import { Lightning } from "@phosphor-icons/react/Lightning";
 import { ListChecks } from "@phosphor-icons/react/ListChecks";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { Package } from "@phosphor-icons/react/Package";
 import { Pause } from "@phosphor-icons/react/Pause";
 import { PlayCircle } from "@phosphor-icons/react/PlayCircle";
@@ -47,7 +48,9 @@ import { manifest } from "./index.ts";
 import {
   automationDraftFromStarterRecipe,
   checkAutomation,
+  filterPublishedAutomations,
   starterRecipeDraftForEditor,
+  type AutomationStatusFilter,
 } from "./rules.ts";
 import "./automations.css";
 
@@ -66,6 +69,12 @@ interface AvailableStarterRecipe {
 }
 
 type View = "automations" | "schedules" | "runs" | "history" | "recipes";
+const statusOptions = [
+  ["all", "All"],
+  ["enabled", "Enabled"],
+  ["disabled", "Disabled"],
+] as const;
+
 const titles: Record<View, string> = {
   automations: "Published automations",
   schedules: "Scheduled jobs",
@@ -242,6 +251,9 @@ function AutomationsPage({
   const [error, setError] = useState("");
   /** What is in flight, as the footer says it; empty when idle. */
   const [busy, setBusy] = useState("");
+  const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<AutomationStatusFilter>("all");
+  const search = useRef<HTMLInputElement>(null);
   const [revision, setRevision] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
@@ -445,8 +457,31 @@ function AutomationsPage({
     </nav>
   );
 
+  const { visible, counts } = filterPublishedAutomations(
+    state?.content.automations ?? [],
+    query,
+    statusFilter,
+  );
+
   const automationsView = (loaded: State) =>
-    loaded.content.automations.length ? (
+    loaded.content.automations.length && !visible.length ? (
+      <div className="empty-state">
+        <MagnifyingGlass size={20} aria-hidden="true" />
+        <h2>No matching automations</h2>
+        <p>Try a different search or choose another status.</p>
+        <button
+          type="button"
+          className="quiet"
+          onClick={() => {
+            setQuery("");
+            setStatusFilter("all");
+            search.current?.focus();
+          }}
+        >
+          Clear filters
+        </button>
+      </div>
+    ) : loaded.content.automations.length ? (
       <table className="list-table">
         <thead>
           <tr>
@@ -463,7 +498,7 @@ function AutomationsPage({
           </tr>
         </thead>
         <tbody>
-          {loaded.content.automations.map((a) => {
+          {visible.map((a) => {
             const s = stat(a.id);
             return (
               <tr key={a.id}>
@@ -1049,6 +1084,36 @@ function AutomationsPage({
           Automations react to events only and run with the responsible
           member's permissions.
         </p>
+      )}
+      {view === "automations" && state && state.content.automations.length > 0 && (
+        <div className="view-toolbar automations-filters">
+          <label className="search">
+            <MagnifyingGlass size={15} aria-hidden="true" />
+            <input
+              ref={search}
+              type="search"
+              aria-label="Search automations"
+              placeholder="Name, event or action…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+          <div className="segmented" role="group" aria-label="Filter automations by status">
+            {statusOptions.map(([status, label]) => (
+              <button
+                key={status}
+                type="button"
+                aria-pressed={statusFilter === status}
+                onClick={() => setStatusFilter(status)}
+              >
+                {label} ({counts[status]})
+              </button>
+            ))}
+          </div>
+          <span className="sr-only" role="status">
+            {plural(visible.length, "matching automation")}
+          </span>
+        </div>
       )}
       {view === "schedules" && (
         <p className="view-description">
