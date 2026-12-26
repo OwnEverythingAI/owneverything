@@ -701,7 +701,14 @@ test(
 
     const platform = createPlatform(url!, [
       teamPlugin,
-      workspacePlugin,
+      // This test runs expireSweep explicitly and inspects its receipt. Keep
+      // the background approval worker from claiming the same due row first.
+      {
+        ...workspacePlugin,
+        install({ workers: _workers, ...context }) {
+          workspacePlugin.install(context);
+        },
+      },
       broadcastsProbePlugin,
     ]);
 
