@@ -8361,6 +8361,7 @@ export function createCockpitStore(
 
     async pairWorkspace(input: PairWorkspaceInput): Promise<WorkspaceSummary> {
       return runOperation("pair", async () => {
+        const imported = state.localStatus?.pendingCloudPairing?.workspaceUrl ?? state.localStatus?.unconfirmedCloudImportUrl;
         const summary = await transport.pairWorkspace(input);
         await actions.refreshConnections();
         setState((prev) => ({
@@ -8371,6 +8372,7 @@ export function createCockpitStore(
             [summary.id]: "home",
           },
         }));
+        if (imported === summary.baseUrl) actions.selectAppModule("team");
         pendingRecoveryRetry.delete(summary.id);
         attemptedEnabledAppsWhenConnected.delete(summary.id);
         void actions.refreshWorkspaceEnabledApps(summary.id);
@@ -8548,6 +8550,8 @@ export function createCockpitStore(
       const trimmedUrl = baseUrl.trim();
       const trimmedName = name?.trim();
       if (!trimmedUrl) return;
+      // Native pairing clears the saved destination before the completion event.
+      const imported = state.localStatus?.pendingCloudPairing?.workspaceUrl ?? state.localStatus?.unconfirmedCloudImportUrl;
       const prevFlow = state.oauthFlow;
       oauthStartInFlight = false;
       oauthGeneration += 1;
@@ -8560,6 +8564,7 @@ export function createCockpitStore(
         oauthFlow: {
           status: "preparing",
           baseUrl: trimmedUrl,
+          ...(trimmedUrl === imported ? { importedWorkspaceUrl: imported } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
         },
       }));
@@ -8693,6 +8698,8 @@ export function createCockpitStore(
           }
           return;
         }
+        const destination = current?.importedWorkspaceUrl ?? state.localStatus?.pendingCloudPairing?.workspaceUrl;
+        const pairedModule = ws && destination === ws.baseUrl ? "team" : "home";
         oauthStartInFlight = false;
         const gen = oauthGeneration;
         if (ws) {
@@ -8703,16 +8710,18 @@ export function createCockpitStore(
           ...prev,
           oauthFlow: null,
           activeInlineView: "app",
-          pendingAppRoute: null,
+          pendingAppRoute: ws && pairedModule === "team"
+            ? { workspaceId: ws.id, route: { module: "team" } }
+            : null,
           ...(ws
             ? {
                 activeAppModuleByWorkspace: {
                   ...prev.activeAppModuleByWorkspace,
-                  [ws.id]: "home",
+                  [ws.id]: pairedModule,
                 },
                 activeAppRouteByWorkspace: {
                   ...prev.activeAppRouteByWorkspace,
-                  [ws.id]: { module: "home" },
+                  [ws.id]: { module: pairedModule },
                 },
                 workspacesById: {
                   ...prev.workspacesById,
@@ -8753,6 +8762,8 @@ export function createCockpitStore(
                 oauthFlow: {
                   status: nextStatus,
                   flowId: event.flowId,
+                  ...(prev.oauthFlow.importedWorkspaceUrl
+                    ? { importedWorkspaceUrl: prev.oauthFlow.importedWorkspaceUrl } : {}),
                   baseUrl: event.baseUrl || prev.oauthFlow.baseUrl,
                   authorizeUrl:
                     event.authorizeUrl ?? prev.oauthFlow.authorizeUrl ?? null,

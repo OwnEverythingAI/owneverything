@@ -129,7 +129,7 @@ export function LocalOnboarding({
           <h2 style={{ margin: 0 }}>Local Workspace (Embedded PostgreSQL 17)</h2>
           <div className="muted">
             Run OwnEverything privately on this device with zero cloud account
-            required. Move to Cloud anytime with end-to-end key re-encryption.
+            required. Move an eligible workspace to Cloud when you need to work together.
           </div>
         </div>
         <span className={`badge ${isRunning ? "ok" : storageBlocked ? "danger" : "warn"}`}>
@@ -300,15 +300,17 @@ export function LocalOnboarding({
 
         <button
           type="button"
-          disabled={!inTauri || busy || !status?.initialized || storageBlocked}
+          disabled={!inTauri || busy || (!status?.pendingCloudPairing && !status?.unconfirmedCloudImportUrl && (!status?.initialized || storageBlocked))}
           onClick={onOpenMoveToCloud}
           title={
-            status?.initialized
+            status?.pendingCloudPairing || status?.unconfirmedCloudImportUrl
+              ? "Sign in to the imported workspace without uploading again"
+              : status?.initialized
               ? "Migrate local PostgreSQL 17 data and secrets to OwnEverything Cloud"
               : "Initialize Local Mode first before migrating to Cloud"
           }
         >
-          Move to Cloud...
+          {status?.pendingCloudPairing ? "Finish Cloud pairing" : status?.unconfirmedCloudImportUrl ? "Check Cloud import" : "Bring in a teammate"}
         </button>
 
         <button type="button" onClick={onOpenPairForm}>

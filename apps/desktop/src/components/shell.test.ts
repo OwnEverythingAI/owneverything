@@ -17,6 +17,7 @@ import type {
   WorkspaceRepositoryWithCheckout,
 } from "../types.ts";
 import { AppViewport, formatOAuthHost } from "./AppViewport.tsx";
+import { MoveToCloudModal } from "../MoveToCloudModal.tsx";
 import { AutomationsView } from "./AutomationsView.tsx";
 import { ContextRail } from "./ContextRail.tsx";
 import {
@@ -82,6 +83,40 @@ const RUNNING_LOCAL: LocalModeStatus = {
 };
 
 describe("True Single-Rail Desktop Shell", () => {
+  it("offers a whole-workspace move from local Projects and resumes completed imports without credentials", () => {
+    const pending = {
+      ok: true, pairingRequired: true, workspaceUrl: "https://work.example.org",
+      workspaceId: "work", organizationId: "org_work",
+    } as const;
+    const viewport = (activeWorkspaceId: string, localStatus: LocalModeStatus, module: string) =>
+      renderToStaticMarkup(createElement(AppViewport, {
+        inTauri: true, activeWorkspaceId, localStatus, activeAppRoute: { module },
+        localStartBusy: false, oauthFlow: null,
+        onBoundsChange: () => {}, onLaunchOAuth: () => {}, onCancelOAuth: () => {},
+        onPasteTokenManually: () => {}, onStartLocal: () => {}, onOpenMoveToCloud: () => {},
+      }));
+    assert.match(viewport("local", RUNNING_LOCAL, "projects"), /Bring in a teammate/);
+    assert.doesNotMatch(viewport("local", RUNNING_LOCAL, "home"), /Bring in a teammate/);
+    assert.doesNotMatch(viewport("remote", RUNNING_LOCAL, "projects"), /Bring in a teammate/);
+    assert.match(viewport("local", { ...STOPPED_LOCAL, pendingCloudPairing: pending }, "home"), /Finish Cloud pairing/);
+
+    const modal = (resume: boolean, unconfirmedUrl: string | null = null) => renderToStaticMarkup(createElement(MoveToCloudModal, {
+      open: true, inTauri: true, pending: resume ? pending : null,
+      unconfirmedUrl, onPairExisting: () => {},
+      onClose: () => {}, onRefresh: async () => {}, onCompleted: async () => {},
+    }));
+    assert.match(modal(false), /entire local workspace/);
+    assert.match(modal(false), /Continue in browser/);
+    assert.doesNotMatch(modal(false), /<input|password|cookie/i);
+    assert.match(modal(true), /https:\/\/work\.example\.org/);
+    assert.match(modal(true), /Finish pairing/);
+    assert.doesNotMatch(modal(true), /Continue in browser/);
+    const uncertain = modal(false, pending.workspaceUrl);
+    assert.match(uncertain, /Check your Cloud import/);
+    assert.match(uncertain, /Pair existing workspace/);
+    assert.doesNotMatch(uncertain, /was imported|Continue in browser/);
+  });
+
   it("renders unified single rail with O workspace switcher, Threads, Home, dynamic enabled app modules, host modules, and bottom Settings", () => {
     const html = renderToStaticMarkup(
       createElement(Rail, {
