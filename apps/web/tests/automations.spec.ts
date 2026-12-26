@@ -310,3 +310,47 @@ test("a viewer is not offered the block or the prompt", async ({ page }) => {
     await client.close();
   }
 });
+
+test("published automation filters keep other rules intact when toggling a search result", async ({ page }) => {
+  await login(page);
+  await publishNoRules(page);
+  const state = await action(page, "automations.configuration.get", {});
+  const automations = ["Schedule kickoff", "Review scope"].map((name, index) => ({
+    id: randomUUID(),
+    name,
+    enabled: index === 0,
+    event: "projects.project.created",
+    action: "projects.task.create",
+    conditions: [],
+    input: [
+      { property: "projectId", field: "projectId" },
+      { property: "title", value: name },
+    ],
+  }));
+  await action(page, "automations.configuration.publish", {
+    content: { automations },
+    expectedRevision: state.current?.revision ?? null,
+  }, true);
+  try {
+    await page.goto("/automations");
+    const search = page.getByRole("searchbox", { name: "Search automations" });
+    const filters = page.getByRole("group", { name: "Filter automations by status" });
+    await expect(filters.getByRole("button", { name: "All (2)" })).toHaveAttribute("aria-pressed", "true");
+    await filters.getByRole("button", { name: "Enabled (1)" }).click();
+    await search.fill("  SCOPE ");
+    await expect(page.getByRole("heading", { name: "No matching automations" })).toBeVisible();
+    await expect(filters.getByRole("button", { name: "Disabled (1)" })).toBeVisible();
+    await page.getByRole("button", { name: "Clear filters" }).click();
+    await expect(search).toBeFocused();
+    await expect(search).toHaveValue("");
+    await search.fill("kickoff");
+    await expect(page.getByRole("button", { name: "Review scope", exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Disable Schedule kickoff" }).click();
+    await expect(page.getByRole("button", { name: "Enable Schedule kickoff" })).toBeVisible();
+    await search.fill("projects.task.create");
+    await expect(filters.getByRole("button", { name: "Disabled (2)" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Review scope", exact: true })).toBeVisible();
+  } finally {
+    await publishNoRules(page);
+  }
+});
