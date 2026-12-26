@@ -3340,6 +3340,50 @@ describe("cockpitStore", () => {
     }
   });
 
+  it("navigates the native workspace to Team after a resumed import, even if local status refreshed", async () => {
+    const ws: WorkspaceSummary = {
+      id: "ws_remote", name: "Imported", baseUrl: "https://work.example.org",
+      hasToken: true, connected: true, lastSyncAt: null, lastError: null,
+    };
+    for (const manual of [false, true]) {
+      let paired = false;
+      const transport = makeMockTransport(async (method) =>
+        method === "connection.list" ? { connections: [] } : { threads: [] });
+      const store = createCockpitStore({
+        ...transport,
+        listWorkspaces: async () => paired ? [ws] : [],
+        getLocalModeStatus: async () => ({
+          ...await transport.getLocalModeStatus(),
+          pendingCloudPairing: paired ? null : {
+            workspaceId: "original", workspaceUrl: ws.baseUrl, organizationId: "org",
+            pairingRequired: true, ok: true,
+          },
+        }),
+        startOAuthPairing: async () => ({ flowId: "move", baseUrl: ws.baseUrl }),
+        pairWorkspace: async () => { paired = true; return ws; },
+      });
+      try {
+        await store.refreshConnections();
+        if (manual) {
+          await store.pairWorkspace({ baseUrl: ws.baseUrl, name: ws.name, token: "example" });
+        } else {
+          store.beginOAuthPairing(ws.baseUrl);
+          await store.launchOAuthPairing();
+          await store.applyOAuthPairingState({ status: "exchanging", baseUrl: ws.baseUrl, flowId: "move" });
+          paired = true;
+          await store.refreshConnections();
+          await store.applyOAuthPairingState({
+            status: "completed", baseUrl: ws.baseUrl, flowId: "move", workspace: ws,
+          });
+        }
+        assert.equal(store.getSnapshot().activeWorkspaceId, ws.id);
+        assert.deepEqual(store.getSnapshot().pendingAppRoute, { workspaceId: ws.id, route: { module: "team" } });
+      } finally {
+        store._disposeTimers();
+      }
+    }
+  });
+
   it("Option A: handles OAuth pairing lifecycle (preparing -> awaiting_user -> exchanging -> completed / cancelled / error)", async () => {
     const startCalls: unknown[] = [];
     const cancelCalls: Array<string | undefined> = [];

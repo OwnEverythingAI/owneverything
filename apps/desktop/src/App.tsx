@@ -806,8 +806,13 @@ export function App() {
 
   async function handleMigrationCompleted(result: MigrateLocalToCloudResponse) {
     await cockpitStore.refreshConnections();
+    setShowMoveToCloud(false);
+    if (result.pairingRequired) {
+      cockpitStore.beginOAuthPairing(result.workspaceUrl);
+      return;
+    }
     await cockpitStore.selectWorkspace(result.workspaceId);
-    cockpitStore.setInlineView("threads");
+    cockpitStore.selectAppModule("team");
     cockpitStore.showToast(`Migrated workspace to ${result.workspaceUrl}`);
   }
 
@@ -1575,6 +1580,7 @@ export function App() {
       ) : state.activeInlineView === "app" ? (
         <AppViewport
           inTauri={inTauri}
+          onOpenMoveToCloud={() => setShowMoveToCloud(true)}
           activeWorkspaceId={activeWorkspaceId}
           localStatus={state.localStatus}
           localStartBusy={state.operationsByKey["local:start"]?.busy ?? false}
@@ -2014,9 +2020,13 @@ export function App() {
       <MoveToCloudModal
         open={showMoveToCloud}
         inTauri={inTauri}
-        {...(state.localStatus?.secretStorageBackend
-          ? { secretStorageBackend: state.localStatus.secretStorageBackend }
-          : {})}
+        pending={state.localStatus?.pendingCloudPairing ?? null}
+        unconfirmedUrl={state.localStatus?.unconfirmedCloudImportUrl ?? null}
+        onPairExisting={(url) => {
+          setShowMoveToCloud(false);
+          cockpitStore.beginOAuthPairing(url);
+        }}
+        onRefresh={() => cockpitStore.refreshConnections()}
         onClose={() => setShowMoveToCloud(false)}
         onCompleted={handleMigrationCompleted}
       />

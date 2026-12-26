@@ -1195,6 +1195,16 @@ export type SidecarCommand =
     }
   | {
       readonly id: string;
+      readonly method: "cloud_import_preflight";
+      readonly params: { databaseUrl: string; pgBinDir?: string | null; codeVerifier: string };
+    }
+  | {
+      readonly id: string;
+      readonly method: "cloud_import_exchange";
+      readonly params: import("./cloud-import-auth.ts").CloudImportExchange;
+    }
+  | {
+      readonly id: string;
       readonly method: "migrate_local_to_cloud";
       readonly params: MigrateLocalToCloudParams;
     }
@@ -1310,6 +1320,7 @@ export type SidecarOutboundMessage =
       readonly type: "event";
       readonly event: "migration_progress";
       readonly payload: {
+        readonly stoppingLocal?: boolean;
         readonly step: string;
         readonly message: string;
       };

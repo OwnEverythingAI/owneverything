@@ -29,6 +29,7 @@ export interface AppViewportProps {
   readonly onCancelOAuth: () => void;
   readonly onPasteTokenManually: (baseUrl: string, name?: string) => void;
   readonly onStartLocal: () => void;
+  readonly onOpenMoveToCloud?: () => void;
   readonly onOpenExternalUrl?: (url: string) => void;
   readonly onRetryInlineView?: () => void;
   readonly onBackToApprovals?: () => void;
@@ -119,6 +120,7 @@ export function AppViewport({
   onCancelOAuth,
   onPasteTokenManually,
   onStartLocal,
+  onOpenMoveToCloud,
   onOpenExternalUrl,
   onRetryInlineView,
   onBackToApprovals,
@@ -239,6 +241,22 @@ export function AppViewport({
 
   return (
     <section className="app-viewport" aria-label="Workspace App">
+      {!oauthFlow && onOpenMoveToCloud && inTauri &&
+        (localStatus?.pendingCloudPairing || localStatus?.unconfirmedCloudImportUrl ||
+          (activeWorkspaceId === "local" && localRunning && activeAppRoute?.module === "projects")) && (
+        <div className="app-oauth-bar">
+          <span className="muted">
+            {localStatus?.pendingCloudPairing
+              ? "Your import is complete. Sign in to open the Cloud workspace."
+              : localStatus?.unconfirmedCloudImportUrl
+              ? "Check whether your import finished before starting another move."
+              : "This workspace is on your computer. Move it to Cloud to share projects."}
+          </span>
+          <button type="button" className="btn" onClick={onOpenMoveToCloud}>
+            {localStatus?.pendingCloudPairing ? "Finish Cloud pairing" : localStatus?.unconfirmedCloudImportUrl ? "Check Cloud import" : "Bring in a teammate"}
+          </button>
+        </div>
+      )}
       <div ref={webviewHostRef} className="app-webview-host">
         {oauthFlow ? (
           <div className="app-local-cta">

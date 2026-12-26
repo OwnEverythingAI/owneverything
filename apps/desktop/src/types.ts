@@ -378,6 +378,8 @@ export interface SecretStorageRecoveryResetResult {
 }
 
 export interface LocalModeStatus {
+  readonly pendingCloudPairing?: MigrateLocalToCloudResponse | null;
+  readonly unconfirmedCloudImportUrl?: string | null;
   readonly mode: DesktopMode;
   readonly initialized: boolean;
   readonly pgRunning: boolean;
@@ -392,16 +394,17 @@ export interface LocalModeStatus {
   readonly secretStorageMessage?: string | null;
 }
 
-export interface MigrateLocalToCloudInput {
+export type MigrateLocalToCloudInput = { readonly mode: "browser" } | {
   readonly cloudApiUrl: string;
   readonly workspaceId: string;
   readonly cloudAuthToken: string;
   readonly ownerEmail: string;
   readonly ownerPassword: string;
   readonly workspaceName?: string;
-}
+};
 
 export interface MigrateLocalToCloudResponse {
+  readonly pairingRequired: boolean;
   readonly ok: true;
   readonly workspaceId: string;
   readonly workspaceUrl: string;
@@ -409,6 +412,7 @@ export interface MigrateLocalToCloudResponse {
 }
 
 export interface MigrationProgressEvent {
+  readonly flowId?: string;
   readonly step: string;
   readonly message: string;
 }
@@ -460,6 +464,7 @@ export interface OAuthPairingStateEvent {
 }
 
 export interface OAuthFlowState {
+  readonly importedWorkspaceUrl?: string;
   readonly status: "preparing" | "awaiting_user" | "exchanging" | "error";
   readonly flowId?: string;
   readonly baseUrl: string;
