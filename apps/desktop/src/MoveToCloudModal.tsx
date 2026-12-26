@@ -1,52 +1,49 @@
 import { useEffect, useState } from "react";
 import { desktopIpc } from "./ipc.ts";
-import {
-  formatSecretStorageBackendLabel,
-  type MigrateLocalToCloudResponse,
-  type MigrationProgressEvent,
-  type SecretStorageBackendKind,
+import type {
+  MigrateLocalToCloudResponse,
+  MigrationProgressEvent,
 } from "./types.ts";
 
 export interface MoveToCloudModalProps {
   readonly open: boolean;
   readonly inTauri: boolean;
-  readonly secretStorageBackend?: SecretStorageBackendKind;
+  readonly pending: MigrateLocalToCloudResponse | null;
+  readonly unconfirmedUrl: string | null;
+  readonly onPairExisting: (url: string) => void;
   readonly onClose: () => void;
+  readonly onRefresh: () => Promise<void>;
   readonly onCompleted: (result: MigrateLocalToCloudResponse) => Promise<void>;
 }
-
-const MIGRATION_STEPS = [
-  { id: "prepare", label: "1. Stop Local Mode server & prepare cloud target" },
-  { id: "staging", label: "2. Local staging remap & secret re-encryption" },
-  { id: "upload", label: "3. Upload custom PostgreSQL archive" },
-  { id: "handoff", label: "4. Sign in & switch Desktop to Paired Mode" },
-] as const;
 
 export function MoveToCloudModal({
   open,
   inTauri,
-  secretStorageBackend,
+  pending,
+  unconfirmedUrl,
+  onPairExisting,
   onClose,
+  onRefresh,
   onCompleted,
 }: MoveToCloudModalProps) {
-  const storageLabel = formatSecretStorageBackendLabel(secretStorageBackend);
-  const [cloudApiUrl, setCloudApiUrl] = useState("");
-  const [workspaceId, setWorkspaceId] = useState("");
-  const [workspaceName, setWorkspaceName] = useState("");
-  const [cloudAuthToken, setCloudAuthToken] = useState("");
-  const [ownerEmail, setOwnerEmail] = useState("");
-  const [ownerPassword, setOwnerPassword] = useState("");
-
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<MigrationProgressEvent | null>(null);
-  const [completed, setCompleted] =
-    useState<MigrateLocalToCloudResponse | null>(null);
+  const [imported, setImported] = useState<MigrateLocalToCloudResponse | null>(
+    null,
+  );
+  const [listening, setListening] = useState(false);
+  const [retry, setRetry] = useState(false);
 
   useEffect(() => {
     if (!open || !inTauri) return;
     let active = true;
     let unlisten: (() => void) | undefined;
+    setProgress(null);
+    setError(null);
+    setImported(null);
+    setRetry(false);
+    setListening(false);
     void desktopIpc
       .listen<MigrationProgressEvent>(
         "desktop://migration-progress",
@@ -54,9 +51,16 @@ export function MoveToCloudModal({
           if (active) setProgress(payload);
         },
       )
-      .then((fn) => {
-        if (!active) fn();
-        else unlisten = fn;
+      .then((stop) => {
+        if (!active) return stop();
+        unlisten = stop;
+        setListening(true);
+      })
+      .catch(() => {
+        if (active)
+          setError(
+            "Unable to track the move. Close this window and try again.",
+          );
       });
     return () => {
       active = false;
@@ -65,53 +69,42 @@ export function MoveToCloudModal({
   }, [inTauri, open]);
 
   if (!open) return null;
+  const destination = pending ?? imported;
+  const uncertain = !destination && !retry && !running && unconfirmedUrl;
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const api = cloudApiUrl.trim();
-    const wsId = workspaceId.trim();
-    const token = cloudAuthToken.trim();
-    const email = ownerEmail.trim();
-    const password = ownerPassword;
-    const name = workspaceName.trim();
-    if (!api || !wsId || !token || !email || !password) return;
-
+  async function proceed() {
+    if (running) return;
     setRunning(true);
     setError(null);
-    setCompleted(null);
-    setProgress({
-      step: "prepare",
-      message: "Preparing Cloud workspace import target...",
-    });
-
-    // Clear sensitive inputs from React state immediately before IPC dispatch.
-    setCloudAuthToken("");
-    setOwnerPassword("");
-
     try {
-      const result = await desktopIpc.migrateLocalToCloud({
-        cloudApiUrl: api,
-        workspaceId: wsId,
-        cloudAuthToken: token,
-        ownerEmail: email,
-        ownerPassword: password,
-        ...(name ? { workspaceName: name } : {}),
+      if (destination) {
+        await onCompleted(destination);
+        return;
+      }
+      setProgress({
+        step: "preflight",
+        message: "Checking your local workspace…",
       });
-      setCompleted(result);
+      const result = await desktopIpc.migrateLocalToCloud({ mode: "browser" });
+      setImported(result);
       await onCompleted(result);
     } catch (err) {
+      setRetry(false);
+      await onRefresh().catch(() => {});
       setError(
-        err instanceof Error ? err.message : "Local-to-Cloud migration failed",
+        err instanceof Error
+          ? err.message
+          : typeof err === "string"
+            ? err
+            : "Could not finish the move.",
       );
     } finally {
       setRunning(false);
+      setProgress(null);
     }
   }
 
-  const currentStepIdx = progress
-    ? MIGRATION_STEPS.findIndex((s) => s.id === progress.step)
-    : -1;
-
+  const cancelFlow = progress?.step === "browser" ? progress.flowId : undefined;
   return (
     <div
       className="modal-backdrop"
@@ -119,173 +112,126 @@ export function MoveToCloudModal({
       aria-modal="true"
       aria-labelledby="move-to-cloud-title"
     >
-      <div className="modal-card">
-        <div
-          className="actions-inline"
-          style={{ justifyContent: "space-between", marginBottom: 8 }}
-        >
-          <h2 id="move-to-cloud-title" style={{ margin: 0 }}>
-            Move Local Workspace to Cloud
-          </h2>
-          <button
-            type="button"
-            className="small"
-            disabled={running}
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
-
-        <div className="banner" style={{ marginBottom: 12 }}>
-          <strong>Zero-Local-Key-Egress:</strong> Your local database encryption
-          keys never leave this computer. Secrets are decrypted and re-encrypted
-          locally inside a temporary PostgreSQL 17 staging database using the
-          target Cloud workspace&apos;s keys before uploading. Your local data
-          directory remains intact as a cold backup.
-        </div>
-
-        {error && (
-          <div className="banner error" style={{ marginBottom: 12 }}>
-            {error}
-          </div>
-        )}
-
-        {completed ? (
-          <div className="card" style={{ marginBottom: 12 }}>
-            <h3>Migration Complete — Paired Mode Active</h3>
-            <p className="muted">
-              Workspace <strong>{completed.workspaceId}</strong> is live at{" "}
-              <span className="mono">{completed.workspaceUrl}</span> (org{" "}
-              <span className="mono">{completed.organizationId}</span>). A
-              Desktop Personal AI Token was minted and stored in{" "}
-              {storageLabel}, and embedded PG 17 was cleanly stopped.
+      <div className="modal-card move-to-cloud">
+        <h2 id="move-to-cloud-title">
+          {destination
+            ? "Finish Cloud pairing"
+            : uncertain
+              ? "Check your Cloud import"
+              : "Bring in a teammate"}
+        </h2>
+        {destination ? (
+          <>
+            <p>
+              Your workspace was imported at{" "}
+              <strong>{destination.workspaceUrl}</strong>.
             </p>
-            <button type="button" className="primary" onClick={onClose}>
-              Done
-            </button>
-          </div>
+            <p>
+              Sign in to connect this Desktop and open Team &amp; Access. Your
+              data won’t be uploaded again.
+            </p>
+          </>
+        ) : uncertain ? (
+          <>
+            <p>
+              Desktop couldn’t confirm whether the upload to{" "}
+              <strong>{uncertain}</strong> finished.
+            </p>
+            <p>
+              Check the workspace in Cloud first. If your projects are there,
+              pair this Desktop without uploading again. Start a new move only
+              if the import failed.
+            </p>
+          </>
         ) : (
-          <form
-            className="row-list"
-            onSubmit={(e) => void handleSubmit(e)}
-          >
-            <label className="field-label">
-              Cloud Control Plane API URL
-              <input
-                type="url"
-                placeholder="https://api.example.com"
-                value={cloudApiUrl}
-                onChange={(e) => setCloudApiUrl(e.target.value)}
-                disabled={running}
-                required
-              />
-            </label>
-
-            <div className="onboarding-grid">
-              <label className="field-label">
-                Target Cloud Workspace ID
-                <input
-                  type="text"
-                  placeholder="ws_..."
-                  value={workspaceId}
-                  onChange={(e) => setWorkspaceId(e.target.value)}
-                  disabled={running}
-                  required
-                />
-              </label>
-
-              <label className="field-label">
-                Display Name (optional)
-                <input
-                  type="text"
-                  placeholder="My Cloud Workspace"
-                  value={workspaceName}
-                  onChange={(e) => setWorkspaceName(e.target.value)}
-                  disabled={running}
-                />
-              </label>
-            </div>
-
-            <label className="field-label">
-              Cloud Session Cookie or Auth Token (cleared immediately after migration and never written to disk)
-              <input
-                type="password"
-                placeholder="better-auth.session_token=... or bearer token"
-                value={cloudAuthToken}
-                onChange={(e) => setCloudAuthToken(e.target.value)}
-                autoComplete="off"
-                disabled={running}
-                required
-              />
-            </label>
-
-            <div className="onboarding-grid">
-              <label className="field-label">
-                Local Owner Email (used post-import to mint Paired token)
-                <input
-                  type="text"
-                  placeholder="owner@example.com"
-                  value={ownerEmail}
-                  onChange={(e) => setOwnerEmail(e.target.value)}
-                  disabled={running}
-                  required
-                />
-              </label>
-
-              <label className="field-label">
-                Local Owner Password
-                <input
-                  type="password"
-                  placeholder="Workspace owner password"
-                  value={ownerPassword}
-                  onChange={(e) => setOwnerPassword(e.target.value)}
-                  autoComplete="off"
-                  disabled={running}
-                  required
-                />
-              </label>
-            </div>
-
-            {(running || progress) && (
-              <div className="progress-steps">
-                {MIGRATION_STEPS.map((step, idx) => {
-                  const state =
-                    currentStepIdx > idx
-                      ? "done"
-                      : currentStepIdx === idx
-                        ? "active"
-                        : "pending";
-                  return (
-                    <div key={step.id} className={`progress-step ${state}`}>
-                      <span>{step.label}</span>
-                      {state === "active" && progress?.message && (
-                        <span className="muted">{progress.message}</span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            <div className="actions-inline" style={{ justifyContent: "flex-end" }}>
+          <>
+            <p>
+              Move your <strong>entire local workspace</strong> to a new Cloud
+              workspace. This includes all projects and business records. A
+              local copy stays on this computer.
+            </p>
+            <ol>
+              <li>
+                Sign in to Cloud in your browser and choose a new, empty
+                workspace. A Cloud plan is required.
+              </li>
+              <li>
+                Confirm the move. Desktop pauses local work while it transfers
+                the database.
+              </li>
+              <li>
+                Connect Desktop to Cloud, then choose who to invite in Team
+                &amp; Access.
+              </li>
+            </ol>
+            <p className="muted">
+              For single-owner workspaces. Studio uploads and publisher
+              connections aren’t supported yet. No invitations are sent
+              automatically.
+            </p>
+          </>
+        )}
+        {running && progress && (
+          <p role="status" className="banner">
+            {progress.message}
+          </p>
+        )}
+        {error && (
+          <p role="alert" className="banner error">
+            {error}
+          </p>
+        )}
+        <div className="actions-inline" style={{ justifyContent: "flex-end" }}>
+          {cancelFlow ? (
+            <button
+              type="button"
+              onClick={() =>
+                void desktopIpc
+                  .cancelOAuthPairing(cancelFlow)
+                  .catch(() => setError("Cancel the request in your browser."))
+              }
+            >
+              Cancel sign-in
+            </button>
+          ) : (
+            <button type="button" disabled={running} onClick={onClose}>
+              {destination ? "Later" : "Cancel"}
+            </button>
+          )}
+          {uncertain ? (
+            <>
               <button
                 type="button"
-                disabled={running}
-                onClick={onClose}
+                onClick={() => {
+                  setRetry(true);
+                  setError(null);
+                }}
               >
-                Cancel
+                Start a new move
               </button>
               <button
-                type="submit"
+                type="button"
                 className="primary"
-                disabled={!inTauri || running}
+                onClick={() => onPairExisting(uncertain)}
               >
-                {running ? "Migrating to Cloud..." : "Start Migration"}
+                Pair existing workspace
               </button>
-            </div>
-          </form>
-        )}
+            </>
+          ) : (
+            <button
+              type="button"
+              className="primary"
+              disabled={!inTauri || running || (!destination && !listening)}
+              onClick={() => void proceed()}
+            >
+              {running
+                ? "Working…"
+                : destination
+                  ? "Finish pairing"
+                  : "Continue in browser"}
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

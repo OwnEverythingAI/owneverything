@@ -1,4 +1,5 @@
 mod binary_resolver;
+mod cloud_import;
 mod ipc_policy;
 mod keychain;
 mod oauth;
@@ -155,6 +156,10 @@ struct DesktopConfig {
     local_installation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secret_storage_backend: Option<SecretStorageBackendKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_cloud_pairing: Option<MigrateLocalToCloudResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unconfirmed_cloud_import_url: Option<String>,
 }
 
 impl Default for DesktopConfig {
@@ -168,6 +173,8 @@ impl Default for DesktopConfig {
             keep_running_in_tray: true,
             local_installation_id: None,
             secret_storage_backend: None,
+            pending_cloud_pairing: None,
+            unconfirmed_cloud_import_url: None,
         }
     }
 }
@@ -238,6 +245,8 @@ pub struct ResolveApprovalInput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalModeStatus {
+    pub pending_cloud_pairing: Option<MigrateLocalToCloudResult>,
+    pub unconfirmed_cloud_import_url: Option<String>,
     pub mode: String,
     pub initialized: bool,
     pub pg_running: bool,
@@ -288,6 +297,7 @@ impl fmt::Debug for MigrateLocalToCloudInput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrateLocalToCloudResult {
+    pub pairing_required: bool,
     pub ok: bool,
     pub workspace_id: String,
     pub workspace_url: String,
@@ -1502,7 +1512,12 @@ fn build_local_mode_status(state: &AppState) -> LocalModeStatus {
         (SecretStorageState::Empty, None)
     };
 
+    let (pending_cloud_pairing, unconfirmed_cloud_import_url) = state.config.lock()
+        .map(|c| (c.pending_cloud_pairing.clone(), c.unconfirmed_cloud_import_url.clone()))
+        .unwrap_or_default();
     LocalModeStatus {
+        pending_cloud_pairing,
+        unconfirmed_cloud_import_url,
         mode,
         initialized,
         pg_running: pg_snapshot.running,
@@ -1853,6 +1868,50 @@ fn build_workspace_child_webview<R: tauri::Runtime>(
     attach_new_window_handler(builder, app, label, paired_origin)
 }
 
+// The server may commit even if the app quits or loses the upload response.
+// Keep only the approved origin and never present this as confirmed success.
+fn remember_cloud_upload(state: &AppState, destination: &str) -> Result<(), String> {
+    let origin = normalize_paired_origin(destination)?;
+    if origin.scheme() != "https" {
+        return Err("Cloud requires HTTPS".into());
+    }
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Desktop config lock poisoned")?;
+    cfg.unconfirmed_cloud_import_url = Some(origin.origin().ascii_serialization());
+    save_state_config(state, &cfg)
+}
+
+fn finish_cloud_pairing(
+    state: &AppState,
+    cfg: &mut DesktopConfig,
+    base_url: &str,
+) -> Result<(), String> {
+    let matched = cfg
+        .pending_cloud_pairing
+        .as_ref()
+        .is_some_and(|p| p.workspace_url == base_url);
+    let previous = if matched {
+        cfg.pending_cloud_pairing.take()
+    } else {
+        None
+    };
+    let unconfirmed = cfg
+        .unconfirmed_cloud_import_url
+        .take_if(|url| url == base_url);
+    if let Err(err) = save_state_config(state, cfg) {
+        if unconfirmed.is_some() {
+            cfg.unconfirmed_cloud_import_url = unconfirmed;
+        }
+        if let Some(pending) = previous {
+            cfg.pending_cloud_pairing = Some(pending);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upsert_paired_workspace(
     state: &AppState,
@@ -1923,7 +1982,7 @@ pub(crate) fn upsert_paired_workspace(
             session_id: Some(fresh_session_id),
         });
     }
-    save_state_config(state, &cfg)?;
+    finish_cloud_pairing(state, &mut cfg, &base_url)?;
 
     if let Ok(mut pending) = state.pending_handoffs.lock() {
         pending.remove(&id);
@@ -3221,24 +3280,20 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
-    input: MigrateLocalToCloudInput,
+    input: cloud_import::MigrationRequest,
 ) -> Result<MigrateLocalToCloudResult, String> {
     assert_main_cockpit_caller(&webview)?;
     let _local_guard = state.local_mode_lock.lock().await;
-    let cloud_origin = normalize_paired_origin(&input.cloud_api_url)?;
-    let cloud_api_url = cloud_origin.as_str().trim_end_matches('/').to_string();
-    let workspace_id = input.workspace_id.trim().to_string();
-    validate_paired_workspace_id(&workspace_id)?;
-    let cloud_auth_token = input.cloud_auth_token.trim().to_string();
-    if cloud_auth_token.is_empty() {
-        return Err("Cloud auth token is required".to_string());
-    }
-    let owner_email = input.owner_email.trim().to_string();
-    if owner_email.is_empty() {
-        return Err("Owner email is required".to_string());
-    }
-    if input.owner_password.is_empty() {
-        return Err("Owner password is required".to_string());
+    ensure_config_writable(&state)?;
+    if let Some(pending) = state
+        .config
+        .lock()
+        .map_err(|_| "Desktop config lock poisoned")?
+        .pending_cloud_pairing
+        .clone()
+    {
+        // Reopening the dialog can never upload a second time after a committed move.
+        return Ok(pending);
     }
 
     let local_secrets = get_local_secrets(state.token_store.as_ref())?.ok_or_else(|| {
@@ -3247,6 +3302,7 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
 
     let env_db_override = local_database_url_override();
 
+    let mut started_pg_here = false;
     let (database_url, pg_bin_dir) = if let Some(override_url) = env_db_override {
         let bin_dir = resolve_pg_binaries(
             pg_supervisor::PG_TARGET_MAJOR,
@@ -3263,6 +3319,7 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
             .map(|p| p.to_string_lossy().into_owned());
         (active_url, bin_dir)
     } else {
+        started_pg_here = !state.pg_supervisor.snapshot().running;
         let started = state.pg_supervisor.start_pg17(state.token_store.as_ref())?;
         (
             started.database_url,
@@ -3270,36 +3327,65 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
         )
     };
 
-    // Sidecar stops the Local Mode Node server during migration; clear Node runtime state now
-    // so mid-migration failures never leave stale `nodeRunning: true` in LocalModeStatus.
-    if let Ok(mut rt) = state.local_runtime.lock() {
-        rt.node_running = false;
-        rt.local_origin = None;
-        rt.mcp_url = None;
-        rt.session_id = None;
-    }
-    close_workspace_child_webview(&app, &state, LOCAL_WORKSPACE_WINDOW_LABEL, true);
-
-    let sidecar_res = state
-        .sidecar
-        .send_command_with_timeout(
-            "migrate_local_to_cloud",
-            serde_json::json!({
-                "cloudApiUrl": cloud_api_url,
-                "workspaceId": workspace_id,
-                "cloudAuthToken": cloud_auth_token,
-                "ownerEmail": owner_email,
-                "ownerPassword": input.owner_password,
-                "databaseUrl": database_url.expose(),
-                "pgBinDir": pg_bin_dir,
-                "sourceKeys": {
-                    "agentEncryptionKey": local_secrets.agent_encryption_key.expose(),
-                    "authSecret": local_secrets.auth_secret.expose(),
+    let transfer = async {
+        let mut params = match input {
+            cloud_import::MigrationRequest::Guided {
+                mode: cloud_import::GuidedMode::Browser,
+            } => {
+                cloud_import::authorize(&app, &state, database_url.expose(), pg_bin_dir.as_deref())
+                    .await?
+            }
+            cloud_import::MigrationRequest::Manual(input) => {
+                let origin = normalize_paired_origin(&input.cloud_api_url)?;
+                validate_paired_workspace_id(input.workspace_id.trim())?;
+                if input.cloud_auth_token.trim().is_empty()
+                    || input.owner_email.trim().is_empty()
+                    || input.owner_password.is_empty()
+                {
+                    return Err(
+                        "Cloud authorization and owner credentials are required".to_string()
+                    );
                 }
-            }),
-            Duration::from_secs(300),
-        )
-        .await?;
+                serde_json::json!({
+                    "cloudApiUrl": origin.as_str().trim_end_matches('/'),
+                    "workspaceId": input.workspace_id.trim(),
+                    "cloudAuthToken": input.cloud_auth_token.trim(),
+                    "ownerEmail": input.owner_email.trim(),
+                    "ownerPassword": input.owner_password,
+                    "workspaceName": input.workspace_name,
+                })
+            }
+        };
+        let workspace_id = params["workspaceId"]
+            .as_str()
+            .ok_or("Missing workspace ID")?
+            .to_owned();
+        let requested_name = params["workspaceName"].as_str().map(str::to_string);
+        params["databaseUrl"] = serde_json::json!(database_url.expose());
+        params["pgBinDir"] = serde_json::json!(pg_bin_dir);
+        params["sourceKeys"] = serde_json::json!({
+            "agentEncryptionKey": local_secrets.agent_encryption_key.expose(),
+            "authSecret": local_secrets.auth_secret.expose(),
+        });
+        let sidecar_res = state
+            .sidecar
+            .send_command_with_timeout("migrate_local_to_cloud", params, Duration::from_secs(600))
+            .await?;
+        Ok::<_, String>((workspace_id, requested_name, sidecar_res))
+    }
+    .await;
+    let (workspace_id, requested_name, sidecar_res) = match transfer {
+        Ok(done) => done,
+        Err(error) => {
+            if started_pg_here {
+                let _ = state
+                    .pg_supervisor
+                    .stop_pg17_bounded(Duration::from_secs(5))
+                    .await;
+            }
+            return Err(error);
+        }
+    };
 
     let migrated_ws_id = sidecar_res
         .get("workspaceId")
@@ -3318,20 +3404,13 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Sidecar migration did not return organizationId".to_string())?;
-    let personal_token = sidecar_res
-        .get("personalToken")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Sidecar migration did not return personalToken".to_string())?;
     let workspace_name = sidecar_res
         .get("workspaceName")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            input
-                .workspace_name
+            requested_name
                 .as_ref()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -3341,7 +3420,32 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
     let ws_origin = normalize_paired_origin(raw_workspace_url)?;
     let workspace_url = ws_origin.as_str().trim_end_matches('/').to_string();
 
+    let mut outcome = MigrateLocalToCloudResult {
+        ok: true,
+        pairing_required: true,
+        workspace_id: migrated_ws_id.clone(),
+        workspace_url: workspace_url.clone(),
+        organization_id,
+    };
+
+    // Persist the committed destination before any fallible token storage or
+    // shutdown. A subsequent sign-in can resume without repeating the restore.
     {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Desktop config lock poisoned")?;
+        cfg.pending_cloud_pairing = Some(outcome.clone());
+        cfg.unconfirmed_cloud_import_url = None;
+        save_state_config(&state, &cfg).map_err(|_| {
+            format!("Imported at {workspace_url}. Pair this existing workspace to continue.")
+        })?;
+    }
+    if sidecar_res["pairingRequired"] == false {
+        let personal_token = sidecar_res["personalToken"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .ok_or("Desktop pairing token missing")?;
         let fresh_session_id = generate_webview_session_id()?;
         let mut cfg = state
             .config
@@ -3354,11 +3458,7 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
                 "Migrated workspace id '{migrated_ws_id}' conflicts with existing paired workspace origin"
             ));
         }
-        set_paired_workspace_token(
-            state.token_store.as_ref(),
-            &migrated_ws_id,
-            &personal_token,
-        )?;
+        set_paired_workspace_token(state.token_store.as_ref(), &migrated_ws_id, personal_token)?;
         if let Some(existing) = cfg.workspaces.iter_mut().find(|w| w.id == migrated_ws_id) {
             existing.name = workspace_name;
             existing.base_url = workspace_url.clone();
@@ -3373,17 +3473,13 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
                 session_id: Some(fresh_session_id),
             });
         }
-        save_state_config(&state, &cfg)?;
+        finish_cloud_pairing(&state, &mut cfg, &workspace_url)?;
+        outcome.pairing_required = false;
         drop(cfg);
         if let Ok(mut pending) = state.pending_handoffs.lock() {
             pending.remove(&migrated_ws_id);
         }
-        close_workspace_child_webview(
-            &app,
-            &state,
-            &workspace_window_label(&migrated_ws_id),
-            true,
-        );
+        close_workspace_child_webview(&app, &state, &workspace_window_label(&migrated_ws_id), true);
     }
 
     let existing_local_cfg = load_local_config(state.pg_supervisor.data_dir());
@@ -3398,12 +3494,7 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
     stop_local_mode_inner(Some(&app), &state).await?;
     sync_sidecar(&state).await?;
 
-    Ok(MigrateLocalToCloudResult {
-        ok: true,
-        workspace_id: migrated_ws_id,
-        workspace_url,
-        organization_id,
-    })
+    Ok(outcome)
 }
 
 fn list_granted_folders_in_config(
@@ -4494,6 +4585,20 @@ fn handle_sidecar_event<R: tauri::Runtime>(
             let _ = app.emit_to("main", "desktop://invalidation", payload);
         }
         "migration_progress" => {
+            if payload["step"] == "upload"
+                && let Some(url) = payload["destination"].as_str()
+                && remember_cloud_upload(state, url).is_err()
+            {
+                let _ = app.emit_to("main", "desktop://migration-progress", serde_json::json!({
+                    "step": "upload",
+                    "message": format!("Uploading to {url}. Save this address in case you need to pair later."),
+                }));
+                return;
+            }
+            if payload["stoppingLocal"] == true {
+                clear_local_runtime_state(state);
+                close_workspace_child_webview(app, state, LOCAL_WORKSPACE_WINDOW_LABEL, true);
+            }
             let _ = app.emit_to("main", "desktop://migration-progress", payload);
         }
         "sidecar_exited" => {
@@ -5531,6 +5636,7 @@ mod tests {
 
         let res = MigrateLocalToCloudResult {
             ok: true,
+            pairing_required: false,
             workspace_id: "ws_123".to_string(),
             workspace_url: "https://ws-123.example.com".to_string(),
             organization_id: "org_123".to_string(),
@@ -5566,6 +5672,59 @@ mod tests {
             pending_handoffs: Mutex::new(HashMap::new()),
             active_handoff_verifiers: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    #[test]
+    fn imported_destination_survives_restart_until_that_workspace_is_paired() {
+        let root =
+            std::env::temp_dir().join(format!("oe-resume-{}", super::generate_flow_id().unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = create_test_app_state(&root);
+        let workspace_url = "https://example.workspace.test";
+        super::remember_cloud_upload(&state, workspace_url).unwrap();
+        let mut cfg = super::load_config(&state.config_path);
+        assert!(cfg.pending_cloud_pairing.is_none());
+        assert_eq!(
+            cfg.unconfirmed_cloud_import_url.as_deref(),
+            Some(workspace_url)
+        );
+        super::finish_cloud_pairing(&state, &mut cfg, workspace_url).unwrap();
+        assert!(
+            super::load_config(&state.config_path)
+                .unconfirmed_cloud_import_url
+                .is_none()
+        );
+        cfg.pending_cloud_pairing = Some(super::MigrateLocalToCloudResult {
+            ok: true,
+            pairing_required: true,
+            workspace_url: workspace_url.into(),
+            workspace_id: "example".into(),
+            organization_id: "org_1".into(),
+        });
+        super::save_state_config(&state, &cfg).unwrap();
+        let mut cfg = super::load_config(&state.config_path);
+        super::finish_cloud_pairing(&state, &mut cfg, "https://other.workspace.test").unwrap();
+        let mut cfg = super::load_config(&state.config_path);
+        let saved = cfg.pending_cloud_pairing.as_ref().unwrap();
+        assert!(saved.pairing_required);
+        assert_eq!(saved.workspace_url, workspace_url);
+        assert_eq!(
+            serde_json::to_value(saved)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .len(),
+            5
+        );
+        super::finish_cloud_pairing(&state, &mut cfg, workspace_url).unwrap();
+        assert!(
+            super::load_config_checked(&state.config_path)
+                .unwrap()
+                .unwrap()
+                .pending_cloud_pairing
+                .is_none()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn build_mock_cockpit_app(

@@ -17,6 +17,7 @@ import {
   type StartLocalWorkspaceParams,
 } from "./local-runtime.ts";
 import {
+  computePkceCodeChallenge,
   exchangeOAuthCode,
   fetchDesktopEnabledApps,
   prepareOAuthPairing,
@@ -3986,6 +3987,23 @@ async function main(): Promise<void> {
           emit({ type: "response", id: cmdId, ok: true, result: status });
           break;
         }
+        case "cloud_import_preflight": {
+          const { params } = cmd as Extract<SidecarCommand, { method: "cloud_import_preflight" }>;
+          const { validateLocalCloudMigration } = await import("./cloud-migration.ts");
+          await validateLocalCloudMigration(params);
+          emit({
+            type: "response", id: cmdId, ok: true,
+            result: { codeChallenge: computePkceCodeChallenge(params.codeVerifier) },
+          });
+          break;
+        }
+        case "cloud_import_exchange": {
+          const { params } = cmd as Extract<SidecarCommand, { method: "cloud_import_exchange" }>;
+          const { exchangeCloudImport } = await import("./cloud-import-auth.ts");
+          const result = await exchangeCloudImport(params);
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
         case "migrate_local_to_cloud": {
           const c = cmd as Extract<
             SidecarCommand,
@@ -3994,6 +4012,10 @@ async function main(): Promise<void> {
           const { migrateLocalToCloud } = await import("./cloud-migration.ts");
           const result = await migrateLocalToCloud(c.params, {
             stopLocalRuntime: async () => {
+              emit({
+                type: "event", event: "migration_progress",
+                payload: { step: "staging", message: "Pausing the local workspace", stoppingLocal: true },
+              });
               knownWorkspaceIds.delete("local");
               pendingOfflineRefreshes.delete("local");
               runner.setLocalWorkspace(null);
@@ -4019,7 +4041,11 @@ async function main(): Promise<void> {
               emit({
                 type: "event",
                 event: "migration_progress",
-                payload: { step, message },
+                payload: {
+                  step, message,
+                  ...(step === "upload" && c.params.expectedWorkspaceUrl
+                    ? { destination: c.params.expectedWorkspaceUrl } : {}),
+                },
               });
             },
           });

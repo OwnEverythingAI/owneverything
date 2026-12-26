@@ -4688,3 +4688,13 @@ button.done:hover {
     animation: none !important;
   }
 }
+
+.move-to-cloud {
+  max-width: 510px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.move-to-cloud h2 { margin: 0 0 12px; }
+.move-to-cloud ol { padding-inline-start: 22px; }
+.move-to-cloud li + li { margin-top: 8px; }
+.move-to-cloud .actions-inline { margin-top: 18px; }
