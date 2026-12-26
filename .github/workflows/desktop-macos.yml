@@ -1,0 +1,211 @@
+name: Stage Desktop for macOS
+
+# Build an existing stable release on demand. Publication is a separate operator action.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published product tag (vX.Y.Z)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-macos-${{ inputs.tag }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the release and check out its exact commit
+        id: release
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$(uname -m)" == arm64 ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
+            jq -e --arg tag "$TAG" '.tag_name == $tag and .draft == false and .prerelease == false and .published_at != null'
+          commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          git checkout --detach "$commit"
+          for manifest in package.json apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json; do
+            [[ "v$(jq -er .version "$manifest")" == "$TAG" ]]
+          done
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Verify pinned runtimes and run Desktop checks
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          for script in fetch-postgres-17 fetch-node-runtime; do
+            node "apps/desktop/scripts/$script.mjs"
+            node "apps/desktop/scripts/$script.mjs" --check --require-installed
+          done
+          pnpm --filter @owneverything/desktop typecheck
+          pnpm --filter @owneverything/desktop build
+          pnpm --filter @owneverything/desktop build:local-web
+          pnpm --filter @owneverything/desktop test
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Package and boot Local Mode without developer tools on PATH
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/desktop dlx @tauri-apps/cli@2.13.1 build --bundles app --no-sign
+          app="apps/desktop/src-tauri/target/release/bundle/macos/OwnEverything Desktop.app"
+          pg="$app/Contents/Resources/postgres/17"
+          for target in "$pg/bin/"* "$pg/lib/"*.dylib; do
+            [[ -f "$target" ]] || continue
+            deps="$(otool -L "$target")"
+            if grep -Eq '/opt/homebrew/|/usr/local/|/Users/runner/' <<< "$deps"; then
+              echo "::error::Non-portable dependency in $target"
+              exit 1
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/home" "$RUNNER_TEMP/data"
+          env -i HOME="$RUNNER_TEMP/home" PATH=/usr/bin:/bin \
+            OWNEVERYTHING_DESKTOP_DATA_DIR="$RUNNER_TEMP/data" OWNEVERYTHING_SMOKE_CHECK=1 \
+            "$app/Contents/MacOS/owneverything-desktop" |
+            jq -e '.ok == true and .healthHttpStatus == 200 and
+              (.nodeBin | endswith("/Contents/MacOS/node")) and
+              (.localWebRoot | endswith("/Contents/Resources/web"))'
+          ditto -c -k --keepParent "$app" unsigned.zip
+      - uses: actions/upload-artifact@v7
+        id: bundle
+        with:
+          name: unsigned-app-${{ github.run_attempt }}
+          path: unsigned.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 90
+    environment: desktop-macos
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ needs.build.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+          sparse-checkout: apps/desktop/src-tauri/Entitlements.plist
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+      - name: Unpack the tested bundle
+        run: |
+          set -euo pipefail
+          mkdir image dist-macos
+          ditto -x -k unsigned.zip image
+          ln -s /Applications image/Applications
+          app="image/OwnEverything Desktop.app"
+          [[ "v$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "$TAG" ]]
+          lipo "$app/Contents/MacOS/owneverything-desktop" -verify_arch arm64
+          echo "APP=$app" >> "$GITHUB_ENV"
+          echo "DMG=dist-macos/OwnEverything-Desktop-${TAG#v}-aarch64.dmg" >> "$GITHUB_ENV"
+      - name: Sign nested binaries, the app and its disk image
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$IDENTITY" == "Developer ID Application: "* ]]
+          keychain="$RUNNER_TEMP/desktop.keychain-db"
+          p12="$RUNNER_TEMP/desktop.p12"
+          trap 'security delete-keychain "$keychain" || true; rm -f "$p12"' EXIT
+          password="$(openssl rand -hex 32)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$CERT" | base64 --decode -o "$p12"
+          security import "$p12" -P "$CERT_PASSWORD" -k "$keychain" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          security find-identity -v -p codesigning "$keychain" | grep -F "\"$IDENTITY\""
+
+          # Sign inside out. The Node sidecar needs the project's JIT entitlements.
+          entitlements=apps/desktop/src-tauri/Entitlements.plist
+          sign=(codesign --force --timestamp --options runtime --sign "$IDENTITY")
+          while IFS= read -r -d '' binary; do
+            [[ "$binary" != "$APP/Contents/MacOS/owneverything-desktop" ]] || continue
+            [[ "$(file -b "$binary")" == *Mach-O* ]] || continue
+            if [[ "$binary" == "$APP/Contents/MacOS/node" ]]; then
+              "${sign[@]}" --entitlements "$entitlements" "$binary"
+            else
+              "${sign[@]}" "$binary"
+            fi
+            codesign --verify --strict "$binary"
+          done < <(find "$APP/Contents" -type f \( -perm -100 -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) -print0)
+          "${sign[@]}" --entitlements "$entitlements" "$APP"
+          codesign --verify --deep --strict "$APP"
+          codesign --display --verbose=4 "$APP" 2>&1 | grep -Fx "Authority=$IDENTITY"
+          hdiutil create -volname 'OwnEverything Desktop' -srcfolder image -format UDZO "$DMG"
+          codesign --timestamp --sign "$IDENTITY" "$DMG"
+          codesign --verify --strict "$DMG"
+      - name: Require notarization and validate the stapled ticket
+        env:
+          KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          ISSUER: ${{ vars.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/AuthKey.p8"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEY_BASE64" | base64 --decode -o "$key"
+          xcrun notarytool submit "$DMG" --key "$key" --key-id "$KEY_ID" --issuer "$ISSUER" \
+            --wait --output-format json | tee "$RUNNER_TEMP/notary.json"
+          jq -e '.status == "Accepted"' "$RUNNER_TEMP/notary.json"
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+          hdiutil verify "$DMG"
+          codesign --verify --strict "$DMG"
+          spctl --assess --type open --context context:primary-signature --verbose "$DMG"
+      - name: Record the release commit and final installer checksum
+        run: |
+          set -euo pipefail
+          cd dist-macos
+          name="${DMG##*/}"
+          shasum -a 256 "$name" > "$name.sha256"
+          printf '%s %s\n' "$TAG" "$COMMIT" > source.txt
+          cat source.txt "$name.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Desktop-macOS-${{ inputs.tag }}-aarch64
+          path: dist-macos/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
