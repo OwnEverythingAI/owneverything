@@ -184,6 +184,7 @@ export interface ThreadCanvasProps {
   readonly contextRailOpen: boolean;
   readonly providers: readonly DriverCapabilities[];
   readonly providerHealthById: Readonly<Record<string, DriverHealth>>;
+  readonly onPreviewProvider?: (id: string) => void;
   readonly providerCatalogs?: Readonly<
     Record<string, ProviderModelDiscoveryEntry>
   >;
@@ -2459,6 +2460,7 @@ export function ThreadCanvas({
   contextRailOpen,
   providers,
   providerHealthById,
+  onPreviewProvider,
   providerCatalogs = {},
   composerSelection = null,
   onSetComposerSelection,
@@ -6237,6 +6239,7 @@ export function ThreadCanvas({
               activeProvider={activeProvider}
               providerHealthById={providerHealthById}
               providerCatalogs={providerCatalogs}
+              {...(onPreviewProvider ? { onPreviewProvider } : {})}
               effectiveProfile={effectiveProfile}
               selectedModel={effectiveSelectedModel}
               selectedEffort={effectiveSelectedEffort}

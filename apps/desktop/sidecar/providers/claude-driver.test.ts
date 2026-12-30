@@ -18,6 +18,7 @@ import {
   MIN_CLAUDE_VERSION,
   buildClaudeDiscoveryEnv,
   buildClaudeProfileSdkOptions,
+  claudeModelLabel,
   evaluateClaudeCanUseTool,
   isClaudeVersionSupported,
   resolveClaudeBinary,
@@ -2040,8 +2041,9 @@ setTimeout(() => process.exit(0), 2500);
             supportedEffortLevels: ["low", "medium", "high"],
           },
           {
-            value: "claude-opus-4-6",
-            displayName: "Claude Opus 4.6",
+            value: "opus",
+            resolvedModel: "claude-opus-5-6",
+            displayName: "Opus",
             description: "Frontier",
             supportsEffort: true,
             supportedEffortLevels: ["low", "medium", "high", "max"],
@@ -2066,7 +2068,8 @@ setTimeout(() => process.exit(0), 2500);
     assert.equal(disc.health.usable, true);
     assert.equal(disc.models.length, 2);
     assert.equal(disc.models[0]!.id, "claude-sonnet-4-6");
-    assert.equal(disc.models[1]!.id, "claude-opus-4-6");
+    assert.equal(disc.models[1]!.id, "opus");
+    assert.equal(disc.models[1]!.label, "Claude Opus 5.6");
     assert.equal(seenSdkCalls[0]!.permissionMode, "plan");
     assert.deepEqual(seenSdkCalls[0]!.settingSources, []);
     assert.equal(seenSdkCalls[0]!.persistSession, false);
@@ -2655,5 +2658,69 @@ process.exit(0);
       if (prevLogname === undefined) delete process.env["LOGNAME"];
       else process.env["LOGNAME"] = prevLogname;
     }
+  });
+
+  it("formats versioned Claude labels including 1M context and default entries without nested parentheses", () => {
+    assert.equal(
+      claudeModelLabel({
+        value: "opus",
+        resolvedModel: "claude-opus-5-6",
+        displayName: "Opus",
+        description: "Frontier",
+      }),
+      "Claude Opus 5.6",
+    );
+    assert.equal(
+      claudeModelLabel({
+        value: "opus[1m]",
+        resolvedModel: "claude-opus-4-6[1m]",
+        displayName: "Opus (1M context)",
+        description: "Opus 4.6 with 1M context",
+      }),
+      "Claude Opus 4.6 (1M)",
+    );
+    assert.equal(
+      claudeModelLabel({
+        value: "default",
+        resolvedModel: "claude-sonnet-4-6[1m]",
+        displayName: "Default (recommended)",
+        description: "Use the default model (currently Sonnet 4.6)",
+      }),
+      "Default (Sonnet 4.6 1M)",
+    );
+    assert.equal(
+      claudeModelLabel({
+        value: "claude-haiku-4-5-20251001",
+        displayName: "Haiku",
+        description: "Fast",
+      }),
+      "Claude Haiku 4.5",
+    );
+    // Older CLI builds without resolvedModel distinguish 1M variants via value/displayName
+    assert.equal(
+      claudeModelLabel({
+        value: "sonnet",
+        displayName: "Sonnet",
+        description: "Sonnet 4.6 · Best for everyday tasks",
+      }),
+      "Claude Sonnet 4.6",
+    );
+    assert.equal(
+      claudeModelLabel({
+        value: "sonnet[1m]",
+        displayName: "Sonnet (1M context)",
+        description: "Sonnet 4.6 with 1M context",
+      }),
+      "Claude Sonnet 4.6 (1M)",
+    );
+    // Unrecognized/cloud-prefixed IDs fall back to displayName
+    assert.equal(
+      claudeModelLabel({
+        value: "us.anthropic.claude-opus-4-6-v1:0",
+        displayName: "Opus 4.6",
+        description: "Bedrock profile",
+      }),
+      "Opus 4.6",
+    );
   });
 });

@@ -709,6 +709,10 @@ async function main(): Promise<void> {
           });
 
           providerRegistry = new ProviderRegistry({
+            discoveryCacheOptions: {
+              snapshotDir: path.join(appDataDir, "discovery"),
+              overrides: providerOverrides,
+            },
             processLedger: ledger,
             sessionPool,
             ...(appDataDir ? { appDataDir } : {}),
