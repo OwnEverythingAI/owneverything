@@ -12601,9 +12601,12 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
     }
   });
 
-  it("warms catalogs active first, previews without selecting, and scopes BYOK refreshes", async () => {
+  it("ADR 0099/0105: startup warms active + non-CLI only, hydrates snapshots, previews quietly with bounded queue, and scopes BYOK refreshes", async () => {
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let fixedDiscoveredAt = "2026-12-30T20:00:00.000Z";
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
     const transport = makeMockTransport(
       async (method, params) => {
@@ -12635,6 +12638,13 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
                 models: [],
               },
               {
+                id: "gemini",
+                displayName: "Gemini",
+                kind: "gemini",
+                supportedProfiles: ["folder-read"],
+                models: [],
+              },
+              {
                 id: "byok",
                 displayName: "BYOK",
                 kind: "byok",
@@ -12643,6 +12653,25 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
                 models: [],
               },
             ],
+            catalogs: {
+              agy: {
+                providerId: "agy",
+                source: "cached",
+                stale: true,
+                discoveredAt: "2026-12-30T19:00:00.000Z",
+                defaultModel: "neon",
+                defaultReasoningEffort: null,
+                reasoningLevels: [],
+                error: null,
+                models: [{ id: "neon", provider: "agy", label: "Neon", ready: true, source: "cached" }],
+                health: {
+                  available: true,
+                  version: null,
+                  binaryPath: null,
+                  discoveryStatus: "cached",
+                },
+              },
+            },
             overrides: { codex: "/opt/bin/codex" },
           };
         }
@@ -12655,9 +12684,17 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
                   [pid]: {
                     providerId: pid,
                     source: "live",
-                    discoveredAt: new Date().toISOString(),
-                    models: [{ id: `${pid}-model`, label: `${pid} Model` }],
+                    stale: false,
+                    discoveredAt: fixedDiscoveredAt,
+                    defaultModel: `${pid}-model`,
+                    defaultReasoningEffort: null,
+                    reasoningLevels: [],
+                    error: null,
+                    models: [{ id: `${pid}-model`, provider: pid, label: `${pid} Model`, ready: true }],
                     health: {
+                      available: true,
+                      version: null,
+                      binaryPath: null,
                       installed: true,
                       authenticated: true,
                       usable: true,
@@ -12744,32 +12781,58 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
         "initialize() must not probe all CLIs automatically",
       );
 
-      // 2. Startup hydrated providerOverrides from provider.list without calling provider.probe
+      // 2. Startup hydrated providerOverrides and disk-cached inactive CLI snapshot without probing it
       assert.deepEqual(store.getSnapshot().providerOverrides, {
         codex: "/opt/bin/codex",
       });
+      assert.equal(store.getSnapshot().providerCatalogs["agy"]?.models[0]?.id, "neon");
+      assert.equal(store.getSnapshot().providerCatalogs["agy"]?.stale, true);
 
+      // 3. Startup warms only active ("codex") + non-CLI ("byok"), never inactive CLIs ("agy", "claude", "gemini")
       const requested = () => rpcCalls
         .filter((c) => c.method === "provider.listModels")
         .map((c) => c.params["providerId"]);
-      assert.deepEqual(requested(), ["codex", "agy"]);
+      assert.deepEqual(requested(), ["codex", "byok"]);
+      // Background startup queue must NOT toggle Settings' manual refresh busy state
+      assert.equal(
+        store.getSnapshot().operationsByKey["providers:catalog"]?.busy ?? false,
+        false,
+      );
+
+      // 4. Previewing tabs while slots are busy deduplicates in-flight providers and prioritizes the latest visible tab
+      store.previewProviderCatalog("codex");
+      store.previewProviderCatalog("claude");
       store.previewProviderCatalog("agy");
-      assert.deepEqual(requested(), ["codex", "agy"]);
-      store.previewProviderCatalog("byok");
+      assert.deepEqual(requested(), ["codex", "byok"]);
       release();
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(requested(), ["codex", "agy", "byok", "claude"]);
+      assert.deepEqual(requested(), ["codex", "byok", "agy", "claude"]);
+      assert.equal(requested().includes("gemini"), false);
 
+      // 5. Previewing an inactive provider updates its catalog quietly without mutating the draft composer or busy state
       rpcCalls.length = 0;
       const draft = store.getSnapshot().draftComposerByWorkspace["ws_lazy"];
+      assert.equal(store.getSnapshot().providerCatalogs["agy"]?.models[0]?.id, "agy-model");
+      assert.equal(store.getSnapshot().draftComposerByWorkspace["ws_lazy"], draft);
+
+      // 6. Repeating a preview that returns an unchanged catalog does not trigger a redundant store emit
+      let notifications = 0;
+      const unsub = store.subscribe(() => {
+        notifications += 1;
+      });
       store.previewProviderCatalog("agy");
       await new Promise((resolve) => setImmediate(resolve));
+      unsub();
       assert.deepEqual(requested(), ["agy"]);
-      assert.equal(store.getSnapshot().draftComposerByWorkspace["ws_lazy"], draft);
-      assert.equal(store.getSnapshot().providerCatalogs["agy"]?.models[0]?.id, "agy-model");
+      assert.equal(notifications, 0);
+      assert.equal(
+        store.getSnapshot().operationsByKey["providers:catalog"]?.busy ?? false,
+        false,
+      );
 
-      // 5. Saving/removing a BYOK credential only refreshes "byok", never "agy" or usage
+      // 7. Saving/removing a BYOK credential only refreshes "byok", never inactive CLIs or usage
       rpcCalls.length = 0;
+      fixedDiscoveredAt = "2026-12-30T20:05:00.000Z";
       await store.saveByokCredential("anthropic", "sk-ant-test-key-1234");
       assert.equal(
         rpcCalls.some((c) => c.method === "provider.usage"),

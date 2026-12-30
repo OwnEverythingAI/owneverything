@@ -103,6 +103,38 @@ describe("ModelPicker helpers", () => {
       built.rows.map((r) => r.base),
       ["Default", "Opus", "Sonnet"],
     );
+
+    const claude1m = makeProvider({
+      id: "claude",
+      displayName: "Claude Code",
+      defaultModel: "default",
+      models: [
+        {
+          id: "default",
+          provider: "claude",
+          label: "Default (Sonnet 4.6 1M)",
+          ready: true,
+          source: "live",
+        },
+        {
+          id: "opus[1m]",
+          provider: "claude",
+          label: "Claude Opus 4.6 (1M)",
+          ready: true,
+          source: "live",
+        },
+      ],
+    });
+    const built1m = buildProviderModelRows({
+      provider: claude1m,
+      catalog: undefined,
+      profileSupported: true,
+      effectiveProfile: "business",
+    });
+    assert.equal(built1m.rows[0]!.base, "Default");
+    assert.equal(built1m.rows[0]!.tag, "Sonnet 4.6 1M");
+    assert.equal(built1m.rows[1]!.base, "Claude Opus 4.6");
+    assert.equal(built1m.rows[1]!.tag, "1M");
   });
 
   it("resolves friendly default tag from concrete model list for BYOK", () => {

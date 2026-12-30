@@ -131,23 +131,34 @@ export class ProviderDiscoveryCache {
     const providerId = driver.capabilities.id;
     const forceRefresh = options?.forceRefresh === true;
 
-    const previous = this.#cache.get(providerId)?.entry;
+    const existingSlot = this.#cache.get(providerId);
+    const previous = existingSlot?.entry;
     if (forceRefresh) {
-      this.invalidate(providerId);
+      // Drop any in-flight request and bump the epoch so stale completions
+      // cannot overwrite this refresh, while keeping the cached entry (marked
+      // expired) until discovery finishes so overlapping forceRefresh calls
+      // and sync reads never lose the last good catalog.
+      if (existingSlot) {
+        this.#cache.set(providerId, {
+          entry: existingSlot.entry,
+          expiresAtMs: 0,
+        });
+      }
+      this.#inFlight.delete(providerId);
+      this.#epochs.set(providerId, (this.#epochs.get(providerId) ?? 0) + 1);
     } else {
-      const slot = this.#cache.get(providerId);
-      if (slot && this.#now() < slot.expiresAtMs) {
-        if (slot.entry.source === "live") {
+      if (existingSlot && this.#now() < existingSlot.expiresAtMs) {
+        if (existingSlot.entry.source === "live") {
           return {
-            ...slot.entry,
+            ...existingSlot.entry,
             source: "cached",
             health: {
-              ...slot.entry.health,
+              ...existingSlot.entry.health,
               discoveryStatus: "cached",
             },
           };
         }
-        return slot.entry;
+        return existingSlot.entry;
       }
       const existingPromise = this.#inFlight.get(providerId);
       if (existingPromise) {
@@ -174,8 +185,14 @@ export class ProviderDiscoveryCache {
             (previous?.source === "live" || previous?.source === "cached") &&
             previous.health.overridePath === entry.health.overridePath
           ) {
+            const ready = entry.health.usable !== false;
             entry = {
               ...previous,
+              models: previous.models.map((m) =>
+                m.ready === ready && m.source === "cached"
+                  ? m
+                  : { ...m, ready, source: "cached" },
+              ),
               source: "cached",
               stale: true,
               health: entry.health,

@@ -118,14 +118,20 @@ export const CLAUDE_DEFAULT_REASONING_EFFORTS: readonly DriverReasoningEffortOpt
   ];
 
 // Keep the CLI alias as the selection ID so saved choices follow CLI updates.
-function claudeModelLabel(model: ModelInfo): string {
+export function claudeModelLabel(model: ModelInfo): string {
   const id = model.resolvedModel ?? model.value;
-  const match = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/.exec(id);
+  const match =
+    /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/.exec(id);
+  const is1m =
+    Boolean(match?.[4]) ||
+    /\[1m\]$/i.test(id) ||
+    /\[1m\]$/i.test(model.value) ||
+    /\b1m\b/i.test(model.displayName ?? "");
   let version: string | undefined;
   if (match) {
-    const [, family = "", major, minor, context] = match;
+    const [, family = "", major, minor] = match;
     const name = family.charAt(0).toUpperCase() + family.slice(1);
-    version = `${name} ${major}${minor ? "." + minor : ""}${context ? " (1M)" : ""}`;
+    version = `${name} ${major}${minor ? "." + minor : ""}`;
   } else {
     // Older CLI builds may include the version only in the description.
     version = model.description?.match(
@@ -133,7 +139,12 @@ function claudeModelLabel(model: ModelInfo): string {
     )?.[1];
   }
   if (!version) return model.displayName || model.value;
-  return model.value === "default" ? `Default (${version})` : `Claude ${version}`;
+  // Avoid nested parentheses in Default (...) so ModelPicker's tag splitter
+  // keeps the full version tag intact.
+  if (model.value === "default") {
+    return `Default (${version}${is1m ? " 1M" : ""})`;
+  }
+  return `Claude ${version}${is1m ? " (1M)" : ""}`;
 }
 
 export const FALLBACK_CLAUDE_MODELS: readonly DriverModelOption[] = [

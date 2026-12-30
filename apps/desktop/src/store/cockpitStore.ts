@@ -1923,6 +1923,8 @@ export function createCockpitStore(
     scheduleDeltaFlush();
   };
 
+  const LAZY_CLI_PROVIDER_IDS = new Set(["agy", "gemini", "claude", "codex"]);
+
   const resolveThreadProviderId = (
     thread: ThreadSummary | null | undefined,
   ): string | null => {
@@ -1934,10 +1936,14 @@ export function createCockpitStore(
     return thread.providerId ?? null;
   };
 
+  // Preserve ADR 0099 startup hygiene: discover only the active provider (first)
+  // and non-CLI providers (e.g. BYOK) on boot; inactive CLIs display persisted
+  // snapshots immediately and refresh lazily on tab preview or selection.
   const resolveStartupProviderDiscoveryIds = (
     snapshot: CockpitState,
     wsId: string | null,
   ): string[] => {
+    const targets: string[] = [];
     const activeTid = wsId ? snapshot.activeThreadIdByWorkspace[wsId] : null;
     const activeThread = activeTid ? snapshot.threadsById[activeTid] : undefined;
     const activeProvider =
@@ -1948,20 +1954,124 @@ export function createCockpitStore(
       (wsId ? snapshot.draftComposerByWorkspace[wsId]?.providerId : undefined) ??
       (wsId ? snapshot.defaultsByWorkspace[wsId]?.providerId : undefined) ??
       snapshot.providerOrder[0];
-    return activeProvider && snapshot.providersById[activeProvider]
-      ? [activeProvider, ...snapshot.providerOrder.filter((id) => id !== activeProvider)]
-      : [...snapshot.providerOrder];
+    if (activeProvider && snapshot.providersById[activeProvider]) {
+      targets.push(activeProvider);
+    }
+    for (const id of snapshot.providerOrder) {
+      if (!LAZY_CLI_PROVIDER_IDS.has(id) && !targets.includes(id)) {
+        targets.push(id);
+      }
+    }
+    return targets;
   };
 
-  // The sidecar owns catalog freshness. Bound concurrent CLI launches and let
-  // the visible tab jump ahead of providers still waiting for a startup slot.
+  const sameJsonValue = (a: unknown, b: unknown): boolean => {
+    if (a === b) return true;
+    if (a === undefined || b === undefined) return false;
+    return JSON.stringify(a) === JSON.stringify(b);
+  };
+
+  const fetchProviderCatalog = async (
+    providerId?: string,
+    forceRefresh?: boolean,
+  ): Promise<void> => {
+    if (!transport.isTauri()) return;
+    const reqSeq = ++nextCatalogSeq;
+    const res = await transport.threadRpc<{
+      readonly catalogs: Readonly<
+        Record<string, ProviderModelDiscoveryEntry>
+      >;
+      readonly providers?: readonly DriverCapabilities[];
+    }>("provider.listModels", {
+      ...(providerId !== undefined ? { providerId } : {}),
+      ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+    });
+    if (!providerId && reqSeq < appliedAllCatalogSeq) return;
+    if (providerId && !canApplyProviderCatalog(providerId, reqSeq)) {
+      return;
+    }
+    setState((prev) => {
+      let providersChanged = false;
+      let orderChanged = false;
+      let catalogsChanged = false;
+      let healthChanged = false;
+
+      let nextProvidersById: Record<string, DriverCapabilities> | null = null;
+      let nextOrder: string[] | null = null;
+      let nextCatalogs: Record<string, ProviderModelDiscoveryEntry> | null =
+        null;
+      let nextHealth: Record<string, DriverHealth> | null = null;
+
+      for (const p of res.providers ?? []) {
+        if (
+          canApplyProviderCatalog(p.id, reqSeq) &&
+          !sameJsonValue(prev.providersById[p.id], p)
+        ) {
+          if (!nextProvidersById) {
+            nextProvidersById = { ...prev.providersById };
+            providersChanged = true;
+          }
+          nextProvidersById[p.id] = p;
+        }
+        const currentOrder = nextOrder ?? prev.providerOrder;
+        if (!currentOrder.includes(p.id)) {
+          if (!nextOrder) {
+            nextOrder = [...prev.providerOrder];
+            orderChanged = true;
+          }
+          nextOrder.push(p.id);
+        }
+      }
+      for (const [id, entry] of Object.entries(res.catalogs ?? {})) {
+        if (canApplyProviderCatalog(id, reqSeq)) {
+          if (!sameJsonValue(prev.providerCatalogs[id], entry)) {
+            if (!nextCatalogs) {
+              nextCatalogs = { ...prev.providerCatalogs };
+              catalogsChanged = true;
+            }
+            nextCatalogs[id] = entry;
+          }
+          if (
+            entry.health &&
+            !sameJsonValue(prev.providerHealthById[id], entry.health)
+          ) {
+            if (!nextHealth) {
+              nextHealth = { ...prev.providerHealthById };
+              healthChanged = true;
+            }
+            nextHealth[id] = entry.health;
+          }
+        }
+      }
+      if (
+        !providersChanged &&
+        !orderChanged &&
+        !catalogsChanged &&
+        !healthChanged
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        ...(nextCatalogs ? { providerCatalogs: nextCatalogs } : {}),
+        ...(nextProvidersById ? { providersById: nextProvidersById } : {}),
+        ...(nextOrder ? { providerOrder: nextOrder } : {}),
+        ...(nextHealth ? { providerHealthById: nextHealth } : {}),
+      };
+    });
+    markCatalogApplied(providerId, reqSeq);
+  };
+
+  // The sidecar owns catalog freshness. Bound concurrent CLI launches, keep
+  // background/preview refreshes out of Settings' manual refresh busy state,
+  // and let the visible tab jump ahead of queued providers.
   const pendingCatalogs: string[] = [];
   const runningCatalogs = new Set<string>();
   const drainCatalogQueue = (): void => {
     while (runningCatalogs.size < 2 && pendingCatalogs.length) {
       const id = pendingCatalogs.shift()!;
       runningCatalogs.add(id);
-      void actions.refreshProviderCatalog(id)
+      void fetchProviderCatalog(id)
         .catch(() => {})
         .finally(() => {
           runningCatalogs.delete(id);
@@ -1970,7 +2080,10 @@ export function createCockpitStore(
     }
   };
 
-  const scheduleProviderCatalog = (id: string | null | undefined): void => {
+  const scheduleProviderCatalog = (
+    providerId: string | null | undefined,
+  ): void => {
+    const id = providerId?.trim();
     if (!transport.isTauri() || !id || !state.providersById[id]) return;
     if (runningCatalogs.has(id)) return;
     const queued = pendingCatalogs.indexOf(id);
@@ -3432,9 +3545,10 @@ export function createCockpitStore(
         }
         await actions.refreshApprovalsAcrossWorkspaces().catch(() => {});
         if (transport.isTauri()) {
-          pendingCatalogs.length = 0;
           for (const id of resolveStartupProviderDiscoveryIds(state, wsId)) {
-            if (!runningCatalogs.has(id)) pendingCatalogs.push(id);
+            if (!runningCatalogs.has(id) && !pendingCatalogs.includes(id)) {
+              pendingCatalogs.push(id);
+            }
           }
           drainCatalogQueue();
         }
@@ -4093,55 +4207,9 @@ export function createCockpitStore(
       forceRefresh?: boolean,
     ): Promise<void> {
       if (!transport.isTauri()) return;
-      const reqSeq = ++nextCatalogSeq;
-      await runOperation("providers:catalog", async () => {
-        const res = await transport.threadRpc<{
-          readonly catalogs: Readonly<
-            Record<string, ProviderModelDiscoveryEntry>
-          >;
-          readonly providers?: readonly DriverCapabilities[];
-        }>("provider.listModels", {
-          ...(providerId !== undefined ? { providerId } : {}),
-          ...(forceRefresh !== undefined ? { forceRefresh } : {}),
-        });
-        if (!providerId && reqSeq < appliedAllCatalogSeq) return;
-        if (
-          providerId &&
-          !canApplyProviderCatalog(providerId, reqSeq)
-        ) {
-          return;
-        }
-        setState((prev) => {
-          const nextCatalogs = { ...prev.providerCatalogs };
-          const nextProvidersById = { ...prev.providersById };
-          const nextOrder = [...prev.providerOrder];
-          const nextHealth = { ...prev.providerHealthById };
-          for (const p of res.providers ?? []) {
-            if (canApplyProviderCatalog(p.id, reqSeq)) {
-              nextProvidersById[p.id] = p;
-            }
-            if (!nextOrder.includes(p.id)) {
-              nextOrder.push(p.id);
-            }
-          }
-          for (const [id, entry] of Object.entries(res.catalogs ?? {})) {
-            if (canApplyProviderCatalog(id, reqSeq)) {
-              nextCatalogs[id] = entry;
-              if (entry.health) {
-                nextHealth[id] = entry.health;
-              }
-            }
-          }
-          return {
-            ...prev,
-            providerCatalogs: nextCatalogs,
-            providersById: nextProvidersById,
-            providerOrder: nextOrder,
-            providerHealthById: nextHealth,
-          };
-        });
-        markCatalogApplied(providerId, reqSeq);
-      });
+      await runOperation("providers:catalog", () =>
+        fetchProviderCatalog(providerId, forceRefresh),
+      );
     },
 
     async refreshProviderUsage(
