@@ -1132,6 +1132,7 @@ export function App() {
             providers={providers}
             providerHealthById={state.providerHealthById}
             providerCatalogs={state.providerCatalogs}
+            onPreviewProvider={cockpitStore.previewProviderCatalog}
             composerSelection={
               activeThread
                 ? (state.composerSelectionByThreadId[activeThread.id] ?? null)

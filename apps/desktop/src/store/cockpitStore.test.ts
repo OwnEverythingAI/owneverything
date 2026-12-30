@@ -12601,7 +12601,9 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
     }
   });
 
-  it("ADR 0099: initialize() never probes inactive CLI providers or calls provider.usage('agy'), lazily discovers on provider switch, and scopes BYOK refreshes", async () => {
+  it("warms catalogs active first, previews without selecting, and scopes BYOK refreshes", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
     const transport = makeMockTransport(
       async (method, params) => {
@@ -12626,6 +12628,13 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
                 models: [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }],
               },
               {
+                id: "claude",
+                displayName: "Claude",
+                kind: "claude",
+                supportedProfiles: ["business"],
+                models: [],
+              },
+              {
                 id: "byok",
                 displayName: "BYOK",
                 kind: "byok",
@@ -12638,6 +12647,7 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
           };
         }
         if (method === "provider.listModels") {
+          await gate;
           const pid = String(params["providerId"] ?? "");
           return {
             catalogs: pid
@@ -12739,30 +12749,24 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
         codex: "/opt/bin/codex",
       });
 
-      // 3. Startup model discovery targeted only non-CLI ("byok") + active provider ("codex"), never inactive "agy"
-      const startupModelProviders = rpcCalls
+      const requested = () => rpcCalls
         .filter((c) => c.method === "provider.listModels")
         .map((c) => c.params["providerId"]);
-      assert.equal(
-        startupModelProviders.includes(undefined),
-        false,
-        "initialize() must never invoke unscoped provider.listModels()",
-      );
-      assert.equal(
-        startupModelProviders.includes("agy"),
-        false,
-        "initialize() must not discover inactive agy provider while codex is active",
-      );
-      assert.equal(startupModelProviders.includes("codex"), true);
+      assert.deepEqual(requested(), ["codex", "agy"]);
+      store.previewProviderCatalog("agy");
+      assert.deepEqual(requested(), ["codex", "agy"]);
+      store.previewProviderCatalog("byok");
+      release();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(requested(), ["codex", "agy", "byok", "claude"]);
 
-      // 4. Switching draft composer to "agy" lazily triggers discovery for "agy"
       rpcCalls.length = 0;
-      store.updateDraftComposer("ws_lazy", { providerId: "agy" });
-      await new Promise((r) => setTimeout(r, 30));
-      const lazyModelProviders = rpcCalls
-        .filter((c) => c.method === "provider.listModels")
-        .map((c) => c.params["providerId"]);
-      assert.deepEqual(lazyModelProviders, ["agy"]);
+      const draft = store.getSnapshot().draftComposerByWorkspace["ws_lazy"];
+      store.previewProviderCatalog("agy");
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(requested(), ["agy"]);
+      assert.equal(store.getSnapshot().draftComposerByWorkspace["ws_lazy"], draft);
+      assert.equal(store.getSnapshot().providerCatalogs["agy"]?.models[0]?.id, "agy-model");
 
       // 5. Saving/removing a BYOK credential only refreshes "byok", never "agy" or usage
       rpcCalls.length = 0;

@@ -2040,8 +2040,9 @@ setTimeout(() => process.exit(0), 2500);
             supportedEffortLevels: ["low", "medium", "high"],
           },
           {
-            value: "claude-opus-4-6",
-            displayName: "Claude Opus 4.6",
+            value: "opus",
+            resolvedModel: "claude-opus-5-6",
+            displayName: "Opus",
             description: "Frontier",
             supportsEffort: true,
             supportedEffortLevels: ["low", "medium", "high", "max"],
@@ -2066,7 +2067,8 @@ setTimeout(() => process.exit(0), 2500);
     assert.equal(disc.health.usable, true);
     assert.equal(disc.models.length, 2);
     assert.equal(disc.models[0]!.id, "claude-sonnet-4-6");
-    assert.equal(disc.models[1]!.id, "claude-opus-4-6");
+    assert.equal(disc.models[1]!.id, "opus");
+    assert.equal(disc.models[1]!.label, "Claude Opus 5.6");
     assert.equal(seenSdkCalls[0]!.permissionMode, "plan");
     assert.deepEqual(seenSdkCalls[0]!.settingSources, []);
     assert.equal(seenSdkCalls[0]!.persistSession, false);

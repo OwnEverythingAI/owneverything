@@ -1,3 +1,4 @@
+import { catalogProviders, loadCatalog, saveCatalog } from "./catalog-snapshot.ts";
 import type {
   DriverCapabilities,
   DriverHealth,
@@ -10,6 +11,8 @@ export const DEFAULT_FALLBACK_DISCOVERY_TTL_MS = 30 * 1000;
 export const DEFAULT_DISCOVERY_TIMEOUT_MS = 8 * 1000;
 
 export interface ProviderDiscoveryCacheOptions {
+  readonly snapshotDir?: string;
+  readonly overrides?: Readonly<Record<string, string>>;
   readonly liveTtlMs?: number;
   readonly fallbackTtlMs?: number;
   readonly defaultTimeoutMs?: number;
@@ -48,6 +51,7 @@ export function mergeDiscoveryIntoCapabilities(
 }
 
 export class ProviderDiscoveryCache {
+  readonly #snapshotDir: string | undefined;
   readonly #liveTtlMs: number;
   readonly #fallbackTtlMs: number;
   readonly #defaultTimeoutMs: number;
@@ -57,6 +61,13 @@ export class ProviderDiscoveryCache {
   readonly #epochs = new Map<string, number>();
 
   constructor(options: ProviderDiscoveryCacheOptions = {}) {
+    this.#snapshotDir = options.snapshotDir;
+    if (this.#snapshotDir) {
+      for (const id of catalogProviders) {
+        const entry = loadCatalog(this.#snapshotDir, id, options.overrides?.[id]);
+        if (entry) this.#cache.set(id, { entry, expiresAtMs: 0 });
+      }
+    }
     this.#liveTtlMs = options.liveTtlMs ?? DEFAULT_LIVE_DISCOVERY_TTL_MS;
     this.#fallbackTtlMs =
       options.fallbackTtlMs ?? DEFAULT_FALLBACK_DISCOVERY_TTL_MS;
@@ -120,6 +131,7 @@ export class ProviderDiscoveryCache {
     const providerId = driver.capabilities.id;
     const forceRefresh = options?.forceRefresh === true;
 
+    const previous = this.#cache.get(providerId)?.entry;
     if (forceRefresh) {
       this.invalidate(providerId);
     } else {
@@ -154,6 +166,23 @@ export class ProviderDiscoveryCache {
       if ((this.#epochs.get(providerId) ?? 0) === startEpoch) {
         const ttl =
           entry.source === "fallback" ? this.#fallbackTtlMs : this.#liveTtlMs;
+        if (this.#snapshotDir) {
+          saveCatalog(this.#snapshotDir, entry);
+          if (
+            entry.source === "fallback" &&
+            catalogProviders.some((id) => id === providerId) &&
+            (previous?.source === "live" || previous?.source === "cached") &&
+            previous.health.overridePath === entry.health.overridePath
+          ) {
+            entry = {
+              ...previous,
+              source: "cached",
+              stale: true,
+              health: entry.health,
+              error: entry.error,
+            };
+          }
+        }
         this.#cache.set(providerId, {
           entry,
           expiresAtMs: this.#now() + ttl,

@@ -1923,8 +1923,6 @@ export function createCockpitStore(
     scheduleDeltaFlush();
   };
 
-  const LAZY_CLI_PROVIDER_IDS = new Set(["agy", "gemini", "claude", "codex"]);
-
   const resolveThreadProviderId = (
     thread: ThreadSummary | null | undefined,
   ): string | null => {
@@ -1940,12 +1938,6 @@ export function createCockpitStore(
     snapshot: CockpitState,
     wsId: string | null,
   ): string[] => {
-    const targets = new Set<string>();
-    for (const id of snapshot.providerOrder) {
-      if (!LAZY_CLI_PROVIDER_IDS.has(id)) {
-        targets.add(id);
-      }
-    }
     const activeTid = wsId ? snapshot.activeThreadIdByWorkspace[wsId] : null;
     const activeThread = activeTid ? snapshot.threadsById[activeTid] : undefined;
     const activeProvider =
@@ -1956,30 +1948,35 @@ export function createCockpitStore(
       (wsId ? snapshot.draftComposerByWorkspace[wsId]?.providerId : undefined) ??
       (wsId ? snapshot.defaultsByWorkspace[wsId]?.providerId : undefined) ??
       snapshot.providerOrder[0];
-    if (activeProvider && snapshot.providersById[activeProvider]) {
-      targets.add(activeProvider);
-    }
-    return Array.from(targets);
+    return activeProvider && snapshot.providersById[activeProvider]
+      ? [activeProvider, ...snapshot.providerOrder.filter((id) => id !== activeProvider)]
+      : [...snapshot.providerOrder];
   };
 
-  const inFlightLazyCatalog = new Set<string>();
-  const scheduleLazyProviderCatalog = (
-    providerId: string | null | undefined,
-  ): void => {
-    if (!transport.isTauri()) return;
-    const id = providerId?.trim();
-    if (!id) return;
-    if (!state.providersById[id]) return;
-    const existing = state.providerCatalogs[id];
-    if (existing && !existing.stale) return;
-    if (inFlightLazyCatalog.has(id)) return;
-    inFlightLazyCatalog.add(id);
-    void actions
-      .refreshProviderCatalog(id)
-      .catch(() => {})
-      .finally(() => {
-        inFlightLazyCatalog.delete(id);
-      });
+  // The sidecar owns catalog freshness. Bound concurrent CLI launches and let
+  // the visible tab jump ahead of providers still waiting for a startup slot.
+  const pendingCatalogs: string[] = [];
+  const runningCatalogs = new Set<string>();
+  const drainCatalogQueue = (): void => {
+    while (runningCatalogs.size < 2 && pendingCatalogs.length) {
+      const id = pendingCatalogs.shift()!;
+      runningCatalogs.add(id);
+      void actions.refreshProviderCatalog(id)
+        .catch(() => {})
+        .finally(() => {
+          runningCatalogs.delete(id);
+          drainCatalogQueue();
+        });
+    }
+  };
+
+  const scheduleProviderCatalog = (id: string | null | undefined): void => {
+    if (!transport.isTauri() || !id || !state.providersById[id]) return;
+    if (runningCatalogs.has(id)) return;
+    const queued = pendingCatalogs.indexOf(id);
+    if (queued >= 0) pendingCatalogs.splice(queued, 1);
+    pendingCatalogs.unshift(id);
+    drainCatalogQueue();
   };
 
   const applySnapshotToState = (
@@ -3104,6 +3101,7 @@ export function createCockpitStore(
   };
 
   const actions = {
+    previewProviderCatalog: scheduleProviderCatalog,
     subscribe(listener: () => void): () => void {
       listeners.add(listener);
       return () => {
@@ -3433,11 +3431,12 @@ export function createCockpitStore(
           await actions.refreshOperationalLists();
         }
         await actions.refreshApprovalsAcrossWorkspaces().catch(() => {});
-        // Lazily discover only non-CLI providers and the active provider on boot
-        // so inactive external CLIs (e.g. agy while on Codex) are never spawned
-        // unprompted (ADR 0099).
-        for (const pid of resolveStartupProviderDiscoveryIds(state, wsId)) {
-          scheduleLazyProviderCatalog(pid);
+        if (transport.isTauri()) {
+          pendingCatalogs.length = 0;
+          for (const id of resolveStartupProviderDiscoveryIds(state, wsId)) {
+            if (!runningCatalogs.has(id)) pendingCatalogs.push(id);
+          }
+          drainCatalogQueue();
         }
       });
     },
@@ -4744,7 +4743,7 @@ export function createCockpitStore(
       const switchSeqAtStart = workspaceSwitchSeq;
       const selectSeq = ++threadSelectSeq;
       const existingThread = state.threadsById[threadId];
-      scheduleLazyProviderCatalog(resolveThreadProviderId(existingThread));
+      scheduleProviderCatalog(resolveThreadProviderId(existingThread));
       const existingVs = state.viewStateByThread[threadId];
       const prevWs =
         existingThread?.workspaceConnectionId ?? state.activeWorkspaceId;
@@ -6024,7 +6023,7 @@ export function createCockpitStore(
         };
       });
       if (patch.providerId !== undefined) {
-        scheduleLazyProviderCatalog(patch.providerId);
+        scheduleProviderCatalog(patch.providerId);
       }
     },
 
@@ -6141,7 +6140,7 @@ export function createCockpitStore(
         };
       });
       if (patch.providerId !== undefined) {
-        scheduleLazyProviderCatalog(patch.providerId);
+        scheduleProviderCatalog(patch.providerId);
       }
 
       if (!transport.isTauri()) return;
@@ -10771,6 +10770,7 @@ export function createCockpitStore(
       setState((prev) => applySnapshotToState(prev, snapshot));
     },
     _disposeTimers() {
+      pendingCatalogs.length = 0;
       disposeAllChannelsAndBumpEpochs();
       if (flushTimer !== null) {
         clearTimeout(flushTimer);

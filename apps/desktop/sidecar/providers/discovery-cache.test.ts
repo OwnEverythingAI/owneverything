@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ProviderDiscoveryCache } from "./discovery-cache.ts";
@@ -5,6 +8,44 @@ import { FakeDriver } from "./fake-driver.ts";
 import { ProviderRegistry } from "./registry.ts";
 
 describe("ProviderDiscoveryCache & ProviderRegistry discovery integration", () => {
+  it("restores CLI catalogs as stale and keeps the last good list through a failed refresh", async (t) => {
+    const snapshotDir = fs.mkdtempSync(path.join(os.tmpdir(), "oe-models-"));
+    t.after(() => fs.rmSync(snapshotDir, { recursive: true, force: true }));
+    let calls = 0;
+    const driver = new FakeDriver({
+      id: "agy",
+      discoverModelsHook: async () => {
+        calls++;
+        if (calls === 2) throw new Error("offline");
+        return {
+          health: { available: true, version: null, binaryPath: null, authMessage: "private" },
+          models: [{ id: "neon", provider: "agy", label: "Neon", ready: true }],
+          defaultModel: "neon",
+          defaultReasoningEffort: null,
+          reasoningLevels: [],
+          source: "live",
+        };
+      },
+    });
+    await new ProviderDiscoveryCache({ snapshotDir }).discoverDriver(driver, "");
+    const file = path.join(snapshotDir, fs.readdirSync(snapshotDir)[0]!);
+    assert.ok(!fs.readFileSync(file, "utf8").includes("private"));
+    const cache = new ProviderDiscoveryCache({ snapshotDir });
+    assert.equal(cache.getCachedSync("agy")?.stale, true);
+    assert.equal(cache.getCachedSync("agy")?.source, "cached");
+    assert.equal(new ProviderDiscoveryCache({
+      snapshotDir, overrides: { agy: "/other" },
+    }).getCachedSync("agy"), null);
+    const failed = await cache.discoverDriver(driver, "");
+    assert.equal(calls, 2);
+    assert.equal(failed.models[0]?.id, "neon");
+    assert.equal(failed.error, "offline");
+    assert.equal(failed.stale, true);
+    assert.equal((await cache.discoverDriver(driver, "", undefined, { forceRefresh: true })).source, "live");
+    fs.writeFileSync(file, "{");
+    assert.equal(new ProviderDiscoveryCache({ snapshotDir }).getCachedSync("agy"), null);
+  });
+
   it("deduplicates concurrent in-flight discoveries, enforces live/fallback TTLs, and protects against mid-flight invalidation races", async () => {
     let nowMs = 1_000_000;
     let discoverCalls = 0;

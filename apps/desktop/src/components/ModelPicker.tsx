@@ -305,6 +305,7 @@ export interface ModelPickerProps {
   readonly providers: readonly DriverCapabilities[];
   readonly activeProvider: DriverCapabilities;
   readonly providerHealthById: Readonly<Record<string, DriverHealth>>;
+  readonly onPreviewProvider?: (id: string) => void;
   readonly providerCatalogs: Readonly<
     Record<string, ProviderModelDiscoveryEntry>
   >;
@@ -326,6 +327,7 @@ export function ModelPicker({
   providers,
   activeProvider,
   providerHealthById,
+  onPreviewProvider,
   providerCatalogs,
   effectiveProfile,
   selectedModel,
@@ -452,6 +454,10 @@ export function ModelPicker({
   const viewedProvider =
     providerList.find((p) => p.id === viewedProviderId) ?? activeProvider;
   const isPreviewing = viewedProvider.id !== activeProvider.id;
+
+  useEffect(() => {
+    if (open) onPreviewProvider?.(viewedProvider.id);
+  }, [open, onPreviewProvider, viewedProvider.id]);
 
   const viewedCatalog = providerCatalogs[viewedProvider.id];
   const viewedHealth =
