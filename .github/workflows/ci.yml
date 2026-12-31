@@ -454,7 +454,10 @@ jobs:
           if (-not $installer) { throw "Unsigned NSIS installer not found in $nsisDir" }
 
           # Assemble an isolated Windows install layout matching NSIS output and verify PG17 + Node + web.
-          $tmpRoot = Join-Path $env:RUNNER_TEMP ("oe-win-smoke-" + [System.Guid]::NewGuid().ToString("N"))
+          # Use $env:TEMP (under the user's profile) and grant the current user's primary SID explicit
+          # Full Control so PostgreSQL's initdb.exe/pg_ctl.exe (which drop BUILTIN\Administrators via
+          # CreateRestrictedToken on Windows) can manage cluster permissions cleanly.
+          $tmpRoot = Join-Path $env:TEMP ("oe-win-smoke-" + [System.Guid]::NewGuid().ToString("N"))
           $appDir = Join-Path $tmpRoot "app"
           $pgData = Join-Path $tmpRoot "pgdata"
           $pgPw = Join-Path $tmpRoot "pgpw.txt"
@@ -462,7 +465,10 @@ jobs:
           $webLog = Join-Path $tmpRoot "web.log"
           $webProc = $null
           try {
-            New-Item -ItemType Directory -Force -Path $appDir, (Join-Path $appDir "sidecar"), (Join-Path $appDir "web") | Out-Null
+            New-Item -ItemType Directory -Force -Path $tmpRoot, $appDir, (Join-Path $appDir "sidecar"), (Join-Path $appDir "web") | Out-Null
+            $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            & icacls $tmpRoot /grant "*${currentSid}:(OI)(CI)F" /T /Q | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to grant user SID ACL on $tmpRoot" }
             Copy-Item "apps/desktop/src-tauri/target/release/owneverything-desktop.exe" (Join-Path $appDir "owneverything-desktop.exe")
             Copy-Item "apps/desktop/src-tauri/binaries/node-x86_64-pc-windows-msvc.exe" (Join-Path $appDir "node.exe")
             Copy-Item "apps/desktop/dist-sidecar/*.mjs" (Join-Path $appDir "sidecar")
@@ -491,11 +497,15 @@ jobs:
             $webPort = (& $nodeBin -e "const n=require('node:net');const s=n.createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close();});").Trim()
             [System.IO.File]::WriteAllText($pgPw, "smoke-pg-pass-123")
 
-            & (Join-Path $pgBin "initdb.exe") -D $pgData -U owneverything --auth=scram-sha-256 --pwfile=$pgPw -E UTF8 --no-locale
+            & (Join-Path $pgBin "initdb.exe") -D $pgData -U owneverything --auth=scram-sha-256 "--pwfile=$pgPw" -E UTF8 --no-locale
             if ($LASTEXITCODE -ne 0) { throw "Windows initdb.exe failed" }
 
-            & (Join-Path $pgBin "pg_ctl.exe") -D $pgData -l $pgLog -o "-p $pgPort -h 127.0.0.1" -w start
-            if ($LASTEXITCODE -ne 0) { throw "Windows pg_ctl.exe start failed" }
+            $pgCtlArgs = "-D `"$pgData`" -l `"$pgLog`" -o `"-p $pgPort -h 127.0.0.1`" -w start"
+            $pgCtlProc = Start-Process -FilePath (Join-Path $pgBin "pg_ctl.exe") -ArgumentList $pgCtlArgs -Wait -PassThru -WindowStyle Hidden
+            if ($pgCtlProc.ExitCode -ne 0) {
+              if (Test-Path $pgLog) { Get-Content $pgLog }
+              throw "Windows pg_ctl.exe start failed (exit=$($pgCtlProc.ExitCode))"
+            }
 
             $dbUrl = "postgres://owneverything:smoke-pg-pass-123@127.0.0.1:$pgPort/postgres"
             $authSecret = (& $nodeBin -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))").Trim()
@@ -522,7 +532,8 @@ jobs:
             $env:OWNEVERYTHING_OPS_ENCRYPTION_KEY = $encKey
             $env:OWNEVERYTHING_REMOTE_PLUGINS_ENCRYPTION_KEY = $encKey
             $env:OWNEVERYTHING_EMBEDDED_WORKER = "1"
-            $webProc = Start-Process -FilePath $nodeBin -ArgumentList (Join-Path $webRoot ".output\server\index.mjs") -RedirectStandardOutput $webLog -RedirectStandardError ($webLog + ".err") -PassThru -WindowStyle Hidden
+            $webEntry = Join-Path $webRoot ".output\server\index.mjs"
+            $webProc = Start-Process -FilePath $nodeBin -ArgumentList "`"$webEntry`"" -RedirectStandardOutput $webLog -RedirectStandardError ($webLog + ".err") -PassThru -WindowStyle Hidden
 
             $healthy = $false
             for ($i = 0; $i -lt 40; $i++) {
