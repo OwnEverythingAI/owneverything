@@ -16,13 +16,15 @@ maintainer procedure in `CONTRIBUTING.md`.
 ### Added
 
 - **Signed macOS (Tier 3 Data Protection Keychain) & Windows desktop release
-  pipeline and auto-updater.** Wired inside-out Apple Developer ID signing,
-  notarization, stapling, Mach-O dependency/minimum-OS auditing, and
-  provisioning-profile embedding for Apple Silicon and Intel macOS DMGs,
-  gated Microsoft Artifact Signing (Azure OIDC) for Windows NSIS installers,
-  conditional Rust-only Tauri 2 auto-updates backed by cryptographically
-  verified Ed25519 `.sig` manifests (`latest.json` + `SHA256SUMS`), and a
-  packaged Windows CI smoke test. See [docs/desktop-release-signing.md](docs/desktop-release-signing.md).
+  pipeline, brand mark icon, and auto-updater.** Replaced the placeholder
+  desktop app icon with the OwnEverything brand mark, wired inside-out Apple
+  Developer ID signing, notarization, stapling, Mach-O dependency/minimum-OS
+  auditing, and provisioning-profile embedding for Apple Silicon and Intel
+  macOS DMGs, gated Microsoft Artifact Signing (Azure OIDC) for Windows NSIS
+  installers, conditional Rust-only Tauri 2 auto-updates backed by
+  cryptographically verified Ed25519 `.sig` manifests (`latest.json` +
+  `SHA256SUMS`), and a packaged Windows CI smoke test. See
+  [docs/desktop-release-signing.md](docs/desktop-release-signing.md).
 - **Zero-deploy sandboxed Runtime UI Plugins.** Added owner-approved,
   sandboxed Runtime UI Plugin packages with revisioned publishing,
   action-bridged iframe execution, and local-first developer workflows. See
