@@ -21,12 +21,13 @@ export {
   UI_PLUGIN_FRAME_CSP,
   UI_PLUGIN_MAX_ACTION_REQUEST_BYTES,
   UI_PLUGIN_MAX_ACTION_RESPONSE_BYTES,
+  applyHostFrameSrcCsp,
   buildUiPluginFrameHtml,
   handleUiPluginAction,
   handleUiPluginFrame,
+  handleUiPluginNotFound,
   resetUiPluginRateLimitsForTests,
 } from "./ui-plugins.ts";
-export { applyHostFrameSrcCsp } from "./entry.ts";
 export { handleDocumentFileGet } from "./document-files.ts";
 export { handleLocalObjectStorage } from "./local-storage.ts";
 export {

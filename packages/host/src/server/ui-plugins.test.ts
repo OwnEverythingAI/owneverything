@@ -21,12 +21,12 @@ import {
 import { AccessError, user, type AuthConfig } from "@owneverything/core/auth";
 import { setMembership } from "@owneverything/core/auth/admin";
 import { workspacePlugin } from "@owneverything/core/workspace";
-import { applyHostFrameSrcCsp } from "./entry.ts";
 import { handleAction } from "./http.ts";
 import { hintsFromCommittedMutation } from "./live-events.ts";
 import {
   UI_PLUGIN_FRAME_CSP,
   UI_PLUGIN_USER_RATE_LIMIT_MAX_CALLS,
+  applyHostFrameSrcCsp,
   buildUiPluginFrameHtml,
   getUiPluginRateBucketCountForTests,
   handleUiPluginAction,
