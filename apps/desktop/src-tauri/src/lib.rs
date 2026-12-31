@@ -5974,7 +5974,8 @@ mod tests {
                     tauri::webview::WebviewBuilder::new(
                         "main",
                         tauri::WebviewUrl::App("index.html".into()),
-                    ),
+                    )
+                    .use_https_scheme(true),
                     tauri::LogicalPosition::new(0.0, 0.0),
                     tauri::LogicalSize::new(1220.0, 820.0),
                 )
@@ -7413,7 +7414,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -7563,7 +7565,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -7670,7 +7673,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -8036,7 +8040,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -8188,7 +8193,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -9065,7 +9071,8 @@ rl.on("line", (line) => {{
                     tauri::webview::WebviewBuilder::new(
                         "main",
                         tauri::WebviewUrl::App("index.html".into()),
-                    ),
+                    )
+                    .use_https_scheme(true),
                     tauri::LogicalPosition::new(0.0, 0.0),
                     tauri::LogicalSize::new(1220.0, 820.0),
                 )

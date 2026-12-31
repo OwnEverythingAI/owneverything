@@ -1012,9 +1012,25 @@ mod tests {
 
     #[test]
     fn merges_and_deduplicates_paths_preserving_precedence_and_fallbacks() {
+        let login_path = std::env::join_paths([
+            Path::new("/Users/dev/.nvm/bin"),
+            Path::new("/opt/homebrew/bin"),
+            Path::new("/usr/bin"),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+        let existing_path = std::env::join_paths([
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+            Path::new("/usr/local/bin"),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
         let merged = merge_path_entries(
-            Some("/Users/dev/.nvm/bin:/opt/homebrew/bin:/usr/bin"),
-            Some("/usr/bin:/bin:/usr/local/bin"),
+            Some(&login_path),
+            Some(&existing_path),
             Some(Path::new("/Users/dev")),
         )
         .unwrap();
@@ -1027,7 +1043,7 @@ mod tests {
                 PathBuf::from("/usr/bin"),
                 PathBuf::from("/bin"),
                 PathBuf::from("/usr/local/bin"),
-                PathBuf::from("/Users/dev/.local/bin"),
+                Path::new("/Users/dev").join(".local").join("bin"),
             ]
         );
     }

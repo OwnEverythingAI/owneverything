@@ -472,8 +472,13 @@ jobs:
 
             $env:OWNEVERYTHING_DESKTOP_DATA_DIR = Join-Path $tmpRoot "data"
             $env:OWNEVERYTHING_SMOKE_CHECK = "1"
-            $smokeOut = & (Join-Path $appDir "owneverything-desktop.exe")
-            if ($LASTEXITCODE -ne 0) { throw "Windows OWNEVERYTHING_SMOKE_CHECK failed" }
+            $smokeOutPath = Join-Path $tmpRoot "smoke.out"
+            $smokeErrPath = Join-Path $tmpRoot "smoke.err"
+            $smokeProc = Start-Process -FilePath (Join-Path $appDir "owneverything-desktop.exe") -RedirectStandardOutput $smokeOutPath -RedirectStandardError $smokeErrPath -Wait -PassThru -NoNewWindow
+            $smokeOut = if (Test-Path $smokeOutPath) { Get-Content -Raw $smokeOutPath } else { "" }
+            $smokeErr = if (Test-Path $smokeErrPath) { Get-Content -Raw $smokeErrPath } else { "" }
+            if ($smokeErr) { Write-Host $smokeErr }
+            if ($smokeProc.ExitCode -ne 0) { throw "Windows OWNEVERYTHING_SMOKE_CHECK failed (exit=$($smokeProc.ExitCode)): $smokeOut" }
             Write-Host $smokeOut
             $smoke = $smokeOut | ConvertFrom-Json
             if ($smoke.ok -ne $true) { throw "Smoke check returned ok=$($smoke.ok)" }
