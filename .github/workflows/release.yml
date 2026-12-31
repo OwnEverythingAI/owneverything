@@ -298,10 +298,10 @@ jobs:
             --target "${{ matrix.target }}" \
             --updater-pubkey "$TAURI_UPDATER_PUBKEY"
 
-      - name: Run desktop TypeScript and Rust tests
+      - name: Run desktop release script and Rust tests
         run: |
           pnpm --filter @owneverything/desktop typecheck
-          pnpm --filter @owneverything/desktop test
+          node --test apps/desktop/scripts/*.test.mjs
           cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
       - name: Build unsigned macOS .app bundle

@@ -221,23 +221,189 @@ export function validateProvisioningProfileObject(
   return errors;
 }
 
+function decodeXmlEntities(text) {
+  return String(text).replace(
+    /&(#x[0-9a-fA-F]+|#\d+|lt|gt|quot|apos|amp);/g,
+    (match, entity) => {
+      if (entity === "lt") return "<";
+      if (entity === "gt") return ">";
+      if (entity === "quot") return '"';
+      if (entity === "apos") return "'";
+      if (entity === "amp") return "&";
+      if (entity.startsWith("#x")) {
+        const code = Number.parseInt(entity.slice(2), 16);
+        return Number.isNaN(code) ? match : String.fromCodePoint(code);
+      }
+      if (entity.startsWith("#")) {
+        const code = Number.parseInt(entity.slice(1), 10);
+        return Number.isNaN(code) ? match : String.fromCodePoint(code);
+      }
+      return match;
+    },
+  );
+}
+
+/**
+ * Parses an Apple XML 1.0 property list (`<plist version="1.0">...</plist>`)
+ * into plain JavaScript values, preserving `<date>` as ISO strings and `<data>`
+ * as trimmed base64 strings. Unlike `plutil -convert json`, this supports
+ * `<date>` and `<data>` elements present in Apple `.provisionprofile` CMS payloads.
+ */
+export function parseXmlPlist(xmlText) {
+  const cleaned = String(xmlText ?? "")
+    .replace(/^\uFEFF/, "")
+    .replace(/<\?[\s\S]*?\?>/g, "")
+    .replace(/<!DOCTYPE[\s\S]*?>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "");
+
+  const plistIdx = cleaned.indexOf("<plist");
+  if (plistIdx === -1) {
+    throw new Error("XML plist is missing <plist> root element");
+  }
+  const xml = cleaned.slice(plistIdx);
+  let pos = 0;
+
+  const skipWs = () => {
+    while (pos < xml.length && /\s/.test(xml[pos])) pos += 1;
+  };
+
+  const readTag = () => {
+    skipWs();
+    if (pos >= xml.length || xml[pos] !== "<") {
+      throw new Error(`Expected '<' at offset ${pos} in XML plist`);
+    }
+    const end = xml.indexOf(">", pos + 1);
+    if (end === -1) {
+      throw new Error(`Unterminated XML tag starting at offset ${pos}`);
+    }
+    const raw = xml.slice(pos + 1, end).trim();
+    pos = end + 1;
+    if (raw.startsWith("/")) {
+      return { kind: "close", name: raw.slice(1).trim() };
+    }
+    const selfClosing = raw.endsWith("/");
+    const body = selfClosing ? raw.slice(0, -1).trim() : raw;
+    const name = body.split(/\s+/)[0];
+    return { kind: selfClosing ? "self" : "open", name };
+  };
+
+  const readRawUntilClose = (tagName) => {
+    const closeToken = `</${tagName}>`;
+    const end = xml.indexOf(closeToken, pos);
+    if (end === -1) {
+      throw new Error(`Missing closing </${tagName}> tag in XML plist`);
+    }
+    const content = xml.slice(pos, end);
+    pos = end + closeToken.length;
+    return content;
+  };
+
+  const parseValue = () => {
+    const tag = readTag();
+    if (tag.kind === "close") {
+      throw new Error(`Unexpected closing </${tag.name}> tag in XML plist`);
+    }
+    if (tag.name === "true") {
+      if (tag.kind === "open") readRawUntilClose("true");
+      return true;
+    }
+    if (tag.name === "false") {
+      if (tag.kind === "open") readRawUntilClose("false");
+      return false;
+    }
+    if (tag.name === "string") {
+      return tag.kind === "self"
+        ? ""
+        : decodeXmlEntities(readRawUntilClose("string"));
+    }
+    if (tag.name === "date") {
+      return tag.kind === "self" ? "" : readRawUntilClose("date").trim();
+    }
+    if (tag.name === "data") {
+      return tag.kind === "self"
+        ? ""
+        : readRawUntilClose("data").replace(/\s+/g, "");
+    }
+    if (tag.name === "integer") {
+      const raw = tag.kind === "self" ? "" : readRawUntilClose("integer").trim();
+      const num = Number.parseInt(raw, 10);
+      if (Number.isNaN(num)) {
+        throw new Error(`Invalid <integer> value '${raw}' in XML plist`);
+      }
+      return num;
+    }
+    if (tag.name === "real") {
+      const raw = tag.kind === "self" ? "" : readRawUntilClose("real").trim();
+      const num = Number.parseFloat(raw);
+      if (Number.isNaN(num)) {
+        throw new Error(`Invalid <real> value '${raw}' in XML plist`);
+      }
+      return num;
+    }
+    if (tag.name === "array") {
+      if (tag.kind === "self") return [];
+      const arr = [];
+      while (true) {
+        skipWs();
+        if (xml.startsWith("</array>", pos)) {
+          pos += "</array>".length;
+          return arr;
+        }
+        arr.push(parseValue());
+      }
+    }
+    if (tag.name === "dict") {
+      if (tag.kind === "self") return {};
+      const obj = {};
+      while (true) {
+        skipWs();
+        if (xml.startsWith("</dict>", pos)) {
+          pos += "</dict>".length;
+          return obj;
+        }
+        const keyTag = readTag();
+        if (keyTag.name !== "key") {
+          throw new Error(`Expected <key> inside <dict>, got <${keyTag.name}>`);
+        }
+        const key =
+          keyTag.kind === "self"
+            ? ""
+            : decodeXmlEntities(readRawUntilClose("key"));
+        obj[key] = parseValue();
+      }
+    }
+    throw new Error(`Unsupported XML plist tag <${tag.name}>`);
+  };
+
+  const root = readTag();
+  if (root.name !== "plist") {
+    throw new Error(`Expected <plist> root tag, got <${root.name}>`);
+  }
+  if (root.kind === "self") return null;
+  skipWs();
+  if (xml.startsWith("</plist>", pos)) {
+    return null;
+  }
+  const value = parseValue();
+  skipWs();
+  if (!xml.startsWith("</plist>", pos)) {
+    throw new Error("Expected closing </plist> tag");
+  }
+  return value;
+}
+
 export function readPlistJson(plistPathOrXml, { isXmlString = false } = {}) {
   if (isXmlString) {
-    const jsonText = defaultExecCmd(
-      "plutil",
-      ["-convert", "json", "-o", "-", "-"],
-      { input: plistPathOrXml },
-    );
-    return JSON.parse(jsonText);
+    return parseXmlPlist(plistPathOrXml);
   }
-  const jsonText = defaultExecCmd("plutil", [
+  const xmlText = defaultExecCmd("plutil", [
     "-convert",
-    "json",
+    "xml1",
     "-o",
     "-",
     plistPathOrXml,
   ]);
-  return JSON.parse(jsonText);
+  return parseXmlPlist(xmlText);
 }
 
 export function decodeProvisioningProfile(profilePath) {

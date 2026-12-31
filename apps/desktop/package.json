@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/desktop",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -16,7 +16,7 @@
     "audit:macos": "node scripts/audit-macos-app.mjs",
     "tauri": "tauri",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --import tsx --test 'sidecar/**/*.test.ts' 'src/**/*.test.ts' 'src/**/*.test.tsx' 'scripts/*.test.mjs'"
+    "test": "node --import tsx --test --test-concurrency=2 'sidecar/**/*.test.ts' 'src/**/*.test.ts' 'src/**/*.test.tsx' 'scripts/*.test.mjs'"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.29.0",
