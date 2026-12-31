@@ -11,10 +11,28 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
-## [0.10.0] - 2026-12-26
+## [0.10.0] - 2026-12-31
 
 ### Added
 
+- **Signed macOS (Tier 3 Data Protection Keychain) & Windows desktop release
+  pipeline and auto-updater.** Wired inside-out Apple Developer ID signing,
+  notarization, stapling, Mach-O dependency/minimum-OS auditing, and
+  provisioning-profile embedding for Apple Silicon and Intel macOS DMGs,
+  gated Microsoft Artifact Signing (Azure OIDC) for Windows NSIS installers,
+  conditional Rust-only Tauri 2 auto-updates backed by cryptographically
+  verified Ed25519 `.sig` manifests (`latest.json` + `SHA256SUMS`), and a
+  packaged Windows CI smoke test. See [docs/desktop-release-signing.md](docs/desktop-release-signing.md).
+- **Zero-deploy sandboxed Runtime UI Plugins.** Added owner-approved,
+  sandboxed Runtime UI Plugin packages with revisioned publishing,
+  action-bridged iframe execution, and local-first developer workflows. See
+  [ADR 0107](docs/adr/0107-runtime-ui-plugins.md) and
+  [docs/ui-plugins.md](docs/ui-plugins.md).
+- **Desktop agent subthread MCP tools and Business mode ergonomics.** Added
+  agent subthread delegation tools via MCP, improved Business data mode
+  recovery flows, and exposed CRM/Capture modeling actions to Personal AI
+  with direct AskAI-to-Thread launches. See
+  [ADR 0106](docs/adr/0106-desktop-agent-subthread-tools-and-business-mode-ergonomics.md).
 - **Move a local workspace to Cloud.** In Desktop, choose **Bring in a
   teammate** to copy the entire database to a new, unused workspace on a
   compatible Cloud installation. Approve the destination in your browser,
@@ -45,11 +63,24 @@ maintainer procedure in `CONTRIBUTING.md`.
   Desktop can upload artifacts from a paired device. Local object storage
   is included in backup and restore. See [ADR 0102](docs/adr/0102-object-storage-capability-port.md).
 
+### Fixed
+
+- **Persisted Desktop model catalogs and provider preview revalidation.**
+  Persisted discovered provider model catalogs across restarts and quietly
+  revalidated models on provider tab preview while preserving lazy startup
+  CLI hygiene. See [ADR 0105](docs/adr/0105-desktop-model-discovery.md).
+- **Windows desktop runtime and credential storage hardening.** Added
+  per-key Windows Credential Manager storage with legacy vault migration,
+  Windows Job Object sidecar process-tree cleanup, pipe-safe `pg_ctl`
+  invocation, `LockFileEx` single-instance locking, and case-insensitive
+  Windows runtime environment passthrough.
+
 ### Upgrade
 
 - Back up the workspace and follow the [upgrade procedure](deploy/README.md#upgrade)
   for both the web and tools images. This version includes a
-  [Studio database migration](modules/studio/drizzle/0001_careless_sentry.sql).
+  [Studio database migration](modules/studio/drizzle/0001_careless_sentry.sql)
+  and a [Runtime UI Plugins database migration](packages/core/drizzle/0034_runtime_ui_plugins.sql).
 - For Studio media, configure `OWNEVERYTHING_LOCAL_STORAGE_DIR` or the
   `OWNEVERYTHING_S3_*` settings. See the [environment example](deploy/.env.example)
   for storage options and the optional `OWNEVERYTHING_STUDIO_ENCRYPTION_KEY`.
