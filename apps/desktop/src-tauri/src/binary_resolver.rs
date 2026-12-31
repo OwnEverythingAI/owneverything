@@ -765,6 +765,7 @@ pub mod test_support {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    #[allow(unused_variables)]
     pub fn create_mock_pg_bin_dir(root: &Path, major_version: u32) -> PathBuf {
         let bin_dir = root.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();

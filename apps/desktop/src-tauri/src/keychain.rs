@@ -721,7 +721,7 @@ impl FileVaultBackend {
         if meta.len() > MAX_FILE_VAULT_BYTES {
             return Err("Local secret vault exceeds maximum allowed size".to_string());
         }
-        let mut file = File::open(&self.vault_path)
+        let mut file = fs::File::open(&self.vault_path)
             .map_err(|e| format!("Failed to open local secret vault: {e}"))?;
         let mut buf = String::new();
         file.read_to_string(&mut buf)

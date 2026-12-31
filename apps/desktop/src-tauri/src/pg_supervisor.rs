@@ -294,6 +294,7 @@ pub fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(unused_variables)]
 pub fn set_file_0600(path: &Path) {
     #[cfg(unix)]
     {
