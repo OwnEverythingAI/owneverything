@@ -709,6 +709,10 @@ async function main(): Promise<void> {
           });
 
           providerRegistry = new ProviderRegistry({
+            discoveryCacheOptions: {
+              snapshotDir: path.join(appDataDir, "discovery"),
+              overrides: providerOverrides,
+            },
             processLedger: ledger,
             sessionPool,
             ...(appDataDir ? { appDataDir } : {}),
@@ -734,6 +738,8 @@ async function main(): Promise<void> {
             store,
             appDataDir,
             drivers: providerRegistry.getDriversMap(),
+            providerCapabilitiesProvider: () =>
+              providerRegistry ? providerRegistry.listCapabilities() : [],
             connectionRegistry,
             gateway,
             sessionPool,

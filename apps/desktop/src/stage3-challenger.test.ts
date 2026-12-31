@@ -9,7 +9,10 @@ import { FakeDriver } from "../sidecar/providers/fake-driver.ts";
 import { ThreadStore } from "../sidecar/store/thread-store.ts";
 import { ThreadHost } from "../sidecar/thread-host.ts";
 import { WorkspaceConnectionRegistry } from "../sidecar/workspace-connection.ts";
-import { ContextRail } from "./components/ContextRail.tsx";
+import {
+  ContextRail,
+  resolveNewSubthreadPickerState,
+} from "./components/ContextRail.tsx";
 import {
   Sidebar,
   buildSidebarSections,
@@ -2797,6 +2800,9 @@ describe("M4B: Coordinator Lead UI, Brief, ADR 0096 Gate & Resolve/Reopen Lifecy
         title: "Named env child",
         description: "Inspect named stack",
         prompt: "Inspect stack",
+        providerId: "claude",
+        model: "claude-opus-5-6",
+        effort: "high",
         environmentId: "env_local_stack",
       },
       index: 1,
@@ -2810,6 +2816,10 @@ describe("M4B: Coordinator Lead UI, Brief, ADR 0096 Gate & Resolve/Reopen Lifecy
     assert.deepEqual(envPlan.referenceTags, ["docs"]);
     assert.equal(envPlan.isWorktree, false);
     assert.equal(envPlan.spec?.environmentId, "env_local_stack");
+    assert.equal(envPlan.spec?.providerId, "claude");
+    assert.equal(envPlan.spec?.model, "claude-opus-5-6");
+    assert.equal(envPlan.spec?.effort, "high");
+    assert.equal(envPlan.model, "claude-opus-5-6");
     assert.equal("useWorktree" in (envPlan.spec ?? {}), false);
 
     // 3. Conflicting environmentId + explicit repositoryId is invalid
@@ -2876,5 +2886,204 @@ describe("M4B: Coordinator Lead UI, Brief, ADR 0096 Gate & Resolve/Reopen Lifecy
       resolvedWritables.map((r) => r.repository.id),
       ["repo_parent"],
     );
+  });
+
+  it("ADR 0106 renderer regressions: suggestion matching distinguishes model/effort, confirmation card renders effort, and ContextRail disables unsupported providers and unready models", () => {
+    const parent = makeM4BThread({
+      id: "th_parent_106",
+      title: "Review parent",
+      isLead: true,
+    });
+    const existingSonnetChild: ThreadSummary = {
+      ...makeM4BThread({
+        id: "th_child_sonnet",
+        title: "Security review",
+        parentThreadId: parent.id,
+      }),
+      providerId: "claude",
+      model: "claude-sonnet-4-6",
+      effort: "low",
+    };
+
+    // An existing Sonnet child must NOT mark a new Opus proposal with identical title/prompt/provider as started
+    const resolvedOpus = resolveStartedChildrenForSuggestions({
+      suggestions: [
+        {
+          id: "rev-opus",
+          title: "Security review",
+          description: "Deep review",
+          prompt: "Audit the diff",
+          providerId: "claude",
+          model: "claude-opus-5-6",
+          effort: "high",
+        },
+      ],
+      workspaceRepositories: [],
+      childThreads: [existingSonnetChild],
+    });
+    assert.equal(resolvedOpus[0], null);
+
+    // Same model but different effort must also NOT match
+    const resolvedDiffEffort = resolveStartedChildrenForSuggestions({
+      suggestions: [
+        {
+          id: "rev-sonnet-high",
+          title: "Security review",
+          description: "Deep review",
+          prompt: "Audit the diff",
+          providerId: "claude",
+          model: "claude-sonnet-4-6",
+          effort: "high",
+        },
+      ],
+      workspaceRepositories: [],
+      childThreads: [existingSonnetChild],
+    });
+    assert.equal(resolvedDiffEffort[0], null);
+
+    // Exact model + effort match resolves cleanly
+    const resolvedExact = resolveStartedChildrenForSuggestions({
+      suggestions: [
+        {
+          id: "rev-sonnet-low",
+          title: "Security review",
+          description: "Quick review",
+          prompt: "Audit the diff",
+          providerId: "claude",
+          model: "claude-sonnet-4-6",
+          effort: "low",
+        },
+      ],
+      workspaceRepositories: [],
+      childThreads: [existingSonnetChild],
+    });
+    assert.equal(resolvedExact[0]?.id, existingSonnetChild.id);
+
+    // SuggestedSubthreadsCard renders both model and effort
+    const cardHtml = renderToStaticMarkup(
+      createElement(SuggestedSubthreadsCard, {
+        cardKey: "card-106",
+        parentThread: parent,
+        suggestions: [
+          {
+            id: "rev-opus",
+            title: "Security review",
+            description: "Deep review",
+            prompt: "Audit the diff",
+            providerId: "claude",
+            model: "claude-opus-5-6",
+            effort: "max",
+          },
+        ],
+        workspaceRepositories: [],
+        childThreads: [],
+        defaultProviderId: "codex",
+        onSpawnChildBatch: async () => {
+          throw new Error("not called during SSR");
+        },
+      }),
+    );
+    assert.ok(cardHtml.includes("claude-opus-5-6"));
+    assert.ok(cardHtml.includes("max"));
+
+    // ContextRail New subthread form disables unsupported providers (gemini in business mode, unconfigured BYOK)
+    const providersFixture: readonly DriverCapabilities[] = [
+      {
+        id: "gemini",
+        displayName: "Gemini CLI",
+        supportedProfiles: ["folder-read", "folder-write", "code-execution"],
+        supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: true,
+      },
+      {
+        id: "byok",
+        displayName: "Direct API (BYOK)",
+        supportedProfiles: ["business"],
+        supportedApprovalModes: ["standard"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: true,
+        models: [
+          { id: "anthropic:claude-opus-5-6", provider: "anthropic", label: "Opus 5.6", ready: false },
+          { id: "openai:gpt-6.3-astra", provider: "openai", label: "GPT-6.3 Astra", ready: true },
+        ],
+      },
+      {
+        id: "codex",
+        displayName: "Codex",
+        supportedProfiles: ["business", "folder-read", "folder-write", "code-execution"],
+        supportedApprovalModes: ["standard", "accept-edits", "full-access"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: true,
+      },
+    ];
+    // Business mode: Gemini CLI is unsupported, BYOK falls back only to ready models,
+    // and stale/unready model selection is cleared instead of submitted.
+    const bizPicker = resolveNewSubthreadPickerState({
+      requestedProviderId: "gemini",
+      requestedModel: "anthropic:claude-opus-5-6",
+      selectedRepo: null,
+      defaultProviderId: "byok",
+      providers: providersFixture,
+      providerCatalogs: {},
+    });
+    assert.equal(bizPicker.effectiveProfile, "business");
+    assert.equal(bizPicker.isProviderSupported(providersFixture[0]!), false); // gemini unsupported in business
+    assert.equal(bizPicker.isProviderSupported(providersFixture[1]!), true); // byok has ready openai model
+    assert.equal(bizPicker.effectiveProviderId, "byok");
+    assert.equal(bizPicker.effectiveModel, ""); // unready opus model cleared!
+    assert.equal(
+      bizPicker.selectableModelRows.find(
+        (r) => r.modelId === "anthropic:claude-opus-5-6",
+      )?.disabled,
+      true,
+    );
+    assert.equal(
+      bizPicker.selectableModelRows.find(
+        (r) => r.modelId === "openai:gpt-6.3-astra",
+      )?.disabled,
+      false,
+    );
+
+    // Local repo mode: BYOK is unsupported (business-only), falls back cleanly to eligible provider
+    const localPicker = resolveNewSubthreadPickerState({
+      requestedProviderId: "byok",
+      requestedModel: "openai:gpt-6.3-astra",
+      selectedRepo: makeM4BRepo("repo_picker", "Core", "core", "/tmp/core"),
+      defaultProviderId: "byok",
+      providers: providersFixture,
+      providerCatalogs: {},
+    });
+    assert.equal(localPicker.effectiveProfile, "code-execution");
+    assert.equal(localPicker.isProviderSupported(providersFixture[1]!), false); // byok unsupported locally
+    assert.equal(localPicker.effectiveProviderId, "gemini");
+    assert.equal(localPicker.effectiveModel, ""); // stale BYOK model cleared!
+
+    const railHtml = renderToStaticMarkup(
+      createElement(ContextRail, {
+        open: true,
+        thread: parent,
+        records: [],
+        interactions: [],
+        activeTab: "subs",
+        providers: providersFixture,
+        defaultProviderId: "byok",
+        onSpawnChildThread: async () => {},
+        onOpenRecord: () => {},
+      }),
+    );
+    assert.ok(railHtml.includes("+ New subthread"));
   });
 });

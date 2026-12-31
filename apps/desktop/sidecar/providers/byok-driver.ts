@@ -1009,6 +1009,12 @@ export class ByokApiDriver implements ProviderDriver {
             let hasUsage = false;
             let lastText = "";
 
+            const sessionSystemPrompt =
+              typeof params.systemPromptAppend === "string" &&
+              params.systemPromptAppend.trim().length > 0
+                ? `${DEFAULT_SYSTEM_PROMPT}\n\n${params.systemPromptAppend.trim()}`
+                : DEFAULT_SYSTEM_PROMPT;
+
             for (let round = 0; round < MAX_BYOK_TOOL_ROUNDS; round += 1) {
               if (turnAbort.signal.aborted || sessionState.closed) {
                 throw makeByokError("PROCESS_EXITED", "Turn aborted");
@@ -1019,6 +1025,7 @@ export class ByokApiDriver implements ProviderDriver {
                 modelId,
                 apiKey,
                 capturedSecrets: turnCapturedSecrets,
+                systemPrompt: sessionSystemPrompt,
                 history: sessionState.history,
                 tools: mcpTools,
                 turnId: input.turnId,
@@ -1567,6 +1574,7 @@ export class ByokApiDriver implements ProviderDriver {
     readonly modelId: string;
     readonly apiKey: string;
     readonly capturedSecrets: readonly string[];
+    readonly systemPrompt: string;
     readonly history: readonly CanonicalHistoryItem[];
     readonly tools: readonly McpToolDef[];
     readonly turnId: string;
@@ -1587,6 +1595,7 @@ export class ByokApiDriver implements ProviderDriver {
     readonly modelId: string;
     readonly apiKey: string;
     readonly capturedSecrets: readonly string[];
+    readonly systemPrompt: string;
     readonly history: readonly CanonicalHistoryItem[];
     readonly tools: readonly McpToolDef[];
     readonly turnId: string;
@@ -1673,7 +1682,7 @@ export class ByokApiDriver implements ProviderDriver {
         model: params.modelId,
         max_tokens: 4096,
         stream: true,
-        system: DEFAULT_SYSTEM_PROMPT,
+        system: params.systemPrompt,
         ...(tools.length > 0 ? { tools } : {}),
         messages,
       }),
@@ -1851,6 +1860,7 @@ export class ByokApiDriver implements ProviderDriver {
     readonly modelId: string;
     readonly apiKey: string;
     readonly capturedSecrets: readonly string[];
+    readonly systemPrompt: string;
     readonly history: readonly CanonicalHistoryItem[];
     readonly tools: readonly McpToolDef[];
     readonly turnId: string;
@@ -1858,7 +1868,7 @@ export class ByokApiDriver implements ProviderDriver {
     readonly emit: (event: DriverSessionEvent) => void;
   }): Promise<VendorTurnResult> {
     const messages: Array<Record<string, unknown>> = [
-      { role: "system", content: DEFAULT_SYSTEM_PROMPT },
+      { role: "system", content: params.systemPrompt },
     ];
 
     for (const item of params.history) {
@@ -2121,6 +2131,7 @@ export class ByokApiDriver implements ProviderDriver {
     readonly modelId: string;
     readonly apiKey: string;
     readonly capturedSecrets: readonly string[];
+    readonly systemPrompt: string;
     readonly history: readonly CanonicalHistoryItem[];
     readonly tools: readonly McpToolDef[];
     readonly turnId: string;
@@ -2198,7 +2209,7 @@ export class ByokApiDriver implements ProviderDriver {
         "x-goog-api-key": params.apiKey,
       },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: DEFAULT_SYSTEM_PROMPT }] },
+        systemInstruction: { parts: [{ text: params.systemPrompt }] },
         contents,
         ...(functionDeclarations.length > 0
           ? { tools: [{ functionDeclarations }] }

@@ -38,6 +38,8 @@ pub const REGISTERED_COMMANDS: &[&str] = &[
     "desktop_delete_byok_credential",
     "desktop_import_legacy_keychain_secrets",
     "desktop_reset_secret_storage_recovery",
+    "desktop_check_for_update",
+    "desktop_install_update",
 ];
 
 pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
@@ -466,6 +468,62 @@ pub fn is_allowed_remote_navigation(paired_origin: &Url, target: &Url) -> bool {
 }
 
 pub const DEFAULT_CONSOLE_ORIGIN: &str = "https://cloud.owneverything.ai";
+pub const DESKTOP_START_THREAD_SCHEME: &str = "oe-desktop";
+pub const DESKTOP_START_THREAD_HOST: &str = "start-thread";
+pub const DESKTOP_START_THREAD_MAX_PROMPT_CHARS: usize = 4000;
+pub const DESKTOP_START_THREAD_MAX_TITLE_CHARS: usize = 160;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartThreadDraftRequest {
+    pub prompt: String,
+    pub title: Option<String>,
+}
+
+fn sanitize_desktop_thread_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Parses an inline workspace WebView `oe-desktop://start-thread?prompt=...&title=...`
+/// handoff URL without granting the child WebView any Tauri IPC capabilities.
+/// The navigation itself is always cancelled (`false`) so the embedded page never unloads.
+pub fn parse_desktop_start_thread_url(target: &Url) -> Option<StartThreadDraftRequest> {
+    if target.scheme() != DESKTOP_START_THREAD_SCHEME
+        || target.host_str() != Some(DESKTOP_START_THREAD_HOST)
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.port().is_some()
+        || !matches!(target.path(), "" | "/")
+    {
+        return None;
+    }
+
+    let mut prompt = String::new();
+    let mut title: Option<String> = None;
+    for (key, value) in target.query_pairs() {
+        match key.as_ref() {
+            "prompt" => {
+                prompt = sanitize_desktop_thread_text(&value, DESKTOP_START_THREAD_MAX_PROMPT_CHARS);
+            }
+            "title" => {
+                let cleaned =
+                    sanitize_desktop_thread_text(&value, DESKTOP_START_THREAD_MAX_TITLE_CHARS);
+                if !cleaned.is_empty() {
+                    title = Some(cleaned);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(StartThreadDraftRequest { prompt, title })
+}
 
 const FEDERATED_IDP_HTTPS_HOSTS: &[&str] = &[
     "accounts.google.com",
@@ -1516,5 +1574,55 @@ mod tests {
             &home_url,
         )
         .is_err());
+    }
+
+    #[test]
+    fn parses_desktop_start_thread_handoff_and_blocks_navigation() {
+        let valid = Url::parse(
+            "oe-desktop://start-thread?prompt=Add%20a%20deal%0Afor%20Acme%00&title=Ask%20your%20AI",
+        )
+        .unwrap();
+        let req = super::parse_desktop_start_thread_url(&valid).expect("valid start-thread URL");
+        assert_eq!(req.prompt, "Add a deal\nfor Acme");
+        assert_eq!(req.title.as_deref(), Some("Ask your AI"));
+
+        // Empty prompt still cleanly opens a fresh draft thread
+        let bare = Url::parse("oe-desktop://start-thread").unwrap();
+        let bare_req = super::parse_desktop_start_thread_url(&bare).expect("bare start-thread URL");
+        assert_eq!(bare_req.prompt, "");
+        assert_eq!(bare_req.title, None);
+
+        // Oversized inputs are clamped safely
+        let oversized = Url::parse(&format!(
+            "oe-desktop://start-thread?prompt={}&title={}",
+            "x".repeat(4500),
+            "y".repeat(300)
+        ))
+        .unwrap();
+        let clamped = super::parse_desktop_start_thread_url(&oversized).expect("clamped");
+        assert_eq!(clamped.prompt.chars().count(), super::DESKTOP_START_THREAD_MAX_PROMPT_CHARS);
+        assert_eq!(
+            clamped.title.as_deref().map(|s| s.chars().count()),
+            Some(super::DESKTOP_START_THREAD_MAX_TITLE_CHARS)
+        );
+
+        // Rejects wrong scheme, host, credentials, port, or unexpected paths
+        for rejected in [
+            "https://start-thread?prompt=hi",
+            "oe-desktop://other-host?prompt=hi",
+            "oe-desktop://user@start-thread?prompt=hi",
+            "oe-desktop://start-thread:8080?prompt=hi",
+            "oe-desktop://start-thread/extra?prompt=hi",
+        ] {
+            assert!(
+                super::parse_desktop_start_thread_url(&Url::parse(rejected).unwrap()).is_none(),
+                "Expected {rejected} to be rejected"
+            );
+        }
+
+        // WorkspaceNavigationPolicy itself continues to deny oe-desktop:// navigations
+        let paired = normalize_paired_origin("https://workspace.example.com").unwrap();
+        let mut policy = WorkspaceNavigationPolicy::new(paired, None, None, None, false);
+        assert!(!policy.evaluate_navigation(&valid));
     }
 }

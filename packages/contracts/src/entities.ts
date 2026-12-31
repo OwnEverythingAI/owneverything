@@ -41,6 +41,14 @@ export const PersonalAiChannel = z.object({
 });
 export type PersonalAiChannel = z.infer<typeof PersonalAiChannel>;
 
+/** Channel attribution when a member acts through a Runtime UI Plugin (ADR 0107). */
+export const UiPluginChannel = z.object({
+  pluginId: Id,
+  revisionId: Id,
+  contentSha256: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type UiPluginChannel = z.infer<typeof UiPluginChannel>;
+
 /** Who performed an action. Agents are first-class identities (ADR pending). */
 export const Actor = z.discriminatedUnion('kind', [
   z.object({
@@ -53,6 +61,8 @@ export const Actor = z.discriminatedUnion('kind', [
     automation: z.object({ id: Id, revisionId: Id }).optional(),
     /** Present when a member acts through a Personal AI Connection (ADR 0062). */
     personalAi: PersonalAiChannel.optional(),
+    /** Present when a member acts through an approved Runtime UI Plugin (ADR 0107). */
+    uiPlugin: UiPluginChannel.optional(),
   }),
   z.object({ kind: z.literal('service'), id: Id }),
   z.object({ kind: z.literal('agent'), id: Id, runId: z.string().optional() }),

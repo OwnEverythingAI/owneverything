@@ -272,6 +272,18 @@ export {
   workspaceCustomRecords,
 } from "./workspace/custom-module-schema.ts";
 export {
+  listEnabledUiPlugins,
+  loadUiPluginRevisionForHost,
+  validateUiPluginCapabilitiesAgainstRegistry,
+  type LoadedUiPluginFrameTarget,
+} from "./workspace/ui-plugins.ts";
+export {
+  workspaceUiPlugins,
+  workspaceUiPluginRevisions,
+  workspaceUiPluginRevisionEvents,
+} from "./workspace/ui-plugin-schema.ts";
+export { intersectAllowedActions } from "./actions/registry.ts";
+export {
   fetchValidatedTarget,
   safeOutboundFetch,
   validateOutboundTarget,

@@ -1,3 +1,4 @@
+import { catalogProviders, loadCatalog, saveCatalog } from "./catalog-snapshot.ts";
 import type {
   DriverCapabilities,
   DriverHealth,
@@ -10,6 +11,8 @@ export const DEFAULT_FALLBACK_DISCOVERY_TTL_MS = 30 * 1000;
 export const DEFAULT_DISCOVERY_TIMEOUT_MS = 8 * 1000;
 
 export interface ProviderDiscoveryCacheOptions {
+  readonly snapshotDir?: string;
+  readonly overrides?: Readonly<Record<string, string>>;
   readonly liveTtlMs?: number;
   readonly fallbackTtlMs?: number;
   readonly defaultTimeoutMs?: number;
@@ -48,6 +51,7 @@ export function mergeDiscoveryIntoCapabilities(
 }
 
 export class ProviderDiscoveryCache {
+  readonly #snapshotDir: string | undefined;
   readonly #liveTtlMs: number;
   readonly #fallbackTtlMs: number;
   readonly #defaultTimeoutMs: number;
@@ -57,6 +61,13 @@ export class ProviderDiscoveryCache {
   readonly #epochs = new Map<string, number>();
 
   constructor(options: ProviderDiscoveryCacheOptions = {}) {
+    this.#snapshotDir = options.snapshotDir;
+    if (this.#snapshotDir) {
+      for (const id of catalogProviders) {
+        const entry = loadCatalog(this.#snapshotDir, id, options.overrides?.[id]);
+        if (entry) this.#cache.set(id, { entry, expiresAtMs: 0 });
+      }
+    }
     this.#liveTtlMs = options.liveTtlMs ?? DEFAULT_LIVE_DISCOVERY_TTL_MS;
     this.#fallbackTtlMs =
       options.fallbackTtlMs ?? DEFAULT_FALLBACK_DISCOVERY_TTL_MS;
@@ -120,22 +131,34 @@ export class ProviderDiscoveryCache {
     const providerId = driver.capabilities.id;
     const forceRefresh = options?.forceRefresh === true;
 
+    const existingSlot = this.#cache.get(providerId);
+    const previous = existingSlot?.entry;
     if (forceRefresh) {
-      this.invalidate(providerId);
+      // Drop any in-flight request and bump the epoch so stale completions
+      // cannot overwrite this refresh, while keeping the cached entry (marked
+      // expired) until discovery finishes so overlapping forceRefresh calls
+      // and sync reads never lose the last good catalog.
+      if (existingSlot) {
+        this.#cache.set(providerId, {
+          entry: existingSlot.entry,
+          expiresAtMs: 0,
+        });
+      }
+      this.#inFlight.delete(providerId);
+      this.#epochs.set(providerId, (this.#epochs.get(providerId) ?? 0) + 1);
     } else {
-      const slot = this.#cache.get(providerId);
-      if (slot && this.#now() < slot.expiresAtMs) {
-        if (slot.entry.source === "live") {
+      if (existingSlot && this.#now() < existingSlot.expiresAtMs) {
+        if (existingSlot.entry.source === "live") {
           return {
-            ...slot.entry,
+            ...existingSlot.entry,
             source: "cached",
             health: {
-              ...slot.entry.health,
+              ...existingSlot.entry.health,
               discoveryStatus: "cached",
             },
           };
         }
-        return slot.entry;
+        return existingSlot.entry;
       }
       const existingPromise = this.#inFlight.get(providerId);
       if (existingPromise) {
@@ -154,6 +177,29 @@ export class ProviderDiscoveryCache {
       if ((this.#epochs.get(providerId) ?? 0) === startEpoch) {
         const ttl =
           entry.source === "fallback" ? this.#fallbackTtlMs : this.#liveTtlMs;
+        if (this.#snapshotDir) {
+          saveCatalog(this.#snapshotDir, entry);
+          if (
+            entry.source === "fallback" &&
+            catalogProviders.some((id) => id === providerId) &&
+            (previous?.source === "live" || previous?.source === "cached") &&
+            previous.health.overridePath === entry.health.overridePath
+          ) {
+            const ready = entry.health.usable !== false;
+            entry = {
+              ...previous,
+              models: previous.models.map((m) =>
+                m.ready === ready && m.source === "cached"
+                  ? m
+                  : { ...m, ready, source: "cached" },
+              ),
+              source: "cached",
+              stale: true,
+              health: entry.health,
+              error: entry.error,
+            };
+          }
+        }
         this.#cache.set(providerId, {
           entry,
           expiresAtMs: this.#now() + ttl,

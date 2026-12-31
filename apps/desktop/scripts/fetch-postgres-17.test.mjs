@@ -146,9 +146,15 @@ test("fetchAndInstallPg17 extracts share/postgres.bki directly under outputDir/s
         fs.existsSync(path.join(outputDir, "share", "postgresql", "postgres.bki")),
         false,
       );
-      const copiedLibStat = fs.lstatSync(path.join(outputDir, "lib", "libpq.dylib"));
-      assert.equal(copiedLibStat.isSymbolicLink(), false);
-      assert.equal(copiedLibStat.isFile(), true);
+      assert.equal(
+        fs.existsSync(path.join(outputDir, "lib", "libpq.5.dylib")),
+        true,
+      );
+      // Unversioned linker alias symlink is pruned so duplicate Mach-O dylibs are not shipped.
+      assert.equal(
+        fs.existsSync(path.join(outputDir, "lib", "libpq.dylib")),
+        false,
+      );
       const inspected = await inspectInstalledPg17(outputDir);
       assert.equal(inspected.installed, true);
     } finally {
@@ -297,6 +303,118 @@ test("Mach-O otool parser, forbidden path audit, and relocation rewriter enforce
     assert.ok(state.get(pgBin).deps.includes("@loader_path/../lib/libcrypto.3.dylib"));
     assert.equal(state.get(libpq).id, "@loader_path/libpq.5.dylib");
     assert.ok(state.get(libssl).deps.includes("@loader_path/libcrypto.3.dylib"));
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("fetchAndInstallPg17 prunes lib/pgxs, lib/pkgconfig, lib/bitcode, static archives, and copies Windows bin/*.dll", async () => {
+  const tmpWork = await fsp.mkdtemp(path.join(os.tmpdir(), "oe-fetch-pg17-win-prune-"));
+  const archiveSrc = path.join(tmpWork, "src");
+  const archivePath = path.join(tmpWork, "pg17-win.tar.gz");
+  const outputDir = path.join(tmpWork, "out");
+
+  try {
+    await fsp.mkdir(path.join(archiveSrc, "bin"), { recursive: true });
+    await fsp.mkdir(path.join(archiveSrc, "lib", "pgxs", "src", "test", "regress"), {
+      recursive: true,
+    });
+    await fsp.mkdir(path.join(archiveSrc, "lib", "pkgconfig"), { recursive: true });
+    await fsp.mkdir(path.join(archiveSrc, "lib", "bitcode"), { recursive: true });
+    await fsp.mkdir(path.join(archiveSrc, "share", "doc"), { recursive: true });
+
+    for (const bin of REQUIRED_BINARIES) {
+      await fsp.writeFile(path.join(archiveSrc, "bin", `${bin}.exe`), "MZ-mock-exe");
+    }
+    await fsp.writeFile(path.join(archiveSrc, "bin", "pgbench.exe"), "non-required-exe");
+    await fsp.writeFile(path.join(archiveSrc, "bin", "libpq.dll"), "MZ-libpq-dll");
+    await fsp.writeFile(path.join(archiveSrc, "bin", "libssl-3-x64.dll"), "MZ-libssl-dll");
+    await fsp.writeFile(path.join(archiveSrc, "bin", "zlib1.dll"), "MZ-zlib-dll");
+    await fsp.writeFile(path.join(archiveSrc, "bin", "libcurl.lib"), "static-import-lib");
+    await fsp.writeFile(path.join(archiveSrc, "lib", "plpgsql.dll"), "MZ-plpgsql-dll");
+    await fsp.writeFile(path.join(archiveSrc, "lib", "libpgcommon.a"), "static-archive");
+    await fsp.writeFile(
+      path.join(archiveSrc, "lib", "pgxs", "src", "test", "regress", "pg_regress.exe"),
+      "test-runner",
+    );
+    await fsp.writeFile(path.join(archiveSrc, "lib", "pkgconfig", "libpq.pc"), "pc-file");
+    await fsp.writeFile(path.join(archiveSrc, "lib", "bitcode", "foo.bc"), "bitcode");
+    await fsp.writeFile(path.join(archiveSrc, "share", "postgres.bki"), "# bki");
+    await fsp.writeFile(path.join(archiveSrc, "share", "doc", "readme.txt"), "doc");
+
+    execFileSync("tar", ["-czf", archivePath, "-C", archiveSrc, "."], {
+      stdio: "pipe",
+    });
+    const archiveBytes = await fsp.readFile(archivePath);
+    const sha256 = crypto.createHash("sha256").update(archiveBytes).digest("hex");
+
+    const customManifest = structuredClone(PG17_MANIFEST);
+    customManifest["x86_64-pc-windows-msvc"].sha256 = sha256;
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/gzip" });
+      res.end(archiveBytes);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+
+    try {
+      const result = await fetchAndInstallPg17({
+        target: "x86_64-pc-windows-msvc",
+        outputDir,
+        manifest: customManifest,
+        fetcher: () => fetch(`http://127.0.0.1:${addr.port}/pg17-win.tar.gz`),
+      });
+
+      assert.equal(result.installed, true, result.missing.join(", "));
+      assert.equal(fs.existsSync(path.join(outputDir, "bin", "libpq.dll")), true);
+      assert.equal(fs.existsSync(path.join(outputDir, "bin", "libssl-3-x64.dll")), true);
+      assert.equal(fs.existsSync(path.join(outputDir, "bin", "zlib1.dll")), true);
+      assert.equal(fs.existsSync(path.join(outputDir, "bin", "libcurl.lib")), false);
+      assert.equal(fs.existsSync(path.join(outputDir, "bin", "pgbench.exe")), false);
+      assert.equal(fs.existsSync(path.join(outputDir, "lib", "plpgsql.dll")), true);
+      assert.equal(fs.existsSync(path.join(outputDir, "lib", "libpgcommon.a")), false);
+      assert.equal(fs.existsSync(path.join(outputDir, "lib", "pgxs")), false);
+      assert.equal(fs.existsSync(path.join(outputDir, "lib", "pkgconfig")), false);
+      assert.equal(fs.existsSync(path.join(outputDir, "lib", "bitcode")), false);
+      assert.equal(fs.existsSync(path.join(outputDir, "share", "doc")), false);
+
+      // Removing libpq.dll must fail Windows installation verification.
+      await fsp.rm(path.join(outputDir, "bin", "libpq.dll"));
+      const missingDllCheck = await inspectInstalledPg17(outputDir, ".exe");
+      assert.equal(missingDllCheck.installed, false);
+      assert.ok(missingDllCheck.missing.includes("bin/libpq.dll"));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    await fsp.rm(tmpWork, { recursive: true, force: true });
+  }
+});
+
+test("auditDarwinPostgresMacho recursively scans .so/nested Mach-O files and flags dangling @loader_path refs", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "oe-macho-nested-"));
+  try {
+    await fsp.mkdir(path.join(tmpDir, "bin"), { recursive: true });
+    await fsp.mkdir(path.join(tmpDir, "lib", "nested"), { recursive: true });
+    const fakeMachOHeader = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]);
+    const nestedMod = path.join(tmpDir, "lib", "nested", "ext.so");
+    await fsp.writeFile(nestedMod, fakeMachOHeader);
+
+    const mockExec = (cmd, args) => {
+      if (cmd === "otool" && args[0] === "-L") {
+        return `${args[1]}:\n\t@loader_path/../missing.dylib (compatibility version 1.0.0, current version 1.0.0)\n`;
+      }
+      if (cmd === "otool" && args[0] === "-D") {
+        return `${args[1]}:\n`;
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(" ")}`);
+    };
+
+    const violations = auditDarwinPostgresMacho(tmpDir, { execCmd: mockExec });
+    assert.equal(violations.length, 1);
+    assert.ok(violations[0].includes("unresolved @loader_path dependency"));
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

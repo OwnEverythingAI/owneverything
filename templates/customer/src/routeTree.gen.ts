@@ -20,11 +20,15 @@ import { Route as ApiHealthRouteImport } from './routes/api.health'
 import { Route as ApiInvitationsRouteImport } from './routes/api.invitations'
 import { Route as ApiMcpRouteImport } from './routes/api.mcp'
 import { Route as ApiSetupRouteImport } from './routes/api.setup'
+import { Route as UiSlugRouteImport } from './routes/ui.$slug'
 import { Route as ModuleRecordTypeRecordIdRouteImport } from './routes/$module_.$recordType.$recordId'
 import { Route as ApiAuthSplatRouteImport } from './routes/api.auth.$'
 import { Route as ApiDocumentFilesIdRouteImport } from './routes/api.document-files.$id'
 import { Route as ApiInternalTickRouteImport } from './routes/api.internal.tick'
 import { Route as ApiSlackInteractionsRouteImport } from './routes/api.slack.interactions'
+import { Route as ApiUiPluginsSplatRouteImport } from './routes/api.ui-plugins.$'
+import { Route as ApiUiPluginsPluginIdActionsRouteImport } from './routes/api.ui-plugins.$pluginId.actions'
+import { Route as ApiUiPluginsPluginIdRevisionsRevisionIdFrameRouteImport } from './routes/api.ui-plugins.$pluginId.revisions.$revisionId.frame'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -81,6 +85,11 @@ const ApiSetupRoute = ApiSetupRouteImport.update({
   path: '/api/setup',
   getParentRoute: () => rootRouteImport,
 } as any)
+const UiSlugRoute = UiSlugRouteImport.update({
+  id: '/ui/$slug',
+  path: '/ui/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ModuleRecordTypeRecordIdRoute =
   ModuleRecordTypeRecordIdRouteImport.update({
     id: '/$module_/$recordType/$recordId',
@@ -107,6 +116,23 @@ const ApiSlackInteractionsRoute = ApiSlackInteractionsRouteImport.update({
   path: '/api/slack/interactions',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiUiPluginsSplatRoute = ApiUiPluginsSplatRouteImport.update({
+  id: '/api/ui-plugins/$',
+  path: '/api/ui-plugins/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiUiPluginsPluginIdActionsRoute =
+  ApiUiPluginsPluginIdActionsRouteImport.update({
+    id: '/api/ui-plugins/$pluginId/actions',
+    path: '/api/ui-plugins/$pluginId/actions',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute =
+  ApiUiPluginsPluginIdRevisionsRevisionIdFrameRouteImport.update({
+    id: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame',
+    path: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -120,11 +146,15 @@ export interface FileRoutesByFullPath {
   '/api/invitations': typeof ApiInvitationsRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/setup': typeof ApiSetupRoute
+  '/ui/$slug': typeof UiSlugRoute
   '/$module/$recordType/$recordId': typeof ModuleRecordTypeRecordIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
   '/api/internal/tick': typeof ApiInternalTickRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
+  '/api/ui-plugins/$': typeof ApiUiPluginsSplatRoute
+  '/api/ui-plugins/$pluginId/actions': typeof ApiUiPluginsPluginIdActionsRoute
+  '/api/ui-plugins/$pluginId/revisions/$revisionId/frame': typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -138,11 +168,15 @@ export interface FileRoutesByTo {
   '/api/invitations': typeof ApiInvitationsRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/setup': typeof ApiSetupRoute
+  '/ui/$slug': typeof UiSlugRoute
   '/$module/$recordType/$recordId': typeof ModuleRecordTypeRecordIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
   '/api/internal/tick': typeof ApiInternalTickRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
+  '/api/ui-plugins/$': typeof ApiUiPluginsSplatRoute
+  '/api/ui-plugins/$pluginId/actions': typeof ApiUiPluginsPluginIdActionsRoute
+  '/api/ui-plugins/$pluginId/revisions/$revisionId/frame': typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -157,11 +191,15 @@ export interface FileRoutesById {
   '/api/invitations': typeof ApiInvitationsRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/setup': typeof ApiSetupRoute
+  '/ui/$slug': typeof UiSlugRoute
   '/$module_/$recordType/$recordId': typeof ModuleRecordTypeRecordIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
   '/api/internal/tick': typeof ApiInternalTickRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
+  '/api/ui-plugins/$': typeof ApiUiPluginsSplatRoute
+  '/api/ui-plugins/$pluginId/actions': typeof ApiUiPluginsPluginIdActionsRoute
+  '/api/ui-plugins/$pluginId/revisions/$revisionId/frame': typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -177,11 +215,15 @@ export interface FileRouteTypes {
     | '/api/invitations'
     | '/api/mcp'
     | '/api/setup'
+    | '/ui/$slug'
     | '/$module/$recordType/$recordId'
     | '/api/auth/$'
     | '/api/document-files/$id'
     | '/api/internal/tick'
     | '/api/slack/interactions'
+    | '/api/ui-plugins/$'
+    | '/api/ui-plugins/$pluginId/actions'
+    | '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -195,11 +237,15 @@ export interface FileRouteTypes {
     | '/api/invitations'
     | '/api/mcp'
     | '/api/setup'
+    | '/ui/$slug'
     | '/$module/$recordType/$recordId'
     | '/api/auth/$'
     | '/api/document-files/$id'
     | '/api/internal/tick'
     | '/api/slack/interactions'
+    | '/api/ui-plugins/$'
+    | '/api/ui-plugins/$pluginId/actions'
+    | '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
   id:
     | '__root__'
     | '/'
@@ -213,11 +259,15 @@ export interface FileRouteTypes {
     | '/api/invitations'
     | '/api/mcp'
     | '/api/setup'
+    | '/ui/$slug'
     | '/$module_/$recordType/$recordId'
     | '/api/auth/$'
     | '/api/document-files/$id'
     | '/api/internal/tick'
     | '/api/slack/interactions'
+    | '/api/ui-plugins/$'
+    | '/api/ui-plugins/$pluginId/actions'
+    | '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -232,10 +282,14 @@ export interface RootRouteChildren {
   ApiInvitationsRoute: typeof ApiInvitationsRoute
   ApiMcpRoute: typeof ApiMcpRoute
   ApiSetupRoute: typeof ApiSetupRoute
+  UiSlugRoute: typeof UiSlugRoute
   ModuleRecordTypeRecordIdRoute: typeof ModuleRecordTypeRecordIdRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiInternalTickRoute: typeof ApiInternalTickRoute
   ApiSlackInteractionsRoute: typeof ApiSlackInteractionsRoute
+  ApiUiPluginsSplatRoute: typeof ApiUiPluginsSplatRoute
+  ApiUiPluginsPluginIdActionsRoute: typeof ApiUiPluginsPluginIdActionsRoute
+  ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute: typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -317,6 +371,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSetupRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/ui/$slug': {
+      id: '/ui/$slug'
+      path: '/ui/$slug'
+      fullPath: '/ui/$slug'
+      preLoaderRoute: typeof UiSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/$module_/$recordType/$recordId': {
       id: '/$module_/$recordType/$recordId'
       path: '/$module/$recordType/$recordId'
@@ -352,6 +413,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSlackInteractionsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/ui-plugins/$': {
+      id: '/api/ui-plugins/$'
+      path: '/api/ui-plugins/$'
+      fullPath: '/api/ui-plugins/$'
+      preLoaderRoute: typeof ApiUiPluginsSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/ui-plugins/$pluginId/actions': {
+      id: '/api/ui-plugins/$pluginId/actions'
+      path: '/api/ui-plugins/$pluginId/actions'
+      fullPath: '/api/ui-plugins/$pluginId/actions'
+      preLoaderRoute: typeof ApiUiPluginsPluginIdActionsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/ui-plugins/$pluginId/revisions/$revisionId/frame': {
+      id: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
+      path: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
+      fullPath: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
+      preLoaderRoute: typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -378,10 +460,15 @@ const rootRouteChildren: RootRouteChildren = {
   ApiInvitationsRoute: ApiInvitationsRoute,
   ApiMcpRoute: ApiMcpRoute,
   ApiSetupRoute: ApiSetupRoute,
+  UiSlugRoute: UiSlugRoute,
   ModuleRecordTypeRecordIdRoute: ModuleRecordTypeRecordIdRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiInternalTickRoute: ApiInternalTickRoute,
   ApiSlackInteractionsRoute: ApiSlackInteractionsRoute,
+  ApiUiPluginsSplatRoute: ApiUiPluginsSplatRoute,
+  ApiUiPluginsPluginIdActionsRoute: ApiUiPluginsPluginIdActionsRoute,
+  ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute:
+    ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

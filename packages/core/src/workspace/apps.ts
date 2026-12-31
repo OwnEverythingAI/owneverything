@@ -32,6 +32,7 @@ import { requireManagedAgent } from "./agents.ts";
 import { isAppEnabled, listEnabledAppIds } from "./app-enablement.ts";
 import { workspaceApps } from "./app-schema.ts";
 import { workspaceCustomModules } from "./custom-module-schema.ts";
+import { workspaceUiPlugins } from "./ui-plugin-schema.ts";
 import { workspaceRole } from "./members.ts";
 import { ensureCaptureTransactionalSenderInTx } from "../email/senders.ts";
 import { validateOutboundUrlSyntax } from "../security/outbound.ts";
@@ -287,7 +288,20 @@ async function countEnabledCatalogAndCustomModulesInTx(
         eq(workspaceCustomModules.enabled, true),
       ),
     );
-  return enabledCatalogRows.length + Number(enabledCustomRow?.count ?? 0);
+  const [enabledUiPluginsRow] = await tx
+    .select({ count: sql<number>`count(*)::int` })
+    .from(workspaceUiPlugins)
+    .where(
+      and(
+        eq(workspaceUiPlugins.organizationId, organizationId),
+        eq(workspaceUiPlugins.enabled, true),
+      ),
+    );
+  return (
+    enabledCatalogRows.length +
+    Number(enabledCustomRow?.count ?? 0) +
+    Number(enabledUiPluginsRow?.count ?? 0)
+  );
 }
 
 /**

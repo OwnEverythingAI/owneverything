@@ -1,6 +1,7 @@
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import {
   ExternalToolPort,
+  UI_PLUGIN_HTTP_ACTION_MAX_BODY_BYTES,
   filterPermissionsByEnabledApps,
   type ExternalToolDescriptor,
   type ExternalToolService,
@@ -36,6 +37,12 @@ const MCP_LARGE_DOCUMENT_TOOLS = new Set([
   "documents.document.update",
   "documents_document_update",
 ]);
+const MCP_LARGE_UI_PLUGIN_TOOLS = new Set([
+  "workspace.uiPlugin.create",
+  "workspace_uiPlugin_create",
+  "workspace.uiPlugin.revision.create",
+  "workspace_uiPlugin_revision_create",
+]);
 
 async function readBoundedBytes(
   request: Request,
@@ -68,21 +75,21 @@ async function readBoundedBytes(
   }
 }
 
-function isLargeDocumentToolCall(bytes: Uint8Array): boolean {
+function resolveAllowedLargeMcpBodyBytes(bytes: Uint8Array): number {
   try {
     const parsed = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return false;
+      return MCP_HTTP_MAX_BODY_BYTES;
     }
     const rpc = parsed as { method?: unknown; params?: unknown };
-    if (rpc.method !== "tools/call") return false;
+    if (rpc.method !== "tools/call") return MCP_HTTP_MAX_BODY_BYTES;
     if (!rpc.params || typeof rpc.params !== "object" || Array.isArray(rpc.params)) {
-      return false;
+      return MCP_HTTP_MAX_BODY_BYTES;
     }
     const params = rpc.params as { name?: unknown; arguments?: unknown };
     const name = params.name;
-    if (typeof name !== "string") return false;
-    if (MCP_LARGE_DOCUMENT_TOOLS.has(name)) return true;
+    if (typeof name !== "string") return MCP_HTTP_MAX_BODY_BYTES;
+    let effectiveTool = name;
     if (
       (name === HYBRID_META_TOOL_NAMES.run ||
         name === HYBRID_META_TOOL_NAMES.runDestructive) &&
@@ -91,11 +98,17 @@ function isLargeDocumentToolCall(bytes: Uint8Array): boolean {
       !Array.isArray(params.arguments)
     ) {
       const target = (params.arguments as { action?: unknown }).action;
-      return typeof target === "string" && MCP_LARGE_DOCUMENT_TOOLS.has(target);
+      if (typeof target === "string") effectiveTool = target;
     }
-    return false;
+    if (MCP_LARGE_DOCUMENT_TOOLS.has(effectiveTool)) {
+      return MCP_LARGE_DOCUMENT_MAX_BODY_BYTES;
+    }
+    if (MCP_LARGE_UI_PLUGIN_TOOLS.has(effectiveTool)) {
+      return UI_PLUGIN_HTTP_ACTION_MAX_BODY_BYTES;
+    }
+    return MCP_HTTP_MAX_BODY_BYTES;
   } catch {
-    return false;
+    return MCP_HTTP_MAX_BODY_BYTES;
   }
 }
 
@@ -312,7 +325,8 @@ export async function handleMcpHttpRequest(
       return refuse(413, "Request is too large");
     }
     if (bytes.byteLength > MCP_HTTP_MAX_BODY_BYTES) {
-      if (!isLargeDocumentToolCall(bytes)) {
+      const maxAllowed = resolveAllowedLargeMcpBodyBytes(bytes);
+      if (bytes.byteLength > maxAllowed) {
         return refuse(413, "Request is too large");
       }
       allowLarge = true;

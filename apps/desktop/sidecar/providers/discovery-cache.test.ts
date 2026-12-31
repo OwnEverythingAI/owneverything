@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ProviderDiscoveryCache } from "./discovery-cache.ts";
@@ -5,6 +8,112 @@ import { FakeDriver } from "./fake-driver.ts";
 import { ProviderRegistry } from "./registry.ts";
 
 describe("ProviderDiscoveryCache & ProviderRegistry discovery integration", () => {
+  it("restores CLI catalogs as stale and keeps the last good list through a failed refresh", async (t) => {
+    const snapshotDir = fs.mkdtempSync(path.join(os.tmpdir(), "oe-models-"));
+    t.after(() => fs.rmSync(snapshotDir, { recursive: true, force: true }));
+    let calls = 0;
+    const driver = new FakeDriver({
+      id: "agy",
+      discoverModelsHook: async () => {
+        calls++;
+        if (calls === 2) throw new Error("offline");
+        return {
+          health: { available: true, version: null, binaryPath: null, authMessage: "private" },
+          models: [{ id: "neon", provider: "agy", label: "Neon", ready: true }],
+          defaultModel: "neon",
+          defaultReasoningEffort: null,
+          reasoningLevels: [],
+          source: "live",
+        };
+      },
+    });
+    await new ProviderDiscoveryCache({ snapshotDir }).discoverDriver(driver, "");
+    const file = path.join(snapshotDir, fs.readdirSync(snapshotDir)[0]!);
+    assert.ok(!fs.readFileSync(file, "utf8").includes("private"));
+    const cache = new ProviderDiscoveryCache({ snapshotDir });
+    assert.equal(cache.getCachedSync("agy")?.stale, true);
+    assert.equal(cache.getCachedSync("agy")?.source, "cached");
+    assert.equal(new ProviderDiscoveryCache({
+      snapshotDir, overrides: { agy: "/other" },
+    }).getCachedSync("agy"), null);
+    const failed = await cache.discoverDriver(driver, "");
+    assert.equal(calls, 2);
+    assert.equal(failed.models[0]?.id, "neon");
+    assert.equal(failed.error, "offline");
+    assert.equal(failed.stale, true);
+    assert.equal((await cache.discoverDriver(driver, "", undefined, { forceRefresh: true })).source, "live");
+    fs.writeFileSync(file, "{");
+    assert.equal(new ProviderDiscoveryCache({ snapshotDir }).getCachedSync("agy"), null);
+  });
+
+  it("keeps the last good catalog across overlapping forceRefresh failures and aligns model readiness with health.usable", async (t) => {
+    const snapshotDir = fs.mkdtempSync(path.join(os.tmpdir(), "oe-models-overlap-"));
+    t.after(() => fs.rmSync(snapshotDir, { recursive: true, force: true }));
+    let calls = 0;
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const driver = new FakeDriver({
+      id: "agy",
+      discoverModelsHook: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            health: { available: true, version: "1.6.2", binaryPath: "/usr/bin/agy", usable: true },
+            models: [{ id: "neon", provider: "agy", label: "Neon", ready: true, source: "live" }],
+            defaultModel: "neon",
+            defaultReasoningEffort: null,
+            reasoningLevels: [],
+            source: "live",
+          };
+        }
+        if (calls === 2) {
+          await secondGate;
+        }
+        return {
+          health: {
+            available: true,
+            version: "1.6.2",
+            binaryPath: "/usr/bin/agy",
+            authenticated: false,
+            usable: false,
+            authStatus: "unauthenticated",
+            discoveryStatus: "fallback",
+          },
+          models: [{ id: "fallback-only", provider: "agy", label: "Fallback", ready: false, source: "fallback" }],
+          defaultModel: "fallback-only",
+          defaultReasoningEffort: null,
+          reasoningLevels: [],
+          source: "fallback",
+          error: "sign in required",
+        };
+      },
+    });
+
+    const cache = new ProviderDiscoveryCache({ snapshotDir });
+    const initial = await cache.discoverDriver(driver, "");
+    assert.equal(initial.models[0]?.id, "neon");
+
+    // Start one forceRefresh, verify sync cache stays available (as stale), then start an overlapping forceRefresh
+    const refresh1 = cache.discoverDriver(driver, "", undefined, { forceRefresh: true });
+    assert.equal(cache.getCachedSync("agy")?.models[0]?.id, "neon");
+    assert.equal(cache.getCachedSync("agy")?.stale, true);
+
+    const refresh2 = cache.discoverDriver(driver, "", undefined, { forceRefresh: true });
+    releaseSecond();
+    const [, secondResult] = await Promise.all([refresh1, refresh2]);
+
+    assert.equal(secondResult.source, "cached");
+    assert.equal(secondResult.stale, true);
+    assert.equal(secondResult.models[0]?.id, "neon");
+    assert.equal(secondResult.models[0]?.ready, false);
+    assert.equal(secondResult.models[0]?.source, "cached");
+    assert.equal(secondResult.health.usable, false);
+    assert.equal(secondResult.error, "sign in required");
+    assert.equal(cache.getCachedSync("agy")?.models[0]?.id, "neon");
+  });
+
   it("deduplicates concurrent in-flight discoveries, enforces live/fallback TTLs, and protects against mid-flight invalidation races", async () => {
     let nowMs = 1_000_000;
     let discoverCalls = 0;

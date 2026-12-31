@@ -444,6 +444,9 @@ export function registerCustomModuleActions(
     permission: CUSTOM_MODULE_READ,
     mutation: false,
     managedAgentCallable: true,
+    uiPluginCallable: true,
+    uiPluginScopeCheck: (grant, input) =>
+      Boolean(grant.moduleSlugs?.includes(input.slug)),
     riskTier: "read",
     input: GetCustomModuleInput,
     output: CustomModuleView,
@@ -896,6 +899,9 @@ export function registerCustomModuleActions(
     permission: CUSTOM_MODULE_READ,
     mutation: false,
     managedAgentCallable: true,
+    uiPluginCallable: true,
+    uiPluginScopeCheck: (grant, input) =>
+      Boolean(grant.moduleSlugs?.includes(input.moduleSlug)),
     riskTier: "read",
     agent: customRecordListForAgents,
     input: ListCustomRecordsInput,
@@ -992,6 +998,9 @@ export function registerCustomModuleActions(
     permission: CUSTOM_MODULE_READ,
     mutation: false,
     managedAgentCallable: true,
+    uiPluginCallable: true,
+    uiPluginScopeCheck: (grant, input) =>
+      Boolean(grant.moduleSlugs?.includes(input.moduleSlug)),
     riskTier: "read",
     input: GetCustomRecordInput,
     output: CustomModuleRecordView,
@@ -1046,6 +1055,9 @@ export function registerCustomModuleActions(
     mutation: true,
     agentInvocable: true,
     managedAgentCallable: true,
+    uiPluginCallable: true,
+    uiPluginScopeCheck: (grant, input) =>
+      Boolean(grant.moduleSlugs?.includes(input.moduleSlug)),
     riskTier: "internal_write",
     approvalPolicyFacts: customModuleApprovalPolicyFacts,
     input: CreateCustomRecordInput,
@@ -1178,6 +1190,9 @@ export function registerCustomModuleActions(
     mutation: true,
     agentInvocable: true,
     managedAgentCallable: true,
+    uiPluginCallable: true,
+    uiPluginScopeCheck: (grant, input) =>
+      Boolean(grant.moduleSlugs?.includes(input.moduleSlug)),
     riskTier: "internal_write",
     approvalPolicyFacts: customModuleApprovalPolicyFacts,
     input: UpdateCustomRecordInput,

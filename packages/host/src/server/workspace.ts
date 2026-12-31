@@ -3,9 +3,14 @@ import {
   buildDemoCustomModules,
   type AppId,
   type CustomModuleSummary,
+  type UiPluginNavSummary,
 } from "@owneverything/contracts";
 import type { Principal } from "@owneverything/core";
-import { listEnabledAppIds, listEnabledCustomModules } from "@owneverything/core";
+import {
+  listEnabledAppIds,
+  listEnabledCustomModules,
+  listEnabledUiPlugins,
+} from "@owneverything/core";
 import {
   createAuth,
   readAuthConfig,
@@ -150,6 +155,7 @@ export async function workspaceStatus(headers: Headers) {
       permissions: [] as string[],
       enabledApps: [...STARTER_APP_IDS] as AppId[],
       customModules: demoCustom,
+      uiPlugins: [] as UiPluginNavSummary[],
       ...NO_HOSTING_CONSOLE,
     };
   }
@@ -158,6 +164,7 @@ export async function workspaceStatus(headers: Headers) {
   let access = false;
   let enabledApps: AppId[] = [];
   let customModules: CustomModuleSummary[] = [];
+  let uiPlugins: UiPluginNavSummary[] = [];
   if (current) {
     try {
       permissions = (await workspace.principal(headers)).permissions;
@@ -168,6 +175,12 @@ export async function workspaceStatus(headers: Headers) {
       );
       if (permissions.includes("custom-module:read")) {
         customModules = await listEnabledCustomModules(
+          workspace.platform.db,
+          workspace.config.organizationId,
+        );
+      }
+      if (permissions.includes("member:read")) {
+        uiPlugins = await listEnabledUiPlugins(
           workspace.platform.db,
           workspace.config.organizationId,
         );
@@ -205,6 +218,7 @@ export async function workspaceStatus(headers: Headers) {
     permissions,
     enabledApps,
     customModules,
+    uiPlugins,
   };
 }
 

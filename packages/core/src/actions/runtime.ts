@@ -365,7 +365,47 @@ export class ActionRuntime {
         `Action "${name}" cannot be invoked by an automation`,
       );
     }
+    const uiPluginActor =
+      principal.actor.kind === "user" && principal.actor.uiPlugin
+        ? principal.actor
+        : null;
+    if (uiPluginActor) {
+      if (
+        !action.uiPluginCallable ||
+        action.riskTier === "admin" ||
+        action.riskTier === "external_effect" ||
+        action.secretResultFields.length > 0
+      ) {
+        throw new ActionError(
+          "FORBIDDEN",
+          `Action "${name}" cannot be invoked by a Runtime UI Plugin`,
+        );
+      }
+      if (!principal.uiPluginCapabilities) {
+        throw new ActionError(
+          "FORBIDDEN",
+          `Runtime UI Plugin principal is missing capability grants for "${name}"`,
+        );
+      }
+    }
     const parsed = action.input.parse(input);
+    if (uiPluginActor) {
+      const grant = principal.uiPluginCapabilities!.find(
+        (candidate) => candidate.action === name,
+      );
+      if (!grant) {
+        throw new ActionError(
+          "FORBIDDEN",
+          `Action "${name}" is not granted to this Runtime UI Plugin revision`,
+        );
+      }
+      if (action.uiPluginScopeCheck && !action.uiPluginScopeCheck(grant, parsed)) {
+        throw new ActionError(
+          "FORBIDDEN",
+          `Input for "${name}" is outside this Runtime UI Plugin revision's approved resource scope`,
+        );
+      }
+    }
     if (action.mutation && (!idempotencyKey || idempotencyKey.length > 200))
       throw new ActionError(
         "INVALID_INPUT",
@@ -380,6 +420,13 @@ export class ActionRuntime {
         "INVALID_INPUT",
         "Idempotency key must be 1–200 characters",
       );
+    if (uiPluginActor && idempotencyKey !== undefined) {
+      const keyHash = createHash("sha256")
+        .update(`${uiPluginActor.id}:${idempotencyKey}`)
+        .digest("hex")
+        .slice(0, 32);
+      idempotencyKey = `ui-plugin:${uiPluginActor.uiPlugin!.pluginId.slice(0, 36)}:${keyHash}`;
+    }
     const fingerprint = createHash("sha256")
       .update(
         canonical({ action: name, input: parsed, actor: principal.actor }),
@@ -426,7 +473,7 @@ export class ActionRuntime {
     const isAiRequester =
       isAgent || personalAiActor !== null || automationActor !== null;
     const preHumanUser =
-      !isAiRequester && principal.actor.kind === "user"
+      !isAiRequester && !uiPluginActor && principal.actor.kind === "user"
         ? principal.actor
         : null;
     let preDecision: AutonomyDecision | null = null;
@@ -898,6 +945,7 @@ export class ActionRuntime {
               triggerKind: scheduleTriggerKind,
               identityEnabled: agentIdentityEnabled,
               hasApprovedBy,
+              isUiPlugin: Boolean(uiPluginActor),
               forceApproval: principal.forceApproval === true,
               ...(redraftAttempt > 0 ? { redraftAttempt } : {}),
             },
@@ -1083,7 +1131,8 @@ export class ActionRuntime {
               !shouldInterceptApproval &&
               policyTrace.outcome === "allow" &&
               (action.allowPolicyGrant || action.externalSend) &&
-              requesterKind === "user"
+              requesterKind === "user" &&
+              !uiPluginActor
             ) {
               const parsedTargetRef = RecordReference.safeParse(
                 facts["targetRecordRef"],
@@ -1151,6 +1200,12 @@ export class ActionRuntime {
             throw new ActionError(
               "FORBIDDEN",
               "Service actors cannot enter approval workflows",
+            );
+          }
+          if (uiPluginActor) {
+            throw new ActionError(
+              "FORBIDDEN",
+              `Action "${name}" requires workspace approval and cannot be queued from a Runtime UI Plugin`,
             );
           }
           if (isExternalToolInvoke && txExternalTool?.requiresReconfirmation) {

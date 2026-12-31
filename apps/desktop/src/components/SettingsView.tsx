@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { LocalOnboarding } from "../LocalOnboarding.tsx";
-import { formatIpcError } from "../ipc.ts";
+import { desktopIpc, formatIpcError } from "../ipc.ts";
 import { cockpitStore } from "../store/cockpitStore.ts";
 import {
   BUILTIN_WORKSPACE_ONLY_ENV_ID,
@@ -10,6 +10,7 @@ import {
   type ByokProviderId,
   type CliProbeResult,
   type DesktopGitHubStatusResult,
+  type DesktopUpdateStatus,
   type DeviceExecutionGrant,
   type DriverCapabilities,
   type DriverHealth,
@@ -393,6 +394,36 @@ export function SettingsView({
   const [githubActionError, setGithubActionError] = useState<string | null>(null);
   const [githubConnectingBrowser, setGithubConnectingBrowser] = useState(false);
   const [cloningRepoFullName, setCloningRepoFullName] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<DesktopUpdateStatus | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  async function handleCheckForUpdate() {
+    if (!inTauri || updateChecking || updateInstalling) return;
+    setUpdateChecking(true);
+    setUpdateError(null);
+    try {
+      const result = await desktopIpc.checkForUpdate();
+      setUpdateStatus(result);
+    } catch (err) {
+      setUpdateError(formatIpcError(err, "Failed to check for updates"));
+    } finally {
+      setUpdateChecking(false);
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (!inTauri || updateInstalling) return;
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    try {
+      await desktopIpc.installUpdate();
+    } catch (err) {
+      setUpdateError(formatIpcError(err, "Failed to install update"));
+      setUpdateInstalling(false);
+    }
+  }
 
   const storeSnapshot = useSyncExternalStore(
     cockpitStore.subscribe,
@@ -933,6 +964,70 @@ export function SettingsView({
               </div>
             )}
           </div>
+
+          {inTauri && (
+            <div className="card" style={{ marginTop: 14 }}>
+              <div
+                className="actions-inline"
+                style={{ justifyContent: "space-between", marginBottom: 6 }}
+              >
+                <div className="ct" style={{ margin: 0 }}>
+                  App Updates
+                </div>
+                <div className="actions-inline">
+                  {updateStatus?.available && (
+                    <button
+                      type="button"
+                      className="btn p"
+                      disabled={updateInstalling}
+                      onClick={() => void handleInstallUpdate()}
+                    >
+                      {updateInstalling
+                        ? "Installing…"
+                        : `Install v${updateStatus.version} & Restart`}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={updateChecking || updateInstalling}
+                    onClick={() => void handleCheckForUpdate()}
+                  >
+                    {updateChecking ? "Checking…" : "Check for updates"}
+                  </button>
+                </div>
+              </div>
+              {updateStatus ? (
+                updateStatus.configured ? (
+                  updateStatus.available ? (
+                    <div className="muted">
+                      Version <strong>v{updateStatus.version}</strong> is ready (current: v
+                      {updateStatus.currentVersion}). Installing cleanly stops Local Mode before
+                      restarting.
+                    </div>
+                  ) : (
+                    <div className="muted">
+                      You are up to date (v{updateStatus.currentVersion}).
+                    </div>
+                  )
+                ) : (
+                  <div className="muted">
+                    Automatic updates are enabled on signed release builds (current: v
+                    {updateStatus.currentVersion}).
+                  </div>
+                )
+              ) : (
+                <div className="muted">
+                  Verify whether a newer signed release of OwnEverything Desktop is available.
+                </div>
+              )}
+              {updateError && (
+                <div className="muted" style={{ color: "var(--danger)", marginTop: 6 }}>
+                  {updateError}
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { UI_PLUGIN_HTTP_ACTION_MAX_BODY_BYTES } from "@owneverything/contracts";
 import { ActionError, type Principal } from "@owneverything/core";
 import {
   AccessError,
@@ -12,6 +13,10 @@ const FILE_ACTION_MAX_BYTES = 7 * 1024 * 1024;
 const LARGE_DOCUMENT_ACTIONS = new Set([
   "documents.document.create",
   "documents.document.update",
+]);
+const LARGE_UI_PLUGIN_ACTIONS = new Set([
+  "workspace.uiPlugin.create",
+  "workspace.uiPlugin.revision.create",
 ]);
 
 const invocation = z
@@ -178,11 +183,14 @@ export async function handleAction(
       parsed && typeof parsed === "object" && !Array.isArray(parsed)
         ? (parsed as { action?: unknown }).action
         : undefined;
-    if (
-      !files &&
-      size > DEFAULT_ACTION_MAX_BYTES &&
-      (typeof rawAction !== "string" || !LARGE_DOCUMENT_ACTIONS.has(rawAction))
-    )
+    const maxAllowedBytes = files
+      ? FILE_ACTION_MAX_BYTES
+      : typeof rawAction === "string" && LARGE_DOCUMENT_ACTIONS.has(rawAction)
+        ? LARGE_DOCUMENT_ACTION_BYTES
+        : typeof rawAction === "string" && LARGE_UI_PLUGIN_ACTIONS.has(rawAction)
+          ? UI_PLUGIN_HTTP_ACTION_MAX_BODY_BYTES
+          : DEFAULT_ACTION_MAX_BYTES;
+    if (!files && size > maxAllowedBytes)
       throw new AccessError(413, "Request is too large");
     const body = invocation.parse(parsed);
     if (

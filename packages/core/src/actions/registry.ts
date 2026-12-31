@@ -10,6 +10,7 @@ import {
   type ApprovalSummary,
   type GovernanceCategory,
   type RecordReference,
+  type UiPluginCapabilityGrant,
 } from "@owneverything/contracts";
 import { PluginRegistry } from "../plugins/registry.ts";
 import type { Db, DbExecutor } from "../db/index.ts";
@@ -58,6 +59,24 @@ export interface Principal {
   approvalBatch?: { id: string; label?: string };
   /** Optional paired desktop schedule lease verified before creating user-scoped approvals. */
   pairedScheduleLease?: { scheduleRunId: string; leaseToken: string };
+  /**
+   * Approved capability grants when executing on behalf of a Runtime UI Plugin (ADR 0107).
+   * Enforced inside `ActionRuntime.execute` alongside `allowedActions` and `actor.uiPlugin`.
+   */
+  uiPluginCapabilities?: readonly UiPluginCapabilityGrant[];
+}
+
+/**
+ * Computes the intersection of an existing `allowedActions` allowlist with a new
+ * allowlist, ensuring scoped credentials can only narrow authority, never widen it.
+ */
+export function intersectAllowedActions(
+  existing: readonly string[] | undefined,
+  next: readonly string[],
+): string[] {
+  const nextSet = new Set(next);
+  if (!existing) return [...nextSet];
+  return existing.filter((name) => nextSet.has(name));
 }
 export interface ActionContext extends Principal {
   tx: DbExecutor;
@@ -229,6 +248,18 @@ export interface ActionDefinition<I, O> {
    */
   hasCircuitBreaker?: boolean;
   /**
+   * Explicit default-deny opt-in permitting approved Runtime UI Plugins (ADR 0107)
+   * to invoke this action through `POST /api/ui-plugins/:id/actions`.
+   * Defaults to `false`. Actions with `riskTier` `"admin"` or `"external_effect"`,
+   * or non-empty `secretResultFields`, cannot register with `uiPluginCallable: true`.
+   */
+  uiPluginCallable?: boolean;
+  /**
+   * Optional server-side resource-scope predicate evaluated before execution
+   * whenever a Runtime UI Plugin invokes this action.
+   */
+  uiPluginScopeCheck?(grant: UiPluginCapabilityGrant, input: NoInfer<I>): boolean;
+  /**
    * Top-level output fields returned to this caller only, such as a one-time
    * secret (ADR 0039). They are omitted from the stored retry receipt, so a
    * replay returns the result without them. Each must be optional in `output`.
@@ -310,6 +341,8 @@ export interface RegisteredAction {
   governanceCategories: readonly GovernanceCategory[];
   allowPolicyGrant: boolean;
   hasCircuitBreaker: boolean;
+  uiPluginCallable: boolean;
+  uiPluginScopeCheck?(grant: UiPluginCapabilityGrant, input: unknown): boolean;
   secretResultFields: readonly string[];
   agent?: AgentPresentation<unknown, unknown>;
   input: z.ZodType;
@@ -429,6 +462,24 @@ export class ActionRegistry {
     const governanceCategories = [...(definition.governanceCategories ?? [])];
     const allowPolicyGrant = definition.allowPolicyGrant === true;
     const hasCircuitBreaker = definition.hasCircuitBreaker === true;
+    const uiPluginCallable = definition.uiPluginCallable === true;
+    if (uiPluginCallable) {
+      if (riskTier === "admin" || riskTier === "external_effect") {
+        throw new Error(
+          `${definition.name}: uiPluginCallable cannot be enabled on ${riskTier} actions`,
+        );
+      }
+      if (secretResultFields.length > 0) {
+        throw new Error(
+          `${definition.name}: uiPluginCallable cannot be enabled on actions with secretResultFields`,
+        );
+      }
+      if (typeof definition.uiPluginScopeCheck !== "function") {
+        throw new Error(
+          `${definition.name}: uiPluginCallable actions must declare an explicit uiPluginScopeCheck`,
+        );
+      }
+    }
     const {
       preValidate,
       prepareOutsideTx,
@@ -438,6 +489,7 @@ export class ActionRegistry {
       approvalPreview,
       bindApprovalInput,
       approvalPolicyFacts,
+      uiPluginScopeCheck,
       ...rest
     } = definition;
     this.#actions.set(definition.name, {
@@ -456,6 +508,15 @@ export class ActionRegistry {
       governanceCategories,
       allowPolicyGrant,
       hasCircuitBreaker,
+      uiPluginCallable,
+      ...(uiPluginScopeCheck
+        ? {
+            uiPluginScopeCheck: (
+              grant: UiPluginCapabilityGrant,
+              input: unknown,
+            ) => uiPluginScopeCheck(grant, definition.input.parse(input)),
+          }
+        : {}),
       secretResultFields,
       authorize: async (input, context) =>
         definition.authorize?.(definition.input.parse(input), context),
@@ -541,6 +602,7 @@ export class ActionRegistry {
       managedAgentCallable: a.managedAgentCallable,
       personalAiCallable: a.personalAiCallable,
       automationCallable: a.automationCallable,
+      uiPluginCallable: a.uiPluginCallable,
       governanceExcluded: a.governanceExcluded,
       governanceCategories: a.governanceCategories,
       allowPolicyGrant: a.allowPolicyGrant,
@@ -580,6 +642,7 @@ export class ActionRegistry {
       agentInvocable: a.agentInvocable,
       personalAiCallable: a.personalAiCallable,
       automationCallable: a.automationCallable,
+      uiPluginCallable: a.uiPluginCallable,
     }));
   }
   async invoke(

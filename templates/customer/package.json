@@ -15,6 +15,7 @@
     "api:snapshot": "tsx scripts/api-snapshot.ts",
     "mcp": "tsx scripts/mcp.ts",
     "create-plugin": "tsx scripts/create-plugin.ts",
+    "ui-plugin": "tsx scripts/ui-plugin.ts",
     "installation": "tsx scripts/installation.ts",
     "backup": "tsx scripts/backup.ts",
     "plugins": "tsx scripts/plugins.ts"

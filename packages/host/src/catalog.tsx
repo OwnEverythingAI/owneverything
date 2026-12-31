@@ -37,6 +37,7 @@ import {
   ExternalAppRotateSecretResult,
   ExternalAppView,
   PLUGIN_API_VERSION,
+  UiPluginSummary,
   WorkspaceAppView,
   buildDemoCustomModules,
   effectiveHttpToolRiskTier,
@@ -873,8 +874,9 @@ export function customModuleCreatedNotice(
 }
 
 export interface CatalogContentProps {
-  workspace: Omit<WorkspaceStatus, "customModules"> & {
+  workspace: Omit<WorkspaceStatus, "customModules" | "uiPlugins"> & {
     customModules?: WorkspaceStatus["customModules"] | undefined;
+    uiPlugins?: WorkspaceStatus["uiPlugins"] | undefined;
   };
   modules?: readonly WebModule[] | undefined;
   actions?: ActionClient | undefined;
@@ -913,6 +915,7 @@ export function CatalogContent({
   const [customModules, setCustomModules] = useState<CustomModuleView[]>(() =>
     actions ? [] : buildDemoCustomModules().modules,
   );
+  const [uiPlugins, setUiPlugins] = useState<UiPluginSummary[]>([]);
   const [builderOpen, setBuilderOpen] = useState(false);
   // Null until the first list answers; a refresh keeps the last answer.
   const [externalAppsSupported, setExternalAppsSupported] = useState<
@@ -1081,12 +1084,19 @@ export function CatalogContent({
             .execute("workspace.customModule.list", { includeDisabled: true })
             .catch(() => null)
         : Promise.resolve(null),
+      actions.permissions.includes("member:read")
+        ? actions
+            .execute("workspace.uiPlugin.list", { includeDisabled: true })
+            .catch(() => null)
+        : Promise.resolve(null),
     ])
-      .then(([value, extValue, customValue]) => {
+      .then(([value, extValue, customValue, uiPluginValue]) => {
         if (token !== epoch.current) return;
         setApps(z.array(WorkspaceAppView).parse(value));
         const parsedCustom = z.array(CustomModuleView).safeParse(customValue);
         setCustomModules(parsedCustom.success ? parsedCustom.data : []);
+        const parsedUi = z.array(UiPluginSummary).safeParse(uiPluginValue);
+        setUiPlugins(parsedUi.success ? parsedUi.data : []);
         const parsedExt = ExternalAppCatalogState.safeParse(extValue);
         if (parsedExt.success) {
           setExternalAppsSupported(parsedExt.data.supported);
@@ -2464,6 +2474,100 @@ export function CatalogContent({
             </div>
             <ul className="catalog-grid">
               {customModules.slice(0, 3).map(renderCustomModuleCard)}
+            </ul>
+          </section>
+        )}
+
+        {view === "all" && !searched && uiPlugins.length > 0 && (
+          <section
+            className="catalog-custom-shelf"
+            aria-label="Workspace UI plugins"
+          >
+            <div className="catalog-shelf-head">
+              <h2>Runtime UI plugins</h2>
+            </div>
+            <ul className="catalog-grid">
+              {uiPlugins.map((plugin) => {
+                const PluginIcon = iconForCustomModule(plugin.icon);
+                return (
+                  <li key={plugin.id} className="catalog-card">
+                    <div className="catalog-card-top">
+                      <span className="catalog-card-icon">
+                        <PluginIcon size={18} aria-hidden="true" />
+                      </span>
+                      <div className="catalog-card-head">
+                        <h3>{plugin.name}</h3>
+                        <span className="catalog-pill">
+                          {plugin.latestDraftRevisionNumber
+                            ? `Draft #${plugin.latestDraftRevisionNumber} pending`
+                            : plugin.enabled
+                              ? `Live · rev #${plugin.activeRevisionNumber ?? 1}`
+                              : "Disabled"}
+                        </span>
+                      </div>
+                    </div>
+                    {plugin.description && (
+                      <p className="catalog-card-desc">{plugin.description}</p>
+                    )}
+                    <div className="catalog-card-actions">
+                      <a
+                        className="button-link quiet"
+                        href={`/ui/${encodeURIComponent(plugin.slug)}`}
+                      >
+                        {plugin.latestDraftRevisionNumber
+                          ? "Review & Approve"
+                          : "Open"}
+                      </a>
+                      {canManage && (
+                        <a
+                          className="button-link quiet"
+                          href={`/ui/${encodeURIComponent(plugin.slug)}?manage=1`}
+                        >
+                          Manage
+                        </a>
+                      )}
+                      {canManage && plugin.activeRevisionId && actions && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          onClick={async () => {
+                            try {
+                              await actions.execute(
+                                "workspace.uiPlugin.setEnabled",
+                                {
+                                  pluginId: plugin.id,
+                                  enabled: !plugin.enabled,
+                                  expectedVersion: plugin.version,
+                                },
+                                `catalog-ui-plugin-toggle:${plugin.id}:${Date.now()}`,
+                              );
+                              const refreshed = await actions.execute(
+                                "workspace.uiPlugin.list",
+                                { includeDisabled: true },
+                              );
+                              const parsedUi = z
+                                .array(UiPluginSummary)
+                                .safeParse(refreshed);
+                              if (parsedUi.success) {
+                                setUiPlugins(parsedUi.data);
+                              }
+                              await onInvalidate?.();
+                            } catch (err) {
+                              setError(
+                                err instanceof Error
+                                  ? err.message
+                                  : "Unable to toggle UI plugin",
+                              );
+                            }
+                          }}
+                        >
+                          {plugin.enabled ? "Disable" : "Enable"}
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           </section>
         )}

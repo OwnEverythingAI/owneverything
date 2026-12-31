@@ -38,6 +38,29 @@ export async function resetAuthTestState(
         ),
       );
     await connection.db
+      .update(coreSchema.workspaceUiPlugins)
+      .set({ activeRevisionId: null })
+      .where(eq(coreSchema.workspaceUiPlugins.organizationId, fixture.organizationId));
+    await connection.db
+      .delete(coreSchema.workspaceUiPlugins)
+      .where(eq(coreSchema.workspaceUiPlugins.organizationId, fixture.organizationId));
+    await connection.db
+      .delete(coreSchema.workspaceUiPluginRevisionEvents)
+      .where(
+        eq(
+          coreSchema.workspaceUiPluginRevisionEvents.organizationId,
+          fixture.organizationId,
+        ),
+      );
+    await connection.db
+      .delete(coreSchema.workspaceCustomModules)
+      .where(
+        eq(
+          coreSchema.workspaceCustomModules.organizationId,
+          fixture.organizationId,
+        ),
+      );
+    await connection.db
       .delete(coreSchema.workspaceApprovals)
       .where(eq(coreSchema.workspaceApprovals.organizationId, fixture.organizationId));
     await connection.db

@@ -10,6 +10,11 @@
     "build:sidecar": "esbuild sidecar/index.ts sidecar/store/sqlite-worker.ts --bundle --platform=node --target=node22 --format=esm --outdir=dist-sidecar --out-extension:.js=.mjs --entry-names=[name] --banner:js=\"import { createRequire as __oeCreateRequire } from 'node:module'; const require = __oeCreateRequire(import.meta.url);\"",
     "build:local-web": "pnpm --filter @owneverything/web build && node ../web/scripts/build-migrate.mjs && node -e \"import('node:fs').then(fs => { fs.rmSync('dist-local-web', { recursive: true, force: true }); fs.mkdirSync('dist-local-web', { recursive: true }); fs.cpSync('../web/.output', 'dist-local-web/.output', { recursive: true, dereference: true }); fs.cpSync('../web/.output-migrate', 'dist-local-web/.output-migrate', { recursive: true, dereference: true }); })\"",
     "fetch:node": "node scripts/fetch-node-runtime.mjs",
+    "fetch:postgres": "node scripts/fetch-postgres-17.mjs",
+    "prepare:bundle": "node scripts/prepare-release-bundle.mjs",
+    "sign:macos": "node scripts/sign-macos-app.mjs",
+    "audit:macos": "node scripts/audit-macos-app.mjs",
+    "tauri": "tauri",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --import tsx --test 'sidecar/**/*.test.ts' 'src/**/*.test.ts' 'src/**/*.test.tsx' 'scripts/*.test.mjs'"
   },
@@ -23,6 +28,7 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
     "@types/node": "^24.0.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",

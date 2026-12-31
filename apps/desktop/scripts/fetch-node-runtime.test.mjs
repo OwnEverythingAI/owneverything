@@ -208,11 +208,12 @@ test("fetchAndInstallNode extracts bin/node to node-<target>, sets 0755, and ver
     assert.ok(addr && typeof addr === "object");
 
     try {
+      const canExecShellStub = process.platform !== "win32";
       const result = await fetchAndInstallNode({
         target: hostTarget,
         outputDir,
         manifest: customManifest,
-        verifyHostBinary: true,
+        verifyHostBinary: canExecShellStub,
         fetcher: (url) => {
           const pathname = url.endsWith("SHASUMS256.txt")
             ? "/SHASUMS256.txt"
@@ -222,7 +223,9 @@ test("fetchAndInstallNode extracts bin/node to node-<target>, sets 0755, and ver
       });
 
       assert.equal(result.installed, true, result.missing.join(", "));
-      assert.equal(result.version, NODE_VERSION);
+      if (canExecShellStub) {
+        assert.equal(result.version, NODE_VERSION);
+      }
       assert.equal(fs.existsSync(path.join(outputDir, ".gitkeep")), true);
 
       const expectedBinary = path.join(outputDir, `node-${hostTarget}`);
@@ -236,10 +239,12 @@ test("fetchAndInstallNode extracts bin/node to node-<target>, sets 0755, and ver
         outputDir,
         target: hostTarget,
         manifest: customManifest,
-        verifyExecutable: true,
+        verifyExecutable: canExecShellStub,
       });
       assert.equal(inspected.installed, true);
-      assert.equal(inspected.version, NODE_VERSION);
+      if (canExecShellStub) {
+        assert.equal(inspected.version, NODE_VERSION);
+      }
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
@@ -283,31 +288,32 @@ test("CLI --check --require-installed rejects absent or wrong-version binary and
     assert.equal(wrongVerCode, 1);
 
     // Exact NODE_VERSION + working node:sqlite passes --check --require-installed
-    await fsp.writeFile(
-      binPath,
-      `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${NODE_VERSION}"; exit 0; fi\nexec "${process.execPath}" "$@"\n`,
-    );
+    // (POSIX shell stub test; on Windows, Node binary execution is verified against the real fetched node.exe in CI).
     if (process.platform !== "win32") {
+      await fsp.writeFile(
+        binPath,
+        `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${NODE_VERSION}"; exit 0; fi\nexec "${process.execPath}" "$@"\n`,
+      );
       await fsp.chmod(binPath, 0o755);
-    }
 
-    const out = execFileSync(
-      process.execPath,
-      [
-        SCRIPT_PATH,
-        "--check",
-        "--require-installed",
-        "--json",
-        "--output-dir",
-        tmpDir,
-      ],
-      { encoding: "utf8" },
-    );
-    const report = JSON.parse(out);
-    assert.equal(report.ok, true);
-    assert.equal(report.installed, true);
-    assert.equal(report.target, hostTarget);
-    assert.equal(report.verifiedVersion, NODE_VERSION);
+      const out = execFileSync(
+        process.execPath,
+        [
+          SCRIPT_PATH,
+          "--check",
+          "--require-installed",
+          "--json",
+          "--output-dir",
+          tmpDir,
+        ],
+        { encoding: "utf8" },
+      );
+      const report = JSON.parse(out);
+      assert.equal(report.ok, true);
+      assert.equal(report.installed, true);
+      assert.equal(report.target, hostTarget);
+      assert.equal(report.verifiedVersion, NODE_VERSION);
+    }
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

@@ -729,6 +729,11 @@ rl.on("line", (line) => {
         }
       }) + "\\n");
     } else if (msg.id === 2) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: "gem-s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Read inside ok." } } }
+      }) + "\\n");
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } }) + "\\n");
     }
     return;
@@ -1333,6 +1338,11 @@ rl.on("line", (line) => {
         }
       }) + "\\n");
     } else if (msg.id === 2) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: "agy-git-s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Git paths were denied." } } }
+      }) + "\\n");
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } }) + "\\n");
     }
     return;
@@ -1623,6 +1633,11 @@ rl.on("line", (line) => {
         }
       }) + "\\n");
     } else if (msg.id === 14) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: "agy-s2", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Turn 1 done." } } }
+      }) + "\\n");
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: globalThis.lastPromptId, result: { stopReason: "end_turn" } }) + "\\n");
     } else if (msg.id === 20) {
       // execute still prompts in accept-edits
@@ -2841,6 +2856,11 @@ rl.on("line", (line) => {
     } else if (msg.id === 2) {
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: "gem-m3b", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Ref read ok." } } }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
         id: promptId,
         result: { stopReason: "end_turn" }
       }) + "\\n");
@@ -3136,5 +3156,655 @@ rl.on("line", (line) => {
         err instanceof Error &&
         (err as { code?: string }).code === "MULTI_ROOT_REQUIRES_WORKTREE",
     );
+  });
+
+  it("forwards _meta.antigravity.systemPrompt.append when advertised and auto-recovers once when agy ends empty after a denied tool call (ADR 0106)", async () => {
+    const base = makeTempDir("oe-agy-recovery-");
+    const binDir = path.join(base, "bin");
+    const appDataDir = path.join(base, "appdata");
+    const scratchCwd = path.join(base, "scratch");
+    const capturePath = path.join(base, "capture.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(appDataDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    const recoveryScript = `
+      const capturePath = ${JSON.stringify(capturePath)};
+      const state = { newSessionMeta: null, prompts: [], permResults: [] };
+      const save = () => fs.writeFileSync(capturePath, JSON.stringify(state));
+      let activePromptId = null;
+      let promptCount = 0;
+
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && !msg.method) {
+          state.permResults.push(msg.result);
+          save();
+          // Simulate agy 1.6.6: emit tool_call_update failed + immediately end_turn with zero text!
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "agy-rec-1",
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc-ls",
+                status: "failed",
+                rawOutput: "permission check failed for command ls -la: user denied permission to run command"
+              }
+            }
+          }) + "\\n");
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: activePromptId,
+            result: { stopReason: "end_turn" }
+          }) + "\\n");
+          return;
+        }
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: {
+                loadSession: true,
+                _meta: { antigravity: { systemPrompt: { append: true } } }
+              },
+              agentInfo: { name: "agy", version: "1.6.6-mock" }
+            }
+          }) + "\\n");
+        } else if (msg.method === "session/new") {
+          state.newSessionMeta = msg.params._meta || null;
+          save();
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "agy-rec-1" }
+          }) + "\\n");
+        } else if (msg.method === "session/prompt") {
+          promptCount += 1;
+          activePromptId = msg.id;
+          const promptText = (msg.params.prompt || []).map((b) => b.text || "").join(" ");
+          state.prompts.push(promptText);
+          save();
+
+          if (promptCount === 1) {
+            // Reasoning chunk + blocked run_command
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "agy-rec-1",
+                update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Checking status..." } }
+              }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "agy-rec-1",
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-ls",
+                  title: "ls -la",
+                  kind: "execute",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "ls -la" }
+                }
+              }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: 500,
+              method: "session/request_permission",
+              params: {
+                sessionId: "agy-rec-1",
+                toolCall: { toolCallId: "tc-ls", kind: "execute", title: "ls -la", rawInput: { CommandLine: "ls -la" } },
+                options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+              }
+            }) + "\\n");
+          } else if (promptCount === 2) {
+            // Automatic recovery prompt succeeds with an actual answer!
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "agy-rec-1",
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Recovered workspace status report from MCP." } }
+              }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { stopReason: "end_turn" }
+            }) + "\\n");
+          } else if (promptCount === 3) {
+            // Turn 2: first attempt denied -> empty end_turn
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "agy-rec-1",
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-ls-2",
+                  title: "ls -la",
+                  kind: "execute",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "ls -la" }
+                }
+              }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "agy-rec-1",
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc-ls-2",
+                  status: "failed",
+                  rawOutput: "user denied permission to run command"
+                }
+              }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { stopReason: "end_turn" }
+            }) + "\\n");
+          } else {
+            // Turn 2 recovery attempt ALSO ends empty -> driver must fail explicitly without looping!
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { stopReason: "end_turn" }
+            }) + "\\n");
+          }
+        }
+      });
+    `;
+
+    writeMockAgyBinary(binDir, recoveryScript, { name: "agy", versionOutput: "1.6.6" });
+    const driver = new GeminiAcpDriver({ kind: "agy" });
+    const events: DriverSessionEvent[] = [];
+
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-agy-recovery",
+        threadId: "th-agy-recovery",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        systemPromptAppend: "[Business Data Mode]\nUse owneverything MCP tools.\n[/Business Data Mode]",
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      (ev) => events.push(ev),
+    );
+
+    try {
+      // Turn 1: denied ls -la -> empty end_turn -> auto-continues once -> completes with answer!
+      await handle.sendTurn({
+        turnId: "turn-rec-1",
+        prompt: "What can you see about how the workspace has been running?",
+        executionPolicy: {
+          capabilityProfile: "business",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "turn-rec-1"),
+      );
+      const completed1 = events.find(
+        (e): e is Extract<DriverSessionEvent, { type: "turn_completed" }> =>
+          e.type === "turn_completed" && e.turnId === "turn-rec-1",
+      );
+      assert.equal(completed1?.finalText, "Recovered workspace status report from MCP.");
+
+      // Turn 2: denied ls -la -> recovery also returns empty -> emits turn_failed cleanly (no infinite loop!)
+      await handle.sendTurn({
+        turnId: "turn-rec-2",
+        prompt: "Second turn still empty after retry",
+        executionPolicy: {
+          capabilityProfile: "business",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_failed" && e.turnId === "turn-rec-2"),
+      );
+      const failed2 = events.find(
+        (e): e is Extract<DriverSessionEvent, { type: "turn_failed" }> =>
+          e.type === "turn_failed" && e.turnId === "turn-rec-2",
+      );
+      assert.equal(failed2?.errorCode, "POLICY_DENIED");
+      assert.ok(failed2?.errorMessage.includes("ls -la"));
+      assert.ok(failed2?.errorMessage.includes("business"));
+
+      const captured = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+        newSessionMeta: { antigravity?: { systemPrompt?: { append?: string } } } | null;
+        prompts: string[];
+      };
+      assert.equal(
+        captured.newSessionMeta?.antigravity?.systemPrompt?.append,
+        "[Business Data Mode]\nUse owneverything MCP tools.\n[/Business Data Mode]",
+      );
+      assert.equal(captured.prompts.length, 4);
+      assert.ok(captured.prompts[1]!.includes("ls -la"));
+      assert.ok(captured.prompts[1]!.includes("owneverything MCP tools"));
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("never auto-continues after user interrupt or explicit human denial, and recovers even with pre-denial text and missing tool_call_update (ADR 0106)", async () => {
+    const base = makeTempDir("oe-agy-edge-recovery-");
+    const binDir = path.join(base, "bin");
+    const appDataDir = path.join(base, "appdata");
+    const grantedDir = path.join(base, "repo");
+    const capturePath = path.join(base, "capture.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(appDataDir, { recursive: true });
+    fs.mkdirSync(grantedDir, { recursive: true });
+
+    const edgeScript = `
+      const capturePath = ${JSON.stringify(capturePath)};
+      const state = { prompts: [], cancels: 0 };
+      const save = () => fs.writeFileSync(capturePath, JSON.stringify(state));
+      let activePromptId = null;
+      let mode = null;
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && !msg.method) {
+          if (mode === "interrupt_race") {
+            // Delay slightly so interrupt() arrives while prompt is finishing with end_turn
+            setTimeout(() => {
+              process.stdout.write(JSON.stringify({
+                jsonrpc: "2.0",
+                id: activePromptId,
+                result: { stopReason: "end_turn" }
+              }) + "\\n");
+            }, 80);
+          } else if (mode === "human_deny") {
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "agy-edge-1",
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc-human-1",
+                  status: "failed",
+                  rawOutput: "user denied permission"
+                }
+              }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: activePromptId,
+              result: { stopReason: "end_turn" }
+            }) + "\\n");
+          } else if (mode === "prefill_no_update") {
+            // Omit tool_call_update entirely and return end_turn after pre-denial text!
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: activePromptId,
+              result: { stopReason: "end_turn" }
+            }) + "\\n");
+          }
+          return;
+        }
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: 1, agentCapabilities: { loadSession: true } }
+          }) + "\\n");
+        } else if (msg.method === "session/new") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "agy-edge-1" }
+          }) + "\\n");
+        } else if (msg.method === "session/cancel") {
+          state.cancels += 1;
+          save();
+        } else if (msg.method === "session/prompt") {
+          activePromptId = msg.id;
+          const text = (msg.params.prompt || []).map((b) => b.text || "").join("\\n");
+          state.prompts.push(text);
+          save();
+          if (text === "INTERRUPT_RACE") {
+            mode = "interrupt_race";
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: 700,
+              method: "session/request_permission",
+              params: {
+                sessionId: "agy-edge-1",
+                toolCall: { toolCallId: "tc-race", kind: "execute", title: "ls -la" },
+                options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+              }
+            }) + "\\n");
+          } else if (text === "HUMAN_DENY") {
+            mode = "human_deny";
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "agy-edge-1",
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-human-1",
+                  title: "rm -rf build",
+                  kind: "execute",
+                  status: "in_progress"
+                }
+              }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: 701,
+              method: "session/request_permission",
+              params: {
+                sessionId: "agy-edge-1",
+                toolCall: { toolCallId: "tc-human-1", kind: "execute", title: "rm -rf build" },
+                options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+              }
+            }) + "\\n");
+          } else if (text === "PREFILL_NO_UPDATE") {
+            mode = "prefill_no_update";
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "agy-edge-1",
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me check..." } }
+              }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: 702,
+              method: "session/request_permission",
+              params: {
+                sessionId: "agy-edge-1",
+                toolCall: { toolCallId: "tc-pre", kind: "execute", title: "ls -la" },
+                options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+              }
+            }) + "\\n");
+          } else {
+            // Auto-continuation after PREFILL_NO_UPDATE
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "agy-edge-1",
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " Here is the MCP answer." } }
+              }
+            }) + "\\n");
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: activePromptId,
+              result: { stopReason: "end_turn" }
+            }) + "\\n");
+          }
+        }
+      });
+    `;
+
+    writeMockAgyBinary(binDir, edgeScript, { name: "agy", versionOutput: "1.6.6" });
+    const driver = new GeminiAcpDriver({ kind: "agy" });
+
+    // 1. Interrupt racing with empty end_turn in business mode -> turn_interrupted, NO second prompt
+    const bizEvents: DriverSessionEvent[] = [];
+    const bizHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-edge-biz",
+        threadId: "th-edge-biz",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: grantedDir,
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      (ev) => bizEvents.push(ev),
+    );
+    try {
+      await bizHandle.sendTurn({
+        turnId: "t-race",
+        prompt: "INTERRUPT_RACE",
+        executionPolicy: {
+          capabilityProfile: "business",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      await bizHandle.interrupt();
+      await waitUntil(() =>
+        bizEvents.some((e) => e.type === "turn_interrupted" && e.turnId === "t-race"),
+      );
+      const afterRace = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+        prompts: string[];
+      };
+      assert.equal(afterRace.prompts.length, 1);
+
+      // 2. Pre-denial text + missing tool_call_update in business mode STILL triggers recovery
+      await bizHandle.sendTurn({
+        turnId: "t-prefill",
+        prompt: "PREFILL_NO_UPDATE",
+        executionPolicy: {
+          capabilityProfile: "business",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        bizEvents.some((e) => e.type === "turn_completed" && e.turnId === "t-prefill"),
+      );
+      const completedPrefill = bizEvents.find(
+        (e): e is Extract<DriverSessionEvent, { type: "turn_completed" }> =>
+          e.type === "turn_completed" && e.turnId === "t-prefill",
+      );
+      assert.ok(completedPrefill?.finalText?.includes("Here is the MCP answer."));
+    } finally {
+      await bizHandle.close();
+    }
+
+    // 3. Explicit human denial in code-execution (standard) does NOT auto-continue
+    const codeEvents: DriverSessionEvent[] = [];
+    const codeHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-edge-code",
+        threadId: "th-edge-code",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        cwd: grantedDir,
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      (ev) => {
+        codeEvents.push(ev);
+        if (ev.type === "interaction_requested") {
+          void codeHandle.resolveInteraction(ev.interactionId, {
+            decision: "reject",
+          });
+        }
+      },
+    );
+    try {
+      await codeHandle.sendTurn({
+        turnId: "t-human-deny",
+        prompt: "HUMAN_DENY",
+        executionPolicy: {
+          capabilityProfile: "code-execution",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        codeEvents.some(
+          (e) => e.type === "turn_completed" && e.turnId === "t-human-deny",
+        ),
+      );
+      const afterHumanDeny = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+        prompts: string[];
+      };
+      // Only the single original HUMAN_DENY prompt (no bogus policy continuation)
+      assert.deepEqual(afterHumanDeny.prompts, ["HUMAN_DENY"]);
+    } finally {
+      await codeHandle.close();
+    }
+
+    // 4. agy folder-read policy denial without tool_call_update still triggers recovery
+    const roEvents: DriverSessionEvent[] = [];
+    const roHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-edge-ro",
+        threadId: "th-edge-ro",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        cwd: grantedDir,
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      (ev) => roEvents.push(ev),
+    );
+    try {
+      await roHandle.sendTurn({
+        turnId: "t-ro-prefill",
+        prompt: "PREFILL_NO_UPDATE",
+        executionPolicy: {
+          capabilityProfile: "folder-read",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        roEvents.some(
+          (e) => e.type === "turn_completed" && e.turnId === "t-ro-prefill",
+        ),
+      );
+      const roCompleted = roEvents.find(
+        (e): e is Extract<DriverSessionEvent, { type: "turn_completed" }> =>
+          e.type === "turn_completed" && e.turnId === "t-ro-prefill",
+      );
+      assert.ok(roCompleted?.finalText?.includes("Here is the MCP answer."));
+    } finally {
+      await roHandle.close();
+    }
+
+    // 5. Permission-only policy denial on agy folder-write (and abort signal before driver.interrupt())
+    const fwEvents: DriverSessionEvent[] = [];
+    const fwHandle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-edge-fw",
+        threadId: "th-edge-fw",
+        capabilityProfile: "folder-write",
+        environmentKind: "granted-folder",
+        cwd: grantedDir,
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      (ev) => fwEvents.push(ev),
+    );
+    try {
+      await fwHandle.sendTurn({
+        turnId: "t-fw-prefill",
+        prompt: "PREFILL_NO_UPDATE",
+        executionPolicy: {
+          capabilityProfile: "folder-write",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        fwEvents.some(
+          (e) => e.type === "turn_completed" && e.turnId === "t-fw-prefill",
+        ),
+      );
+      const fwCompleted = fwEvents.find(
+        (e): e is Extract<DriverSessionEvent, { type: "turn_completed" }> =>
+          e.type === "turn_completed" && e.turnId === "t-fw-prefill",
+      );
+      assert.ok(fwCompleted?.finalText?.includes("Here is the MCP answer."));
+
+      // Synchronous AbortSignal aborts empty end_turn recovery BEFORE handle.interrupt() is even called
+      const ac = new AbortController();
+      await fwHandle.sendTurn({
+        turnId: "t-fw-sig",
+        prompt: "INTERRUPT_RACE",
+        signal: ac.signal,
+        executionPolicy: {
+          capabilityProfile: "folder-write",
+          localApprovalMode: "standard",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      ac.abort();
+      await waitUntil(() =>
+        fwEvents.some(
+          (e) => e.type === "turn_interrupted" && e.turnId === "t-fw-sig",
+        ),
+      );
+    } finally {
+      await fwHandle.close();
+    }
   });
 });

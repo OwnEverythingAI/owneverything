@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
+  AskAi,
+  AskAiProvider,
   applyFilterRules,
   avatarInitials,
   avatarTint,
@@ -210,4 +214,59 @@ test("avatarTint is stable, case-insensitive and within the tint range", () => {
     const tint = avatarTint(name);
     assert.ok(Number.isInteger(tint) && tint >= 0 && tint < 6);
   }
+});
+
+test("AskAi renders Start a thread inside Desktop Thread mode and Copy prompt in standalone browser mode", () => {
+  const browserHtml = renderToStaticMarkup(
+    createElement(AskAiProvider, {
+      connection: { connected: true, href: "/agents?tab=mcp" },
+      children: createElement(AskAi, {
+        title: "Ask your AI to add them",
+        description: "Describe the deals or paste a list.",
+        label: "What should it add?",
+        placeholder: "Describe them in your own words",
+        examples: ["Add a $20,000 deal for Northwind Logistics."],
+        prompt: (req) => `Prompt: ${req || "ask"}`,
+      }),
+    }),
+  );
+  assert.match(browserHtml, /Copy prompt/);
+  assert.match(browserHtml, /Your AI is connected to this workspace\./);
+  assert.match(browserHtml, /Show the prompt/);
+  assert.doesNotMatch(browserHtml, /Start a thread/);
+
+  const desktopHtml = renderToStaticMarkup(
+    createElement(AskAiProvider, {
+      connection: undefined,
+      startThread: () => {},
+      children: createElement(AskAi, {
+        title: "Ask your AI to add them",
+        description: "Describe the deals or paste a list.",
+        label: "What should it add?",
+        placeholder: "Describe them in your own words",
+        examples: ["Add a $20,000 deal for Northwind Logistics."],
+        prompt: (req) => `Prompt: ${req || "ask"}`,
+      }),
+    }),
+  );
+  assert.match(desktopHtml, /Start a thread/);
+  assert.match(desktopHtml, /Opens a new thread in this workspace\./);
+  assert.doesNotMatch(desktopHtml, /Copy prompt/);
+  assert.doesNotMatch(desktopHtml, /Show the prompt/);
+  assert.doesNotMatch(desktopHtml, /Your AI is connected/);
+
+  const desktopCompactHtml = renderToStaticMarkup(
+    createElement(AskAiProvider, {
+      connection: undefined,
+      startThread: () => {},
+      children: createElement(AskAi, {
+        title: "Ask your AI to add it",
+        label: "What should it add?",
+        compact: true,
+        prompt: (req) => `Prompt: ${req || "ask"}`,
+      }),
+    }),
+  );
+  assert.match(desktopCompactHtml, /Start a thread/);
+  assert.doesNotMatch(desktopCompactHtml, /Copy prompt/);
 });

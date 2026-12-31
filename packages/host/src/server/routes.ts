@@ -10,6 +10,11 @@ import { handleSetup } from "./setup.ts";
 import { handleSlackInteraction } from "./slack-interactions.ts";
 import { handleSuppressionReconcile } from "./suppressions.ts";
 import { handleTick } from "./tick.ts";
+import {
+  handleUiPluginAction,
+  handleUiPluginFrame,
+  handleUiPluginNotFound,
+} from "./ui-plugins.ts";
 import { handlePublicUnsubscribe } from "./unsubscribe.ts";
 
 type Handler = (context: { request: Request }) => Promise<Response>;
@@ -130,6 +135,40 @@ const authHandler: Handler = async ({ request }) => {
 export const authHandlers: { GET: Handler; POST: Handler } = {
   GET: authHandler,
   POST: authHandler,
+};
+
+export const uiPluginFrameHandlers: {
+  GET: (context: {
+    request: Request;
+    params: { pluginId: string; revisionId: string };
+  }) => Promise<Response>;
+} = {
+  GET: ({ request, params }) =>
+    handleUiPluginFrame(request, getWorkspace(), params),
+};
+
+export const uiPluginActionHandlers: {
+  POST: (context: {
+    request: Request;
+    params: { pluginId: string };
+  }) => Promise<Response>;
+} = {
+  POST: ({ request, params }) =>
+    handleUiPluginAction(request, getWorkspace(), params),
+};
+
+export const uiPluginNotFoundHandlers: {
+  GET: () => Response;
+  POST: () => Response;
+  PUT: () => Response;
+  DELETE: () => Response;
+  HEAD: () => Response;
+} = {
+  GET: handleUiPluginNotFound,
+  POST: handleUiPluginNotFound,
+  PUT: handleUiPluginNotFound,
+  DELETE: handleUiPluginNotFound,
+  HEAD: handleUiPluginNotFound,
 };
 
 export { liveEventHandlers };

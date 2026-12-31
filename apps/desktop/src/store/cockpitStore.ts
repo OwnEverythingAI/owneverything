@@ -1936,16 +1936,14 @@ export function createCockpitStore(
     return thread.providerId ?? null;
   };
 
+  // Preserve ADR 0099 startup hygiene: discover only the active provider (first)
+  // and non-CLI providers (e.g. BYOK) on boot; inactive CLIs display persisted
+  // snapshots immediately and refresh lazily on tab preview or selection.
   const resolveStartupProviderDiscoveryIds = (
     snapshot: CockpitState,
     wsId: string | null,
   ): string[] => {
-    const targets = new Set<string>();
-    for (const id of snapshot.providerOrder) {
-      if (!LAZY_CLI_PROVIDER_IDS.has(id)) {
-        targets.add(id);
-      }
-    }
+    const targets: string[] = [];
     const activeTid = wsId ? snapshot.activeThreadIdByWorkspace[wsId] : null;
     const activeThread = activeTid ? snapshot.threadsById[activeTid] : undefined;
     const activeProvider =
@@ -1957,29 +1955,141 @@ export function createCockpitStore(
       (wsId ? snapshot.defaultsByWorkspace[wsId]?.providerId : undefined) ??
       snapshot.providerOrder[0];
     if (activeProvider && snapshot.providersById[activeProvider]) {
-      targets.add(activeProvider);
+      targets.push(activeProvider);
     }
-    return Array.from(targets);
+    for (const id of snapshot.providerOrder) {
+      if (!LAZY_CLI_PROVIDER_IDS.has(id) && !targets.includes(id)) {
+        targets.push(id);
+      }
+    }
+    return targets;
   };
 
-  const inFlightLazyCatalog = new Set<string>();
-  const scheduleLazyProviderCatalog = (
+  const sameJsonValue = (a: unknown, b: unknown): boolean => {
+    if (a === b) return true;
+    if (a === undefined || b === undefined) return false;
+    return JSON.stringify(a) === JSON.stringify(b);
+  };
+
+  const fetchProviderCatalog = async (
+    providerId?: string,
+    forceRefresh?: boolean,
+  ): Promise<void> => {
+    if (!transport.isTauri()) return;
+    const reqSeq = ++nextCatalogSeq;
+    const res = await transport.threadRpc<{
+      readonly catalogs: Readonly<
+        Record<string, ProviderModelDiscoveryEntry>
+      >;
+      readonly providers?: readonly DriverCapabilities[];
+    }>("provider.listModels", {
+      ...(providerId !== undefined ? { providerId } : {}),
+      ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+    });
+    if (!providerId && reqSeq < appliedAllCatalogSeq) return;
+    if (providerId && !canApplyProviderCatalog(providerId, reqSeq)) {
+      return;
+    }
+    setState((prev) => {
+      let providersChanged = false;
+      let orderChanged = false;
+      let catalogsChanged = false;
+      let healthChanged = false;
+
+      let nextProvidersById: Record<string, DriverCapabilities> | null = null;
+      let nextOrder: string[] | null = null;
+      let nextCatalogs: Record<string, ProviderModelDiscoveryEntry> | null =
+        null;
+      let nextHealth: Record<string, DriverHealth> | null = null;
+
+      for (const p of res.providers ?? []) {
+        if (
+          canApplyProviderCatalog(p.id, reqSeq) &&
+          !sameJsonValue(prev.providersById[p.id], p)
+        ) {
+          if (!nextProvidersById) {
+            nextProvidersById = { ...prev.providersById };
+            providersChanged = true;
+          }
+          nextProvidersById[p.id] = p;
+        }
+        const currentOrder = nextOrder ?? prev.providerOrder;
+        if (!currentOrder.includes(p.id)) {
+          if (!nextOrder) {
+            nextOrder = [...prev.providerOrder];
+            orderChanged = true;
+          }
+          nextOrder.push(p.id);
+        }
+      }
+      for (const [id, entry] of Object.entries(res.catalogs ?? {})) {
+        if (canApplyProviderCatalog(id, reqSeq)) {
+          if (!sameJsonValue(prev.providerCatalogs[id], entry)) {
+            if (!nextCatalogs) {
+              nextCatalogs = { ...prev.providerCatalogs };
+              catalogsChanged = true;
+            }
+            nextCatalogs[id] = entry;
+          }
+          if (
+            entry.health &&
+            !sameJsonValue(prev.providerHealthById[id], entry.health)
+          ) {
+            if (!nextHealth) {
+              nextHealth = { ...prev.providerHealthById };
+              healthChanged = true;
+            }
+            nextHealth[id] = entry.health;
+          }
+        }
+      }
+      if (
+        !providersChanged &&
+        !orderChanged &&
+        !catalogsChanged &&
+        !healthChanged
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        ...(nextCatalogs ? { providerCatalogs: nextCatalogs } : {}),
+        ...(nextProvidersById ? { providersById: nextProvidersById } : {}),
+        ...(nextOrder ? { providerOrder: nextOrder } : {}),
+        ...(nextHealth ? { providerHealthById: nextHealth } : {}),
+      };
+    });
+    markCatalogApplied(providerId, reqSeq);
+  };
+
+  // The sidecar owns catalog freshness. Bound concurrent CLI launches, keep
+  // background/preview refreshes out of Settings' manual refresh busy state,
+  // and let the visible tab jump ahead of queued providers.
+  const pendingCatalogs: string[] = [];
+  const runningCatalogs = new Set<string>();
+  const drainCatalogQueue = (): void => {
+    while (runningCatalogs.size < 2 && pendingCatalogs.length) {
+      const id = pendingCatalogs.shift()!;
+      runningCatalogs.add(id);
+      void fetchProviderCatalog(id)
+        .catch(() => {})
+        .finally(() => {
+          runningCatalogs.delete(id);
+          drainCatalogQueue();
+        });
+    }
+  };
+
+  const scheduleProviderCatalog = (
     providerId: string | null | undefined,
   ): void => {
-    if (!transport.isTauri()) return;
     const id = providerId?.trim();
-    if (!id) return;
-    if (!state.providersById[id]) return;
-    const existing = state.providerCatalogs[id];
-    if (existing && !existing.stale) return;
-    if (inFlightLazyCatalog.has(id)) return;
-    inFlightLazyCatalog.add(id);
-    void actions
-      .refreshProviderCatalog(id)
-      .catch(() => {})
-      .finally(() => {
-        inFlightLazyCatalog.delete(id);
-      });
+    if (!transport.isTauri() || !id || !state.providersById[id]) return;
+    if (runningCatalogs.has(id)) return;
+    const queued = pendingCatalogs.indexOf(id);
+    if (queued >= 0) pendingCatalogs.splice(queued, 1);
+    pendingCatalogs.unshift(id);
+    drainCatalogQueue();
   };
 
   const applySnapshotToState = (
@@ -3104,6 +3214,7 @@ export function createCockpitStore(
   };
 
   const actions = {
+    previewProviderCatalog: scheduleProviderCatalog,
     subscribe(listener: () => void): () => void {
       listeners.add(listener);
       return () => {
@@ -3433,11 +3544,13 @@ export function createCockpitStore(
           await actions.refreshOperationalLists();
         }
         await actions.refreshApprovalsAcrossWorkspaces().catch(() => {});
-        // Lazily discover only non-CLI providers and the active provider on boot
-        // so inactive external CLIs (e.g. agy while on Codex) are never spawned
-        // unprompted (ADR 0099).
-        for (const pid of resolveStartupProviderDiscoveryIds(state, wsId)) {
-          scheduleLazyProviderCatalog(pid);
+        if (transport.isTauri()) {
+          for (const id of resolveStartupProviderDiscoveryIds(state, wsId)) {
+            if (!runningCatalogs.has(id) && !pendingCatalogs.includes(id)) {
+              pendingCatalogs.push(id);
+            }
+          }
+          drainCatalogQueue();
         }
       });
     },
@@ -4094,55 +4207,9 @@ export function createCockpitStore(
       forceRefresh?: boolean,
     ): Promise<void> {
       if (!transport.isTauri()) return;
-      const reqSeq = ++nextCatalogSeq;
-      await runOperation("providers:catalog", async () => {
-        const res = await transport.threadRpc<{
-          readonly catalogs: Readonly<
-            Record<string, ProviderModelDiscoveryEntry>
-          >;
-          readonly providers?: readonly DriverCapabilities[];
-        }>("provider.listModels", {
-          ...(providerId !== undefined ? { providerId } : {}),
-          ...(forceRefresh !== undefined ? { forceRefresh } : {}),
-        });
-        if (!providerId && reqSeq < appliedAllCatalogSeq) return;
-        if (
-          providerId &&
-          !canApplyProviderCatalog(providerId, reqSeq)
-        ) {
-          return;
-        }
-        setState((prev) => {
-          const nextCatalogs = { ...prev.providerCatalogs };
-          const nextProvidersById = { ...prev.providersById };
-          const nextOrder = [...prev.providerOrder];
-          const nextHealth = { ...prev.providerHealthById };
-          for (const p of res.providers ?? []) {
-            if (canApplyProviderCatalog(p.id, reqSeq)) {
-              nextProvidersById[p.id] = p;
-            }
-            if (!nextOrder.includes(p.id)) {
-              nextOrder.push(p.id);
-            }
-          }
-          for (const [id, entry] of Object.entries(res.catalogs ?? {})) {
-            if (canApplyProviderCatalog(id, reqSeq)) {
-              nextCatalogs[id] = entry;
-              if (entry.health) {
-                nextHealth[id] = entry.health;
-              }
-            }
-          }
-          return {
-            ...prev,
-            providerCatalogs: nextCatalogs,
-            providersById: nextProvidersById,
-            providerOrder: nextOrder,
-            providerHealthById: nextHealth,
-          };
-        });
-        markCatalogApplied(providerId, reqSeq);
-      });
+      await runOperation("providers:catalog", () =>
+        fetchProviderCatalog(providerId, forceRefresh),
+      );
     },
 
     async refreshProviderUsage(
@@ -4744,7 +4811,7 @@ export function createCockpitStore(
       const switchSeqAtStart = workspaceSwitchSeq;
       const selectSeq = ++threadSelectSeq;
       const existingThread = state.threadsById[threadId];
-      scheduleLazyProviderCatalog(resolveThreadProviderId(existingThread));
+      scheduleProviderCatalog(resolveThreadProviderId(existingThread));
       const existingVs = state.viewStateByThread[threadId];
       const prevWs =
         existingThread?.workspaceConnectionId ?? state.activeWorkspaceId;
@@ -5717,6 +5784,80 @@ export function createCockpitStore(
       return state.draftComposerByWorkspace[wsId] ?? activeDraft;
     },
 
+    async openNewThreadDraftWithPrompt(
+      workspaceId: string,
+      prompt: string,
+    ): Promise<ComposeDraftState> {
+      const wsId =
+        workspaceId || state.activeWorkspaceId || state.workspaceOrder[0] || "local";
+      const draftKey = draftOptimisticKey(wsId);
+      const prevTimer = pendingDraftComposerTimers.get(wsId);
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer);
+        pendingDraftComposerTimers.delete(wsId);
+      }
+      const normalizedPrompt = prompt.trim();
+      let createdDraft!: ComposeDraftState;
+      setState((prev) => {
+        const base = buildDefaultComposeDraft(wsId, prev);
+        createdDraft = {
+          ...base,
+          text: normalizedPrompt,
+          attachments: [],
+          environmentKind: "workspace-only",
+          folderPath: null,
+          useWorktree: false,
+          localApprovalMode: "standard",
+          environmentSelection: null,
+          linkedRecords: null,
+          fromProjectDefault: false,
+          updatedAt: new Date().toISOString(),
+        };
+        return {
+          ...prev,
+          ...applyWorkspaceSwitchSlice(prev, wsId),
+          activeInlineView: "threads",
+          composeModeByWorkspace: {
+            ...prev.composeModeByWorkspace,
+            [wsId]: "draft",
+          },
+          activeThreadIdByWorkspace: {
+            ...prev.activeThreadIdByWorkspace,
+            [wsId]: null,
+          },
+          draftRevisionByKey: {
+            ...prev.draftRevisionByKey,
+            [draftKey]: (prev.draftRevisionByKey[draftKey] ?? 0) + 1,
+          },
+          draftComposerByWorkspace: {
+            ...prev.draftComposerByWorkspace,
+            [wsId]: createdDraft,
+          },
+        };
+      });
+      if (transport.isTauri()) {
+        await transport
+          .threadRpc("draft.set", {
+            workspaceConnectionId: wsId,
+            draftId: createdDraft.draftId,
+            text: createdDraft.text,
+            attachments: [],
+            providerId: createdDraft.providerId,
+            model: createdDraft.model,
+            effort: createdDraft.effort,
+            environmentKind: "workspace-only",
+            folderPath: null,
+            useWorktree: false,
+            localApprovalMode: "standard",
+            environmentSelection: null,
+            linkedRecords: null,
+            fromProjectDefault: false,
+          })
+          .catch(() => null);
+      }
+      return state.draftComposerByWorkspace[wsId] ?? createdDraft;
+    },
+
     async startProjectThreadDraft(params: {
       readonly workspaceConnectionId: string;
       readonly projectRecordId: string;
@@ -6024,7 +6165,7 @@ export function createCockpitStore(
         };
       });
       if (patch.providerId !== undefined) {
-        scheduleLazyProviderCatalog(patch.providerId);
+        scheduleProviderCatalog(patch.providerId);
       }
     },
 
@@ -6141,7 +6282,7 @@ export function createCockpitStore(
         };
       });
       if (patch.providerId !== undefined) {
-        scheduleLazyProviderCatalog(patch.providerId);
+        scheduleProviderCatalog(patch.providerId);
       }
 
       if (!transport.isTauri()) return;
@@ -10771,6 +10912,7 @@ export function createCockpitStore(
       setState((prev) => applySnapshotToState(prev, snapshot));
     },
     _disposeTimers() {
+      pendingCatalogs.length = 0;
       disposeAllChannelsAndBumpEpochs();
       if (flushTimer !== null) {
         clearTimeout(flushTimer);

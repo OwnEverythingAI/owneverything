@@ -377,6 +377,21 @@ export interface SecretStorageRecoveryResetResult {
   readonly status: LocalModeStatus;
 }
 
+export interface DesktopUpdateStatus {
+  readonly configured: boolean;
+  readonly available: boolean;
+  readonly currentVersion: string;
+  readonly version?: string | null;
+  readonly notes?: string | null;
+  readonly pubDate?: string | null;
+}
+
+export interface DesktopUpdateInstallResult {
+  readonly installed: boolean;
+  readonly version?: string | null;
+  readonly restarting: boolean;
+}
+
 export interface LocalModeStatus {
   readonly pendingCloudPairing?: MigrateLocalToCloudResponse | null;
   readonly unconfirmedCloudImportUrl?: string | null;
@@ -428,6 +443,12 @@ export interface InlineWebviewBounds {
   readonly y: number;
   readonly width: number;
   readonly height: number;
+}
+
+export interface StartThreadDraftEvent {
+  readonly workspaceId: string;
+  readonly prompt: string;
+  readonly title?: string | null;
 }
 
 export interface SetInlineWorkspaceViewInput {

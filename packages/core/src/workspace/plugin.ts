@@ -59,6 +59,7 @@ import {
 } from "./apps.ts";
 import { workspaceApps } from "./app-schema.ts";
 import { registerCustomModuleActions } from "./custom-modules.ts";
+import { registerUiPluginActions } from "./ui-plugins.ts";
 import {
   workspaceApprovals,
   workspaceGrantState,
@@ -351,6 +352,7 @@ export function createWorkspacePlugin(options?: {
     registerAuditActions({ actions, bus, configurations, schedules });
     registerAppCatalogActions(actions, bus);
     registerCustomModuleActions(actions, bus, prompts);
+    registerUiPluginActions(actions, bus, prompts);
     registerApprovalActions(
       actions,
       bus,

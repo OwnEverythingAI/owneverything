@@ -721,7 +721,7 @@ impl FileVaultBackend {
         if meta.len() > MAX_FILE_VAULT_BYTES {
             return Err("Local secret vault exceeds maximum allowed size".to_string());
         }
-        let mut file = File::open(&self.vault_path)
+        let mut file = fs::File::open(&self.vault_path)
             .map_err(|e| format!("Failed to open local secret vault: {e}"))?;
         let mut buf = String::new();
         file.read_to_string(&mut buf)
@@ -1612,6 +1612,137 @@ impl<B: RawKeyringBackend> TokenStore for VaultTokenStore<B> {
     }
 }
 
+/// Per-key Credential Manager store for Windows, where a single credential blob
+/// is capped at `CRED_MAX_CREDENTIAL_BLOB_SIZE` (~2,560 bytes UTF-16) and entries
+/// are transparently unlocked by the user's login session without per-entry prompts.
+/// Performs a one-time migration if a legacy consolidated `vault:v1` blob exists.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct PerKeyCredentialStore<B: RawKeyringBackend> {
+    backend: B,
+    migration_lock: Mutex<bool>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl<B: RawKeyringBackend> PerKeyCredentialStore<B> {
+    fn new(backend: B) -> Self {
+        Self {
+            backend,
+            migration_lock: Mutex::new(false),
+        }
+    }
+
+    fn ensure_legacy_vault_migrated(&self) -> Result<(), String> {
+        let mut migrated = self
+            .migration_lock
+            .lock()
+            .map_err(|_| "Per-key credential store lock poisoned".to_string())?;
+        if *migrated {
+            return Ok(());
+        }
+
+        if let Some(mut raw) = self.backend.get_raw(VAULT_ENTRY_KEY)? {
+            let mut entries =
+                parse_vault_payload(&mut raw, self.backend.backend_kind().display_label())?;
+            for (k, v) in &entries {
+                if k == VAULT_ENTRY_KEY || k.starts_with("vault:") {
+                    continue;
+                }
+                if self.backend.get_raw(k)?.is_none() {
+                    self.backend.set_raw(k, v)?;
+                    let verified = self.backend.get_raw(k)?;
+                    if verified.as_deref() != Some(v.as_str()) {
+                        let msg = format!(
+                            "Verification failed while migrating secret '{k}' from legacy vault"
+                        );
+                        wipe_entries_map(&mut entries);
+                        return Err(msg);
+                    }
+                }
+            }
+            wipe_entries_map(&mut entries);
+            let _ = self.backend.delete_raw(VAULT_ENTRY_KEY);
+        }
+
+        *migrated = true;
+        Ok(())
+    }
+}
+
+impl<B: RawKeyringBackend> TokenStore for PerKeyCredentialStore<B> {
+    fn set_token(&self, key: &str, token: &str) -> Result<(), String> {
+        if key == VAULT_ENTRY_KEY || key.starts_with("vault:") {
+            return Err("Reserved secret vault key cannot be written directly".to_string());
+        }
+        self.ensure_legacy_vault_migrated()?;
+        self.backend.set_raw(key, token)
+    }
+
+    fn get_token(&self, key: &str) -> Result<Option<String>, String> {
+        if key == VAULT_ENTRY_KEY || key.starts_with("vault:") {
+            return Err("Reserved secret vault key cannot be read directly".to_string());
+        }
+        self.ensure_legacy_vault_migrated()?;
+        self.backend.get_raw(key)
+    }
+
+    fn delete_token(&self, key: &str) -> Result<(), String> {
+        if key == VAULT_ENTRY_KEY || key.starts_with("vault:") {
+            return Err("Reserved secret vault key cannot be deleted directly".to_string());
+        }
+        self.ensure_legacy_vault_migrated()?;
+        self.backend.delete_raw(key)
+    }
+
+    fn backend_kind(&self) -> SecretStorageBackendKind {
+        self.backend.backend_kind()
+    }
+
+    fn merge_snapshot_atomically(
+        &self,
+        mut incoming: BTreeMap<String, String>,
+    ) -> Result<MergeStats, String> {
+        self.ensure_legacy_vault_migrated()?;
+        let mut imported_keys = 0usize;
+        let mut skipped_existing = 0usize;
+        for (k, v) in &incoming {
+            if let Err(err) = validate_importable_vault_key(k) {
+                wipe_entries_map(&mut incoming);
+                return Err(err);
+            }
+            if v.is_empty() {
+                let msg = format!("Cannot import empty value for secret key '{k}'");
+                wipe_entries_map(&mut incoming);
+                return Err(msg);
+            }
+        }
+        for (k, v) in &incoming {
+            if self.backend.get_raw(k)?.is_some() {
+                skipped_existing += 1;
+            } else {
+                self.backend.set_raw(k, v)?;
+                imported_keys += 1;
+            }
+        }
+        let has_local = [
+            LOCAL_PG17_PASSWORD_KEY,
+            LOCAL_AUTH_SECRET_KEY,
+            LOCAL_AGENT_ENCRYPTION_KEY,
+        ]
+        .iter()
+        .all(|k| self.backend.get_raw(k).ok().flatten().is_some());
+        wipe_entries_map(&mut incoming);
+        Ok(MergeStats {
+            imported_keys,
+            skipped_existing,
+            has_local_secrets: has_local,
+        })
+    }
+
+    fn read_vault_snapshot_uncached(&self) -> Result<Option<BTreeMap<String, String>>, String> {
+        Ok(None)
+    }
+}
+
 /// Fail-closed store returned when an established protected Keychain backend is
 /// unavailable, unentitled, or has a divergent recovery conflict.
 pub struct UnavailableTokenStore {
@@ -1894,7 +2025,21 @@ pub fn initialize_platform_token_store(
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (app_data_dir, pinned_backend, is_debug);
+        PlatformStoreBootstrap {
+            store: Arc::new(PerKeyCredentialStore::new(OsKeyringBackend::new(
+                LEGACY_SERVICE_NAME,
+                false,
+            ))),
+            resolved_backend: SecretStorageBackendKind::OsKeychain,
+            should_persist_pin: false,
+            pending_source_file_to_unlink_after_pin: None,
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (app_data_dir, pinned_backend, is_debug);
         PlatformStoreBootstrap {
@@ -3257,5 +3402,63 @@ mod tests {
         );
         assert!(!unavail.is_available());
         assert!(import_legacy_keychain_into_store(&reader, &unavail, &[], None).is_err());
+    }
+
+    #[test]
+    fn per_key_credential_store_keeps_entries_bounded_and_migrates_legacy_vault() {
+        let raw = Arc::new(CountingBackend::default());
+        // Seed a legacy consolidated vault:v1 blob to verify one-time migration.
+        let mut legacy_entries = BTreeMap::new();
+        legacy_entries.insert(
+            "paired:ws_legacy:token".to_string(),
+            "oe_user_legacy_tok".to_string(),
+        );
+        legacy_entries.insert(
+            "byok:anthropic".to_string(),
+            "sk-ant-legacy-123".to_string(),
+        );
+        let payload = serde_json::json!({
+            "version": 1,
+            "entries": legacy_entries,
+        })
+        .to_string();
+        raw.set_raw(VAULT_ENTRY_KEY, &payload).unwrap();
+
+        let store = super::PerKeyCredentialStore::new(Arc::clone(&raw));
+        assert_eq!(
+            store.get_token("paired:ws_legacy:token").unwrap().as_deref(),
+            Some("oe_user_legacy_tok")
+        );
+        assert_eq!(
+            store.get_token("byok:anthropic").unwrap().as_deref(),
+            Some("sk-ant-legacy-123")
+        );
+        // Legacy consolidated blob is removed after verified per-key migration.
+        assert_eq!(raw.get_raw(VAULT_ENTRY_KEY).unwrap(), None);
+
+        // Store many paired workspaces + BYOK keys; every single entry stays well under
+        // Windows Credential Manager's ~2,560-byte UTF-16 credential blob ceiling.
+        for i in 0..12 {
+            let key = format!("paired:ws_{i}:token");
+            let val = format!("oe_user_{i}_{}", "x".repeat(96));
+            store.set_token(&key, &val).unwrap();
+            assert_eq!(store.get_token(&key).unwrap().as_deref(), Some(val.as_str()));
+        }
+        assert_eq!(raw.get_raw(VAULT_ENTRY_KEY).unwrap(), None);
+        let guard = raw.items.lock().unwrap();
+        assert!(guard.len() >= 14);
+        for (k, v) in guard.iter() {
+            assert!(
+                v.len() * 2 < 2560,
+                "Raw credential '{k}' exceeded Windows UTF-16 blob ceiling"
+            );
+        }
+        drop(guard);
+
+        // Reserved vault keys remain rejected.
+        assert!(store.set_token(VAULT_ENTRY_KEY, "bad").is_err());
+        assert!(store.get_token("vault:v1").is_err());
+        store.delete_token("paired:ws_0:token").unwrap();
+        assert_eq!(store.get_token("paired:ws_0:token").unwrap(), None);
     }
 }

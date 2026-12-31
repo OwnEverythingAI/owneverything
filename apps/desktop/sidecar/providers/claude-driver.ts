@@ -12,6 +12,7 @@ import {
   type CanUseTool,
   type Options as ClaudeSdkOptions,
   type McpServerConfig,
+  type ModelInfo,
   type PermissionResult,
   type Query,
   type SDKMessage,
@@ -115,6 +116,36 @@ export const CLAUDE_DEFAULT_REASONING_EFFORTS: readonly DriverReasoningEffortOpt
     { value: "xhigh", label: "Extra High" },
     { value: "max", label: "Max" },
   ];
+
+// Keep the CLI alias as the selection ID so saved choices follow CLI updates.
+export function claudeModelLabel(model: ModelInfo): string {
+  const id = model.resolvedModel ?? model.value;
+  const match =
+    /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/.exec(id);
+  const is1m =
+    Boolean(match?.[4]) ||
+    /\[1m\]$/i.test(id) ||
+    /\[1m\]$/i.test(model.value) ||
+    /\b1m\b/i.test(model.displayName ?? "");
+  let version: string | undefined;
+  if (match) {
+    const [, family = "", major, minor] = match;
+    const name = family.charAt(0).toUpperCase() + family.slice(1);
+    version = `${name} ${major}${minor ? "." + minor : ""}`;
+  } else {
+    // Older CLI builds may include the version only in the description.
+    version = model.description?.match(
+      /^(?:Use the default model \(currently )?([A-Z][a-z]+ \d+(?:\.\d+)?)\b/,
+    )?.[1];
+  }
+  if (!version) return model.displayName || model.value;
+  // Avoid nested parentheses in Default (...) so ModelPicker's tag splitter
+  // keeps the full version tag intact.
+  if (model.value === "default") {
+    return `Default (${version}${is1m ? " 1M" : ""})`;
+  }
+  return `Claude ${version}${is1m ? " (1M)" : ""}`;
+}
 
 export const FALLBACK_CLAUDE_MODELS: readonly DriverModelOption[] = [
   {
@@ -1558,7 +1589,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
           return {
             id: m.value,
             provider: "claude",
-            label: m.displayName || m.value,
+            label: claudeModelLabel(m),
             ready: authenticated,
             ...(m.description ? { description: m.description } : {}),
             ...(idx === 0 ? { isDefault: true } : {}),
@@ -2426,6 +2457,12 @@ export class ClaudeCodeDriver implements ProviderDriver {
           !isPathContainedWithin(path.resolve(dir), resolvedCwd),
       );
 
+      const trimmedSystemPromptAppend =
+        typeof params.systemPromptAppend === "string" &&
+        params.systemPromptAppend.trim().length > 0
+          ? params.systemPromptAppend.trim()
+          : null;
+
       const sdkOptions: ClaudeSdkOptions = {
         cwd: params.cwd,
         ...(extraClaudeDirs.length > 0
@@ -2433,6 +2470,16 @@ export class ClaudeCodeDriver implements ProviderDriver {
           : {}),
         pathToClaudeCodeExecutable: binaryPath,
         ...profileOpts,
+        systemPrompt: trimmedSystemPromptAppend
+          ? {
+              type: "preset" as const,
+              preset: "claude_code" as const,
+              append: trimmedSystemPromptAppend,
+            }
+          : {
+              type: "preset" as const,
+              preset: "claude_code" as const,
+            },
         ...(remoteSessionId ? { resume: remoteSessionId } : {}),
         ...(activeModel ? { model: activeModel } : {}),
         ...(activeEffort ? { effort: activeEffort } : {}),
