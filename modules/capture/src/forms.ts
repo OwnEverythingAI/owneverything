@@ -104,7 +104,7 @@ export function registerFormActions({
     mutation: true,
     riskTier: "internal_write",
     agentInvocable: false,
-    personalAiCallable: false,
+    personalAiCallable: true,
     input: CreateCaptureForm,
     output: CaptureFormRecord,
     touches: (_input, output) => [
@@ -194,7 +194,7 @@ export function registerFormActions({
     mutation: true,
     riskTier: "internal_write",
     agentInvocable: false,
-    personalAiCallable: false,
+    personalAiCallable: true,
     input: UpdateCaptureForm,
     output: CaptureFormRecord,
     touches: (_input, output) => [

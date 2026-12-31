@@ -1,3 +1,4 @@
+import { ChatText } from "@phosphor-icons/react/ChatText";
 import { Sparkle } from "@phosphor-icons/react/Sparkle";
 import {
   createContext,
@@ -6,6 +7,7 @@ import {
   useId,
   useRef,
   useState,
+  type KeyboardEvent,
   type ReactNode,
 } from "react";
 
@@ -16,21 +18,41 @@ export interface AskAiConnection {
   href: string;
 }
 
+/** Payload passed when launching a new Desktop Thread directly from `AskAi`. */
+export interface AskAiStartThreadInput {
+  readonly prompt: string;
+  readonly request: string;
+  readonly title: string;
+}
+
+/** Opens a new AI Thread pre-filled with the rendered prompt. */
+export type AskAiStartThread = (input: AskAiStartThreadInput) => void;
+
 const Connection = createContext<AskAiConnection | undefined>(undefined);
+const ThreadLauncher = createContext<AskAiStartThread | undefined>(undefined);
 
 /**
- * Tells every `AskAi` below it whether the member has an AI client connected.
- * The host mounts one around the workspace, so a page only renders the block.
- * Leave `connection` undefined while it is unknown.
+ * Tells every `AskAi` below it whether the member has an AI client connected
+ * or can start a Desktop Thread directly. The host mounts one around the
+ * workspace, so a page only renders the block. Leave `connection` undefined
+ * while it is unknown.
  */
 export function AskAiProvider({
   connection,
+  startThread,
   children,
 }: {
   connection: AskAiConnection | undefined;
+  startThread?: AskAiStartThread | undefined;
   children: ReactNode;
 }) {
-  return <Connection.Provider value={connection}>{children}</Connection.Provider>;
+  return (
+    <Connection.Provider value={connection}>
+      <ThreadLauncher.Provider value={startThread}>
+        {children}
+      </ThreadLauncher.Provider>
+    </Connection.Provider>
+  );
 }
 
 export interface AskAiProps {
@@ -57,16 +79,18 @@ export interface AskAiProps {
   compact?: boolean | undefined;
   /** Overrides what the host's `AskAiProvider` says. */
   connection?: AskAiConnection | undefined;
+  /** Overrides the host's `AskAiProvider` thread launcher. */
+  startThread?: AskAiStartThread | undefined;
   className?: string | undefined;
 }
 
 /**
- * The agent-first way to do something (ADR 0074): the member says what they
- * want, copies a prompt that names the right tools, and pastes it into their
- * own AI client. The block calls no model and sends nothing anywhere.
+ * The agent-first way to do something (ADR 0074).
  *
- * It only ever copies text, so it works before an AI client is connected; the
- * connection line then says where to connect one.
+ * Inside OwnEverything Desktop (when `startThread` is provided), the block
+ * launches a new Thread directly in this workspace so members learn to run
+ * their business from Threads without copying prompts. In a standalone browser,
+ * it copies the exact MCP prompt to the clipboard for any external AI client.
  */
 export function AskAi({
   title,
@@ -78,11 +102,15 @@ export function AskAi({
   copiedHint,
   compact = false,
   connection: given,
+  startThread: givenStartThread,
   className,
 }: AskAiProps) {
   const id = useId();
   const provided = useContext(Connection);
+  const providedStartThread = useContext(ThreadLauncher);
   const connection = given ?? provided;
+  const launchThread = givenStartThread ?? providedStartThread;
+  const isThreadMode = Boolean(launchThread);
   const [request, setRequest] = useState("");
   /** The last copy of the current request; typing a new request clears it. */
   const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
@@ -93,6 +121,25 @@ export function AskAi({
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   const text = prompt(request);
+
+  function handleStartThread() {
+    launchThread?.({
+      prompt: text,
+      request: request.trim(),
+      title,
+    });
+  }
+
+  function handleFieldKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (
+      launchThread &&
+      (event.metaKey || event.ctrlKey) &&
+      event.key === "Enter"
+    ) {
+      event.preventDefault();
+      handleStartThread();
+    }
+  }
 
   async function copyPrompt() {
     let next: "copied" | "failed" = "failed";
@@ -118,18 +165,33 @@ export function AskAi({
       maxLength={1000}
       placeholder={placeholder}
       value={request}
+      onKeyDown={handleFieldKeyDown}
       onChange={(event) => {
         setRequest(event.target.value);
         setCopy("idle");
       }}
     />
   );
-  const copyButton = (
+  const primaryButton = isThreadMode ? (
+    <button
+      type="button"
+      className="primary oe-ask-ai-thread-btn"
+      onClick={handleStartThread}
+    >
+      <ChatText size={14} weight="fill" aria-hidden="true" />
+      Start a thread
+    </button>
+  ) : (
     <button type="button" className="primary" onClick={() => void copyPrompt()}>
       {flash ? "Copied" : "Copy prompt"}
     </button>
   );
-  const connectLink = connection && !connection.connected && (
+  const titleIcon = isThreadMode ? (
+    <ChatText size={compact ? 14 : 16} weight="fill" aria-hidden="true" />
+  ) : (
+    <Sparkle size={compact ? 14 : 16} weight="fill" aria-hidden="true" />
+  );
+  const connectLink = !isThreadMode && connection && !connection.connected && (
     <>
       Your AI is not connected yet.{" "}
       <a
@@ -142,7 +204,7 @@ export function AskAi({
       </a>
     </>
   );
-  const status = (
+  const status = !isThreadMode && (
     <p role="status" className="oe-ask-ai-status">
       {copy === "copied"
         ? (copiedHint ?? "Copied. Paste it into your AI client.")
@@ -159,7 +221,7 @@ export function AskAi({
     return (
       <section className={classes} aria-labelledby={`${id}-title`}>
         <h3 id={`${id}-title`} className="oe-ask-ai-title">
-          <Sparkle size={14} weight="fill" aria-hidden="true" />
+          {titleIcon}
           {title}
         </h3>
         <label className="sr-only" htmlFor={`${id}-request`}>
@@ -167,19 +229,21 @@ export function AskAi({
         </label>
         <div className="oe-ask-ai-line">
           {requestField}
-          {copyButton}
+          {primaryButton}
         </div>
         {connectLink && <p className="oe-ask-ai-connection">{connectLink}</p>}
         {status}
         {/* Shown only as the fallback when the clipboard is unavailable. */}
-        {shown && <pre className="oe-ask-ai-fallback">{text}</pre>}
+        {!isThreadMode && shown && (
+          <pre className="oe-ask-ai-fallback">{text}</pre>
+        )}
       </section>
     );
 
   return (
     <section className={classes} aria-labelledby={`${id}-title`}>
       <h3 id={`${id}-title`} className="oe-ask-ai-title">
-        <Sparkle size={16} weight="fill" aria-hidden="true" />
+        {titleIcon}
         {title}
       </h3>
       {description && <p className="oe-ask-ai-description">{description}</p>}
@@ -207,29 +271,37 @@ export function AskAi({
         </ul>
       )}
       <div className="oe-ask-ai-actions">
-        {copyButton}
-        {connection && (
+        {primaryButton}
+        {isThreadMode ? (
           <p className="oe-ask-ai-connection">
-            {connection.connected ? (
-              <>
-                <span className="oe-ask-ai-dot" aria-hidden="true" />
-                Your AI is connected to this workspace.
-              </>
-            ) : (
-              connectLink
-            )}
+            Opens a new thread in this workspace.
           </p>
+        ) : (
+          connection && (
+            <p className="oe-ask-ai-connection">
+              {connection.connected ? (
+                <>
+                  <span className="oe-ask-ai-dot" aria-hidden="true" />
+                  Your AI is connected to this workspace.
+                </>
+              ) : (
+                connectLink
+              )}
+            </p>
+          )
         )}
       </div>
       {status}
-      <details
-        className="oe-ask-ai-prompt"
-        open={shown}
-        onToggle={(event) => setShown(event.currentTarget.open)}
-      >
-        <summary>Show the prompt</summary>
-        <pre>{text}</pre>
-      </details>
+      {!isThreadMode && (
+        <details
+          className="oe-ask-ai-prompt"
+          open={shown}
+          onToggle={(event) => setShown(event.currentTarget.open)}
+        >
+          <summary>Show the prompt</summary>
+          <pre>{text}</pre>
+        </details>
+      )}
     </section>
   );
 }

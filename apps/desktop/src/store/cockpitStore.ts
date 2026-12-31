@@ -5784,6 +5784,80 @@ export function createCockpitStore(
       return state.draftComposerByWorkspace[wsId] ?? activeDraft;
     },
 
+    async openNewThreadDraftWithPrompt(
+      workspaceId: string,
+      prompt: string,
+    ): Promise<ComposeDraftState> {
+      const wsId =
+        workspaceId || state.activeWorkspaceId || state.workspaceOrder[0] || "local";
+      const draftKey = draftOptimisticKey(wsId);
+      const prevTimer = pendingDraftComposerTimers.get(wsId);
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer);
+        pendingDraftComposerTimers.delete(wsId);
+      }
+      const normalizedPrompt = prompt.trim();
+      let createdDraft!: ComposeDraftState;
+      setState((prev) => {
+        const base = buildDefaultComposeDraft(wsId, prev);
+        createdDraft = {
+          ...base,
+          text: normalizedPrompt,
+          attachments: [],
+          environmentKind: "workspace-only",
+          folderPath: null,
+          useWorktree: false,
+          localApprovalMode: "standard",
+          environmentSelection: null,
+          linkedRecords: null,
+          fromProjectDefault: false,
+          updatedAt: new Date().toISOString(),
+        };
+        return {
+          ...prev,
+          ...applyWorkspaceSwitchSlice(prev, wsId),
+          activeInlineView: "threads",
+          composeModeByWorkspace: {
+            ...prev.composeModeByWorkspace,
+            [wsId]: "draft",
+          },
+          activeThreadIdByWorkspace: {
+            ...prev.activeThreadIdByWorkspace,
+            [wsId]: null,
+          },
+          draftRevisionByKey: {
+            ...prev.draftRevisionByKey,
+            [draftKey]: (prev.draftRevisionByKey[draftKey] ?? 0) + 1,
+          },
+          draftComposerByWorkspace: {
+            ...prev.draftComposerByWorkspace,
+            [wsId]: createdDraft,
+          },
+        };
+      });
+      if (transport.isTauri()) {
+        await transport
+          .threadRpc("draft.set", {
+            workspaceConnectionId: wsId,
+            draftId: createdDraft.draftId,
+            text: createdDraft.text,
+            attachments: [],
+            providerId: createdDraft.providerId,
+            model: createdDraft.model,
+            effort: createdDraft.effort,
+            environmentKind: "workspace-only",
+            folderPath: null,
+            useWorktree: false,
+            localApprovalMode: "standard",
+            environmentSelection: null,
+            linkedRecords: null,
+            fromProjectDefault: false,
+          })
+          .catch(() => null);
+      }
+      return state.draftComposerByWorkspace[wsId] ?? createdDraft;
+    },
+
     async startProjectThreadDraft(params: {
       readonly workspaceConnectionId: string;
       readonly projectRecordId: string;

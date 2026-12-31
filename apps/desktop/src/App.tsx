@@ -44,6 +44,7 @@ import {
   type ApprovalWithWorkspace,
   type InlineView,
   type InlineWebviewBounds,
+  type StartThreadDraftEvent,
   type MigrateLocalToCloudResponse,
   type NotificationClickedPayload,
   type OAuthFlowState,
@@ -292,6 +293,19 @@ export function App() {
         if (!active || !reloadShortcutAllowedRef.current) return;
         void cockpitStore.reloadActiveWorkspaceView().catch(() => {});
       }),
+      desktopIpc.listen<StartThreadDraftEvent>(
+        "desktop://start-thread-draft",
+        (payload) => {
+          if (!active) return;
+          setShowSearch(false);
+          setPeekThreadId(null);
+          setFocusComposerNonce((n) => n + 1);
+          void cockpitStore.openNewThreadDraftWithPrompt(
+            payload.workspaceId,
+            payload.prompt,
+          );
+        },
+      ),
     ]).then((fns) => {
       if (!active) {
         for (const fn of fns) fn();

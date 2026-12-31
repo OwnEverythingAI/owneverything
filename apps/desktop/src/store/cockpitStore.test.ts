@@ -12850,4 +12850,80 @@ describe("M5B: GitHub App Store Actions & Workspace Scoping", () => {
       store._disposeTimers();
     }
   });
+
+  it("openNewThreadDraftWithPrompt switches from App view to a fresh workspace-only draft pre-filled with the prompt", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const transport = makeMockTransport(
+      async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "connection.list") {
+          return {
+            connections: [
+              {
+                id: "ws_crm",
+                kind: "paired",
+                name: "HQ",
+                baseUrl: "https://hq.example.com",
+                installationId: "inst_hq",
+                memberId: "mem_1",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+              },
+            ],
+          };
+        }
+        if (method === "draft.get") return { draft: null };
+        if (method === "thread.list") return [];
+        return {};
+      },
+      {
+        listWorkspaces: async () => [
+          {
+            id: "ws_crm",
+            name: "HQ",
+            baseUrl: "https://hq.example.com",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        ],
+      },
+    );
+    const store = createCockpitStore(transport, { draftDebounceMs: 5 });
+    try {
+      await store.initialize();
+      store.setInlineView("app");
+      assert.equal(store.getSnapshot().activeInlineView, "app");
+
+      const draft = await store.openNewThreadDraftWithPrompt(
+        "ws_crm",
+        "  Add a $20,000 deal for Northwind Logistics.  ",
+      );
+      const snap = store.getSnapshot();
+      assert.equal(snap.activeWorkspaceId, "ws_crm");
+      assert.equal(snap.activeInlineView, "threads");
+      assert.equal(snap.composeModeByWorkspace["ws_crm"], "draft");
+      assert.equal(snap.activeThreadIdByWorkspace["ws_crm"], null);
+      assert.equal(draft.text, "Add a $20,000 deal for Northwind Logistics.");
+      assert.equal(
+        snap.draftComposerByWorkspace["ws_crm"]?.text,
+        "Add a $20,000 deal for Northwind Logistics.",
+      );
+      assert.equal(
+        snap.draftComposerByWorkspace["ws_crm"]?.environmentKind,
+        "workspace-only",
+      );
+      const draftSetCall = rpcCalls.find((c) => c.method === "draft.set");
+      assert.ok(draftSetCall, "Expected draft.set RPC to persist the prompt");
+      assert.equal(
+        draftSetCall.params["text"],
+        "Add a $20,000 deal for Northwind Logistics.",
+      );
+      assert.equal(draftSetCall.params["workspaceConnectionId"], "ws_crm");
+    } finally {
+      store._disposeTimers();
+    }
+  });
 });

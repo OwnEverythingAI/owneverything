@@ -430,6 +430,12 @@ export interface InlineWebviewBounds {
   readonly height: number;
 }
 
+export interface StartThreadDraftEvent {
+  readonly workspaceId: string;
+  readonly prompt: string;
+  readonly title?: string | null;
+}
+
 export interface SetInlineWorkspaceViewInput {
   readonly visible: boolean;
   readonly workspaceId?: string;

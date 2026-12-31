@@ -3,6 +3,8 @@ export {
   AskAiProvider,
   type AskAiConnection,
   type AskAiProps,
+  type AskAiStartThread,
+  type AskAiStartThreadInput,
 } from "./ask-ai.tsx";
 export {
   AutosaveIndicator,
