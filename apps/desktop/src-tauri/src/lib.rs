@@ -6,6 +6,7 @@ mod oauth;
 mod pg_supervisor;
 mod pg_upgrade;
 mod sidecar;
+mod updater;
 
 use crate::binary_resolver::{
     resolve_login_shell_path, resolve_pg_binaries, validate_override_binary_path,
@@ -369,6 +370,20 @@ impl Drop for InstanceLockGuard {
     }
 }
 
+#[cfg(windows)]
+impl Drop for InstanceLockGuard {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        // SAFETY: `self._file.as_raw_handle()` is a valid open file handle owned by `self._file`.
+        unsafe {
+            let _ = UnlockFileEx(self._file.as_raw_handle(), 0, 1, 0, &mut overlapped);
+        }
+    }
+}
+
 #[cfg(unix)]
 unsafe extern "C" {
     fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
@@ -413,6 +428,35 @@ pub fn acquire_instance_lock(lock_path: &Path) -> Result<InstanceLockGuard, Inst
                 return Err(InstanceLockError::AlreadyRunning(lock_path.to_path_buf()));
             }
             return Err(InstanceLockError::Io(format!("flock failed: {err}")));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        // SAFETY: `file.as_raw_handle()` is a valid open file handle owned by `file`.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+                return Err(InstanceLockError::AlreadyRunning(lock_path.to_path_buf()));
+            }
+            return Err(InstanceLockError::Io(format!("LockFileEx failed: {err}")));
         }
     }
 
@@ -1002,6 +1046,8 @@ pub struct AppState {
     resource_dir: Option<PathBuf>,
     explicit_quit: AtomicBool,
     shutting_down: AtomicBool,
+    migration_in_flight: AtomicBool,
+    update_in_flight: AtomicBool,
     tray_available: AtomicBool,
     oauth_flow: Mutex<Option<ActiveOAuthFlow>>,
     workspace_policies: Mutex<HashMap<String, Arc<Mutex<WorkspaceNavigationPolicy>>>>,
@@ -1619,6 +1665,24 @@ async fn stop_local_mode_inner<R: tauri::Runtime>(
     }
 
     Ok(())
+}
+
+struct AtomicFlagGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> AtomicFlagGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
 }
 
 async fn shutdown_all_services(state: &AppState) {
@@ -3337,6 +3401,9 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
 ) -> Result<MigrateLocalToCloudResult, String> {
     assert_main_cockpit_caller(&webview)?;
     let _local_guard = state.local_mode_lock.lock().await;
+    let Some(_migration_flag) = AtomicFlagGuard::acquire(&state.migration_in_flight) else {
+        return Err("A Local-to-Cloud workspace migration is already in progress.".to_string());
+    };
     ensure_config_writable(&state)?;
     if let Some(pending) = state
         .config
@@ -4332,6 +4399,86 @@ async fn desktop_import_legacy_keychain_secrets<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+async fn desktop_check_for_update<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    app: AppHandle<R>,
+) -> Result<updater::DesktopUpdateStatus, String> {
+    assert_main_cockpit_caller(&webview)?;
+    updater::check_for_update(&app).await
+}
+
+#[tauri::command]
+async fn desktop_install_update<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    app: AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<updater::DesktopUpdateInstallResult, String> {
+    assert_main_cockpit_caller(&webview)?;
+    if !updater::is_updater_configured_from_config(app.config()) {
+        return Err("Automatic updates are not configured in this build".to_string());
+    }
+    if state.migration_in_flight.load(Ordering::SeqCst) {
+        return Err(
+            "Cannot install an update while a workspace cloud migration is in progress."
+                .to_string(),
+        );
+    }
+    let Some(_update_guard) = AtomicFlagGuard::acquire(&state.update_in_flight) else {
+        return Err("An update installation is already in progress.".to_string());
+    };
+
+    // Download and Ed25519-verify the update package BEFORE stopping any running local services
+    // so network or signature errors never disrupt an active local workspace.
+    let Some((update, bytes)) = updater::download_verified_update(&app).await? else {
+        return Ok(updater::DesktopUpdateInstallResult {
+            installed: false,
+            version: None,
+            restarting: false,
+        });
+    };
+
+    // Stop embedded PostgreSQL and Local Mode cleanly and verify shutdown succeeds before
+    // letting the installer replace application files (especially Windows NSIS, which exits
+    // the process inside `update.install`).
+    let _local_guard = state.local_mode_lock.lock().await;
+    if state.migration_in_flight.load(Ordering::SeqCst) {
+        return Err(
+            "Cannot install an update while a workspace cloud migration is in progress."
+                .to_string(),
+        );
+    }
+    if is_local_mode_active(&state) {
+        let _ = state
+            .sidecar
+            .send_command_if_initialized(
+                "stop_local_workspace",
+                serde_json::json!({}),
+                Duration::from_secs(5),
+            )
+            .await;
+        state
+            .pg_supervisor
+            .stop_pg17_bounded(Duration::from_secs(5))
+            .await
+            .map_err(|err| {
+                format!(
+                    "Unable to stop embedded PostgreSQL cleanly before installing update: {err}"
+                )
+            })?;
+        clear_local_runtime_state(&state);
+    }
+
+    state.explicit_quit.store(true, Ordering::SeqCst);
+    shutdown_all_services(&state).await;
+
+    update
+        .install(bytes)
+        .map_err(|e| format!("Failed to install verified update: {e}"))?;
+
+    app.restart();
+}
+
+#[tauri::command]
 async fn desktop_reset_secret_storage_recovery<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     state: State<'_, Arc<AppState>>,
@@ -4813,6 +4960,10 @@ fn resolve_smoke_resource_dir() -> Option<PathBuf> {
             if sibling_resources.is_dir() {
                 return Some(sibling_resources);
             }
+            // On Windows (NSIS/MSI), Tauri places bundled resources directly beside the executable.
+            if exe_dir.join("sidecar").is_dir() && exe_dir.join("postgres").is_dir() {
+                return Some(exe_dir.to_path_buf());
+            }
         }
     }
     #[cfg(debug_assertions)]
@@ -5098,6 +5249,8 @@ pub fn run() {
             resource_dir,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            migration_in_flight: AtomicBool::new(false),
+            update_in_flight: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
@@ -5152,6 +5305,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            if updater::is_updater_configured_from_config(app.config()) {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
             let app_handle = app.handle().clone();
             let data_dir = resolve_data_dir();
             let config_dir = app
@@ -5266,6 +5423,8 @@ pub fn run() {
                 resource_dir,
                 explicit_quit: AtomicBool::new(false),
                 shutting_down: AtomicBool::new(false),
+                migration_in_flight: AtomicBool::new(false),
+                update_in_flight: AtomicBool::new(false),
                 tray_available: AtomicBool::new(false),
                 notification_cooldowns: Mutex::new(HashMap::new()),
                 attention_count: AtomicUsize::new(0),
@@ -5494,6 +5653,8 @@ pub fn run() {
             desktop_delete_byok_credential,
             desktop_import_legacy_keychain_secrets,
             desktop_reset_secret_storage_recovery,
+            desktop_check_for_update,
+            desktop_install_update,
         ])
         .build(desktop_context())
         .expect("error while building OwnEverything Desktop");
@@ -5649,6 +5810,8 @@ mod tests {
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            migration_in_flight: AtomicBool::new(false),
+            update_in_flight: AtomicBool::new(false),
             tray_available: AtomicBool::new(true),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
@@ -5715,6 +5878,8 @@ mod tests {
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            migration_in_flight: AtomicBool::new(false),
+            update_in_flight: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
@@ -5820,6 +5985,8 @@ mod tests {
                 super::desktop_delete_byok_credential,
                 super::desktop_import_legacy_keychain_secrets,
                 super::desktop_reset_secret_storage_recovery,
+                super::desktop_check_for_update,
+                super::desktop_install_update,
             ])
             .build(super::desktop_context())
             .expect("mock tauri app builds cleanly")
@@ -5860,7 +6027,8 @@ mod tests {
                     tauri::webview::WebviewBuilder::new(
                         "main",
                         tauri::WebviewUrl::App("index.html".into()),
-                    ),
+                    )
+                    .use_https_scheme(true),
                     tauri::LogicalPosition::new(0.0, 0.0),
                     tauri::LogicalSize::new(1220.0, 820.0),
                 )
@@ -6394,6 +6562,14 @@ mod tests {
             (
                 "desktop_reset_secret_storage_recovery",
                 tauri::ipc::InvokeBody::Json(serde_json::json!({ "confirm": true })),
+            ),
+            (
+                "desktop_check_for_update",
+                tauri::ipc::InvokeBody::default(),
+            ),
+            (
+                "desktop_install_update",
+                tauri::ipc::InvokeBody::default(),
             ),
         ]);
         assert_eq!(
@@ -7291,7 +7467,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -7441,7 +7618,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -7548,7 +7726,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -7914,7 +8093,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -8066,7 +8246,8 @@ mod tests {
                 tauri::webview::WebviewBuilder::new(
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
-                ),
+                )
+                .use_https_scheme(true),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1220.0, 820.0),
             )
@@ -8261,6 +8442,8 @@ rl.on("line", (line) => {{
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            migration_in_flight: AtomicBool::new(false),
+            update_in_flight: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
@@ -8404,6 +8587,8 @@ rl.on("line", (line) => {{
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            migration_in_flight: AtomicBool::new(false),
+            update_in_flight: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
@@ -8611,6 +8796,8 @@ rl.on("line", (line) => {{
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            migration_in_flight: AtomicBool::new(false),
+            update_in_flight: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
@@ -8876,6 +9063,8 @@ rl.on("line", (line) => {{
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            migration_in_flight: AtomicBool::new(false),
+            update_in_flight: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
             notification_cooldowns: Mutex::new(HashMap::new()),
             attention_count: AtomicUsize::new(0),
@@ -8935,7 +9124,8 @@ rl.on("line", (line) => {{
                     tauri::webview::WebviewBuilder::new(
                         "main",
                         tauri::WebviewUrl::App("index.html".into()),
-                    ),
+                    )
+                    .use_https_scheme(true),
                     tauri::LogicalPosition::new(0.0, 0.0),
                     tauri::LogicalSize::new(1220.0, 820.0),
                 )

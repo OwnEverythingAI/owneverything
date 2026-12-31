@@ -307,15 +307,23 @@ export async function fetchAndInstallNode({
       });
     } else if (entry.archiveType === "zip") {
       if (process.platform === "win32") {
-        execFileSync(
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-Command",
-            `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${stagingDir.replace(/'/g, "''")}' -Force`,
-          ],
-          { stdio: "pipe" },
-        );
+        // Extract only node.exe directly via .NET ZipFile instead of Expand-Archive,
+        // avoiding Windows MAX_PATH failures on deep node_modules/npm paths inside the zip.
+        const escapedArchive = archivePath.replace(/'/g, "''");
+        const escapedDest = path.join(stagingDir, "node.exe").replace(/'/g, "''");
+        const psScript = [
+          "$ErrorActionPreference = 'Stop'",
+          "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+          `$zip = [System.IO.Compression.ZipFile]::OpenRead('${escapedArchive}')`,
+          "try {",
+          "  $entry = $zip.Entries | Where-Object { $_.FullName -match '(^|/)node\\.exe$' } | Select-Object -First 1",
+          "  if (-not $entry) { throw 'node.exe not found inside Node zip archive' }",
+          `  [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, '${escapedDest}', $true)`,
+          "} finally { $zip.Dispose() }",
+        ].join("; ");
+        execFileSync("powershell.exe", ["-NoProfile", "-Command", psScript], {
+          stdio: "pipe",
+        });
       } else {
         execFileSync("unzip", ["-q", archivePath, "-d", stagingDir], {
           stdio: "pipe",

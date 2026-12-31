@@ -377,6 +377,21 @@ export interface SecretStorageRecoveryResetResult {
   readonly status: LocalModeStatus;
 }
 
+export interface DesktopUpdateStatus {
+  readonly configured: boolean;
+  readonly available: boolean;
+  readonly currentVersion: string;
+  readonly version?: string | null;
+  readonly notes?: string | null;
+  readonly pubDate?: string | null;
+}
+
+export interface DesktopUpdateInstallResult {
+  readonly installed: boolean;
+  readonly version?: string | null;
+  readonly restarting: boolean;
+}
+
 export interface LocalModeStatus {
   readonly pendingCloudPairing?: MigrateLocalToCloudResponse | null;
   readonly unconfirmedCloudImportUrl?: string | null;

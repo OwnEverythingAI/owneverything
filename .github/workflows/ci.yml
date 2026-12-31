@@ -243,10 +243,11 @@ jobs:
 
   desktop-macos-smoke:
     name: Desktop macOS packaged smoke
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 25
     env:
       NODE_OPTIONS: --max-old-space-size=6144
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -275,20 +276,13 @@ jobs:
       - name: Run Rust unit and IPC policy tests
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Build unsigned macOS .app bundle
-        run: pnpm --dir apps/desktop dlx @tauri-apps/cli@2.13.1 build --bundles app --no-sign
-      - name: Audit packaged Mach-O dependencies
+        run: pnpm --filter @owneverything/desktop exec tauri build --bundles app --no-sign
+      - name: Audit packaged Mach-O dependencies and bundle invariants
         run: |
-          set -euo pipefail
-          APP_SRC="apps/desktop/src-tauri/target/release/bundle/macos/OwnEverything Desktop.app"
-          PG_DIR="$APP_SRC/Contents/Resources/postgres/17"
-          for target in "$PG_DIR/bin/"* "$PG_DIR/lib/"*.dylib; do
-            [ -f "$target" ] || continue
-            echo "Auditing $target"
-            if otool -L "$target" | grep -E '(/opt/homebrew/|/usr/local/|/Users/runner/)'; then
-              echo "::error::Forbidden absolute Mach-O dependency in $target"
-              exit 1
-            fi
-          done
+          node apps/desktop/scripts/audit-macos-app.mjs \
+            --app "apps/desktop/src-tauri/target/release/bundle/macos/OwnEverything Desktop.app" \
+            --unsigned \
+            --arch arm64
       - name: Smoke test packaged .app on clean PATH
         run: |
           set -euo pipefail
@@ -400,3 +394,182 @@ jobs:
             cat "$TMP_ROOT/web.log" || true
             exit 1
           fi
+
+  desktop-windows-smoke:
+    name: Desktop Windows packaged smoke
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri"
+          key: desktop-windows-smoke
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Fetch and verify embedded PG17 (with DLLs) and Node 24 runtimes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          node apps/desktop/scripts/fetch-postgres-17.mjs --target x86_64-pc-windows-msvc
+          node apps/desktop/scripts/fetch-postgres-17.mjs --target x86_64-pc-windows-msvc --check --require-installed
+          node apps/desktop/scripts/fetch-node-runtime.mjs --target x86_64-pc-windows-msvc
+          node apps/desktop/scripts/fetch-node-runtime.mjs --target x86_64-pc-windows-msvc --check --require-installed
+      - name: Build desktop, sidecar, and local web assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm --filter @owneverything/desktop typecheck
+          pnpm --filter @owneverything/desktop build
+          pnpm --filter @owneverything/desktop build:local-web
+          pnpm --filter @owneverything/desktop test
+      - name: Run Rust unit and IPC policy tests on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Build unsigned Windows NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm --filter @owneverything/desktop exec tauri build --bundles nsis --no-sign
+      - name: Smoke test bundled Windows PG17 + Node + local web runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
+          $installer = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Unsigned NSIS installer not found in $nsisDir" }
+
+          # Assemble an isolated Windows install layout matching NSIS output and verify PG17 + Node + web.
+          # Use $env:TEMP (under the user's profile) and grant the current user's primary SID explicit
+          # Full Control so PostgreSQL's initdb.exe/pg_ctl.exe (which drop BUILTIN\Administrators via
+          # CreateRestrictedToken on Windows) can manage cluster permissions cleanly.
+          $tmpRoot = Join-Path $env:TEMP ("oe-win-smoke-" + [System.Guid]::NewGuid().ToString("N"))
+          $appDir = Join-Path $tmpRoot "app"
+          $pgData = Join-Path $tmpRoot "pgdata"
+          $pgPw = Join-Path $tmpRoot "pgpw.txt"
+          $pgLog = Join-Path $tmpRoot "pg.log"
+          $webLog = Join-Path $tmpRoot "web.log"
+          $webProc = $null
+          try {
+            New-Item -ItemType Directory -Force -Path $tmpRoot, $appDir, (Join-Path $appDir "sidecar"), (Join-Path $appDir "web") | Out-Null
+            $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            & icacls $tmpRoot /grant "*${currentSid}:(OI)(CI)F" /T /Q | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to grant user SID ACL on $tmpRoot" }
+            Copy-Item "apps/desktop/src-tauri/target/release/owneverything-desktop.exe" (Join-Path $appDir "owneverything-desktop.exe")
+            Copy-Item "apps/desktop/src-tauri/binaries/node-x86_64-pc-windows-msvc.exe" (Join-Path $appDir "node.exe")
+            Copy-Item "apps/desktop/dist-sidecar/*.mjs" (Join-Path $appDir "sidecar")
+            Copy-Item -Recurse "apps/desktop/dist-local-web/.output" (Join-Path $appDir "web/.output")
+            Copy-Item -Recurse "apps/desktop/dist-local-web/.output-migrate" (Join-Path $appDir "web/.output-migrate")
+            Copy-Item -Recurse "apps/desktop/src-tauri/resources/postgres" (Join-Path $appDir "postgres")
+
+            $env:OWNEVERYTHING_DESKTOP_DATA_DIR = Join-Path $tmpRoot "data"
+            $env:OWNEVERYTHING_SMOKE_CHECK = "1"
+            $smokeOutPath = Join-Path $tmpRoot "smoke.out"
+            $smokeErrPath = Join-Path $tmpRoot "smoke.err"
+            $smokeProc = Start-Process -FilePath (Join-Path $appDir "owneverything-desktop.exe") -RedirectStandardOutput $smokeOutPath -RedirectStandardError $smokeErrPath -PassThru -NoNewWindow
+            if (-not $smokeProc.WaitForExit(240000)) {
+              try { $smokeProc.Kill($true) } catch {}
+              if (Test-Path $smokeErrPath) { Get-Content -Raw $smokeErrPath | Write-Host }
+              throw "Windows OWNEVERYTHING_SMOKE_CHECK timed out after 240s"
+            }
+            $smokeProc.WaitForExit()
+            $smokeOut = if (Test-Path $smokeOutPath) { Get-Content -Raw $smokeOutPath } else { "" }
+            $smokeErr = if (Test-Path $smokeErrPath) { Get-Content -Raw $smokeErrPath } else { "" }
+            if ($smokeErr) { Write-Host $smokeErr }
+            if ($smokeProc.ExitCode -ne 0) { throw "Windows OWNEVERYTHING_SMOKE_CHECK failed (exit=$($smokeProc.ExitCode)): $smokeOut" }
+            Write-Host $smokeOut
+            $smoke = $smokeOut | ConvertFrom-Json
+            if ($smoke.ok -ne $true) { throw "Smoke check returned ok=$($smoke.ok)" }
+            Remove-Item Env:OWNEVERYTHING_SMOKE_CHECK -ErrorAction SilentlyContinue
+
+            $pgBin = Join-Path $appDir "postgres\17\bin"
+            $nodeBin = Join-Path $appDir "node.exe"
+            $webRoot = Join-Path $appDir "web"
+            $pgPort = (& $nodeBin -e "const n=require('node:net');const s=n.createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close();});").Trim()
+            $webPort = (& $nodeBin -e "const n=require('node:net');const s=n.createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close();});").Trim()
+            [System.IO.File]::WriteAllText($pgPw, "smoke-pg-pass-123")
+
+            & (Join-Path $pgBin "initdb.exe") -D $pgData -U owneverything --auth=scram-sha-256 "--pwfile=$pgPw" -E UTF8 --no-locale
+            if ($LASTEXITCODE -ne 0) { throw "Windows initdb.exe failed" }
+
+            $pgCtlArgs = "-D `"$pgData`" -l `"$pgLog`" -o `"-p $pgPort -h 127.0.0.1`" -w -t 30 start"
+            $pgCtlProc = Start-Process -FilePath (Join-Path $pgBin "pg_ctl.exe") -ArgumentList $pgCtlArgs -PassThru -WindowStyle Hidden
+            if (-not $pgCtlProc.WaitForExit(60000)) {
+              try { $pgCtlProc.Kill() } catch {}
+              if (Test-Path $pgLog) { Get-Content $pgLog }
+              throw "Windows pg_ctl.exe start timed out after 60s"
+            }
+            $pgCtlProc.WaitForExit()
+            if ($pgCtlProc.ExitCode -ne 0) {
+              if (Test-Path $pgLog) { Get-Content $pgLog }
+              throw "Windows pg_ctl.exe start failed (exit=$($pgCtlProc.ExitCode))"
+            }
+
+            $dbUrl = "postgres://owneverything:smoke-pg-pass-123@127.0.0.1:$pgPort/postgres"
+            $authSecret = (& $nodeBin -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))").Trim()
+            $encKey = (& $nodeBin -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))").Trim()
+
+            $env:DATABASE_URL = $dbUrl
+            $env:OWNEVERYTHING_AUTH_MODE = "local"
+            $env:OWNEVERYTHING_PUBLIC_URL = "http://127.0.0.1:$webPort"
+            $env:OWNEVERYTHING_ORGANIZATION_ID = "local"
+            $env:OWNEVERYTHING_AUTH_SECRET = $authSecret
+            $env:OWNEVERYTHING_MIGRATIONS_DIR = Join-Path $webRoot ".output-migrate\migrations"
+            & $nodeBin (Join-Path $webRoot ".output-migrate\migrate.mjs")
+            if ($LASTEXITCODE -ne 0) { throw "Windows local migrate.mjs failed" }
+
+            $env:NODE_ENV = "production"
+            $env:HOST = "127.0.0.1"
+            $env:PORT = $webPort
+            $env:NITRO_HOST = "127.0.0.1"
+            $env:NITRO_PORT = $webPort
+            $env:OWNEVERYTHING_AGENT_ENCRYPTION_KEY = $encKey
+            $env:OWNEVERYTHING_APP_ENCRYPTION_KEY = $encKey
+            $env:OWNEVERYTHING_CONNECTION_ENCRYPTION_KEY = $encKey
+            $env:OWNEVERYTHING_INBOX_ENCRYPTION_KEY = $encKey
+            $env:OWNEVERYTHING_OPS_ENCRYPTION_KEY = $encKey
+            $env:OWNEVERYTHING_REMOTE_PLUGINS_ENCRYPTION_KEY = $encKey
+            $env:OWNEVERYTHING_EMBEDDED_WORKER = "1"
+            $webEntry = Join-Path $webRoot ".output\server\index.mjs"
+            $webProc = Start-Process -FilePath $nodeBin -ArgumentList "`"$webEntry`"" -RedirectStandardOutput $webLog -RedirectStandardError ($webLog + ".err") -PassThru -WindowStyle Hidden
+
+            $healthy = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              try {
+                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$webPort/api/health" -TimeoutSec 2
+                if ($resp.database -eq "ok") {
+                  $healthy = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 500
+              }
+            }
+            if (-not $healthy) {
+              if (Test-Path $pgLog) { Get-Content $pgLog }
+              if (Test-Path $webLog) { Get-Content $webLog }
+              if (Test-Path ($webLog + ".err")) { Get-Content ($webLog + ".err") }
+              throw "Windows local web health check failed"
+            }
+          } finally {
+            if ($webProc -and -not $webProc.HasExited) { Stop-Process -Id $webProc.Id -Force -ErrorAction SilentlyContinue }
+            $pgCtl = Join-Path $appDir "postgres\17\bin\pg_ctl.exe"
+            if ((Test-Path $pgCtl) -and (Test-Path $pgData)) {
+              & $pgCtl -D $pgData -m immediate stop 2>$null | Out-Null
+            }
+            Remove-Item -Recurse -Force $tmpRoot -ErrorAction SilentlyContinue
+          }

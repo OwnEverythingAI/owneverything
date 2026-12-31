@@ -16,6 +16,8 @@ import type {
   CreateAndSendInput,
   CreateAndSendResult,
   DesktopPrefsResponse,
+  DesktopUpdateInstallResult,
+  DesktopUpdateStatus,
   DraftEnvironmentSelection,
   DraftLinkedRecord,
   DriverCapabilities,
@@ -122,7 +124,9 @@ export type DesktopCommandName =
   | "desktop_set_byok_credential"
   | "desktop_delete_byok_credential"
   | "desktop_import_legacy_keychain_secrets"
-  | "desktop_reset_secret_storage_recovery";
+  | "desktop_reset_secret_storage_recovery"
+  | "desktop_check_for_update"
+  | "desktop_install_update";
 
 export interface TauriChannelHandle {
   readonly id: number;
@@ -1378,6 +1382,14 @@ export const desktopIpc = {
       "desktop_reset_secret_storage_recovery",
       { confirm },
     );
+  },
+
+  checkForUpdate(): Promise<DesktopUpdateStatus> {
+    return invokeDesktop<DesktopUpdateStatus>("desktop_check_for_update");
+  },
+
+  installUpdate(): Promise<DesktopUpdateInstallResult> {
+    return invokeDesktop<DesktopUpdateInstallResult>("desktop_install_update");
   },
 
   async pickDirectory(title = "Grant Local Working Folder"): Promise<string | null> {

@@ -188,13 +188,17 @@ pub fn build_binary_set(major_version: u32, bin_dir: &Path) -> Result<PgBinarySe
 }
 
 pub fn verify_pg_ctl_version(pg_ctl_path: &Path, expected_major: u32) -> Result<(), PgBinaryError> {
-    let output = Command::new(pg_ctl_path)
-        .arg("--version")
-        .output()
-        .map_err(|e| PgBinaryError::ExecutionFailed {
-            path: pg_ctl_path.to_path_buf(),
-            reason: e.to_string(),
-        })?;
+    let mut cmd = Command::new(pg_ctl_path);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().map_err(|e| PgBinaryError::ExecutionFailed {
+        path: pg_ctl_path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -761,6 +765,7 @@ pub mod test_support {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    #[allow(unused_variables)]
     pub fn create_mock_pg_bin_dir(root: &Path, major_version: u32) -> PathBuf {
         let bin_dir = root.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -1007,9 +1012,25 @@ mod tests {
 
     #[test]
     fn merges_and_deduplicates_paths_preserving_precedence_and_fallbacks() {
+        let login_path = std::env::join_paths([
+            Path::new("/Users/dev/.nvm/bin"),
+            Path::new("/opt/homebrew/bin"),
+            Path::new("/usr/bin"),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+        let existing_path = std::env::join_paths([
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+            Path::new("/usr/local/bin"),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
         let merged = merge_path_entries(
-            Some("/Users/dev/.nvm/bin:/opt/homebrew/bin:/usr/bin"),
-            Some("/usr/bin:/bin:/usr/local/bin"),
+            Some(&login_path),
+            Some(&existing_path),
             Some(Path::new("/Users/dev")),
         )
         .unwrap();
@@ -1022,7 +1043,7 @@ mod tests {
                 PathBuf::from("/usr/bin"),
                 PathBuf::from("/bin"),
                 PathBuf::from("/usr/local/bin"),
-                PathBuf::from("/Users/dev/.local/bin"),
+                Path::new("/Users/dev").join(".local").join("bin"),
             ]
         );
     }

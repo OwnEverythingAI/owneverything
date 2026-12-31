@@ -35,6 +35,8 @@ fn main() {
             "desktop_delete_byok_credential",
             "desktop_import_legacy_keychain_secrets",
             "desktop_reset_secret_storage_recovery",
+            "desktop_check_for_update",
+            "desktop_install_update",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

@@ -64,6 +64,38 @@ describe("LocalWorkspaceRuntime", () => {
     assert.equal(env["OWNEVERYTHING_MIGRATIONS_DIR"], undefined);
   });
 
+  it("preserves case-insensitive Windows runtime environment variables and uses os.tmpdir fallback", () => {
+    const agentKey = Buffer.alloc(32, 9).toString("base64");
+    const env = buildLocalWorkspaceEnv({
+      databaseUrl: "postgres://owneverything:secret@127.0.0.1:5432/owneverything",
+      authSecret: "super-secret-local-auth-token-at-least-32-chars",
+      agentEncryptionKey: agentKey,
+      port: 4322,
+      baseEnv: {
+        Path: "C:\\Windows\\System32;C:\\Windows",
+        SystemRoot: "C:\\Windows",
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        USERPROFILE: "C:\\Users\\tester",
+        APPDATA: "C:\\Users\\tester\\AppData\\Roaming",
+        LocalAppData: "C:\\Users\\tester\\AppData\\Local",
+        TEMP: "C:\\Users\\tester\\AppData\\Local\\Temp",
+        SystemDrive: "C:",
+        SECRET_LEAK: "must-not-pass",
+      },
+    });
+
+    assert.equal(env["PATH"], "C:\\Windows\\System32;C:\\Windows");
+    assert.equal(env["SYSTEMROOT"], "C:\\Windows");
+    assert.equal(env["COMSPEC"], "C:\\Windows\\System32\\cmd.exe");
+    assert.equal(env["USERPROFILE"], "C:\\Users\\tester");
+    assert.equal(env["HOME"], "C:\\Users\\tester");
+    assert.equal(env["APPDATA"], "C:\\Users\\tester\\AppData\\Roaming");
+    assert.equal(env["LOCALAPPDATA"], "C:\\Users\\tester\\AppData\\Local");
+    assert.equal(env["TMPDIR"], "C:\\Users\\tester\\AppData\\Local\\Temp");
+    assert.equal(env["SYSTEMDRIVE"], "C:");
+    assert.equal(env["SECRET_LEAK"], undefined);
+  });
+
   it("resolves packaged Resources/web and OWNEVERYTHING_LOCAL_WEB_ROOT without a repo checkout and passes OWNEVERYTHING_MIGRATIONS_DIR", async () => {
     const bundleRoot = await makeTempDir("oe-bundle-res-");
     const sidecarDir = path.join(bundleRoot, "Contents", "Resources", "sidecar");

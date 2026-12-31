@@ -196,16 +196,105 @@ enum InboundMessage {
     },
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+struct WindowsJobObject {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+// SAFETY: A Windows Job Object HANDLE is an OS kernel handle safe to pass and close across threads.
+unsafe impl Send for WindowsJobObject {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsJobObject {}
+
+#[cfg(windows)]
+impl WindowsJobObject {
+    fn new_kill_on_close() -> Option<Self> {
+        use std::mem::size_of;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: Null security attributes and name create an anonymous job object.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` is properly initialized and sized for `JobObjectExtendedLimitInformation`.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    fn assign_child(&self, child: &Child) {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        if let Some(raw_handle) = child.raw_handle() {
+            // SAFETY: Both handles are valid OS handles owned by `self` and `child`.
+            unsafe {
+                let _ = AssignProcessToJobObject(self.handle, raw_handle);
+            }
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: `self.handle` is a valid Job Object handle.
+        unsafe {
+            let _ = TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJobObject {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is owned exclusively by this guard.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 struct RunningSidecar {
     generation: u64,
     pid: Option<u32>,
     stdin: ChildStdin,
     child: Child,
     initialized: bool,
+    #[cfg(windows)]
+    job: Option<WindowsJobObject>,
 }
 
 impl Drop for RunningSidecar {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(ref job) = self.job {
+            job.terminate();
+        }
         if let Some(pid) = self.pid {
             send_signal_to_process_group(pid, 9);
         }
@@ -871,7 +960,6 @@ const SAFE_SIDECAR_ENV_ALLOWLIST: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
-#[cfg(windows)]
 const SAFE_SIDECAR_WINDOWS_ENV_ALLOWLIST: &[&str] = &[
     "SYSTEMROOT",
     "COMSPEC",
@@ -879,7 +967,26 @@ const SAFE_SIDECAR_WINDOWS_ENV_ALLOWLIST: &[&str] = &[
     "TEMP",
     "TMP",
     "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "HOMEDRIVE",
+    "HOMEPATH",
 ];
+
+pub fn is_allowed_sidecar_env_key(key: &str, is_windows: bool) -> bool {
+    if is_windows {
+        SAFE_SIDECAR_ENV_ALLOWLIST
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(key))
+            || SAFE_SIDECAR_WINDOWS_ENV_ALLOWLIST
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(key))
+    } else {
+        SAFE_SIDECAR_ENV_ALLOWLIST.contains(&key)
+    }
+}
 
 pub fn sanitize_sidecar_node_env_with_vars(
     cmd: &mut Command,
@@ -889,18 +996,11 @@ pub fn sanitize_sidecar_node_env_with_vars(
     cmd.env_clear();
 
     for (key, val) in ambient_vars {
-        let allowed_base = SAFE_SIDECAR_ENV_ALLOWLIST.contains(&key.as_str());
-        #[cfg(windows)]
-        let allowed_win = SAFE_SIDECAR_WINDOWS_ENV_ALLOWLIST
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(key));
-        #[cfg(not(windows))]
-        let allowed_win = false;
-
+        let allowed_base = is_allowed_sidecar_env_key(key, cfg!(windows));
         let allowed_debug_desktop =
             !is_release && key.starts_with("OWNEVERYTHING_DESKTOP_");
 
-        if allowed_base || allowed_win || allowed_debug_desktop {
+        if allowed_base || allowed_debug_desktop {
             cmd.env(key, val);
         }
     }
@@ -1403,6 +1503,10 @@ impl SidecarInner {
         {
             cmd.process_group(0);
         }
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         sanitize_sidecar_node_env(&mut cmd, !cfg!(debug_assertions));
         if let Some(web_root) = resolve_local_web_root(self.resource_dir.as_deref()) {
             cmd.env("OWNEVERYTHING_LOCAL_WEB_ROOT", web_root);
@@ -1429,6 +1533,12 @@ impl SidecarInner {
             }
         };
         let child_pid = child.id();
+        #[cfg(windows)]
+        let child_job = WindowsJobObject::new_kill_on_close();
+        #[cfg(windows)]
+        if let Some(ref job) = child_job {
+            job.assign_child(&child);
+        }
 
         let stdin = child
             .stdin
@@ -1443,6 +1553,10 @@ impl SidecarInner {
             let mut guard = self.process.lock().await;
             if self.shutting_down.load(Ordering::SeqCst) {
                 drop(guard);
+                #[cfg(windows)]
+                if let Some(ref job) = child_job {
+                    job.terminate();
+                }
                 terminate_process_tree(child_pid, &mut child, Duration::from_millis(250)).await;
                 return Err("Sidecar is shutting down".to_string());
             }
@@ -1455,6 +1569,8 @@ impl SidecarInner {
                 stdin,
                 child,
                 initialized: false,
+                #[cfg(windows)]
+                job: child_job,
             });
         }
 
@@ -3692,6 +3808,15 @@ rl.on("line", (line) => {{
         assert!(!debug_envs.contains_key("LD_PRELOAD"));
         assert!(!debug_envs.contains_key("NODE_OPTIONS"));
         assert!(!debug_envs.contains_key("SECRET_API_KEY"));
+
+        // Windows env matching is case-insensitive (e.g. `Path`, `SystemDrive`, `APPDATA`).
+        assert!(super::is_allowed_sidecar_env_key("Path", true));
+        assert!(super::is_allowed_sidecar_env_key("APPDATA", true));
+        assert!(super::is_allowed_sidecar_env_key("LocalAppData", true));
+        assert!(super::is_allowed_sidecar_env_key("SystemDrive", true));
+        assert!(super::is_allowed_sidecar_env_key("windir", true));
+        assert!(!super::is_allowed_sidecar_env_key("NODE_OPTIONS", true));
+        assert!(!super::is_allowed_sidecar_env_key("Path", false));
     }
 
     #[cfg(unix)]
@@ -5695,6 +5820,8 @@ rl.on("line", (line) => {{
                 stdin,
                 child,
                 initialized: true,
+                #[cfg(windows)]
+                job: None,
             });
         }
         let timeout_res = inner

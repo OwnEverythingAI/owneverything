@@ -38,6 +38,8 @@ pub const REGISTERED_COMMANDS: &[&str] = &[
     "desktop_delete_byok_credential",
     "desktop_import_legacy_keychain_secrets",
     "desktop_reset_secret_storage_recovery",
+    "desktop_check_for_update",
+    "desktop_install_update",
 ];
 
 pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
