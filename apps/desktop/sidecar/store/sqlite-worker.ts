@@ -845,6 +845,13 @@ const MIGRATIONS: ReadonlyArray<{
       -- idempotently inside #applyMigrations with PRAGMA foreign_key_check verification.
     `,
   },
+  {
+    version: 21,
+    sql: `
+      -- Column additions to queued_inputs (trigger_kind, source_child_thread_id)
+      -- are applied idempotently inside #applyMigrations via PRAGMA table_info checks.
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -1299,6 +1306,12 @@ function mapQueuedInput(row: Record<string, unknown>): QueuedInput {
     originatingEnvironmentRevisionId:
       row["originating_environment_revision_id"] != null
         ? String(row["originating_environment_revision_id"])
+        : null,
+    triggerKind:
+      row["trigger_kind"] != null ? String(row["trigger_kind"]) : null,
+    sourceChildThreadId:
+      row["source_child_thread_id"] != null
+        ? String(row["source_child_thread_id"])
         : null,
     status: String(row["status"]) as QueuedInputStatus,
     createdAt: String(row["created_at"]),
@@ -2611,6 +2624,24 @@ class SqliteWorkerEngine {
                 `SQLite migration v20 foreign_key_check('${tbl}') failed with ${fkViolations.length} violation(s)`,
               );
             }
+          }
+        } else if (migration.version === 21) {
+          const qiCols = new Set(
+            (
+              this.#db
+                .prepare("PRAGMA table_info('queued_inputs')")
+                .all() as Array<{ name: string }>
+            ).map((c) => String(c.name)),
+          );
+          if (!qiCols.has("trigger_kind")) {
+            this.#db.exec(
+              "ALTER TABLE queued_inputs ADD COLUMN trigger_kind TEXT",
+            );
+          }
+          if (!qiCols.has("source_child_thread_id")) {
+            this.#db.exec(
+              "ALTER TABLE queued_inputs ADD COLUMN source_child_thread_id TEXT",
+            );
           }
         } else {
           this.#db.exec(migration.sql);
@@ -4798,6 +4829,7 @@ class SqliteWorkerEngine {
           providerSessionId: string | null;
           principalKind: string;
           triggerKind: string;
+          sourceChildThreadId?: string | null;
           providerId?: string;
           model?: string | null;
           modelOverride?: string | null;
@@ -4972,8 +5004,8 @@ class SqliteWorkerEngine {
             this.#db
               .prepare(
                 `INSERT INTO queued_inputs
-                 (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, provider_specified, model_specified, effort_specified, execution_policy_json, originating_environment_revision_id, status, client_request_id, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+                 (id, thread_id, position, text, attachments_json, model_override, provider_id, effort, provider_specified, model_specified, effort_specified, execution_policy_json, originating_environment_revision_id, trigger_kind, source_child_thread_id, status, client_request_id, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
               )
               .run(
                 qiId,
@@ -4989,6 +5021,8 @@ class SqliteWorkerEngine {
                 effortSpecified ? 1 : 0,
                 p.executionPolicy ? JSON.stringify(p.executionPolicy) : null,
                 originatingRevisionId,
+                p.triggerKind ?? null,
+                p.sourceChildThreadId ?? null,
                 clientRequestId,
                 ts,
                 ts,
@@ -7466,6 +7500,7 @@ class SqliteWorkerEngine {
           providerSessionId: string | null;
           principalKind: string;
           triggerKind: string;
+          sourceChildThreadId?: string | null;
           providerId?: string;
           model?: string | null;
           effort?: string | null;

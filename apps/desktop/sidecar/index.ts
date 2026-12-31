@@ -738,6 +738,8 @@ async function main(): Promise<void> {
             store,
             appDataDir,
             drivers: providerRegistry.getDriversMap(),
+            providerCapabilitiesProvider: () =>
+              providerRegistry ? providerRegistry.listCapabilities() : [],
             connectionRegistry,
             gateway,
             sessionPool,

@@ -44,7 +44,7 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 20);
+      assert.equal(info.migrations.length, 21);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
@@ -1889,7 +1889,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 20);
+      assert.equal(info.migrations.length, 21);
       assert.equal(info.migrations[9]!.version, 10);
       assert.equal(info.migrations[10]!.version, 11);
       assert.equal(info.migrations[11]!.version, 12);
@@ -2319,7 +2319,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 20);
+      assert.equal(info.migrations.length, 21);
       assert.equal(info.migrations[10]!.version, 11);
       assert.equal(info.migrations[11]!.version, 12);
       assert.equal(info.migrations[12]!.version, 13);
@@ -2488,7 +2488,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 20);
+      assert.equal(info.migrations.length, 21);
       assert.equal(info.migrations[11]!.version, 12);
       assert.equal(info.migrations[12]!.version, 13);
       assert.equal(info.migrations[13]!.version, 14);
@@ -3093,7 +3093,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 20);
+      assert.equal(info.migrations.length, 21);
       assert.equal(info.migrations[13]!.version, 14);
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
@@ -3348,7 +3348,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store2 = await ThreadStore.open({ dbPath });
     try {
       const info = await store2.getSchemaInfo();
-      assert.equal(info.migrations.length, 20);
+      assert.equal(info.migrations.length, 21);
       assert.equal(info.migrations[14]!.version, 15);
       assert.equal(info.migrations[15]!.version, 16);
       assert.equal(info.migrations[16]!.version, 17);
@@ -3672,7 +3672,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 20);
+      assert.equal(info.migrations.length, 21);
       assert.equal(info.migrations[18]!.version, 19);
       assert.equal(info.migrations[19]!.version, 20);
       assert.ok(info.tables.includes("project_default_dismissals"));
@@ -4148,7 +4148,7 @@ describe("ThreadStore + SQLite worker", () => {
     const store = await ThreadStore.open({ dbPath });
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 20);
+      assert.equal(info.migrations.length, 21);
       assert.ok(info.tables.includes("managed_worktree_bundles"));
       assert.ok(info.tables.includes("managed_worktree_members"));
       assert.ok(info.tables.includes("parent_folder_exclusions"));

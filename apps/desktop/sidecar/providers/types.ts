@@ -53,6 +53,7 @@ export interface DriverTurnInput {
   readonly executionPolicy: ExecutionPolicy;
   readonly gatewayUrl?: string | null;
   readonly gatewayToken?: string | null;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface DriverInteractionResolution {
@@ -77,6 +78,7 @@ export interface StartDriverSessionParams {
   readonly effort?: string | null;
   readonly gatewayUrl?: string | null;
   readonly gatewayToken?: string | null;
+  readonly systemPromptAppend?: string | null;
   readonly appDataDir?: string;
   readonly resolvedPath?: string;
   readonly overridePath?: string;

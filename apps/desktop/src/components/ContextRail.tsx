@@ -11,12 +11,15 @@ import {
   buildGitTargetKey,
   hasCodePanelCapability,
   hasThreadChangesPanel,
+  type CapabilityProfile,
   type ChildOutcomeSummary,
   type DesktopGitHubPrBadge,
   type DesktopGitHubStatusResult,
+  type DriverCapabilities,
   type GitDiffResult,
   type GitStatusResult,
   type OperationState,
+  type ProviderModelDiscoveryEntry,
   type SpawnChildThreadSpec,
   type ThreadGitTargetOptions,
   type ThreadInteraction,
@@ -29,6 +32,7 @@ import {
   type WorkspaceRepositoryWithCheckout,
   type WorktreeInspection,
 } from "../types.ts";
+import { buildProviderModelRows } from "./ModelPicker.tsx";
 import { CockpitIcon, providerIconName } from "./Rail.tsx";
 import {
   resolvePrimaryRepositoryForThread,
@@ -37,6 +41,84 @@ import {
 import { SafeMarkdown } from "./ThreadCanvas.tsx";
 
 export type ContextRailTab = "subs" | "changes" | "context";
+
+export function resolveNewSubthreadPickerState(params: {
+  readonly requestedProviderId: string;
+  readonly requestedModel: string;
+  readonly selectedRepo: WorkspaceRepositoryWithCheckout | null;
+  readonly defaultProviderId: string | null;
+  readonly providers: readonly DriverCapabilities[];
+  readonly providerCatalogs: Readonly<
+    Record<string, ProviderModelDiscoveryEntry>
+  >;
+}) {
+  const {
+    requestedProviderId,
+    requestedModel,
+    selectedRepo,
+    defaultProviderId,
+    providers,
+    providerCatalogs,
+  } = params;
+  const effectiveProfile: CapabilityProfile = selectedRepo
+    ? "code-execution"
+    : "business";
+  const isProviderSupported = (p: DriverCapabilities): boolean => {
+    if (!p.supportedProfiles.includes(effectiveProfile)) return false;
+    if (p.id === "byok") {
+      const models = providerCatalogs[p.id]?.models ?? p.models ?? [];
+      return models.some((m) => m.ready);
+    }
+    return true;
+  };
+  const eligibleProviders = providers.filter(isProviderSupported);
+  const requestedProvider = requestedProviderId.trim()
+    ? providers.find((p) => p.id === requestedProviderId.trim()) ?? null
+    : null;
+  const defaultProvider = defaultProviderId
+    ? providers.find((p) => p.id === defaultProviderId) ?? null
+    : null;
+  const effectiveProvider =
+    (requestedProvider && isProviderSupported(requestedProvider)
+      ? requestedProvider
+      : null) ??
+    (defaultProvider && isProviderSupported(defaultProvider)
+      ? defaultProvider
+      : null) ??
+    eligibleProviders[0] ??
+    null;
+  const effectiveProviderId = effectiveProvider?.id ?? "";
+  const modelRowsInfo = effectiveProvider
+    ? buildProviderModelRows({
+        provider: effectiveProvider,
+        catalog: providerCatalogs[effectiveProvider.id],
+        profileSupported: isProviderSupported(effectiveProvider),
+        effectiveProfile,
+      })
+    : null;
+  const selectableModelRows = (modelRowsInfo?.rows ?? []).filter(
+    (row) => row.modelId !== null,
+  );
+  const readyModelIds = new Set(
+    selectableModelRows
+      .filter((row) => !row.disabled && row.modelId !== null)
+      .map((row) => row.modelId as string),
+  );
+  const effectiveModel =
+    requestedModel.trim() && readyModelIds.has(requestedModel.trim())
+      ? requestedModel.trim()
+      : "";
+  return {
+    selectedRepo,
+    effectiveProfile,
+    isProviderSupported,
+    eligibleProviders,
+    effectiveProvider,
+    effectiveProviderId,
+    selectableModelRows,
+    effectiveModel,
+  };
+}
 
 export interface ContextRailProps {
   readonly open: boolean;
@@ -97,6 +179,11 @@ export interface ContextRailProps {
   ) => Promise<unknown>;
   readonly requestNewSubthreadNonce?: number;
   readonly defaultProviderId?: string | null;
+  readonly providers?: readonly DriverCapabilities[];
+  readonly providerCatalogs?: Readonly<
+    Record<string, ProviderModelDiscoveryEntry>
+  >;
+  readonly onPreviewProvider?: (providerId: string) => void;
   readonly onSetThreadResolution?: (params: {
     readonly threadId: string;
     readonly resolutionState: ThreadResolutionState;
@@ -441,6 +528,9 @@ export function ContextRail({
   onSpawnChildThread,
   requestNewSubthreadNonce = 0,
   defaultProviderId = null,
+  providers = [],
+  providerCatalogs = {},
+  onPreviewProvider,
   onSetThreadResolution,
   onResolveChildInteraction,
   onOpenRecord,
@@ -478,6 +568,8 @@ interface NewSubthreadFormState {
   readonly open: boolean;
   readonly title: string;
   readonly prompt: string;
+  readonly providerId: string;
+  readonly model: string;
   readonly repoId: string;
   readonly worktree: boolean;
   readonly approvalMode: "standard" | "accept-edits";
@@ -489,6 +581,8 @@ const DEFAULT_NEW_SUB_FORM: NewSubthreadFormState = {
   open: false,
   title: "",
   prompt: "",
+  providerId: "",
+  model: "",
   repoId: "",
   worktree: true,
   approvalMode: "standard",
@@ -533,6 +627,21 @@ const DEFAULT_NEW_SUB_FORM: NewSubthreadFormState = {
     ? activeChildren.find((c) => c.id === activePeekId) ?? null
     : null;
 
+  const getNewSubPickerState = (form: NewSubthreadFormState) => {
+    const selectedRepo = form.repoId
+      ? activeWorkspaceRepos.find((r) => r.repository.id === form.repoId) ??
+        null
+      : null;
+    return resolveNewSubthreadPickerState({
+      requestedProviderId: form.providerId,
+      requestedModel: form.model,
+      selectedRepo,
+      defaultProviderId,
+      providers,
+      providerCatalogs,
+    });
+  };
+
   useEffect(() => {
     if (requestNewSubthreadNonce !== prevNewSubNonceRef.current) {
       prevNewSubNonceRef.current = requestNewSubthreadNonce;
@@ -541,6 +650,22 @@ const DEFAULT_NEW_SUB_FORM: NewSubthreadFormState = {
       }
     }
   }, [requestNewSubthreadNonce, curThreadId]);
+
+  useEffect(() => {
+    if (!open || !curNewSub.open || !onPreviewProvider) return;
+    const { effectiveProviderId } = getNewSubPickerState(curNewSub);
+    if (effectiveProviderId) {
+      onPreviewProvider(effectiveProviderId);
+    }
+  }, [
+    open,
+    curNewSub.open,
+    curNewSub.providerId,
+    curNewSub.repoId,
+    defaultProviderId,
+    providers,
+    onPreviewProvider,
+  ]);
 
   useEffect(() => {
     if (!open || !activePeekThread) return;
@@ -968,15 +1093,27 @@ const DEFAULT_NEW_SUB_FORM: NewSubthreadFormState = {
       });
       return;
     }
-    const chosenRepo = curNewSub.repoId
-      ? activeWorkspaceRepos.find((r) => r.repository.id === curNewSub.repoId) ?? null
-      : null;
+    const {
+      selectedRepo: chosenRepo,
+      effectiveProviderId,
+      effectiveModel,
+    } = getNewSubPickerState(curNewSub);
+    if (providers.length > 0 && !effectiveProviderId) {
+      patchNewSubForm(tid, {
+        error: "No compatible provider is available for this environment.",
+      });
+      return;
+    }
     const isGit = chosenRepo?.repository.kind === "git";
+    const chosenProviderId =
+      effectiveProviderId || defaultProviderId || undefined;
+    const chosenModel = effectiveModel || undefined;
     const spec: SpawnChildThreadSpec = {
       clientRequestId: `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       title,
       prompt,
-      ...(defaultProviderId ? { providerId: defaultProviderId } : {}),
+      ...(chosenProviderId ? { providerId: chosenProviderId } : {}),
+      ...(chosenModel ? { model: chosenModel } : {}),
       ...(chosenRepo ? { repositoryId: chosenRepo.repository.id } : {}),
       useWorktree: Boolean(chosenRepo && isGit && curNewSub.worktree),
       localApprovalMode: chosenRepo ? curNewSub.approvalMode : "standard",
@@ -988,6 +1125,8 @@ const DEFAULT_NEW_SUB_FORM: NewSubthreadFormState = {
         open: false,
         title: "",
         prompt: "",
+        providerId: "",
+        model: "",
         busy: false,
         error: null,
       });
@@ -1000,9 +1139,13 @@ const DEFAULT_NEW_SUB_FORM: NewSubthreadFormState = {
   };
 
   const renderSubsTab = () => {
-    const selectedNewSubRepo = curNewSub.repoId
-      ? activeWorkspaceRepos.find((r) => r.repository.id === curNewSub.repoId) ?? null
-      : null;
+    const {
+      selectedRepo: selectedNewSubRepo,
+      isProviderSupported,
+      effectiveProviderId: effectiveNewSubProviderId,
+      selectableModelRows,
+      effectiveModel: effectiveNewSubModel,
+    } = getNewSubPickerState(curNewSub);
 
     const creatorForm = curNewSub.open && canCreateSubthreads && onSpawnChildThread && (
       <form
@@ -1051,6 +1194,72 @@ const DEFAULT_NEW_SUB_FORM: NewSubthreadFormState = {
               }
             />
           </label>
+          {providers.length > 0 && (
+            <label className="field-label">
+              Provider
+              <select
+                value={effectiveNewSubProviderId}
+                disabled={curNewSub.busy}
+                onChange={(e) => {
+                  const nextProviderId = e.target.value;
+                  patchNewSubForm(thread.id, {
+                    providerId: nextProviderId,
+                    model: "",
+                  });
+                  if (nextProviderId) {
+                    onPreviewProvider?.(nextProviderId);
+                  }
+                }}
+              >
+                {!effectiveNewSubProviderId && (
+                  <option value="" disabled>
+                    No compatible provider
+                  </option>
+                )}
+                {providers.map((p) => {
+                  const supported = isProviderSupported(p);
+                  return (
+                    <option key={p.id} value={p.id} disabled={!supported}>
+                      {p.displayName}
+                      {!supported
+                        ? p.id === "byok" &&
+                          p.supportedProfiles.includes(
+                            selectedNewSubRepo ? "code-execution" : "business",
+                          )
+                          ? " (add API key)"
+                          : " (unsupported)"
+                        : ""}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+          )}
+          {selectableModelRows.length > 0 && (
+            <label className="field-label">
+              Model
+              <select
+                value={effectiveNewSubModel}
+                disabled={curNewSub.busy || !effectiveNewSubProviderId}
+                onChange={(e) =>
+                  patchNewSubForm(thread.id, { model: e.target.value })
+                }
+              >
+                <option value="">Provider default</option>
+                {selectableModelRows.map((row) => (
+                  <option
+                    key={row.key}
+                    value={row.modelId!}
+                    disabled={row.disabled}
+                  >
+                    {row.base}
+                    {row.tag ? ` (${row.tag})` : ""}
+                    {row.qualifier ? ` — ${row.qualifier}` : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {activeWorkspaceRepos.length > 0 && (
             <label className="field-label">
               Repository

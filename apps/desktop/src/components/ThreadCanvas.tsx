@@ -607,6 +607,8 @@ export interface SuggestedSubthreadItem {
   readonly task?: string | null;
   readonly project?: string | null;
   readonly providerId?: string | null;
+  readonly model?: string | null;
+  readonly effort?: string | null;
   readonly localApprovalMode?: LocalApprovalMode | string | null;
   readonly linkedRecords?: SpawnChildThreadSpec["linkedRecords"];
 }
@@ -670,6 +672,8 @@ export interface ResolvedSubthreadItemPlan {
   readonly clampedMode: "standard" | "accept-edits";
   readonly fullAccessBlocked: boolean;
   readonly providerId?: string | undefined;
+  readonly model?: string | undefined;
+  readonly effort?: string | undefined;
   readonly resolvedPrompt: string;
 }
 
@@ -704,6 +708,14 @@ export function resolveSubthreadItemPlan(params: {
     typeof item.providerId === "string" && item.providerId.trim()
       ? item.providerId.trim()
       : (defaultProviderId ?? undefined);
+  const model =
+    typeof item.model === "string" && item.model.trim()
+      ? item.model.trim()
+      : undefined;
+  const effort =
+    typeof item.effort === "string" && item.effort.trim()
+      ? item.effort.trim()
+      : undefined;
   const resolvedPrompt = (
     item.prompt ??
     item.description ??
@@ -820,6 +832,8 @@ export function resolveSubthreadItemPlan(params: {
       title: item.title.trim() || `Subthread ${index + 1}`,
       prompt: resolvedPrompt,
       ...(providerId ? { providerId } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       environmentId: matchedEnv.id,
       ...(item.useWorktree !== undefined
         ? { useWorktree: Boolean(item.useWorktree) }
@@ -849,6 +863,8 @@ export function resolveSubthreadItemPlan(params: {
       clampedMode,
       fullAccessBlocked,
       providerId,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       resolvedPrompt,
     };
   }
@@ -938,6 +954,8 @@ export function resolveSubthreadItemPlan(params: {
     title: item.title.trim() || `Subthread ${index + 1}`,
     prompt: resolvedPrompt,
     ...(providerId ? { providerId } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
     ...(resolvedPrimaryId ? { repositoryId: resolvedPrimaryId } : {}),
     ...(resolvedWritableIds.length > 1
       ? { writableRepositoryIds: resolvedWritableIds }
@@ -972,6 +990,8 @@ export function resolveSubthreadItemPlan(params: {
     clampedMode,
     fullAccessBlocked,
     providerId,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
     resolvedPrompt,
   };
 }
@@ -1129,6 +1149,12 @@ function normalizeSuggestedItems(
         : typeof rec["prov"] === "string"
           ? { providerId: rec["prov"] }
           : {}),
+      ...(typeof rec["model"] === "string" && rec["model"].trim()
+        ? { model: rec["model"].trim() }
+        : {}),
+      ...(typeof rec["effort"] === "string" && rec["effort"].trim()
+        ? { effort: rec["effort"].trim() }
+        : {}),
       ...(typeof rec["localApprovalMode"] === "string"
         ? { localApprovalMode: rec["localApprovalMode"] }
         : {}),
@@ -1373,6 +1399,24 @@ function scoreSuggestionChildMatch(
     if (child.providerId !== itemProvider) return null;
     score += 20;
   } else if (itemProvider && !child.providerId) {
+    score -= 5;
+  }
+
+  const itemModel = item.model?.trim() || null;
+  const childModel = child.model?.trim() || null;
+  if (itemModel) {
+    if (!childModel || childModel !== itemModel) return null;
+    score += 15;
+  } else if (childModel) {
+    score -= 5;
+  }
+
+  const itemEffort = item.effort?.trim().toLowerCase() || null;
+  const childEffort = child.effort?.trim().toLowerCase() || null;
+  if (itemEffort) {
+    if (!childEffort || childEffort !== itemEffort) return null;
+    score += 10;
+  } else if (childEffort) {
     score -= 5;
   }
 
@@ -1947,6 +1991,8 @@ export function SuggestedSubthreadsCard({
                       size={12}
                     />
                     {formatSugProviderLabel(provId)}
+                    {plan.model ? ` · ${plan.model}` : ""}
+                    {plan.effort ? ` · ${plan.effort}` : ""}
                   </span>
                 )}
                 <span className="tk">

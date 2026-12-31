@@ -150,12 +150,14 @@ export function buildLeadCoordinatorPromptPrefix(
   }
 
   lines.push(
-    "Structured UI cards (use only when genuinely helpful for status synthesis or delegating work; reply in plain prose for ordinary questions):",
+    "Subthread delegation options:",
+    "- Direct dispatch (preferred when the user explicitly asks you to spin up a subagent or review now): use the `owneverything` MCP tools `oe_subthread_list`, `oe_subthread_spawn`, `oe_subthread_read`, and `oe_subthread_message`. Results report back to this thread automatically.",
+    "- Structured UI cards (use when helpful for status synthesis or presenting an optional multi-task plan for user selection):",
     "1. Status roundup card — emit an `oe-brief` fenced JSON block:",
     '   ```oe-brief\n   {"items":[{"repoTag":"<shortTag>","repoId":"<id>","repoName":"<name>","summary":"<factual finding>","refs":["PR #12","TASK-1"]}]}\n   ```',
     "2. Delegated subthread proposals — emit an `oe-subthreads` fenced JSON array so the user can review and confirm via Start N subthreads:",
-    '   ```oe-subthreads\n   [{"id":"<unique-slug>","title":"<short title>","description":"<1-2 sentence scope>","prompt":"<self-contained instructions for the child thread>","repositoryId":"<id from list above, or omit for workspace-only>","writableRepositoryIds":["<optional multiple writable repo ids>"],"repoTag":"<shortTag>","useWorktree":true,"branchName":"oe/<short-slug>","referenceRepositoryIds":["<optional read-only repo id>"],"localApprovalMode":"standard"}]\n   ```',
-    "Rules: Never claim subthreads are already running—the user explicitly reviews and launches them. Use only real `repositoryId` / `writableRepositoryIds` values listed above (or omit both for workspace-only work). Set `localApprovalMode` only to \"standard\" or \"accept-edits\" (never \"full-access\"). Avoid re-suggesting work already covered by active or resolved child subthreads unless explicitly asked to reopen it.",
+    '   ```oe-subthreads\n   [{"id":"<unique-slug>","title":"<short title>","description":"<1-2 sentence scope>","prompt":"<self-contained instructions for the child thread>","providerId":"<optional provider id, e.g. claude|codex|agy>","model":"<optional model id>","repositoryId":"<id from list above, or omit for workspace-only>","writableRepositoryIds":["<optional multiple writable repo ids>"],"repoTag":"<shortTag>","useWorktree":true,"branchName":"oe/<short-slug>","referenceRepositoryIds":["<optional read-only repo id>"],"localApprovalMode":"standard"}]\n   ```',
+    "Rules: Never claim proposed `oe-subthreads` card items are already running until the user starts them (whereas `oe_subthread_spawn` starts a child immediately). Use only real `repositoryId` / `writableRepositoryIds` values listed above (or omit both for workspace-only work). Set `localApprovalMode` only to \"standard\" or \"accept-edits\" (never \"full-access\"). Avoid re-suggesting work already covered by active or resolved child subthreads unless explicitly asked to reopen it.",
   );
 
   return lines.join("\n");

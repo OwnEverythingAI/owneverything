@@ -1575,9 +1575,15 @@ export class GeminiAcpDriver implements ProviderDriver {
         localTurnId: string;
         localApprovalMode: LocalApprovalMode;
         terminated: boolean;
+        interruptRequested: boolean;
         hadDelta: boolean;
         receivedFirstResponse: boolean;
         accumulatedText: string;
+        answerCharsSincePolicyDenial: number;
+        hadExplicitHumanDenial: boolean;
+        policyDeniedToolCallIds: Set<string>;
+        policyDeniedToolNames: string[];
+        autoContinuationAttempted: boolean;
         toolStates: Map<
           string,
           {
@@ -1778,6 +1784,7 @@ export class GeminiAcpDriver implements ProviderDriver {
             if (u.content.type === "text" && u.content.text) {
               turn.hadDelta = true;
               turn.accumulatedText += u.content.text;
+              turn.answerCharsSincePolicyDenial += u.content.text.trim().length;
               emit({
                 type: "assistant_delta",
                 turnId: turn.localTurnId,
@@ -1884,11 +1891,31 @@ export class GeminiAcpDriver implements ProviderDriver {
             ) {
               state.terminalEmitted = true;
               const text = extractToolText(u);
+              const isPolicyDenied =
+                acpStatus === "failed" &&
+                turn.policyDeniedToolCallIds.has(toolCallId);
               const isDenied =
                 acpStatus === "failed" &&
-                typeof text === "string" &&
-                (text.toLowerCase().includes("user denied permission") ||
-                  text.toLowerCase().includes("permission check failed"));
+                (isPolicyDenied ||
+                  (typeof text === "string" &&
+                    (text.toLowerCase().includes("user denied permission") ||
+                      text.toLowerCase().includes("permission check failed"))));
+              // Track policy denials for automatic empty-turn recovery; do NOT treat explicit
+              // human rejections as mode restrictions (unless the turn is in business profile
+              // where no human prompt occurs and the error text indicates permission denial).
+              const shouldRecordPolicyDenial =
+                isPolicyDenied ||
+                (isDenied && params.capabilityProfile === "business");
+              if (
+                shouldRecordPolicyDenial &&
+                turn.policyDeniedToolNames.length < 10 &&
+                !turn.policyDeniedToolNames.includes(state.toolName)
+              ) {
+                turn.policyDeniedToolNames.push(state.toolName);
+              }
+              if (shouldRecordPolicyDenial) {
+                turn.answerCharsSincePolicyDenial = 0;
+              }
               emit({
                 type: "tool_call",
                 turnId: turn.localTurnId,
@@ -1926,6 +1953,37 @@ export class GeminiAcpDriver implements ProviderDriver {
           ? Array.from(new Set([...allowedWriteRoots, ...params.readableRoots]))
           : allowedWriteRoots;
 
+      const policyDenyPermissionForTurn = (
+        req: RequestPermissionRequest,
+      ): RequestPermissionResponse => {
+        const tcId = req.toolCall?.toolCallId;
+        if (activeTurn && !activeTurn.terminated) {
+          if (typeof tcId === "string" && tcId.trim()) {
+            activeTurn.policyDeniedToolCallIds.add(tcId);
+          }
+          // Always record the policy-denied tool name immediately so empty-turn
+          // recovery still triggers even when the provider omits tool_call or
+          // tool_call_update notifications before returning stopReason="end_turn".
+          const existingTool =
+            typeof tcId === "string" && tcId.trim()
+              ? activeTurn.toolStates.get(tcId)
+              : undefined;
+          const name =
+            existingTool?.toolName ||
+            req.toolCall?.title ||
+            req.toolCall?.kind ||
+            (typeof tcId === "string" && tcId.trim() ? tcId : "local_tool");
+          if (
+            activeTurn.policyDeniedToolNames.length < 10 &&
+            !activeTurn.policyDeniedToolNames.includes(name)
+          ) {
+            activeTurn.policyDeniedToolNames.push(name);
+          }
+          activeTurn.answerCharsSincePolicyDenial = 0;
+        }
+        return selectDenyOption(req);
+      };
+
       const handlePermissionRequest = async (
         req: RequestPermissionRequest,
       ): Promise<RequestPermissionResponse> => {
@@ -1936,7 +1994,7 @@ export class GeminiAcpDriver implements ProviderDriver {
           if (isOwnEverythingMcpPermission(req)) {
             return selectAllowOnceOption(req);
           }
-          return selectDenyOption(req);
+          return policyDenyPermissionForTurn(req);
         }
 
         if (profile === "folder-read") {
@@ -1949,7 +2007,7 @@ export class GeminiAcpDriver implements ProviderDriver {
           ) {
             return selectAllowOnceOption(req);
           }
-          return selectDenyOption(req);
+          return policyDenyPermissionForTurn(req);
         }
 
         if (profile === "folder-write") {
@@ -1957,22 +2015,22 @@ export class GeminiAcpDriver implements ProviderDriver {
             return selectAllowOnceOption(req);
           }
           if (kind === "execute" || kind === "fetch") {
-            return selectDenyOption(req);
+            return policyDenyPermissionForTurn(req);
           }
           if (kind === "read" || kind === "search") {
             return areToolLocationsContained(req, params.cwd, allowedReadRoots)
               ? selectAllowOnceOption(req)
-              : selectDenyOption(req);
+              : policyDenyPermissionForTurn(req);
           }
           if (!areToolLocationsContained(req, params.cwd, allowedWriteRoots)) {
-            return selectDenyOption(req);
+            return policyDenyPermissionForTurn(req);
           }
           if (hasDotGitToolLocation(req, params.cwd, allowedWriteRoots)) {
-            return selectDenyOption(req);
+            return policyDenyPermissionForTurn(req);
           }
           const currentTurn = activeTurn;
           if (!currentTurn || currentTurn.terminated) {
-            return selectDenyOption(req);
+            return policyDenyPermissionForTurn(req);
           }
           if (
             currentTurn.localApprovalMode === "accept-edits" ||
@@ -2003,11 +2061,11 @@ export class GeminiAcpDriver implements ProviderDriver {
               areToolLocationsContained(req, params.cwd, allowedWriteRoots) &&
               !hasDotGitToolLocation(req, params.cwd, allowedWriteRoots);
             if (!fsContainedNonGit) {
-              return selectDenyOption(req);
+              return policyDenyPermissionForTurn(req);
             }
             const currentTurn = activeTurn;
             if (!currentTurn || currentTurn.terminated) {
-              return selectDenyOption(req);
+              return policyDenyPermissionForTurn(req);
             }
             if (
               currentTurn.localApprovalMode === "accept-edits" ||
@@ -2019,7 +2077,7 @@ export class GeminiAcpDriver implements ProviderDriver {
           } else {
             const currentTurn = activeTurn;
             if (!currentTurn || currentTurn.terminated) {
-              return selectDenyOption(req);
+              return policyDenyPermissionForTurn(req);
             }
             if (kind === "execute" && currentTurn.localApprovalMode === "full-access") {
               return selectAllowOnceOption(req);
@@ -2068,6 +2126,11 @@ export class GeminiAcpDriver implements ProviderDriver {
             sessionApprovedKinds.add(kind);
           }
           return selectAllowOption(req, allowAlways);
+        }
+        // Explicit user denial: do NOT record as a policy/mode restriction,
+        // and suppress policy auto-continuation for this turn.
+        if (activeTurn && !activeTurn.terminated) {
+          activeTurn.hadExplicitHumanDenial = true;
         }
         return selectDenyOption(req);
       };
@@ -2487,10 +2550,37 @@ export class GeminiAcpDriver implements ProviderDriver {
             `${this.#kind} ACP agent does not advertise sessionCapabilities.additionalDirectories for scattered multi-root checkouts; switch to isolated Git worktrees`,
           );
         }
-        const extraSessionFields =
-          extraAcpDirs.length > 0 && supportsAdditionalDirs
+        const supportsAgySystemPromptAppend = Boolean(
+          asRecord(
+            asRecord(asRecord(initRes.agentCapabilities)["_meta"])["antigravity"],
+          )["systemPrompt"] &&
+            asRecord(
+              asRecord(
+                asRecord(asRecord(initRes.agentCapabilities)["_meta"])[
+                  "antigravity"
+                ],
+              )["systemPrompt"],
+            )["append"],
+        );
+        const trimmedSystemPromptAppend =
+          typeof params.systemPromptAppend === "string" &&
+          params.systemPromptAppend.trim().length > 0
+            ? params.systemPromptAppend.trim()
+            : null;
+        const extraSessionFields = {
+          ...(extraAcpDirs.length > 0 && supportsAdditionalDirs
             ? { additionalDirectories: extraAcpDirs }
-            : {};
+            : {}),
+          ...(supportsAgySystemPromptAppend && trimmedSystemPromptAppend
+            ? {
+                _meta: {
+                  antigravity: {
+                    systemPrompt: { append: trimmedSystemPromptAppend },
+                  },
+                },
+              }
+            : {}),
+        };
 
         let initialSessionResp: unknown = null;
         if (params.remoteSessionId) {
@@ -2612,19 +2702,52 @@ export class GeminiAcpDriver implements ProviderDriver {
             input.model !== undefined ? input.model : appliedModel;
           const desiredEffort =
             input.effort !== undefined ? input.effort : appliedEffort;
+          if (input.signal?.aborted) {
+            emit({
+              type: "turn_interrupted",
+              turnId: input.turnId,
+              reason: "cancelled",
+            });
+            return { accepted: true as const };
+          }
           await applyModelAndEffort(desiredModel, desiredEffort);
+          if (input.signal?.aborted) {
+            emit({
+              type: "turn_interrupted",
+              turnId: input.turnId,
+              reason: "cancelled",
+            });
+            return { accepted: true as const };
+          }
 
           const turnState = {
             localTurnId: input.turnId,
             localApprovalMode:
               input.executionPolicy.localApprovalMode ?? "standard",
             terminated: false,
+            interruptRequested: Boolean(input.signal?.aborted),
             hadDelta: false,
             receivedFirstResponse: false,
             accumulatedText: "",
+            answerCharsSincePolicyDenial: 0,
+            hadExplicitHumanDenial: false,
+            policyDeniedToolCallIds: new Set<string>(),
+            policyDeniedToolNames: [] as string[],
+            autoContinuationAttempted: false,
             toolStates: new Map(),
             watchdogTimer: null as ReturnType<typeof setTimeout> | null,
             resolveWaiter: undefined as (() => void) | undefined,
+          };
+          const onTurnSignalAbort = () => {
+            turnState.interruptRequested = true;
+          };
+          if (input.signal && !input.signal.aborted) {
+            input.signal.addEventListener("abort", onTurnSignalAbort, {
+              once: true,
+            });
+          }
+          const cleanupTurnSignal = () => {
+            input.signal?.removeEventListener("abort", onTurnSignalAbort);
           };
           activeTurn = turnState;
           emit({ type: "turn_started", turnId: input.turnId });
@@ -2675,26 +2798,105 @@ export class GeminiAcpDriver implements ProviderDriver {
           }
           pendingFallbackHistorySummary = null;
 
-          void connection
-            .prompt({
-              sessionId: remoteSessionId,
-              prompt: promptBlocks,
-            })
-            .then((promptRes) => {
+          const runPromptAttempt = (blocks: ContentBlock[]): void => {
+            if (!remoteSessionId) return;
+            if (turnState.interruptRequested || input.signal?.aborted) {
               clearTurnWatchdog(turnState);
-              if (turnState.terminated) return;
-              turnState.terminated = true;
-              turnState.resolveWaiter?.();
-              if (activeTurn === turnState) {
-                activeTurn = null;
-              }
-              if (promptRes.stopReason === "cancelled") {
+              cleanupTurnSignal();
+              if (!turnState.terminated) {
+                turnState.terminated = true;
+                turnState.resolveWaiter?.();
+                if (activeTurn === turnState) {
+                  activeTurn = null;
+                }
                 emit({
                   type: "turn_interrupted",
                   turnId: input.turnId,
                   reason: "cancelled",
                 });
-              } else {
+              }
+              return;
+            }
+            void connection
+              .prompt({
+                sessionId: remoteSessionId,
+                prompt: blocks,
+              })
+              .then((promptRes) => {
+                clearTurnWatchdog(turnState);
+                if (turnState.terminated) return;
+
+                if (
+                  promptRes.stopReason === "cancelled" ||
+                  turnState.interruptRequested ||
+                  Boolean(input.signal?.aborted)
+                ) {
+                  cleanupTurnSignal();
+                  turnState.terminated = true;
+                  turnState.resolveWaiter?.();
+                  if (activeTurn === turnState) {
+                    activeTurn = null;
+                  }
+                  emit({
+                    type: "turn_interrupted",
+                    turnId: input.turnId,
+                    reason: "cancelled",
+                  });
+                  return;
+                }
+
+                // agy 1.6.x terminates session/prompt immediately with stopReason="end_turn"
+                // and empty output when any tool permission request is denied (reject_once).
+                // Automatically issue at most one continuation nudge on the same session for
+                // policy-blocked tools so the model can answer using allowed tools (such as
+                // owneverything MCP). Never auto-continue after an interrupt or explicit human deny.
+                const hasEmptyAnswerAfterPolicyDenial =
+                  !turnState.hadExplicitHumanDenial &&
+                  turnState.policyDeniedToolNames.length > 0 &&
+                  turnState.answerCharsSincePolicyDenial === 0;
+                if (
+                  hasEmptyAnswerAfterPolicyDenial &&
+                  !turnState.autoContinuationAttempted &&
+                  !turnState.interruptRequested &&
+                  !input.signal?.aborted &&
+                  !closed &&
+                  !childExited &&
+                  remoteSessionId
+                ) {
+                  turnState.autoContinuationAttempted = true;
+                  const blockedSummary = turnState.policyDeniedToolNames
+                    .slice(0, 3)
+                    .map((name) => `"${name.slice(0, 80)}"`)
+                    .join(", ");
+                  const continuationText =
+                    `Your previous local tool call (${blockedSummary}) was blocked because this thread is running in "${params.capabilityProfile}" mode. ` +
+                    `Do not retry local shell commands or disallowed local filesystem tools. ` +
+                    `Continue directly and answer the user's request using the allowed tools (such as the owneverything MCP tools) and any results already gathered.`;
+                  armTurnWatchdog(turnState);
+                  runPromptAttempt([{ type: "text", text: continuationText }]);
+                  return;
+                }
+
+                cleanupTurnSignal();
+                turnState.terminated = true;
+                turnState.resolveWaiter?.();
+                if (activeTurn === turnState) {
+                  activeTurn = null;
+                }
+
+                if (hasEmptyAnswerAfterPolicyDenial) {
+                  const blockedSummary = turnState.policyDeniedToolNames
+                    .slice(0, 3)
+                    .join(", ");
+                  emit({
+                    type: "turn_failed",
+                    turnId: input.turnId,
+                    errorCode: "POLICY_DENIED",
+                    errorMessage: `The agent stopped without replying after local tool execution (${blockedSummary}) was blocked in ${params.capabilityProfile} mode.`,
+                  });
+                  return;
+                }
+
                 emit({
                   type: "turn_completed",
                   turnId: input.turnId,
@@ -2702,23 +2904,26 @@ export class GeminiAcpDriver implements ProviderDriver {
                     ? { finalText: turnState.accumulatedText }
                     : {}),
                 });
-              }
-            })
-            .catch((err) => {
-              clearTurnWatchdog(turnState);
-              if (turnState.terminated) return;
-              turnState.terminated = true;
-              turnState.resolveWaiter?.();
-              if (activeTurn === turnState) {
-                activeTurn = null;
-              }
-              emit({
-                type: "turn_failed",
-                turnId: input.turnId,
-                errorCode: mapAcpErrorCode(err),
-                errorMessage: err instanceof Error ? err.message : String(err),
+              })
+              .catch((err) => {
+                clearTurnWatchdog(turnState);
+                cleanupTurnSignal();
+                if (turnState.terminated) return;
+                turnState.terminated = true;
+                turnState.resolveWaiter?.();
+                if (activeTurn === turnState) {
+                  activeTurn = null;
+                }
+                emit({
+                  type: "turn_failed",
+                  turnId: input.turnId,
+                  errorCode: mapAcpErrorCode(err),
+                  errorMessage: err instanceof Error ? err.message : String(err),
+                });
               });
-            });
+          };
+
+          runPromptAttempt(promptBlocks);
 
           return { accepted: true as const };
         },
@@ -2726,6 +2931,7 @@ export class GeminiAcpDriver implements ProviderDriver {
         interrupt: async () => {
           const current = activeTurn;
           if (!current || current.terminated || !remoteSessionId) return;
+          current.interruptRequested = true;
           clearTurnWatchdog(current);
           externalWaitingTurns.delete(current.localTurnId);
 

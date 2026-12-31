@@ -778,6 +778,7 @@ export class ThreadStore {
     readonly providerSessionId: string | null;
     readonly principalKind: string;
     readonly triggerKind: string;
+    readonly sourceChildThreadId?: string | null;
     readonly providerId?: string;
     readonly model?: string | null;
     readonly effort?: string | null;
@@ -1034,6 +1035,7 @@ export class ThreadStore {
     readonly providerSessionId: string | null;
     readonly principalKind: string;
     readonly triggerKind: string;
+    readonly sourceChildThreadId?: string | null;
     readonly providerId?: string;
     readonly model?: string | null;
     readonly modelOverride?: string | null;

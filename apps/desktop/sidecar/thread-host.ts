@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { CheckoutLeaseManager } from "./checkout-leases.ts";
 import {
+  buildBusinessModeContext,
+  buildSubthreadToolsContext,
   buildThreadEnvironmentManifest,
   composePromptWithContextBlocks,
   shouldInjectEnvironmentManifest,
@@ -23,7 +25,10 @@ import {
   synthesizeWorkspaceEnvironments,
   validateWorkspaceEnvironmentInput,
 } from "./environments.ts";
-import type { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
+import {
+  isUnattendedPrincipal,
+  type SemanticMcpGateway,
+} from "./gateway/semantic-gateway.ts";
 import {
   ghClone,
   ghList,
@@ -51,6 +56,19 @@ import {
   scopedGrantMatches,
 } from "./policy.ts";
 import type { ReferenceRepoRoot } from "./reference-tools.ts";
+import {
+  DEFAULT_SUBTHREAD_MESSAGE_CHARS,
+  MAX_AGENT_SUBTHREADS_PER_PARENT,
+  MAX_CONSECUTIVE_SUBTHREAD_REPORTS,
+  MAX_SUBTHREAD_MESSAGE_CHARS,
+  MAX_SUBTHREAD_READ_MESSAGES,
+  SubthreadToolError,
+  formatSubthreadReportPrompt,
+  isSubthreadReportText,
+  resolveSubthreadProviderAndModel,
+  type SubthreadToolCallResult,
+  type SubthreadToolName,
+} from "./subthread-tools.ts";
 import {
   discoverNestedGitRepositories,
   registerLocalRepository,
@@ -214,7 +232,7 @@ function isPermanentQueuedDispatchRejection(err: unknown): boolean {
   if (err instanceof PolicyError) {
     return true;
   }
-  if (err instanceof SidecarRpcError) {
+  if (err instanceof SidecarRpcError || err instanceof SubthreadToolError) {
     return PERMANENT_QUEUED_REJECTION_CODES.has(err.code);
   }
   return false;
@@ -628,6 +646,7 @@ export interface ThreadHostOptions {
   readonly store: ThreadStore;
   readonly appDataDir: string;
   readonly drivers?: ReadonlyMap<string, ProviderDriver> | readonly ProviderDriver[];
+  readonly providerCapabilitiesProvider?: (() => readonly DriverCapabilities[]) | undefined;
   readonly defaultProviderId?: string;
   readonly streamFlushMs?: number;
   readonly interruptTimeoutMs?: number;
@@ -691,8 +710,11 @@ interface EnsuredDriverSession extends ActiveThreadSession {
 interface ActiveTurnEntry {
   readonly threadId: string;
   sessionId: string | null;
+  triggerKind?: string | undefined;
   releaseSlot?: (() => void) | undefined;
   releaseCheckoutLock?: (() => void) | undefined;
+  releaseAgentLaunchPermit?: (() => void) | undefined;
+  heldLeasePaths?: readonly string[] | undefined;
   readonly abortController: AbortController;
   onInterrupt?: (() => Promise<void> | void) | undefined;
   hadOutputOrToolCall: boolean;
@@ -706,6 +728,9 @@ export class ThreadHost {
   readonly #appDataDir: string;
   readonly #scratchBaseDir: string;
   readonly #drivers = new Map<string, ProviderDriver>();
+  readonly #providerCapabilitiesProvider?:
+    | (() => readonly DriverCapabilities[])
+    | undefined;
   readonly #defaultProviderId: string;
   readonly #streamFlushMs: number;
   readonly #interruptTimeoutMs: number;
@@ -720,6 +745,23 @@ export class ThreadHost {
   readonly #createAndSendChains = new Map<string, Promise<unknown>>();
   readonly #spawnBatchChains = new Map<string, Promise<unknown>>();
   readonly #backgroundBatches = new Map<string, Promise<void>>();
+  readonly #agentSpawnChains = new Map<string, Promise<unknown>>();
+  readonly #backgroundSubthreadReports = new Set<Promise<void>>();
+  readonly #reportedChildTurnIds = new Set<string>();
+  readonly #consecutiveSubthreadReportsByParent = new Map<string, number>();
+  readonly #queuedSubthreadReportIds = new Set<string>();
+  readonly #queuedSubthreadReportSourceChildIds = new Map<string, string>();
+  readonly #queuedSubthreadReportChildInputIds = new Set<string>();
+  readonly #parentLastTurnUserInterrupted = new Set<string>();
+  readonly #worktreeRemovingParents = new Set<string>();
+  readonly #inFlightReadOnlyChildSpawns = new Map<string, number>();
+  #agentLaunchInFlight = 0;
+  readonly #agentLaunchWaiters: Array<{
+    readonly resolve: (release: () => void) => void;
+    readonly reject: (err: Error) => void;
+    readonly signal?: AbortSignal | undefined;
+    readonly onAbort?: (() => void) | undefined;
+  }> = [];
   readonly #pendingConnectionRetirements = new Set<Promise<void>>();
   #pinSyncChain: Promise<void> = Promise.resolve();
   #pinHydrationError: Error | null = null;
@@ -786,6 +828,7 @@ export class ThreadHost {
       deleteRemoved: false,
     }).catch(() => {});
     this.#resolvedPath = options.resolvedPath ?? process.env["PATH"] ?? "";
+    this.#providerCapabilitiesProvider = options.providerCapabilitiesProvider;
     this.#ghExecFileFn = options.ghExecFileFn;
     this.#providerOverrides = { ...(options.providerOverrides ?? {}) };
 
@@ -1819,6 +1862,12 @@ export class ThreadHost {
       } catch {
         // Ignore checkout lock release error
       }
+      try {
+        entry.releaseAgentLaunchPermit?.();
+      } catch {
+        // Ignore agent launch permit release error
+      }
+      entry.heldLeasePaths = undefined;
       this.#notifyActiveTurns();
       void this.#maybeCleanupArchivedThreadAttachments(entry.threadId);
     }
@@ -2661,6 +2710,14 @@ export class ThreadHost {
       );
     }
     if (environmentKind === "granted-folder") {
+      if (environmentConfig["readOnlyParentWorktree"] === true) {
+        return this.#resolveReadOnlyParentWorktreeCwd(
+          environmentConfig,
+          grantedFolders,
+          environmentRoots,
+          grantPins,
+        );
+      }
       return this.#assertGrantedWithPins(configuredCwd, grantedFolders, grantPins);
     }
 
@@ -2758,6 +2815,164 @@ export class ThreadHost {
       }
       throw grantErr;
     }
+  }
+
+  #resolveReadOnlyParentWorktreeCwd(
+    environmentConfig: Record<string, unknown>,
+    grantedFolders: readonly string[],
+    environmentRoots?: readonly ThreadEnvironmentRoot[],
+    grantPins?: ReadonlyMap<string, PinnedDirectoryIdentity | Error>,
+  ): string {
+    const rawParentThreadId =
+      typeof environmentConfig["parentWorktreeThreadId"] === "string"
+        ? environmentConfig["parentWorktreeThreadId"].trim()
+        : "";
+    if (!rawParentThreadId) {
+      throw new PolicyError(
+        "INVALID_ENVIRONMENT",
+        "Read-only parent worktree requires parentWorktreeThreadId",
+      );
+    }
+    const parentWorktreeThreadId = assertSafeThreadId(rawParentThreadId);
+    const configuredCwd =
+      typeof environmentConfig["cwd"] === "string"
+        ? environmentConfig["cwd"].trim()
+        : "";
+    if (!configuredCwd) {
+      throw new PolicyError(
+        "INVALID_ENVIRONMENT",
+        "Read-only parent worktree requires cwd",
+      );
+    }
+    if (!fs.existsSync(configuredCwd)) {
+      throw new PolicyError(
+        "WORKTREE_REMOVED",
+        "Parent managed worktree directory no longer exists on disk",
+      );
+    }
+    const stat = fs.lstatSync(configuredCwd);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        "Parent managed worktree directory must be a non-symlink directory",
+      );
+    }
+    const realCwd = fs.realpathSync(configuredCwd);
+    const parentBundleId =
+      typeof environmentConfig["parentWorktreeBundleId"] === "string" &&
+      environmentConfig["parentWorktreeBundleId"].trim()
+        ? environmentConfig["parentWorktreeBundleId"].trim()
+        : null;
+    if (parentBundleId) {
+      const expectedBundleDir = resolveManagedWorktreeBundleDir(
+        this.#appDataDir,
+        parentWorktreeThreadId,
+        parentBundleId,
+        false,
+      );
+      const realExpected = fs.existsSync(expectedBundleDir)
+        ? fs.realpathSync(expectedBundleDir)
+        : path.resolve(expectedBundleDir);
+      if (realCwd !== realExpected && !isPathContainedWithin(realCwd, realExpected)) {
+        throw new PolicyError(
+          "WORKTREE_NOT_OWNED",
+          "Read-only child path does not match the parent thread's managed worktree bundle",
+        );
+      }
+    } else {
+      const parentRepoId =
+        typeof environmentConfig["parentRepositoryId"] === "string" &&
+        environmentConfig["parentRepositoryId"].trim()
+          ? environmentConfig["parentRepositoryId"].trim()
+          : undefined;
+      const managedPath = resolveManagedWorktreePath(
+        this.#appDataDir,
+        parentWorktreeThreadId,
+        undefined,
+        undefined,
+        parentRepoId,
+      );
+      const legacyManagedPath = parentRepoId
+        ? resolveManagedWorktreePath(this.#appDataDir, parentWorktreeThreadId)
+        : managedPath;
+      const realManaged = fs.existsSync(managedPath)
+        ? fs.realpathSync(managedPath)
+        : path.resolve(managedPath);
+      const realLegacy = fs.existsSync(legacyManagedPath)
+        ? fs.realpathSync(legacyManagedPath)
+        : path.resolve(legacyManagedPath);
+      if (realCwd !== realManaged && realCwd !== realLegacy) {
+        throw new PolicyError(
+          "WORKTREE_NOT_OWNED",
+          "Read-only child path does not match the parent thread's managed worktree",
+        );
+      }
+    }
+
+    const sourceRepoDirs = new Set<string>();
+    if (
+      typeof environmentConfig["repoDir"] === "string" &&
+      environmentConfig["repoDir"].trim()
+    ) {
+      sourceRepoDirs.add(environmentConfig["repoDir"].trim());
+    }
+    if (Array.isArray(environmentConfig["parentRepoDirs"])) {
+      for (const item of environmentConfig["parentRepoDirs"]) {
+        if (typeof item === "string" && item.trim()) {
+          sourceRepoDirs.add(item.trim());
+        }
+      }
+    }
+    for (const root of environmentRoots ?? []) {
+      if (root.role !== "reference" && root.repoRootPath?.trim()) {
+        sourceRepoDirs.add(root.repoRootPath.trim());
+      }
+    }
+    if (sourceRepoDirs.size === 0) {
+      throw new PolicyError(
+        "INVALID_ENVIRONMENT",
+        "Read-only parent worktree requires at least one granted source repository path",
+      );
+    }
+    for (const srcDir of sourceRepoDirs) {
+      this.#assertGrantedWithPins(srcDir, grantedFolders, grantPins);
+    }
+
+    // Verify live Git worktree ownership (.git gitdir pointer) against the child's
+    // original source repository so a reused managed worktree path pointing at a
+    // different repository can never execute or leak through a read-only child.
+    if (parentBundleId) {
+      const nonRefRoots = (environmentRoots ?? []).filter(
+        (r) => r.role !== "reference" && r.repoRootPath?.trim(),
+      );
+      if (nonRefRoots.length > 0) {
+        for (const root of nonRefRoots) {
+          const memberPath = root.resolvedRootPath.trim();
+          const ptrCheck = verifyWorktreeDotGitPointer(
+            memberPath,
+            root.repoRootPath!.trim(),
+          );
+          if (!ptrCheck.ok) {
+            throw new PolicyError("WORKTREE_NOT_OWNED", ptrCheck.reason);
+          }
+        }
+      } else {
+        for (const srcDir of sourceRepoDirs) {
+          const ptrCheck = verifyWorktreeDotGitPointer(realCwd, srcDir);
+          if (!ptrCheck.ok) {
+            throw new PolicyError("WORKTREE_NOT_OWNED", ptrCheck.reason);
+          }
+        }
+      }
+    } else {
+      for (const srcDir of sourceRepoDirs) {
+        const ptrCheck = verifyWorktreeDotGitPointer(realCwd, srcDir);
+        if (!ptrCheck.ok) {
+          throw new PolicyError("WORKTREE_NOT_OWNED", ptrCheck.reason);
+        }
+      }
+    }
+    return realCwd;
   }
 
   #resolveCanonicalComparablePath(rawPath: string): string {
@@ -2866,11 +3081,15 @@ export class ThreadHost {
     }
     // Exhaustively validate every writable and nested root against workspace-scoped grants & pins
     // so revoking a secondary writable or nested source checkout immediately aborts active turns.
+    const isReadOnlyParentWorktree =
+      environmentKind === "granted-folder" &&
+      environmentConfig["readOnlyParentWorktree"] === true;
     const primaryAndWritablePaths: string[] = [];
     for (const wRoot of [...primaryRoots, ...writableRoots]) {
-      const sourcePathToCheck = wRoot.worktreePath
-        ? (wRoot.repoRootPath ?? wRoot.resolvedRootPath)
-        : wRoot.resolvedRootPath;
+      const sourcePathToCheck =
+        wRoot.worktreePath || isReadOnlyParentWorktree
+          ? (wRoot.repoRootPath ?? wRoot.resolvedRootPath)
+          : wRoot.resolvedRootPath;
       if (sourcePathToCheck) {
         this.#assertGrantedWithPins(
           sourcePathToCheck,
@@ -2964,7 +3183,9 @@ export class ThreadHost {
       }
       const isWorktreeBackedRoot =
         (root.role === "primary" || root.role === "writable") &&
-        (thread.environmentKind === "git-worktree" || root.worktreePath !== null);
+        (thread.environmentKind === "git-worktree" ||
+          root.worktreePath !== null ||
+          thread.environmentConfig["readOnlyParentWorktree"] === true);
       const expectedCanonicalPath = isWorktreeBackedRoot
         ? (root.repoRootPath ?? root.resolvedRootPath)
         : root.resolvedRootPath;
@@ -5549,6 +5770,13 @@ export class ThreadHost {
     delete out["managedWorktree"];
     delete out["worktreeRemovedAt"];
     delete out["retainedWorktree"];
+    delete out["readOnlyParentWorktree"];
+    delete out["parentWorktreeThreadId"];
+    delete out["parentWorktreeBundleId"];
+    delete out["parentRepositoryId"];
+    delete out["parentRepoDirs"];
+    delete out["agentSubthread"];
+    delete out["notifyParentOnComplete"];
     return out;
   }
 
@@ -5599,10 +5827,29 @@ export class ThreadHost {
     }
   }
 
+  #isPathCoveredBySkipLeases(
+    candidatePath: string,
+    skipLeasePaths?: ReadonlySet<string>,
+  ): boolean {
+    if (!skipLeasePaths || skipLeasePaths.size === 0) return false;
+    const canonical = this.#resolveCanonicalComparablePath(candidatePath);
+    for (const held of skipLeasePaths) {
+      const canonicalHeld = this.#resolveCanonicalComparablePath(held);
+      if (
+        isPathContainedWithin(canonical, canonicalHeld) ||
+        isPathContainedWithin(canonicalHeld, canonical)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async #rollbackWorktreeBundle(
     bundleId: string,
     grantedFolders: readonly string[],
     errorContext?: string,
+    skipLeasePaths?: ReadonlySet<string>,
   ): Promise<void> {
     const bundle = await this.#store
       .getManagedWorktreeBundle(bundleId)
@@ -5616,10 +5863,11 @@ export class ThreadHost {
           this.#resolveCanonicalComparablePath(m.repoRootPath),
         ),
       ),
-    );
-    const release = await this.#acquireCheckoutLeases(repoPaths).catch(
-      () => () => {},
-    );
+    ).filter((p) => !this.#isPathCoveredBySkipLeases(p, skipLeasePaths));
+    const release =
+      repoPaths.length > 0
+        ? await this.#acquireCheckoutLeases(repoPaths).catch(() => () => {})
+        : () => {};
     try {
       for (const member of bundle.members) {
         if (member.status === "removed") continue;
@@ -5774,6 +6022,8 @@ export class ThreadHost {
     readonly baseRefsByRepositoryId?: Readonly<Record<string, string>> | undefined;
     readonly promptText?: string | null | undefined;
     readonly title?: string | null | undefined;
+    readonly skipLeasePaths?: ReadonlySet<string> | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<{
     readonly bundle: ManagedWorktreeBundle;
     readonly memberRoots: readonly {
@@ -5831,8 +6081,13 @@ export class ThreadHost {
       });
     }
 
-    const leasePaths = preflighted.map((p) => p.repoRoot);
-    const releaseLease = await this.#acquireCheckoutLeases(leasePaths);
+    const leasePaths = preflighted
+      .map((p) => p.repoRoot)
+      .filter((p) => !this.#isPathCoveredBySkipLeases(p, params.skipLeasePaths));
+    const releaseLease =
+      leasePaths.length > 0
+        ? await this.#acquireCheckoutLeases(leasePaths, params.signal)
+        : () => {};
     let leaseReleased = false;
     const releaseOnce = () => {
       if (leaseReleased) return;
@@ -5998,6 +6253,7 @@ export class ThreadHost {
           bundleId,
           params.grantedFolders,
           err instanceof Error ? err.message : String(err),
+          params.skipLeasePaths,
         ).catch(() => {});
       }
       throw err;
@@ -6340,6 +6596,8 @@ export class ThreadHost {
     }[];
     readonly promptText?: string | null | undefined;
     readonly title?: string | null | undefined;
+    readonly skipLeasePaths?: ReadonlySet<string> | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<{
     readonly envConfig: Record<string, unknown>;
     readonly createdWorktreeInfo: {
@@ -6461,6 +6719,10 @@ export class ThreadHost {
           baseRefsByRepositoryId,
           promptText: params.promptText,
           title: params.title,
+          ...(params.skipLeasePaths
+            ? { skipLeasePaths: params.skipLeasePaths }
+            : {}),
+          ...(params.signal ? { signal: params.signal } : {}),
         });
         createdBundleId = provisioned.bundle.id;
         bundleMembers = provisioned.memberRoots;
@@ -7191,6 +7453,2195 @@ export class ThreadHost {
     }
   }
 
+  #enqueueAgentSpawn<T>(parentId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.#agentSpawnChains.get(parentId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    const tracked = next
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => {
+        if (this.#agentSpawnChains.get(parentId) === tracked) {
+          this.#agentSpawnChains.delete(parentId);
+        }
+      });
+    this.#agentSpawnChains.set(parentId, tracked);
+    return next;
+  }
+
+  #acquireAgentLaunchPermit(signal?: AbortSignal): Promise<() => void> {
+    if (this.#closed) {
+      return Promise.reject(new Error("ThreadHost is closed"));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new Error("Agent launch permit aborted"));
+    }
+    const maxPermits = Math.max(1, this.#sessionPool?.maxConcurrentTurns ?? 2);
+    const grantPermit = (): (() => void) => {
+      this.#agentLaunchInFlight += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        this.#agentLaunchInFlight = Math.max(0, this.#agentLaunchInFlight - 1);
+        while (
+          this.#agentLaunchInFlight < maxPermits &&
+          this.#agentLaunchWaiters.length > 0
+        ) {
+          const waiter = this.#agentLaunchWaiters.shift()!;
+          if (waiter.signal && waiter.onAbort) {
+            waiter.signal.removeEventListener("abort", waiter.onAbort);
+          }
+          if (this.#closed || waiter.signal?.aborted) {
+            waiter.reject(new Error("Agent launch permit aborted"));
+            continue;
+          }
+          waiter.resolve(grantPermit());
+        }
+      };
+    };
+
+    if (this.#agentLaunchInFlight < maxPermits) {
+      return Promise.resolve(grantPermit());
+    }
+
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: {
+        readonly resolve: (release: () => void) => void;
+        readonly reject: (err: Error) => void;
+        readonly signal?: AbortSignal | undefined;
+        onAbort?: (() => void) | undefined;
+      } = {
+        resolve,
+        reject,
+        signal,
+        onAbort: () => {
+          const idx = this.#agentLaunchWaiters.indexOf(waiter);
+          if (idx !== -1) {
+            this.#agentLaunchWaiters.splice(idx, 1);
+          }
+          reject(new Error("Agent launch permit aborted"));
+        },
+      };
+      if (signal && waiter.onAbort) {
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      this.#agentLaunchWaiters.push(waiter);
+    });
+  }
+
+  async #hasActiveReadOnlyChildReaders(parentThreadId: string): Promise<boolean> {
+    if ((this.#inFlightReadOnlyChildSpawns.get(parentThreadId) ?? 0) > 0) {
+      return true;
+    }
+    const children = await this.#store
+      .listChildThreads({ parentThreadId, includeArchived: true })
+      .catch(() => [] as ThreadSummary[]);
+    for (const child of children) {
+      if (
+        child.environmentConfig["readOnlyParentWorktree"] !== true ||
+        child.environmentConfig["parentWorktreeThreadId"] !== parentThreadId
+      ) {
+        continue;
+      }
+      for (const active of this.#activeTurns.values()) {
+        if (active.threadId === child.id) {
+          return true;
+        }
+      }
+      const snap = await this.#store
+        .getTurnLifecycleState(child.id, { includeQueued: true })
+        .catch(() => null);
+      if (
+        snap &&
+        (snap.turns.some(
+          (t) =>
+            t.status === "accepted" ||
+            t.status === "running" ||
+            t.status === "waiting_interaction",
+        ) ||
+          snap.queuedInputs.some((q) => q.status === "queued"))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async #closeIdleReadOnlyChildSessions(parentThreadId: string): Promise<void> {
+    const children = await this.#store
+      .listChildThreads({ parentThreadId, includeArchived: true })
+      .catch(() => [] as ThreadSummary[]);
+    for (const child of children) {
+      if (
+        child.environmentConfig["readOnlyParentWorktree"] !== true ||
+        child.environmentConfig["parentWorktreeThreadId"] !== parentThreadId
+      ) {
+        continue;
+      }
+      const activeSess = this.#sessionsByThread.get(child.id);
+      if (activeSess) {
+        this.#sessionsByThread.delete(child.id);
+        await this.#closeActiveSession(activeSess, "manual", true).catch(
+          () => {},
+        );
+      }
+    }
+  }
+
+  #collectParentAttachedRepoIds(parent: ThreadSummary): Set<string> {
+    const ids = new Set<string>();
+    for (const root of parent.environmentRoots ?? []) {
+      if (root.repositoryId) {
+        ids.add(root.repositoryId);
+      }
+    }
+    const sel = parent.activeEnvironmentSelection;
+    if (sel) {
+      if (sel.primaryRepositoryId) ids.add(sel.primaryRepositoryId);
+      for (const id of sel.writableRepositoryIds ?? []) ids.add(id);
+      for (const id of sel.referenceRepositoryIds ?? []) ids.add(id);
+    }
+    if (typeof parent.environmentConfig["repositoryId"] === "string") {
+      const id = parent.environmentConfig["repositoryId"].trim();
+      if (id) ids.add(id);
+    }
+    return ids;
+  }
+
+  #collectParentWritableRepoIds(parent: ThreadSummary): Set<string> {
+    const ids = new Set<string>();
+    const profile = parent.executionPolicy.capabilityProfile;
+    if (profile === "business" || profile === "folder-read") {
+      return ids;
+    }
+    for (const root of parent.environmentRoots ?? []) {
+      if (
+        (root.role === "primary" || root.role === "writable") &&
+        root.repositoryId !== null &&
+        root.access === "rw"
+      ) {
+        ids.add(root.repositoryId);
+      }
+    }
+    if (ids.size === 0) {
+      const sel = parent.activeEnvironmentSelection;
+      if (sel?.primaryRepositoryId) ids.add(sel.primaryRepositoryId);
+      for (const id of sel?.writableRepositoryIds ?? []) ids.add(id);
+      if (
+        typeof parent.environmentConfig["repositoryId"] === "string" &&
+        parent.environmentConfig["repositoryId"].trim()
+      ) {
+        ids.add(parent.environmentConfig["repositoryId"].trim());
+      }
+    }
+    return ids;
+  }
+
+  #collectParentSourceDirs(parent: ThreadSummary): readonly string[] {
+    if (parent.environmentKind === "workspace-only") {
+      return [];
+    }
+    const dirs = new Set<string>();
+    if (
+      typeof parent.environmentConfig["repoDir"] === "string" &&
+      parent.environmentConfig["repoDir"].trim()
+    ) {
+      dirs.add(
+        this.#resolveCanonicalComparablePath(
+          parent.environmentConfig["repoDir"].trim(),
+        ),
+      );
+    }
+    for (const root of parent.environmentRoots ?? []) {
+      const p = root.repoRootPath?.trim() || root.resolvedRootPath?.trim();
+      if (p) {
+        dirs.add(this.#resolveCanonicalComparablePath(p));
+      }
+    }
+    if (
+      parent.environmentKind === "granted-folder" &&
+      typeof parent.environmentConfig["cwd"] === "string" &&
+      parent.environmentConfig["cwd"].trim()
+    ) {
+      dirs.add(
+        this.#resolveCanonicalComparablePath(
+          parent.environmentConfig["cwd"].trim(),
+        ),
+      );
+    }
+    return Array.from(dirs);
+  }
+
+  #assertChildWithinParentScope(params: {
+    readonly child: ThreadSummary;
+    readonly parentProfile: CapabilityProfile;
+    readonly parentApprovalCeiling?: "standard" | "accept-edits" | undefined;
+    readonly parentEnvironmentKind: EnvironmentKind;
+    readonly parentAttachedRepoIds: ReadonlySet<string>;
+    readonly parentWritableRepoIds: ReadonlySet<string>;
+    readonly parentFolderCwd: string | null;
+    readonly parentSourceDirs?: readonly string[] | undefined;
+    readonly operation: "read" | "message";
+  }): void {
+    const {
+      child,
+      parentProfile,
+      parentApprovalCeiling,
+      parentEnvironmentKind,
+      parentAttachedRepoIds,
+      parentWritableRepoIds,
+      parentFolderCwd,
+      parentSourceDirs,
+      operation,
+    } = params;
+    const childProfile = child.executionPolicy.capabilityProfile;
+    const childApproval: LocalApprovalMode =
+      child.executionPolicy.localApprovalMode ?? "standard";
+    const verb = operation === "read" ? "read" : "message";
+
+    if (
+      CAPABILITY_PROFILE_RANK[childProfile] >
+      CAPABILITY_PROFILE_RANK[parentProfile]
+    ) {
+      throw new SubthreadToolError(
+        "POLICY_DENIED",
+        `Cannot ${verb} child subthread '${child.id}' because its capabilityProfile '${childProfile}' exceeds parent profile '${parentProfile}'`,
+      );
+    }
+    if (
+      parentApprovalCeiling &&
+      (childApproval === "full-access" ||
+        LOCAL_APPROVAL_MODE_RANK[childApproval] >
+          LOCAL_APPROVAL_MODE_RANK[parentApprovalCeiling])
+    ) {
+      throw new SubthreadToolError(
+        "POLICY_DENIED",
+        `Cannot ${verb} child subthread '${child.id}' because its localApprovalMode '${childApproval}' exceeds parent ceiling '${parentApprovalCeiling}'`,
+      );
+    }
+    if (
+      operation === "message" &&
+      parentEnvironmentKind === "git-worktree" &&
+      child.environmentKind === "granted-folder" &&
+      childProfile !== "folder-read" &&
+      childProfile !== "business"
+    ) {
+      throw new SubthreadToolError(
+        "POLICY_DENIED",
+        `Cannot message non-worktree writable child subthread '${child.id}' from a git-worktree parent thread`,
+      );
+    }
+    if (child.environmentKind === "workspace-only") {
+      return;
+    }
+
+    const childAttachedIds = this.#collectParentAttachedRepoIds(child);
+    const childWritableIds = this.#collectParentWritableRepoIds(child);
+    for (const repoId of childAttachedIds) {
+      if (!parentAttachedRepoIds.has(repoId)) {
+        throw new SubthreadToolError(
+          "POLICY_DENIED",
+          `Cannot ${verb} child subthread '${child.id}' because repository '${repoId}' is outside the parent thread's attached repository scope`,
+        );
+      }
+    }
+    for (const repoId of childWritableIds) {
+      if (!parentWritableRepoIds.has(repoId)) {
+        throw new SubthreadToolError(
+          "POLICY_DENIED",
+          `Cannot ${verb} child subthread '${child.id}' because writable repository '${repoId}' is outside the parent thread's writable scope`,
+        );
+      }
+    }
+
+    if (child.environmentConfig["readOnlyParentWorktree"] === true) {
+      const childCwd =
+        typeof child.environmentConfig["cwd"] === "string" &&
+        child.environmentConfig["cwd"].trim()
+          ? child.environmentConfig["cwd"].trim()
+          : null;
+      if (parentEnvironmentKind !== "git-worktree" || !parentFolderCwd) {
+        throw new SubthreadToolError(
+          "POLICY_DENIED",
+          `Cannot ${verb} child subthread '${child.id}' because its worktree scope is no longer active on the parent thread`,
+        );
+      }
+      const canonicalParent =
+        this.#resolveCanonicalComparablePath(parentFolderCwd);
+      if (
+        !childCwd ||
+        !isPathContainedWithin(
+          this.#resolveCanonicalComparablePath(childCwd),
+          canonicalParent,
+        )
+      ) {
+        throw new SubthreadToolError(
+          "POLICY_DENIED",
+          `Cannot ${verb} child subthread '${child.id}' because its worktree directory is outside the parent thread's active worktree`,
+        );
+      }
+      // Always validate the child's original source repository path(s) against the
+      // parent's active source directories so reusing a managed worktree path for an
+      // unrelated repository (or switching the parent to an unrelated folder) cannot leak.
+      const childSourceDirs = new Set<string>();
+      if (
+        typeof child.environmentConfig["repoDir"] === "string" &&
+        child.environmentConfig["repoDir"].trim()
+      ) {
+        childSourceDirs.add(child.environmentConfig["repoDir"].trim());
+      }
+      if (Array.isArray(child.environmentConfig["parentRepoDirs"])) {
+        for (const item of child.environmentConfig["parentRepoDirs"]) {
+          if (typeof item === "string" && item.trim()) {
+            childSourceDirs.add(item.trim());
+          }
+        }
+      }
+      for (const root of child.environmentRoots ?? []) {
+        if (root.role !== "reference" && root.repoRootPath?.trim()) {
+          childSourceDirs.add(root.repoRootPath.trim());
+        }
+      }
+      const dirsToVerify =
+        childSourceDirs.size > 0
+          ? Array.from(childSourceDirs)
+          : childCwd
+            ? [childCwd]
+            : [];
+      const activeParentDirs =
+        parentSourceDirs && parentSourceDirs.length > 0
+          ? parentSourceDirs
+          : [canonicalParent];
+      if (
+        dirsToVerify.length === 0 ||
+        !dirsToVerify.every((dir) => {
+          const canonicalDir = this.#resolveCanonicalComparablePath(dir);
+          return activeParentDirs.some((parentDir) =>
+            isPathContainedWithin(canonicalDir, parentDir),
+          );
+        })
+      ) {
+        throw new SubthreadToolError(
+          "POLICY_DENIED",
+          `Cannot ${verb} child subthread '${child.id}' because its source repository is outside the parent thread's current environment`,
+        );
+      }
+    } else if (childAttachedIds.size === 0) {
+      const childCwd =
+        typeof child.environmentConfig["cwd"] === "string" &&
+        child.environmentConfig["cwd"].trim()
+          ? child.environmentConfig["cwd"].trim()
+          : null;
+      if (childCwd) {
+        if (!parentFolderCwd) {
+          throw new SubthreadToolError(
+            "POLICY_DENIED",
+            `Cannot ${verb} child subthread '${child.id}' because its folder scope is outside the parent thread's environment`,
+          );
+        }
+        const canonicalChild = this.#resolveCanonicalComparablePath(childCwd);
+        const canonicalParent =
+          this.#resolveCanonicalComparablePath(parentFolderCwd);
+        if (!isPathContainedWithin(canonicalChild, canonicalParent)) {
+          throw new SubthreadToolError(
+            "POLICY_DENIED",
+            `Cannot ${verb} child subthread '${child.id}' because its working directory is outside the parent thread's folder`,
+          );
+        }
+      }
+    }
+  }
+
+  #getProviderCapabilities(): readonly DriverCapabilities[] {
+    if (this.#providerCapabilitiesProvider) {
+      const provided = this.#providerCapabilitiesProvider();
+      if (provided.length > 0) {
+        return provided;
+      }
+    }
+    return Array.from(this.#drivers.values()).map((d) => d.capabilities);
+  }
+
+  #isParentTurnAborted(
+    parentTurnId?: string | undefined,
+    signal?: AbortSignal | undefined,
+  ): boolean {
+    if (signal?.aborted || this.#closed) return true;
+    if (!parentTurnId) return false;
+    const entry = this.#activeTurns.get(parentTurnId);
+    if (!entry || entry.abortController.signal.aborted) return true;
+    return false;
+  }
+
+  async #executeSubthreadTool(params: {
+    readonly parentThreadId: string;
+    readonly parentTurnId: string;
+    readonly workspaceConnectionId: string;
+    readonly memberId: string;
+    readonly toolName: SubthreadToolName;
+    readonly args: Record<string, unknown>;
+    readonly signal: AbortSignal;
+  }): Promise<SubthreadToolCallResult> {
+    if (this.#isParentTurnAborted(params.parentTurnId, params.signal)) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "ABORTED: Operation aborted" }],
+      };
+    }
+
+    const parent = await this.#store.getThread(params.parentThreadId);
+    if (!parent) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `NOT_FOUND: Parent thread '${params.parentThreadId}' not found`,
+          },
+        ],
+      };
+    }
+    await this.#assertThreadPrincipalAccess(
+      parent.id,
+      parent.workspaceConnectionId,
+    );
+    if (parent.parentThreadId !== null && parent.parentThreadId !== undefined) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: "POLICY_DENIED: Child subthreads cannot spawn or manage nested subthreads (maximum 1 level of nesting)",
+          },
+        ],
+      };
+    }
+
+    try {
+      switch (params.toolName) {
+        case "oe_subthread_list": {
+          const includeArchived = params.args["includeArchived"] === true;
+          const [children, wsRepos] = await Promise.all([
+            this.#store.listChildThreads({
+              parentThreadId: parent.id,
+              includeArchived,
+            }),
+            this.#store
+              .listWorkspaceRepositories(
+                parent.workspaceConnectionId,
+                params.memberId,
+              )
+              .catch(() => []),
+          ]);
+
+          const parentAttachedIds = this.#collectParentAttachedRepoIds(parent);
+          const parentWritableIds = this.#collectParentWritableRepoIds(parent);
+          const parentSourceDirs = this.#collectParentSourceDirs(parent);
+          const parentFolderCwd =
+            typeof parent.environmentConfig["cwd"] === "string" &&
+            parent.environmentConfig["cwd"].trim()
+              ? parent.environmentConfig["cwd"].trim()
+              : null;
+
+          const childSummaries = await Promise.all(
+            children.map(async (child) => {
+              let childWithinReadScope = true;
+              try {
+                this.#assertChildWithinParentScope({
+                  child,
+                  parentProfile: parent.executionPolicy.capabilityProfile,
+                  parentEnvironmentKind: parent.environmentKind,
+                  parentAttachedRepoIds: parentAttachedIds,
+                  parentWritableRepoIds: parentWritableIds,
+                  parentFolderCwd,
+                  parentSourceDirs,
+                  operation: "read",
+                });
+              } catch {
+                childWithinReadScope = false;
+              }
+              let latestReplyPreview: string | null = null;
+              if (childWithinReadScope) {
+                if (child.childOutcome?.summary) {
+                  latestReplyPreview = child.childOutcome.summary.slice(0, 400);
+                } else {
+                  const snap = await this.#store
+                    .getThreadSnapshot(child.id, { messageLimit: 6 })
+                    .catch(() => null);
+                  const lastAssistant = [...(snap?.messages ?? [])]
+                    .reverse()
+                    .find(
+                      (m) =>
+                        m.role === "assistant" &&
+                        typeof m.content.text === "string" &&
+                        m.content.text.trim().length > 0,
+                    );
+                  if (
+                    lastAssistant &&
+                    typeof lastAssistant.content.text === "string"
+                  ) {
+                    latestReplyPreview = lastAssistant.content.text
+                      .trim()
+                      .slice(0, 400);
+                  }
+                }
+              }
+              return {
+                id: child.id,
+                title: child.title,
+                status: child.status,
+                providerId: child.providerId,
+                model: child.model,
+                effort: child.effort ?? null,
+                environmentKind: child.environmentKind,
+                capabilityProfile: child.executionPolicy.capabilityProfile,
+                resolutionState: child.resolutionState ?? "open",
+                pendingInteractionCount: child.pendingInteractionCount,
+                updatedAt: child.updatedAt,
+                ...(childWithinReadScope ? {} : { outsideParentScope: true }),
+                ...(latestReplyPreview ? { latestReplyPreview } : {}),
+              };
+            }),
+          );
+
+          const providers = this.#getProviderCapabilities().map((cap) => ({
+            id: cap.id,
+            displayName: cap.displayName,
+            supportedProfiles: cap.supportedProfiles,
+            defaultModel: cap.defaultModel ?? null,
+            discoverySource: cap.discoverySource ?? "fallback",
+            models: (cap.models ?? []).slice(0, 25).map((m) => ({
+              id: m.id,
+              label: m.label,
+              ready: m.ready,
+              ...(m.isDefault ? { isDefault: true } : {}),
+              ...(m.supportsEffort ? { supportsEffort: true } : {}),
+            })),
+          }));
+
+          const attachedRepositories = wsRepos
+            .filter(
+              (entry) =>
+                !entry.repository.archivedAt &&
+                parentAttachedIds.has(entry.repository.id),
+            )
+            .slice(0, 25)
+            .map((entry) => ({
+              id: entry.repository.id,
+              name: entry.repository.name,
+              shortTag: entry.repository.shortTag,
+              kind: entry.repository.kind,
+              branch:
+                entry.activeCheckout?.currentBranch ??
+                entry.checkouts[0]?.currentBranch ??
+                null,
+            }));
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    parentThread: {
+                      id: parent.id,
+                      providerId: parent.providerId,
+                      model: parent.model,
+                      environmentKind: parent.environmentKind,
+                      capabilityProfile: parent.executionPolicy.capabilityProfile,
+                    },
+                    children: childSummaries,
+                    providers,
+                    attachedRepositories,
+                    repositories: attachedRepositories,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        case "oe_subthread_spawn": {
+          return await this.#enqueueAgentSpawn(parent.id, () =>
+            this.#spawnAgentSubthread({
+              parentThreadId: parent.id,
+              parentTurnId: params.parentTurnId,
+              memberId: params.memberId,
+              args: params.args,
+              signal: params.signal,
+            }),
+          );
+        }
+
+        case "oe_subthread_read": {
+          const rawChildId =
+            typeof params.args["childThreadId"] === "string"
+              ? params.args["childThreadId"].trim()
+              : "";
+          if (!rawChildId) {
+            throw new SubthreadToolError(
+              "INVALID_ARGUMENT",
+              "childThreadId is required",
+            );
+          }
+          const child = await this.#store.getThread(rawChildId);
+          if (
+            !child ||
+            child.parentThreadId !== parent.id ||
+            child.workspaceConnectionId !== parent.workspaceConnectionId
+          ) {
+            throw new SubthreadToolError(
+              "NOT_FOUND",
+              `Child subthread '${rawChildId}' was not found under this parent thread`,
+            );
+          }
+          await this.#assertThreadPrincipalAccess(
+            child.id,
+            child.workspaceConnectionId,
+          );
+          const parentFolderCwd =
+            typeof parent.environmentConfig["cwd"] === "string" &&
+            parent.environmentConfig["cwd"].trim()
+              ? parent.environmentConfig["cwd"].trim()
+              : null;
+          this.#assertChildWithinParentScope({
+            child,
+            parentProfile: parent.executionPolicy.capabilityProfile,
+            parentEnvironmentKind: parent.environmentKind,
+            parentAttachedRepoIds: this.#collectParentAttachedRepoIds(parent),
+            parentWritableRepoIds: this.#collectParentWritableRepoIds(parent),
+            parentFolderCwd,
+            parentSourceDirs: this.#collectParentSourceDirs(parent),
+            operation: "read",
+          });
+          const rawMax =
+            typeof params.args["maxMessages"] === "number" &&
+            Number.isFinite(params.args["maxMessages"])
+              ? Math.floor(params.args["maxMessages"])
+              : 10;
+          const maxMessages = Math.max(
+            1,
+            Math.min(MAX_SUBTHREAD_READ_MESSAGES, rawMax),
+          );
+          const rawMaxChars =
+            typeof params.args["maxCharsPerMessage"] === "number" &&
+            Number.isFinite(params.args["maxCharsPerMessage"])
+              ? Math.floor(params.args["maxCharsPerMessage"])
+              : DEFAULT_SUBTHREAD_MESSAGE_CHARS;
+          const maxCharsPerMessage = Math.max(
+            1_000,
+            Math.min(MAX_SUBTHREAD_MESSAGE_CHARS, rawMaxChars),
+          );
+          const snapshot = await this.#store.getThreadSnapshot(child.id, {
+            messageLimit: maxMessages,
+          });
+          const messages = snapshot.messages.slice(-maxMessages).map((m) => {
+            const rawText = m.content.text ?? "";
+            const truncated = rawText.length > maxCharsPerMessage;
+            return {
+              id: m.id,
+              role: m.role,
+              createdAt: m.createdAt,
+              finalized: m.finalized,
+              text: truncated
+                ? `${rawText.slice(0, maxCharsPerMessage)}…`
+                : rawText,
+              ...(truncated ? { truncated: true } : {}),
+            };
+          });
+          const pendingInteractions = snapshot.interactions
+            .filter((ix) => ix.status === "pending")
+            .map((ix) => ({
+              id: ix.id,
+              kind: ix.kind,
+              title: ix.title,
+              createdAt: ix.createdAt,
+            }));
+          const latestTurn = snapshot.turns[snapshot.turns.length - 1] ?? null;
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    id: snapshot.thread.id,
+                    title: snapshot.thread.title,
+                    status: snapshot.thread.status,
+                    providerId: snapshot.thread.providerId,
+                    model: snapshot.thread.model,
+                    effort: snapshot.thread.effort ?? null,
+                    environmentKind: snapshot.thread.environmentKind,
+                    capabilityProfile:
+                      snapshot.thread.executionPolicy.capabilityProfile,
+                    resolutionState: snapshot.thread.resolutionState ?? "open",
+                    childOutcome: snapshot.thread.childOutcome ?? null,
+                    latestTurn: latestTurn
+                      ? {
+                          id: latestTurn.id,
+                          status: latestTurn.status,
+                          errorCode: latestTurn.errorCode,
+                          errorMessage: latestTurn.errorMessage,
+                          startedAt: latestTurn.startedAt,
+                          finishedAt: latestTurn.finishedAt,
+                        }
+                      : null,
+                    pendingInteractions,
+                    messages,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        case "oe_subthread_message": {
+          const rawChildId =
+            typeof params.args["childThreadId"] === "string"
+              ? params.args["childThreadId"].trim()
+              : "";
+          const rawMessage =
+            typeof params.args["message"] === "string"
+              ? params.args["message"].trim()
+              : "";
+          const rawRetryKey =
+            typeof params.args["retryKey"] === "string" &&
+            params.args["retryKey"].trim()
+              ? params.args["retryKey"].trim()
+              : null;
+          if (!rawChildId) {
+            throw new SubthreadToolError(
+              "INVALID_ARGUMENT",
+              "childThreadId is required",
+            );
+          }
+          if (!rawMessage) {
+            throw new SubthreadToolError(
+              "INVALID_ARGUMENT",
+              "message cannot be empty",
+            );
+          }
+          if (this.#isParentTurnAborted(params.parentTurnId, params.signal)) {
+            throw new SubthreadToolError("ABORTED", "Parent turn was interrupted");
+          }
+          const child = await this.#store.getThread(rawChildId);
+          if (
+            !child ||
+            child.parentThreadId !== parent.id ||
+            child.workspaceConnectionId !== parent.workspaceConnectionId
+          ) {
+            throw new SubthreadToolError(
+              "NOT_FOUND",
+              `Child subthread '${rawChildId}' was not found under this parent thread`,
+            );
+          }
+          if (child.archivedAt) {
+            throw new SubthreadToolError(
+              "INVALID_STATE",
+              `Child subthread '${rawChildId}' is archived`,
+            );
+          }
+          await this.#assertThreadPrincipalAccess(
+            child.id,
+            child.workspaceConnectionId,
+          );
+          const parentProfile = parent.executionPolicy.capabilityProfile;
+          const parentApprovalCeiling: "standard" | "accept-edits" =
+            parent.executionPolicy.localApprovalMode === "accept-edits" ||
+            parent.executionPolicy.localApprovalMode === "full-access"
+              ? "accept-edits"
+              : "standard";
+          const parentAttachedRepoIds = this.#collectParentAttachedRepoIds(parent);
+          const parentWritableRepoIds = this.#collectParentWritableRepoIds(parent);
+          const parentSourceDirs = this.#collectParentSourceDirs(parent);
+          const parentFolderCwd =
+            typeof parent.environmentConfig["cwd"] === "string" &&
+            parent.environmentConfig["cwd"].trim()
+              ? parent.environmentConfig["cwd"].trim()
+              : null;
+          this.#assertChildWithinParentScope({
+            child,
+            parentProfile,
+            parentApprovalCeiling,
+            parentEnvironmentKind: parent.environmentKind,
+            parentAttachedRepoIds,
+            parentWritableRepoIds,
+            parentFolderCwd,
+            parentSourceDirs,
+            operation: "message",
+          });
+          const parentScopePrefix = createHash("sha256")
+            .update(parent.id)
+            .digest("hex")
+            .slice(0, 12);
+          const derivedMsgKey = createHash("sha256")
+            .update(`${params.parentTurnId}\0${child.id}\0${rawMessage}`)
+            .digest("hex")
+            .slice(0, 24);
+          const clientRequestId = rawRetryKey
+            ? `agent-msg-${parentScopePrefix}-${assertSafePathSegment(rawRetryKey, "retryKey")}`.slice(
+                0,
+                120,
+              )
+            : `agent-msg-${parentScopePrefix}-${derivedMsgKey}`;
+          const parentTrigger = this.#activeTurns.get(params.parentTurnId)?.triggerKind;
+          const sent = await this.sendTurn({
+            threadId: child.id,
+            text: rawMessage,
+            principalKind: "human",
+            triggerKind:
+              parentTrigger === "subthread_report"
+                ? "subthread_report"
+                : "subthread_message",
+            clientRequestId,
+            signal: params.signal,
+            parentTurnId: params.parentTurnId,
+            parentCeiling: {
+              capabilityProfile: parentProfile,
+              localApprovalMode: parentApprovalCeiling,
+              workspaceAuthority: parent.executionPolicy.workspaceAuthority,
+              parentEnvironmentKind: parent.environmentKind,
+              parentAttachedRepoIds,
+              parentWritableRepoIds,
+              parentFolderCwd,
+              parentSourceDirs,
+            },
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    childThreadId: child.id,
+                    title: child.title,
+                    turnId: sent.turnId,
+                    queued: sent.queued,
+                    note: sent.queued
+                      ? "Message queued for the child subthread; it will run next."
+                      : "Follow-up turn started on the child subthread.",
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+      }
+    } catch (err) {
+      const code =
+        err instanceof SubthreadToolError ||
+        err instanceof SidecarRpcError ||
+        err instanceof PolicyError
+          ? err.code
+          : "SUBTHREAD_ERROR";
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: "text", text: `${code}: ${msg}` }],
+      };
+    }
+  }
+
+  async #spawnAgentSubthread(params: {
+    readonly parentThreadId: string;
+    readonly parentTurnId: string;
+    readonly memberId: string;
+    readonly args: Record<string, unknown>;
+    readonly signal: AbortSignal;
+  }): Promise<SubthreadToolCallResult> {
+    const { args, signal, parentTurnId } = params;
+    const assertParentTurnActive = () => {
+      if (this.#isParentTurnAborted(parentTurnId, signal)) {
+        throw new SubthreadToolError("ABORTED", "Parent turn was interrupted");
+      }
+    };
+    assertParentTurnActive();
+
+    const parent = await this.#store.getThread(params.parentThreadId);
+    if (!parent) {
+      throw new SubthreadToolError(
+        "NOT_FOUND",
+        `Parent thread '${params.parentThreadId}' not found`,
+      );
+    }
+    if (parent.archivedAt) {
+      throw new SubthreadToolError(
+        "INVALID_STATE",
+        "Cannot spawn a child subthread from an archived parent thread",
+      );
+    }
+
+    const title =
+      typeof args["title"] === "string" ? args["title"].trim() : "";
+    const prompt =
+      typeof args["prompt"] === "string" ? args["prompt"].trim() : "";
+    if (!title) {
+      throw new SubthreadToolError("INVALID_ARGUMENT", "title is required");
+    }
+    if (!prompt) {
+      throw new SubthreadToolError("INVALID_ARGUMENT", "prompt is required");
+    }
+
+    const conn = await this.#requireActiveDraftConnection(
+      parent.workspaceConnectionId,
+    );
+    if (this.#connectionRegistry && conn.status !== "connected") {
+      throw new SubthreadToolError(
+        "UNAUTHENTICATED",
+        `Workspace connection '${parent.workspaceConnectionId}' is ${conn.status}`,
+      );
+    }
+    const parentBinding = await this.#store.getThreadWorkspaceBinding(
+      parent.id,
+      parent.workspaceConnectionId,
+    );
+    if (parentBinding && parentBinding.memberId !== conn.memberId) {
+      throw new SubthreadToolError(
+        "PRINCIPAL_MISMATCH",
+        "Parent thread belongs to a different workspace member",
+      );
+    }
+
+    const rawRetryKey =
+      typeof args["retryKey"] === "string" && args["retryKey"].trim()
+        ? args["retryKey"].trim()
+        : null;
+    const parentScopePrefix = createHash("sha256")
+      .update(parent.id)
+      .digest("hex")
+      .slice(0, 12);
+    const sortedArgsJson = JSON.stringify(
+      Object.keys(args)
+        .sort()
+        .reduce<Record<string, unknown>>((acc, k) => {
+          acc[k] = args[k];
+          return acc;
+        }, {}),
+    );
+    const derivedSpawnKey = createHash("sha256")
+      .update(`${parentTurnId}\0${sortedArgsJson}`)
+      .digest("hex")
+      .slice(0, 24);
+    const clientRequestId = rawRetryKey
+      ? `agent-sub-${parentScopePrefix}-${assertSafePathSegment(rawRetryKey, "retryKey")}`.slice(
+          0,
+          120,
+        )
+      : `agent-sub-${parentScopePrefix}-${derivedSpawnKey}`;
+
+    const existing = await this.#store.findThreadByClientRequestId(
+      parent.workspaceConnectionId,
+      clientRequestId,
+      conn.memberId,
+    );
+    if (existing) {
+      await this.#assertThreadPrincipalAccess(
+        existing.id,
+        parent.workspaceConnectionId,
+      );
+      if ((existing.parentThreadId ?? null) !== parent.id) {
+        throw new SubthreadToolError(
+          "CONFLICT",
+          `retryKey '${rawRetryKey ?? clientRequestId}' is already bound to a different thread`,
+        );
+      }
+      const snap = await this.#store.getThreadSnapshot(existing.id);
+      const firstTurn = snap.turns[0] ?? null;
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                childThreadId: snap.thread.id,
+                title: snap.thread.title,
+                providerId: snap.thread.providerId,
+                model: snap.thread.model,
+                effort: snap.thread.effort ?? null,
+                environmentKind: snap.thread.environmentKind,
+                capabilityProfile:
+                  snap.thread.executionPolicy.capabilityProfile,
+                turnId: firstTurn?.id ?? null,
+                idempotentHit: true,
+                note: "Matched existing child subthread for this request.",
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    }
+
+    const activeChildren = await this.#store.listChildThreads({
+      parentThreadId: parent.id,
+      includeArchived: false,
+    });
+    const activeAgentChildren = activeChildren.filter(
+      (c) => c.environmentConfig["agentSubthread"] === true,
+    );
+    if (activeAgentChildren.length >= MAX_AGENT_SUBTHREADS_PER_PARENT) {
+      throw new SubthreadToolError(
+        "LIMIT_EXCEEDED",
+        `Parent thread already has ${activeAgentChildren.length} active agent-spawned child subthreads (max ${MAX_AGENT_SUBTHREADS_PER_PARENT})`,
+      );
+    }
+
+    const rawAccess =
+      typeof args["access"] === "string"
+        ? args["access"].trim().toLowerCase()
+        : "inherit";
+    if (
+      rawAccess !== "inherit" &&
+      rawAccess !== "read-only" &&
+      rawAccess !== "workspace-only"
+    ) {
+      throw new SubthreadToolError(
+        "INVALID_ARGUMENT",
+        `Invalid access '${rawAccess}'. Expected 'inherit', 'read-only', or 'workspace-only'.`,
+      );
+    }
+    const access = rawAccess as "inherit" | "read-only" | "workspace-only";
+    const notifyParent = args["notifyParent"] !== false;
+
+    const rawEnvId =
+      typeof args["environmentId"] === "string" && args["environmentId"].trim()
+        ? args["environmentId"].trim()
+        : null;
+    const rawRepoInput =
+      typeof args["repositoryId"] === "string" && args["repositoryId"].trim()
+        ? args["repositoryId"].trim()
+        : null;
+    if (rawEnvId && rawRepoInput) {
+      throw new SubthreadToolError(
+        "INVALID_ARGUMENT",
+        "Cannot specify both environmentId and repositoryId",
+      );
+    }
+
+    const parentProfile = parent.executionPolicy.capabilityProfile;
+    const parentApprovalMode: LocalApprovalMode =
+      parent.executionPolicy.localApprovalMode ?? "standard";
+    const parentApprovalCeiling: "standard" | "accept-edits" =
+      parentApprovalMode === "accept-edits" ||
+      parentApprovalMode === "full-access"
+        ? "accept-edits"
+        : "standard";
+
+    if (parentProfile === "business" && (rawRepoInput || rawEnvId)) {
+      throw new SubthreadToolError(
+        "POLICY_DENIED",
+        "Cannot attach local repositories or environments from a Business data only parent thread. Attach a repository to the parent thread first, or spawn a workspace-only subthread.",
+      );
+    }
+    if (access === "workspace-only" && (rawRepoInput || rawEnvId)) {
+      throw new SubthreadToolError(
+        "INVALID_ARGUMENT",
+        "Cannot combine access='workspace-only' with repositoryId or environmentId",
+      );
+    }
+
+    const rawApprovalMode =
+      typeof args["localApprovalMode"] === "string"
+        ? args["localApprovalMode"].trim()
+        : undefined;
+    if (rawApprovalMode === "full-access") {
+      throw new SubthreadToolError(
+        "POLICY_DENIED",
+        "Child subthreads cannot use full-access approval mode",
+      );
+    }
+    if (
+      rawApprovalMode !== undefined &&
+      rawApprovalMode !== "standard" &&
+      rawApprovalMode !== "accept-edits"
+    ) {
+      throw new SubthreadToolError(
+        "INVALID_ARGUMENT",
+        `Invalid localApprovalMode '${rawApprovalMode}'`,
+      );
+    }
+
+    const resolvedSelection = resolveSubthreadProviderAndModel({
+      requestedProviderId:
+        typeof args["providerId"] === "string" ? args["providerId"] : null,
+      requestedModel:
+        typeof args["model"] === "string" ? args["model"] : null,
+      requestedEffort:
+        typeof args["effort"] === "string" ? args["effort"] : null,
+      parentProviderId: parent.providerId ?? this.#defaultProviderId,
+      parentModel: parent.model,
+      parentEffort: parent.effort ?? null,
+      capabilities: this.#getProviderCapabilities(),
+    });
+    const driver = this.#getDriverOrThrow(resolvedSelection.providerId);
+    const agentEnvMeta = {
+      agentSubthread: true,
+      notifyParentOnComplete: notifyParent,
+    } as const;
+
+    // Collect parent's attached and writable repository scope so agent subthreads
+    // cannot expand repository scope beyond what the user attached to the parent.
+    const parentAttachedRepoIds = this.#collectParentAttachedRepoIds(parent);
+    const parentWritableRepoSet = this.#collectParentWritableRepoIds(parent);
+
+    // Resolve repository ID by id, shortTag, or name if provided
+    let matchedRepoId: string | null = null;
+    if (rawRepoInput) {
+      const wsRepos = await this.#store.listWorkspaceRepositories(
+        parent.workspaceConnectionId,
+        conn.memberId,
+      );
+      const activeRepos = wsRepos.filter((e) => !e.repository.archivedAt);
+      const exact = activeRepos.find((e) => e.repository.id === rawRepoInput);
+      if (exact) {
+        matchedRepoId = exact.repository.id;
+      } else {
+        const lower = rawRepoInput.toLowerCase();
+        const matches = activeRepos.filter(
+          (e) =>
+            e.repository.shortTag.toLowerCase() === lower ||
+            e.repository.name.toLowerCase() === lower,
+        );
+        if (matches.length === 1) {
+          matchedRepoId = matches[0]!.repository.id;
+        } else if (matches.length > 1) {
+          throw new SubthreadToolError(
+            "AMBIGUOUS_REPO",
+            `Repository '${rawRepoInput}' matches multiple workspace repositories. Specify its exact repositoryId.`,
+          );
+        } else {
+          throw new SubthreadToolError(
+            "NOT_FOUND",
+            `Workspace repository '${rawRepoInput}' was not found`,
+          );
+        }
+      }
+    }
+
+    // Special path: read-only inspection directly on the parent's active managed worktree
+    // (either the whole parent worktree or a specific worktree repository belonging to the parent).
+    const parentWorktreeMatchForRepo = matchedRepoId
+      ? (parent.environmentRoots ?? []).find(
+          (r) =>
+            r.repositoryId === matchedRepoId &&
+            r.role !== "reference" &&
+            (Boolean(r.worktreePath) ||
+              parent.environmentConfig["repositoryId"] === matchedRepoId),
+        ) ??
+        (parent.environmentConfig["repositoryId"] === matchedRepoId
+          ? { repositoryId: matchedRepoId }
+          : null)
+      : null;
+
+    const parentTriggerKind =
+      this.#activeTurns.get(parentTurnId)?.triggerKind === "subthread_report"
+        ? "subthread_report"
+        : "user_message";
+
+    if (
+      access === "read-only" &&
+      !rawEnvId &&
+      parent.environmentKind === "git-worktree" &&
+      (!matchedRepoId || parentWorktreeMatchForRepo !== null)
+    ) {
+      const created = await this.#spawnReadOnlyParentWorktreeChild({
+        parent,
+        parentTurnId,
+        conn,
+        driver,
+        providerId: resolvedSelection.providerId,
+        model: resolvedSelection.model,
+        effort: resolvedSelection.effort,
+        title,
+        prompt,
+        clientRequestId,
+        notifyParent,
+        signal,
+        triggerKind: parentTriggerKind,
+        ...(matchedRepoId ? { targetRepositoryId: matchedRepoId } : {}),
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                childThreadId: created.thread.id,
+                title: created.thread.title,
+                providerId: created.thread.providerId,
+                model: created.thread.model,
+                effort: created.thread.effort ?? null,
+                environmentKind: created.thread.environmentKind,
+                capabilityProfile:
+                  created.thread.executionPolicy.capabilityProfile,
+                access: "read-only",
+                turnId: created.sendResult.turnId,
+                notifyParent,
+                ...(created.idempotentHit ? { idempotentHit: true } : {}),
+                note: notifyParent
+                  ? "Read-only child subthread started on the parent's live worktree. Its result will be reported back to this parent thread automatically when it finishes, or you can inspect it with oe_subthread_read."
+                  : "Read-only child subthread started on the parent's live worktree. Use oe_subthread_read to inspect its progress.",
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    }
+
+    const effectiveReadOnly =
+      access === "read-only" || parentProfile === "folder-read";
+    const wantsWorkspaceOnly =
+      access === "workspace-only" || parentProfile === "business";
+
+    const assertWorktreeAllowed = (hasWritableRepos: boolean): void => {
+      if (
+        !effectiveReadOnly &&
+        hasWritableRepos &&
+        parent.environmentKind === "git-worktree" &&
+        args["useWorktree"] === false
+      ) {
+        throw new SubthreadToolError(
+          "POLICY_DENIED",
+          "Cannot set useWorktree=false when spawning a writable child from a git-worktree parent thread",
+        );
+      }
+    };
+
+    let environmentSelection: DraftEnvironmentSelection;
+    let explicitCapabilityProfile: CapabilityProfile | undefined;
+    let explicitApprovalMode: "standard" | "accept-edits" = "standard";
+    let directFolderCwd: string | null = null;
+
+    if (wantsWorkspaceOnly) {
+      environmentSelection = {
+        mode: "workspace",
+        primaryRepositoryId: null,
+        writableRepositoryIds: [],
+        referenceRepositoryIds: [],
+        worktree: false,
+      };
+      explicitCapabilityProfile = "business";
+      explicitApprovalMode = "standard";
+    } else if (rawEnvId) {
+      const env = await this.#resolveWorkspaceEnvironmentForPrincipal({
+        workspaceConnectionId: parent.workspaceConnectionId,
+        memberId: conn.memberId,
+        environmentId: rawEnvId,
+      });
+      if (!env) {
+        throw new SubthreadToolError(
+          "NOT_FOUND",
+          `Workspace environment '${rawEnvId}' was not found or is archived`,
+        );
+      }
+      if (env.runtimeKind === "scratch") {
+        environmentSelection = {
+          mode: "workspace",
+          environmentId: env.id,
+          primaryRepositoryId: null,
+          writableRepositoryIds: [],
+          referenceRepositoryIds: [],
+          worktree: false,
+        };
+        explicitCapabilityProfile = "business";
+      } else {
+        const writableIds = getEnvironmentWritableRepositoryIds(env);
+        const allowedForWritable = effectiveReadOnly
+          ? parentAttachedRepoIds
+          : parentWritableRepoSet;
+        for (const repoId of writableIds) {
+          if (!allowedForWritable.has(repoId)) {
+            throw new SubthreadToolError(
+              "POLICY_DENIED",
+              `Repository '${repoId}' in environment '${env.name}' is outside the parent thread's attached repository scope`,
+            );
+          }
+        }
+        for (const refId of env.referenceRepositoryIds) {
+          if (!parentAttachedRepoIds.has(refId)) {
+            throw new SubthreadToolError(
+              "POLICY_DENIED",
+              `Reference repository '${refId}' in environment '${env.name}' is outside the parent thread's attached repository scope`,
+            );
+          }
+        }
+        assertWorktreeAllowed(writableIds.length > 0);
+        const useWorktree = effectiveReadOnly
+          ? false
+          : parent.environmentKind === "git-worktree" && writableIds.length > 0
+            ? true
+            : typeof args["useWorktree"] === "boolean"
+              ? args["useWorktree"]
+              : env.runtimeKind === "git-worktree" &&
+                parentProfile === "code-execution";
+        environmentSelection = {
+          mode: "repos",
+          environmentId: env.id,
+          primaryRepositoryId: writableIds[0] ?? null,
+          writableRepositoryIds: writableIds,
+          referenceRepositoryIds: [...env.referenceRepositoryIds],
+          worktree: useWorktree,
+          ...(useWorktree &&
+          typeof args["branchName"] === "string" &&
+          args["branchName"].trim()
+            ? { branchName: args["branchName"].trim() }
+            : {}),
+          ...(useWorktree &&
+          typeof args["baseRef"] === "string" &&
+          args["baseRef"].trim()
+            ? { baseRef: args["baseRef"].trim() }
+            : {}),
+        };
+        explicitCapabilityProfile = effectiveReadOnly
+          ? "folder-read"
+          : useWorktree
+            ? "code-execution"
+            : parentProfile;
+        if (!effectiveReadOnly && writableIds.length > 0) {
+          const desired = rawApprovalMode ?? env.defaultLocalApprovalMode;
+          explicitApprovalMode =
+            desired === "accept-edits" &&
+            parentApprovalCeiling === "accept-edits" &&
+            env.maxLocalApprovalMode !== "standard"
+              ? "accept-edits"
+              : "standard";
+        }
+      }
+    } else if (matchedRepoId) {
+      const allowedSet = effectiveReadOnly
+        ? parentAttachedRepoIds
+        : parentWritableRepoSet;
+      if (!allowedSet.has(matchedRepoId)) {
+        throw new SubthreadToolError(
+          "POLICY_DENIED",
+          `Repository '${matchedRepoId}' is outside the parent thread's attached ${effectiveReadOnly ? "" : "writable "}repository scope. Attach it to the parent thread first.`,
+        );
+      }
+      assertWorktreeAllowed(true);
+      const useWorktree = effectiveReadOnly
+        ? false
+        : parent.environmentKind === "git-worktree"
+          ? true
+          : typeof args["useWorktree"] === "boolean"
+            ? args["useWorktree"]
+            : parentProfile === "code-execution";
+      environmentSelection = {
+        mode: "repos",
+        primaryRepositoryId: matchedRepoId,
+        writableRepositoryIds: [matchedRepoId],
+        referenceRepositoryIds: [],
+        worktree: useWorktree,
+        ...(useWorktree &&
+        typeof args["branchName"] === "string" &&
+        args["branchName"].trim()
+          ? { branchName: args["branchName"].trim() }
+          : {}),
+        ...(useWorktree &&
+        typeof args["baseRef"] === "string" &&
+        args["baseRef"].trim()
+          ? { baseRef: args["baseRef"].trim() }
+          : {}),
+      };
+      explicitCapabilityProfile = effectiveReadOnly
+        ? "folder-read"
+        : useWorktree
+          ? "code-execution"
+          : parentProfile;
+      if (!effectiveReadOnly) {
+        explicitApprovalMode =
+          rawApprovalMode === "accept-edits" &&
+          parentApprovalCeiling === "accept-edits"
+            ? "accept-edits"
+            : "standard";
+      }
+    } else {
+      // Inherit parent thread's attached repository/folder scope
+      const parentSelection = parent.activeEnvironmentSelection ?? null;
+      const parentRoots = parent.environmentRoots ?? [];
+      const parentWritableRepoIds = Array.from(
+        new Set(
+          parentRoots
+            .filter(
+              (r) =>
+                (r.role === "primary" || r.role === "writable") &&
+                r.repositoryId !== null,
+            )
+            .map((r) => r.repositoryId as string),
+        ),
+      );
+      const parentRefRepoIds = Array.from(
+        new Set(
+          parentRoots
+            .filter((r) => r.role === "reference" && r.repositoryId !== null)
+            .map((r) => r.repositoryId as string),
+        ),
+      );
+
+      if (parentWritableRepoIds.length > 0 || parentRefRepoIds.length > 0) {
+        assertWorktreeAllowed(parentWritableRepoIds.length > 0);
+        const useWorktree =
+          effectiveReadOnly || parentWritableRepoIds.length === 0
+            ? false
+            : parent.environmentKind === "git-worktree"
+              ? true
+              : typeof args["useWorktree"] === "boolean"
+                ? args["useWorktree"]
+                : parentProfile === "code-execution";
+        environmentSelection = {
+          mode: "repos",
+          ...(parentSelection?.environmentId &&
+          !isBuiltinEnvironmentId(parentSelection.environmentId)
+            ? { environmentId: parentSelection.environmentId }
+            : {}),
+          primaryRepositoryId: parentWritableRepoIds[0] ?? null,
+          writableRepositoryIds: parentWritableRepoIds,
+          referenceRepositoryIds: parentRefRepoIds,
+          worktree: useWorktree,
+          ...(useWorktree &&
+          typeof args["branchName"] === "string" &&
+          args["branchName"].trim()
+            ? { branchName: args["branchName"].trim() }
+            : {}),
+          ...(useWorktree &&
+          typeof args["baseRef"] === "string" &&
+          args["baseRef"].trim()
+            ? { baseRef: args["baseRef"].trim() }
+            : {}),
+        };
+        explicitCapabilityProfile =
+          effectiveReadOnly || parentWritableRepoIds.length === 0
+            ? "folder-read"
+            : useWorktree
+              ? "code-execution"
+              : parentProfile;
+        if (!effectiveReadOnly && parentWritableRepoIds.length > 0) {
+          explicitApprovalMode =
+            rawApprovalMode === "accept-edits" &&
+            parentApprovalCeiling === "accept-edits"
+              ? "accept-edits"
+              : "standard";
+        }
+      } else if (
+        parent.environmentKind === "granted-folder" &&
+        typeof parent.environmentConfig["cwd"] === "string" &&
+        parent.environmentConfig["cwd"].trim()
+      ) {
+        directFolderCwd = parent.environmentConfig["cwd"].trim();
+        environmentSelection = {
+          mode: "workspace",
+          primaryRepositoryId: null,
+          writableRepositoryIds: [],
+          referenceRepositoryIds: [],
+          worktree: false,
+        };
+        explicitCapabilityProfile = effectiveReadOnly
+          ? "folder-read"
+          : parentProfile;
+        explicitApprovalMode = effectiveReadOnly
+          ? "standard"
+          : rawApprovalMode === "accept-edits" &&
+              parentApprovalCeiling === "accept-edits"
+            ? "accept-edits"
+            : "standard";
+      } else {
+        environmentSelection = {
+          mode: "workspace",
+          primaryRepositoryId: null,
+          writableRepositoryIds: [],
+          referenceRepositoryIds: [],
+          worktree: false,
+        };
+        explicitCapabilityProfile = "business";
+        explicitApprovalMode = "standard";
+      }
+    }
+
+    const childCapabilityCeiling: CapabilityProfile = effectiveReadOnly
+      ? CAPABILITY_PROFILE_RANK[parentProfile] >=
+        CAPABILITY_PROFILE_RANK["folder-read"]
+        ? "folder-read"
+        : "business"
+      : parentProfile;
+
+    const targetProfileForCheck =
+      explicitCapabilityProfile ??
+      (wantsWorkspaceOnly ? "business" : childCapabilityCeiling);
+    if (
+      CAPABILITY_PROFILE_RANK[targetProfileForCheck] >
+      CAPABILITY_PROFILE_RANK[childCapabilityCeiling]
+    ) {
+      throw new SubthreadToolError(
+        "POLICY_DENIED",
+        `Requested capability '${targetProfileForCheck}' exceeds parent ceiling '${childCapabilityCeiling}'`,
+      );
+    }
+    if (!driver.capabilities.supportedProfiles.includes(targetProfileForCheck)) {
+      throw new SubthreadToolError(
+        "UNSUPPORTED_PROFILE",
+        `Provider '${driver.capabilities.id}' does not support '${targetProfileForCheck}' mode (supported: ${driver.capabilities.supportedProfiles.join(", ")}). Try access='workspace-only' or choose another provider.`,
+      );
+    }
+
+    const childExecutionPolicy: ExecutionPolicy = {
+      capabilityProfile: targetProfileForCheck,
+      localApprovalMode: explicitApprovalMode,
+      workspaceAuthority: parent.executionPolicy.workspaceAuthority,
+    };
+
+    const childInput: CreateAndSendInput = directFolderCwd
+      ? {
+          clientRequestId,
+          workspaceConnectionId: parent.workspaceConnectionId,
+          title,
+          text: prompt,
+          providerId: resolvedSelection.providerId,
+          ...(resolvedSelection.model !== undefined
+            ? { model: resolvedSelection.model }
+            : {}),
+          ...(resolvedSelection.effort !== undefined
+            ? { effort: resolvedSelection.effort }
+            : {}),
+          environmentKind: "granted-folder",
+          capabilityProfile: targetProfileForCheck,
+          localApprovalMode: explicitApprovalMode,
+          executionPolicy: childExecutionPolicy,
+          environmentConfig: { cwd: directFolderCwd },
+          confirmEscalation: true,
+          originKind: "subthread",
+          originRef: parent.id,
+        }
+      : {
+          clientRequestId,
+          workspaceConnectionId: parent.workspaceConnectionId,
+          title,
+          text: prompt,
+          providerId: resolvedSelection.providerId,
+          ...(resolvedSelection.model !== undefined
+            ? { model: resolvedSelection.model }
+            : {}),
+          ...(resolvedSelection.effort !== undefined
+            ? { effort: resolvedSelection.effort }
+            : {}),
+          capabilityProfile: targetProfileForCheck,
+          localApprovalMode: explicitApprovalMode,
+          executionPolicy: childExecutionPolicy,
+          environmentSelection,
+          confirmEscalation: true,
+          originKind: "subthread",
+          originRef: parent.id,
+        };
+
+    assertParentTurnActive();
+    const parentHeldLeasePaths = new Set(
+      this.#activeTurns.get(parentTurnId)?.heldLeasePaths ?? [],
+    );
+
+    const created = await this.#createThreadRecordAndLaunchFirstTurn({
+      input: childInput,
+      conn,
+      clientRequestId,
+      parentThreadId: parent.id,
+      clearComposeDraft: false,
+      updateComposerDefaults: false,
+      extraEnvironmentConfig: agentEnvMeta,
+      capabilityProfileCeiling: childCapabilityCeiling,
+      skipLeasePaths: parentHeldLeasePaths,
+      signal,
+      parentTurnId,
+      triggerKind: parentTriggerKind,
+    });
+
+    const childLeasePaths = this.#collectNonWorktreeWritableLeasePaths(
+      created.thread,
+    );
+    const waitingForParentTurn =
+      parentHeldLeasePaths.size > 0 &&
+      childLeasePaths.some((childPath) =>
+        Array.from(parentHeldLeasePaths).some(
+          (parentPath) =>
+            isPathContainedWithin(childPath, parentPath) ||
+            isPathContainedWithin(parentPath, childPath),
+        ),
+      );
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              childThreadId: created.thread.id,
+              title: created.thread.title,
+              providerId: created.thread.providerId,
+              model: created.thread.model,
+              effort: created.thread.effort ?? null,
+              environmentKind: created.thread.environmentKind,
+              capabilityProfile:
+                created.thread.executionPolicy.capabilityProfile,
+              access,
+              turnId: created.sendResult.turnId,
+              notifyParent,
+              ...(created.idempotentHit ? { idempotentHit: true } : {}),
+              ...(waitingForParentTurn ? { waitingForParentTurn: true } : {}),
+              note: waitingForParentTurn
+                ? "Child subthread shares a writable direct checkout with this parent turn and will start running as soon as this parent turn finishes (do not poll oe_subthread_read in this turn). Its result will be reported back automatically when it finishes."
+                : notifyParent
+                  ? "Child subthread started. Its result will be reported back to this parent thread automatically when it finishes, or you can inspect it with oe_subthread_read."
+                  : "Child subthread started. Use oe_subthread_read to inspect its progress.",
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
+  }
+
+  async #spawnReadOnlyParentWorktreeChild(params: {
+    readonly parent: ThreadSummary;
+    readonly parentTurnId: string;
+    readonly conn: WorkspaceConnection;
+    readonly driver: ProviderDriver;
+    readonly providerId: string;
+    readonly model?: string | null | undefined;
+    readonly effort?: string | null | undefined;
+    readonly title: string;
+    readonly prompt: string;
+    readonly clientRequestId: string;
+    readonly notifyParent: boolean;
+    readonly signal: AbortSignal;
+    readonly triggerKind?: string | undefined;
+    readonly targetRepositoryId?: string | undefined;
+  }): Promise<CreateAndSendResult> {
+    const {
+      parent,
+      parentTurnId,
+      conn,
+      driver,
+      providerId,
+      model,
+      effort,
+      title,
+      prompt,
+      clientRequestId,
+      notifyParent,
+      signal,
+      triggerKind = "user_message",
+      targetRepositoryId,
+    } = params;
+    if (this.#isParentTurnAborted(parentTurnId, signal)) {
+      throw new SubthreadToolError("ABORTED", "Parent turn was interrupted");
+    }
+    if (this.#worktreeRemovingParents.has(parent.id)) {
+      throw new SubthreadToolError(
+        "CONFLICT",
+        "Parent worktree is currently being removed",
+      );
+    }
+
+    this.#inFlightReadOnlyChildSpawns.set(
+      parent.id,
+      (this.#inFlightReadOnlyChildSpawns.get(parent.id) ?? 0) + 1,
+    );
+    try {
+      const existing = await this.#store.findThreadByClientRequestId(
+        parent.workspaceConnectionId,
+        clientRequestId,
+        conn.memberId,
+      );
+      if (existing) {
+        await this.#assertThreadPrincipalAccess(
+          existing.id,
+          parent.workspaceConnectionId,
+        );
+        if ((existing.parentThreadId ?? null) !== parent.id) {
+          throw new SubthreadToolError(
+            "CONFLICT",
+            `clientRequestId '${clientRequestId}' is already bound to a different parentThreadId`,
+          );
+        }
+        const snapshot = await this.#store.getThreadSnapshot(existing.id);
+        const firstTurn = snapshot.turns[0] ?? null;
+        return {
+          thread: snapshot.thread,
+          snapshot,
+          sendResult: {
+            threadId: existing.id,
+            turnId: firstTurn?.id ?? null,
+            acceptedSeq: snapshot.lastSeq,
+            queued: false,
+            clientRequestId,
+          },
+          idempotentHit: true,
+        };
+      }
+
+      if (!driver.capabilities.supportedProfiles.includes("folder-read")) {
+        throw new SubthreadToolError(
+          "UNSUPPORTED_PROFILE",
+          `Provider '${driver.capabilities.id}' does not support read-only local folder inspection (supported: ${driver.capabilities.supportedProfiles.join(", ")})`,
+        );
+      }
+
+      const grantedFolders = this.#getGrantedFoldersForPrincipal(
+        parent.workspaceConnectionId,
+        conn.memberId,
+      );
+      const grantPins = this.#getGrantPinsForPrincipal(
+        parent.workspaceConnectionId,
+        conn.memberId,
+      );
+      const parentRealCwd = this.#validateAllThreadEnvironmentRoots(
+        parent.id,
+        parent.environmentKind,
+        parent.environmentConfig,
+        parent.environmentRoots ?? [],
+        grantedFolders,
+        grantPins,
+      );
+      await this.#assertWorktreeRegisteredIfManaged(
+        parent.environmentKind,
+        parent.environmentConfig,
+        parentRealCwd,
+        grantedFolders,
+      );
+      await this.#validateRegisteredCheckoutsForThread(
+        parent,
+        conn.memberId,
+        grantedFolders,
+      );
+
+      const parentBundleId =
+        typeof parent.environmentConfig["worktreeBundleId"] === "string" &&
+        parent.environmentConfig["worktreeBundleId"].trim()
+          ? parent.environmentConfig["worktreeBundleId"].trim()
+          : null;
+      const parentRepositoryId =
+        typeof parent.environmentConfig["repositoryId"] === "string" &&
+        parent.environmentConfig["repositoryId"].trim()
+          ? parent.environmentConfig["repositoryId"].trim()
+          : null;
+      const parentRepoDir =
+        typeof parent.environmentConfig["repoDir"] === "string" &&
+        parent.environmentConfig["repoDir"].trim()
+          ? parent.environmentConfig["repoDir"].trim()
+          : null;
+      const allParentRoots = parent.environmentRoots ?? [];
+      const selectedParentRoots = targetRepositoryId
+        ? allParentRoots.filter(
+            (r) => r.repositoryId === targetRepositoryId && r.role !== "reference",
+          )
+        : allParentRoots;
+      const effectiveParentRoots =
+        selectedParentRoots.length > 0 ? selectedParentRoots : allParentRoots;
+
+      let childCwd = parentRealCwd;
+      if (targetRepositoryId && selectedParentRoots.length === 1) {
+        const scopedRoot = selectedParentRoots[0]!;
+        const scopedPath = scopedRoot.worktreePath ?? scopedRoot.resolvedRootPath;
+        if (scopedPath && fs.existsSync(scopedPath)) {
+          const resolvedScoped = this.#resolveCanonicalComparablePath(scopedPath);
+          if (isPathContainedWithin(resolvedScoped, parentRealCwd)) {
+            childCwd = resolvedScoped;
+          }
+        }
+      }
+
+      const parentRepoDirs = Array.from(
+        new Set([
+          ...(parentRepoDir && !targetRepositoryId ? [parentRepoDir] : []),
+          ...effectiveParentRoots
+            .filter((r) => r.role !== "reference" && r.repoRootPath?.trim())
+            .map((r) => r.repoRootPath!.trim()),
+          ...(parentRepoDir && effectiveParentRoots.length === 0
+            ? [parentRepoDir]
+            : []),
+        ]),
+      );
+      const isManagedParentWorktree =
+        Boolean(parentBundleId) ||
+        parent.environmentConfig["managedWorktree"] === true;
+
+      const childEnvConfig: Record<string, unknown> = {
+        providerId,
+        ...(model !== undefined ? { model } : {}),
+        cwd: childCwd,
+        ...(parentRepoDir && !targetRepositoryId
+          ? { repoDir: parentRepoDir }
+          : parentRepoDirs.length === 1
+            ? { repoDir: parentRepoDirs[0] }
+            : {}),
+        ...(isManagedParentWorktree
+          ? {
+              readOnlyParentWorktree: true,
+              parentWorktreeThreadId: parent.id,
+              ...(parentBundleId
+                ? { parentWorktreeBundleId: parentBundleId }
+                : {}),
+              ...(parentRepositoryId ? { parentRepositoryId } : {}),
+              ...(parentRepoDirs.length > 0 ? { parentRepoDirs } : {}),
+            }
+          : {}),
+        agentSubthread: true,
+        notifyParentOnComplete: notifyParent,
+      };
+
+      const childRoots = effectiveParentRoots.map((r) => ({
+        repositoryId: r.repositoryId,
+        checkoutId: r.checkoutId,
+        role: targetRepositoryId ? ("primary" as const) : r.role,
+        access: "ro" as const,
+        resolvedRootPath:
+          r.role === "reference"
+            ? r.resolvedRootPath
+            : (r.worktreePath ?? r.resolvedRootPath),
+        repoRootPath: r.repoRootPath,
+        worktreePath: null,
+        worktreeBranch: r.worktreeBranch,
+        baseRef: r.baseRef,
+        managedWorktree: false,
+      }));
+
+      const childExecutionPolicy: ExecutionPolicy = {
+        capabilityProfile: "folder-read",
+        localApprovalMode: "standard",
+        workspaceAuthority: parent.executionPolicy.workspaceAuthority,
+      };
+
+      const threadId = `th-${randomUUID()}`;
+      const turnId = `turn-${randomUUID()}`;
+      const userMessageId = `msg-${randomUUID()}`;
+      this.#threadConnections.set(threadId, parent.workspaceConnectionId);
+
+      return await this.#enqueueThread(threadId, async () => {
+        if (this.#isParentTurnAborted(parentTurnId, signal)) {
+          this.#threadConnections.delete(threadId);
+          throw new SubthreadToolError("ABORTED", "Parent turn was interrupted");
+        }
+        if (this.#worktreeRemovingParents.has(parent.id)) {
+          this.#threadConnections.delete(threadId);
+          throw new SubthreadToolError(
+            "CONFLICT",
+            "Parent worktree is currently being removed",
+          );
+        }
+        let created: Awaited<
+          ReturnType<ThreadStore["createThreadAndAcceptTurn"]>
+        >;
+        try {
+          created = await this.#store.createThreadAndAcceptTurn({
+            id: threadId,
+            turnId,
+            userMessageId,
+            title,
+            workspaceConnectionId: parent.workspaceConnectionId,
+            executionPolicy: childExecutionPolicy,
+            environmentKind: "granted-folder",
+            environmentConfig: childEnvConfig,
+            originKind: "subthread",
+            originRef: parent.id,
+            parentThreadId: parent.id,
+            primaryRepositoryId:
+              childRoots.find((r) => r.role === "primary")?.repositoryId ?? null,
+            environmentRoots: childRoots,
+            connection: conn,
+            memberId: conn.memberId,
+            clearComposeDraft: false,
+            text: prompt,
+            attachments: [],
+            providerSessionId: null,
+            principalKind: "human",
+            triggerKind,
+            providerId,
+            ...(model !== undefined ? { model } : {}),
+            ...(effort !== undefined ? { effort } : {}),
+            clientRequestId,
+          });
+        } catch (err) {
+          this.#threadConnections.delete(threadId);
+          throw err;
+        }
+
+        if (created.idempotentHit) {
+          this.#threadConnections.delete(threadId);
+          await this.#assertThreadPrincipalAccess(
+            created.thread.id,
+            parent.workspaceConnectionId,
+          );
+          const snapshot = await this.#store.getThreadSnapshot(
+            created.thread.id,
+          );
+          return {
+            thread: snapshot.thread,
+            snapshot,
+            sendResult: {
+              threadId: created.thread.id,
+              turnId: created.turn.id,
+              acceptedSeq: created.event.seq,
+              queued: false,
+              clientRequestId,
+            },
+            idempotentHit: true,
+          };
+        }
+
+        const abortController = new AbortController();
+        this.#markTurnActive(
+          created.turn.id,
+          created.thread.id,
+          null,
+          abortController,
+        );
+        this.#emitThreadEvent(created.threadCreatedEvent);
+        for (const ev of created.updatedThreadEvents) {
+          this.#emitThreadEvent(ev);
+        }
+        this.#emitThreadEvent(created.event);
+
+        const snapshot = await this.#store.getThreadSnapshot(created.thread.id);
+        await this.#notifyWorkspaceThreadById(created.thread.id);
+
+        if (
+          this.#isParentTurnAborted(parentTurnId, signal) ||
+          this.#worktreeRemovingParents.has(parent.id)
+        ) {
+          await this.#terminalizeTurn({
+            threadId: created.thread.id,
+            turnId: created.turn.id,
+            status: "interrupted",
+            reason: "parent_interrupted",
+            errorMessage: "Parent turn was interrupted before child launched",
+            dispatchNextQueued: false,
+          }).catch(() => {});
+          throw new SubthreadToolError("ABORTED", "Parent turn was interrupted");
+        }
+
+        const resolvedModel =
+          model !== undefined ? model : snapshot.thread.model;
+        const resolvedEffort =
+          effort !== undefined ? effort : (snapshot.thread.effort ?? null);
+        void this.#launchTurnAsync({
+          thread: snapshot.thread,
+          providerSessions: snapshot.providerSessions,
+          resumeMessages: snapshot.messages,
+          driver,
+          providerId,
+          model: resolvedModel,
+          effort: resolvedEffort,
+          prompt,
+          attachments: [],
+          capabilityProfile: "folder-read",
+          executionPolicy: childExecutionPolicy,
+          turnId: created.turn.id,
+          principalKind: "human",
+          triggerKind,
+          memberId: conn.memberId,
+          connectionGeneration: conn.generation,
+          abortController,
+        });
+
+        return {
+          thread: snapshot.thread,
+          snapshot,
+          sendResult: {
+            threadId: created.thread.id,
+            turnId: created.turn.id,
+            acceptedSeq: created.event.seq,
+            queued: false,
+            clientRequestId,
+          },
+          idempotentHit: false,
+        };
+      });
+    } finally {
+      const remaining =
+        (this.#inFlightReadOnlyChildSpawns.get(parent.id) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.#inFlightReadOnlyChildSpawns.delete(parent.id);
+      } else {
+        this.#inFlightReadOnlyChildSpawns.set(parent.id, remaining);
+      }
+    }
+  }
+
+  #scheduleSubthreadReportToParent(params: {
+    readonly childThread: ThreadSummary;
+    readonly childTurnId: string;
+    readonly status:
+      | "completed"
+      | "failed"
+      | "unknown_outcome"
+      | "interrupted";
+    readonly assistantMessage?: ThreadMessage | null;
+    readonly errorMessage?: string | null;
+  }): void {
+    const parentId = params.childThread.parentThreadId;
+    if (!parentId || this.#closed) return;
+    if (params.childThread.environmentConfig["notifyParentOnComplete"] !== true) {
+      return;
+    }
+    if (this.#parentLastTurnUserInterrupted.has(parentId)) {
+      this.#hooks.onDiagnostic?.(
+        `Skipped automatic subthread report for '${params.childThread.id}' to parent '${parentId}': parent was interrupted by user.`,
+      );
+      return;
+    }
+    const dedupeKey = `${params.childThread.id}:${params.childTurnId}`;
+    if (this.#reportedChildTurnIds.has(dedupeKey)) {
+      return;
+    }
+    // Atomically reserve the per-parent consecutive report budget BEFORE any await so
+    // concurrent child completions cannot overshoot MAX_CONSECUTIVE_SUBTHREAD_REPORTS.
+    const priorCount =
+      this.#consecutiveSubthreadReportsByParent.get(parentId) ?? 0;
+    if (priorCount >= MAX_CONSECUTIVE_SUBTHREAD_REPORTS) {
+      this.#hooks.onDiagnostic?.(
+        `Skipped automatic subthread report for '${params.childThread.id}' to parent '${parentId}': reached consecutive automatic report budget (${MAX_CONSECUTIVE_SUBTHREAD_REPORTS}). Send a human message to continue.`,
+      );
+      return;
+    }
+    this.#consecutiveSubthreadReportsByParent.set(parentId, priorCount + 1);
+    this.#reportedChildTurnIds.add(dedupeKey);
+    if (this.#reportedChildTurnIds.size > 500) {
+      const oldest = this.#reportedChildTurnIds.values().next().value;
+      if (oldest) this.#reportedChildTurnIds.delete(oldest);
+    }
+
+    const releaseReservedBudget = () => {
+      const cur = this.#consecutiveSubthreadReportsByParent.get(parentId) ?? 0;
+      if (cur <= 1) {
+        this.#consecutiveSubthreadReportsByParent.delete(parentId);
+      } else {
+        this.#consecutiveSubthreadReportsByParent.set(parentId, cur - 1);
+      }
+    };
+
+    const task = (async () => {
+      try {
+        if (this.#closed || this.#parentLastTurnUserInterrupted.has(parentId)) {
+          this.#reportedChildTurnIds.delete(dedupeKey);
+          releaseReservedBudget();
+          return;
+        }
+        const parent = await this.#store.getThread(parentId).catch(() => null);
+        if (!parent || parent.archivedAt) {
+          this.#reportedChildTurnIds.delete(dedupeKey);
+          releaseReservedBudget();
+          return;
+        }
+        // Re-verify child remains within parent's read scope before delivering
+        // automatic report content back into the parent thread.
+        try {
+          const parentFolderCwd =
+            typeof parent.environmentConfig["cwd"] === "string" &&
+            parent.environmentConfig["cwd"].trim()
+              ? parent.environmentConfig["cwd"].trim()
+              : null;
+          this.#assertChildWithinParentScope({
+            child: params.childThread,
+            parentProfile: parent.executionPolicy.capabilityProfile,
+            parentEnvironmentKind: parent.environmentKind,
+            parentAttachedRepoIds: this.#collectParentAttachedRepoIds(parent),
+            parentWritableRepoIds: this.#collectParentWritableRepoIds(parent),
+            parentFolderCwd,
+            parentSourceDirs: this.#collectParentSourceDirs(parent),
+            operation: "read",
+          });
+        } catch {
+          this.#reportedChildTurnIds.delete(dedupeKey);
+          releaseReservedBudget();
+          return;
+        }
+        if (this.#connectionRegistry) {
+          const conn = this.#connectionRegistry.getConnection(
+            parent.workspaceConnectionId,
+          );
+          if (!conn || conn.status !== "connected") {
+            this.#reportedChildTurnIds.delete(dedupeKey);
+            releaseReservedBudget();
+            return;
+          }
+        }
+        let assistantText = params.assistantMessage?.content.text ?? null;
+        if (!assistantText) {
+          const snap = await this.#store
+            .getThreadSnapshot(params.childThread.id, { messageLimit: 6 })
+            .catch(() => null);
+          const lastForTurn = [...(snap?.messages ?? [])]
+            .reverse()
+            .find(
+              (m) =>
+                m.role === "assistant" &&
+                (m.turnId === params.childTurnId || !m.turnId) &&
+                typeof m.content.text === "string" &&
+                m.content.text.trim().length > 0,
+            );
+          assistantText = lastForTurn?.content.text ?? null;
+        }
+
+        const reportPrompt = formatSubthreadReportPrompt({
+          childId: params.childThread.id,
+          title: params.childThread.title,
+          providerId: params.childThread.providerId,
+          model: params.childThread.model,
+          status: params.status,
+          assistantText,
+          errorMessage: params.errorMessage ?? null,
+        });
+
+        const sent = await this.sendTurn({
+          threadId: parent.id,
+          text: reportPrompt,
+          principalKind: "human",
+          triggerKind: "subthread_report",
+          sourceChildThreadId: params.childThread.id,
+          clientRequestId: `subreport-${params.childThread.id}-${params.childTurnId}`.slice(
+            0,
+            120,
+          ),
+        });
+        if (sent.queued && sent.queuedInputId) {
+          this.#queuedSubthreadReportIds.add(sent.queuedInputId);
+          this.#queuedSubthreadReportSourceChildIds.set(
+            sent.queuedInputId,
+            params.childThread.id,
+          );
+          if (this.#queuedSubthreadReportIds.size > 500) {
+            const oldest = this.#queuedSubthreadReportIds.values().next().value;
+            if (oldest) {
+              this.#queuedSubthreadReportIds.delete(oldest);
+              this.#queuedSubthreadReportSourceChildIds.delete(oldest);
+            }
+          }
+        }
+      } catch (err) {
+        this.#reportedChildTurnIds.delete(dedupeKey);
+        releaseReservedBudget();
+        this.#hooks.onDiagnostic?.(
+          `Failed to report subthread '${params.childThread.id}' completion to parent '${parentId}': ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    })();
+
+    this.#backgroundSubthreadReports.add(task);
+    void task.finally(() => {
+      this.#backgroundSubthreadReports.delete(task);
+    });
+  }
+
   async setThreadLead(params: {
     readonly threadId: string;
     readonly isLead: boolean;
@@ -7900,6 +10351,12 @@ export class ThreadHost {
     readonly clearComposeDraft: boolean;
     readonly updateComposerDefaults: boolean;
     readonly deferTurnLaunch?: boolean;
+    readonly extraEnvironmentConfig?: Readonly<Record<string, unknown>>;
+    readonly capabilityProfileCeiling?: CapabilityProfile;
+    readonly skipLeasePaths?: ReadonlySet<string>;
+    readonly signal?: AbortSignal;
+    readonly parentTurnId?: string;
+    readonly triggerKind?: string;
   }): Promise<CreateAndSendResult> {
     const {
       input: params,
@@ -7910,6 +10367,12 @@ export class ThreadHost {
       clearComposeDraft,
       updateComposerDefaults,
       deferTurnLaunch,
+      extraEnvironmentConfig,
+      capabilityProfileCeiling,
+      skipLeasePaths,
+      signal,
+      parentTurnId,
+      triggerKind = "user_message",
     } = args;
     const existing = await this.#store.findThreadByClientRequestId(
       params.workspaceConnectionId,
@@ -7978,6 +10441,16 @@ export class ThreadHost {
       namedEnvironment: selectedEnv.resolvedEnvironment,
       confirmEscalation: params.confirmEscalation,
     });
+    if (
+      capabilityProfileCeiling &&
+      CAPABILITY_PROFILE_RANK[resolvedEnv.capabilityProfile] >
+        CAPABILITY_PROFILE_RANK[capabilityProfileCeiling]
+    ) {
+      throw new SidecarRpcError(
+        "POLICY_DENIED",
+        `Requested capabilityProfile '${resolvedEnv.capabilityProfile}' exceeds parent ceiling '${capabilityProfileCeiling}'`,
+      );
+    }
     const driver = this.#getDriverOrThrow(providerId);
 
     const threadId = `th-${randomUUID()}`;
@@ -8032,7 +10505,12 @@ export class ThreadHost {
       if (createdBundleId) {
         const bid = createdBundleId;
         createdBundleId = null;
-        await this.#rollbackWorktreeBundle(bid, grantedFolders).catch(() => {});
+        await this.#rollbackWorktreeBundle(
+          bid,
+          grantedFolders,
+          undefined,
+          skipLeasePaths,
+        ).catch(() => {});
       }
       if (createdWorktreeInfo) {
         const wt = createdWorktreeInfo;
@@ -8148,6 +10626,9 @@ export class ThreadHost {
 
     let envConfig: Record<string, unknown>;
     try {
+      if (this.#isParentTurnAborted(parentTurnId, signal)) {
+        throw new SidecarRpcError("ABORTED", "Parent turn was interrupted");
+      }
       const prepared = await this.#prepareThreadEnvironmentConfig({
         threadId,
         workspaceConnectionId: params.workspaceConnectionId,
@@ -8163,8 +10644,12 @@ export class ThreadHost {
         referenceRoots: selectedEnv.referenceRoots,
         promptText: params.text,
         title: params.title,
+        ...(skipLeasePaths ? { skipLeasePaths } : {}),
+        ...(signal ? { signal } : {}),
       });
-      envConfig = prepared.envConfig;
+      envConfig = extraEnvironmentConfig
+        ? { ...prepared.envConfig, ...extraEnvironmentConfig }
+        : prepared.envConfig;
       createdWorktreeInfo = prepared.createdWorktreeInfo;
       createdBundleId = prepared.createdBundleId;
       bundleMembers = prepared.bundleMembers;
@@ -8215,6 +10700,10 @@ export class ThreadHost {
     this.#threadConnections.set(threadId, params.workspaceConnectionId);
 
     return this.#enqueueThread(threadId, async () => {
+      if (this.#isParentTurnAborted(parentTurnId, signal)) {
+        await cleanupCreatedResources();
+        throw new SidecarRpcError("ABORTED", "Parent turn was interrupted");
+      }
       let created: Awaited<
         ReturnType<ThreadStore["createThreadAndAcceptTurn"]>
       >;
@@ -8248,7 +10737,7 @@ export class ThreadHost {
           attachments: promotedAttachments,
           providerSessionId: null,
           principalKind: "human",
-          triggerKind: "user_message",
+          triggerKind,
           providerId,
           ...(params.model !== undefined ? { model: params.model } : {}),
           ...(params.effort !== undefined ? { effort: params.effort } : {}),
@@ -8375,6 +10864,21 @@ export class ThreadHost {
       const snapshot = await this.#store.getThreadSnapshot(created.thread.id);
       await this.#notifyWorkspaceThreadById(created.thread.id);
 
+      if (
+        !deferTurnLaunch &&
+        this.#isParentTurnAborted(parentTurnId, signal)
+      ) {
+        await this.#terminalizeTurn({
+          threadId: created.thread.id,
+          turnId: created.turn.id,
+          status: "interrupted",
+          reason: "parent_interrupted",
+          errorMessage: "Parent turn was interrupted before child launched",
+          dispatchNextQueued: false,
+        }).catch(() => {});
+        throw new SidecarRpcError("ABORTED", "Parent turn was interrupted");
+      }
+
       const resolvedModel =
         params.model !== undefined ? params.model : snapshot.thread.model;
       const resolvedEffort =
@@ -8396,7 +10900,7 @@ export class ThreadHost {
           executionPolicy: resolvedEnv.executionPolicy,
           turnId: created.turn.id,
           principalKind: "human",
-          triggerKind: "user_message",
+          triggerKind,
           memberId: conn.memberId,
           connectionGeneration: conn.generation,
           abortController,
@@ -9074,8 +11578,18 @@ export class ThreadHost {
         if (hasActiveOrQueued) {
           worktreeRemovalSkippedReason = "active_or_queued_turn";
         } else {
-          const threadGrantedFolders =
-            await this.#getGrantedFoldersForThread(snap.thread);
+          // Dekker ordering: mark removing BEFORE checking active readers so
+          // concurrent read-only child admissions either see the flag or are observed here.
+          this.#worktreeRemovingParents.add(threadId);
+          try {
+            const hasActiveReadOnlyReader =
+              await this.#hasActiveReadOnlyChildReaders(threadId);
+            if (hasActiveReadOnlyReader) {
+              worktreeRemovalSkippedReason = "active_child_reader";
+            } else {
+              await this.#closeIdleReadOnlyChildSessions(threadId);
+              const threadGrantedFolders =
+                await this.#getGrantedFoldersForThread(snap.thread);
           const archiveMemberId = await this.#resolveWorkspaceMemberId(
             snap.thread.workspaceConnectionId,
             threadId,
@@ -9285,6 +11799,10 @@ export class ThreadHost {
                 force: false,
               });
             }
+          }
+            }
+          } finally {
+            this.#worktreeRemovingParents.delete(threadId);
           }
         }
       }
@@ -9525,6 +12043,16 @@ export class ThreadHost {
           : {}),
         ...(thread.environmentConfig["effort"] !== undefined
           ? { effort: thread.environmentConfig["effort"] }
+          : {}),
+        ...(thread.environmentConfig["agentSubthread"] === true
+          ? { agentSubthread: true }
+          : {}),
+        ...(typeof thread.environmentConfig["notifyParentOnComplete"] ===
+        "boolean"
+          ? {
+              notifyParentOnComplete:
+                thread.environmentConfig["notifyParentOnComplete"],
+            }
           : {}),
       };
 
@@ -11609,7 +14137,38 @@ export class ThreadHost {
     let isManagedWorktree = false;
     let allowedRoots: string[];
 
-    if (targetRoot && targetRoot.worktreePath) {
+    if (thread.environmentConfig["readOnlyParentWorktree"] === true) {
+      const parentWorktreeRoot = this.#resolveReadOnlyParentWorktreeCwd(
+        thread.environmentConfig,
+        grantedFolders,
+        thread.environmentRoots,
+        grantPins,
+      );
+      if (targetRoot) {
+        const candidatePath = this.#resolveCanonicalComparablePath(
+          targetRoot.resolvedRootPath,
+        );
+        if (!isPathContainedWithin(candidatePath, parentWorktreeRoot)) {
+          throw new PolicyError(
+            "WORKTREE_NOT_OWNED",
+            "Read-only child Git root is outside the parent managed worktree",
+          );
+        }
+        if (targetRoot.repoRootPath) {
+          this.#assertGrantedWithPins(
+            targetRoot.repoRootPath,
+            grantedFolders,
+            grantPins,
+          );
+        }
+        cwd = candidatePath;
+      } else {
+        cwd = parentWorktreeRoot;
+      }
+      isWorktree = true;
+      isManagedWorktree = false;
+      allowedRoots = [...grantedFolders, parentWorktreeRoot, cwd];
+    } else if (targetRoot && targetRoot.worktreePath) {
       if (targetRoot.worktreeRemovedAt || thread.environmentConfig["worktreeRemovedAt"]) {
         throw new PolicyError(
           "WORKTREE_REMOVED",
@@ -11960,7 +14519,16 @@ export class ThreadHost {
           `Cannot remove worktree while turn '${activeTurn.id}' is ${activeTurn.status}`,
         );
       }
-      const grantedFolders = await this.#getGrantedFoldersForThread(thread);
+      this.#worktreeRemovingParents.add(params.threadId);
+      try {
+        if (await this.#hasActiveReadOnlyChildReaders(params.threadId)) {
+          throw new SidecarRpcError(
+            "CONFLICT",
+            "Cannot remove worktree while a read-only child subthread is active",
+          );
+        }
+        await this.#closeIdleReadOnlyChildSessions(params.threadId);
+        const grantedFolders = await this.#getGrantedFoldersForThread(thread);
       const memberId = await this.#resolveWorkspaceMemberId(
         thread.workspaceConnectionId,
         params.threadId,
@@ -12122,6 +14690,9 @@ export class ThreadHost {
       });
       this.#emitThreadEvent(updated.event);
       return { inspection, thread: updated.thread };
+      } finally {
+        this.#worktreeRemovingParents.delete(params.threadId);
+      }
     });
   }
 
@@ -13309,6 +15880,19 @@ export class ThreadHost {
     readonly principalKind?: string;
     readonly triggerKind?: string;
     readonly clientRequestId?: string;
+    readonly signal?: AbortSignal;
+    readonly parentTurnId?: string;
+    readonly sourceChildThreadId?: string;
+    readonly parentCeiling?: {
+      readonly capabilityProfile: CapabilityProfile;
+      readonly localApprovalMode: "standard" | "accept-edits";
+      readonly workspaceAuthority: WorkspaceAuthority;
+      readonly parentEnvironmentKind?: EnvironmentKind;
+      readonly parentAttachedRepoIds?: ReadonlySet<string>;
+      readonly parentWritableRepoIds?: ReadonlySet<string>;
+      readonly parentFolderCwd?: string | null;
+      readonly parentSourceDirs?: readonly string[] | undefined;
+    };
   }): Promise<SendTurnResult> {
     if (this.#closed) {
       throw new Error("ThreadHost is closed");
@@ -13335,7 +15919,23 @@ export class ThreadHost {
     readonly queuedInputId?: string;
     readonly clientRequestId?: string;
     readonly mode?: "normal" | "drain_queued";
+    readonly signal?: AbortSignal;
+    readonly parentTurnId?: string;
+    readonly sourceChildThreadId?: string;
+    readonly parentCeiling?: {
+      readonly capabilityProfile: CapabilityProfile;
+      readonly localApprovalMode: "standard" | "accept-edits";
+      readonly workspaceAuthority: WorkspaceAuthority;
+      readonly parentEnvironmentKind?: EnvironmentKind;
+      readonly parentAttachedRepoIds?: ReadonlySet<string>;
+      readonly parentWritableRepoIds?: ReadonlySet<string>;
+      readonly parentFolderCwd?: string | null;
+      readonly parentSourceDirs?: readonly string[] | undefined;
+    };
   }): Promise<SendTurnResult> {
+    if (this.#isParentTurnAborted(params.parentTurnId, params.signal)) {
+      throw new SidecarRpcError("ABORTED", "Parent turn was interrupted");
+    }
     const lifecycle = await this.#store.getTurnLifecycleState(params.threadId, {
       includeQueued: false,
       includeSessions: true,
@@ -13347,8 +15947,115 @@ export class ThreadHost {
       thread.workspaceConnectionId,
     );
 
+    if (params.triggerKind === "subthread_report" && !thread.parentThreadId) {
+      if (thread.archivedAt) {
+        throw new SidecarRpcError(
+          "INVALID_STATE",
+          "Cannot deliver subthread report to an archived parent thread",
+        );
+      }
+      if (this.#parentLastTurnUserInterrupted.has(thread.id)) {
+        throw new SidecarRpcError(
+          "INVALID_STATE",
+          "Parent thread was interrupted by user; skipped subthread report",
+        );
+      }
+      if (params.sourceChildThreadId) {
+        const sourceChild = await this.#store
+          .getThread(params.sourceChildThreadId)
+          .catch(() => null);
+        if (
+          !sourceChild ||
+          sourceChild.parentThreadId !== thread.id ||
+          sourceChild.workspaceConnectionId !== thread.workspaceConnectionId
+        ) {
+          throw new SidecarRpcError(
+            "POLICY_DENIED",
+            "Source child subthread is not owned by this parent thread",
+          );
+        }
+        const parentFolderCwd =
+          typeof thread.environmentConfig["cwd"] === "string" &&
+          thread.environmentConfig["cwd"].trim()
+            ? thread.environmentConfig["cwd"].trim()
+            : null;
+        this.#assertChildWithinParentScope({
+          child: sourceChild,
+          parentProfile: thread.executionPolicy.capabilityProfile,
+          parentEnvironmentKind: thread.environmentKind,
+          parentAttachedRepoIds: this.#collectParentAttachedRepoIds(thread),
+          parentWritableRepoIds: this.#collectParentWritableRepoIds(thread),
+          parentFolderCwd,
+          parentSourceDirs: this.#collectParentSourceDirs(thread),
+          operation: "read",
+        });
+      }
+    }
+
+    const readOnlyParentWorktreeId =
+      thread.environmentConfig["readOnlyParentWorktree"] === true &&
+      typeof thread.environmentConfig["parentWorktreeThreadId"] === "string"
+        ? thread.environmentConfig["parentWorktreeThreadId"]
+        : null;
+    if (readOnlyParentWorktreeId) {
+      this.#inFlightReadOnlyChildSpawns.set(
+        readOnlyParentWorktreeId,
+        (this.#inFlightReadOnlyChildSpawns.get(readOnlyParentWorktreeId) ?? 0) +
+          1,
+      );
+    }
+    try {
+      if (
+        readOnlyParentWorktreeId &&
+        this.#worktreeRemovingParents.has(readOnlyParentWorktreeId)
+      ) {
+        throw new SidecarRpcError(
+          "CONFLICT",
+          "Parent worktree is currently being removed",
+        );
+      }
+
     const threadApprovalMode: LocalApprovalMode =
       thread.executionPolicy.localApprovalMode ?? "standard";
+    if (params.parentCeiling) {
+      if (
+        params.parentCeiling.parentEnvironmentKind !== undefined &&
+        params.parentCeiling.parentAttachedRepoIds !== undefined &&
+        params.parentCeiling.parentWritableRepoIds !== undefined
+      ) {
+        this.#assertChildWithinParentScope({
+          child: thread,
+          parentProfile: params.parentCeiling.capabilityProfile,
+          parentApprovalCeiling: params.parentCeiling.localApprovalMode,
+          parentEnvironmentKind: params.parentCeiling.parentEnvironmentKind,
+          parentAttachedRepoIds: params.parentCeiling.parentAttachedRepoIds,
+          parentWritableRepoIds: params.parentCeiling.parentWritableRepoIds,
+          parentFolderCwd: params.parentCeiling.parentFolderCwd ?? null,
+          parentSourceDirs: params.parentCeiling.parentSourceDirs,
+          operation: "message",
+        });
+      } else {
+        if (
+          CAPABILITY_PROFILE_RANK[thread.executionPolicy.capabilityProfile] >
+          CAPABILITY_PROFILE_RANK[params.parentCeiling.capabilityProfile]
+        ) {
+          throw new SidecarRpcError(
+            "POLICY_DENIED",
+            `Child thread capabilityProfile '${thread.executionPolicy.capabilityProfile}' exceeds parent ceiling '${params.parentCeiling.capabilityProfile}'`,
+          );
+        }
+        if (
+          threadApprovalMode === "full-access" ||
+          LOCAL_APPROVAL_MODE_RANK[threadApprovalMode] >
+            LOCAL_APPROVAL_MODE_RANK[params.parentCeiling.localApprovalMode]
+        ) {
+          throw new SidecarRpcError(
+            "POLICY_DENIED",
+            `Child thread localApprovalMode '${threadApprovalMode}' exceeds parent ceiling '${params.parentCeiling.localApprovalMode}'`,
+          );
+        }
+      }
+    }
     let rawPolicy: ExecutionPolicy;
     if (params.mode === "drain_queued" && params.executionPolicy) {
       const queuedProfile = params.executionPolicy.capabilityProfile;
@@ -13431,6 +16138,16 @@ export class ThreadHost {
       }
     }
 
+    if (params.parentCeiling) {
+      rawPolicy = {
+        ...rawPolicy,
+        workspaceAuthority: intersectWorkspaceAuthority(
+          rawPolicy.workspaceAuthority,
+          params.parentCeiling.workspaceAuthority,
+        ),
+      };
+    }
+
     const validatedAttachments = this.#validateSubmittedAttachments(
       params.threadId,
       params.attachments,
@@ -13496,10 +16213,12 @@ export class ThreadHost {
     }
     if (
       thread.environmentKind === "granted-folder" &&
-      thread.environmentConfig["zeroPrimary"] !== true
+      thread.environmentConfig["zeroPrimary"] !== true &&
+      thread.environmentConfig["readOnlyParentWorktree"] !== true
     ) {
       const explicitMultiRoots = (thread.environmentRoots ?? []).filter(
-        (r) => r.role === "primary" || r.role === "writable",
+        (r) =>
+          (r.role === "primary" || r.role === "writable") && r.access === "rw",
       );
       if (explicitMultiRoots.length > 1) {
         const supportsMulti =
@@ -13586,6 +16305,16 @@ export class ThreadHost {
     const turnId = `turn-${randomUUID()}`;
     const principalKind = params.principalKind ?? "human";
     const triggerKind = params.triggerKind ?? "user_message";
+    if (
+      principalKind === "human" &&
+      (triggerKind === "user_message" || triggerKind === "queued_follow_up")
+    ) {
+      this.#consecutiveSubthreadReportsByParent.delete(params.threadId);
+      this.#parentLastTurnUserInterrupted.delete(params.threadId);
+    }
+    if (this.#isParentTurnAborted(params.parentTurnId, params.signal)) {
+      throw new SidecarRpcError("ABORTED", "Parent turn was interrupted");
+    }
     const userMessageId = `msg-${randomUUID()}`;
     const effectiveModel =
       params.model !== undefined
@@ -13603,6 +16332,9 @@ export class ThreadHost {
       providerSessionId: null,
       principalKind,
       triggerKind,
+      ...(params.sourceChildThreadId
+        ? { sourceChildThreadId: params.sourceChildThreadId }
+        : {}),
       providerId,
       ...(effectiveModel !== undefined ? { model: effectiveModel } : {}),
       ...(params.modelOverride !== undefined
@@ -13622,6 +16354,34 @@ export class ThreadHost {
 
     if (acceptedOrQueued.queued) {
       if (!acceptedOrQueued.idempotentHit) {
+        if (this.#isParentTurnAborted(params.parentTurnId, params.signal)) {
+          const cancelled = await this.#store
+            .cancelQueuedInput({
+              threadId: params.threadId,
+              inputId: acceptedOrQueued.queuedInput.id,
+              reason: "interrupted",
+              errorCode: "ABORTED",
+              errorMessage:
+                "Parent turn was interrupted before follow-up could dispatch",
+            })
+            .catch(() => null);
+          if (cancelled) {
+            this.#emitThreadEvent(cancelled.event);
+          }
+          await this.#notifyWorkspaceThreadById(params.threadId);
+          throw new SidecarRpcError("ABORTED", "Parent turn was interrupted");
+        }
+        if (triggerKind === "subthread_report" && thread.parentThreadId) {
+          this.#queuedSubthreadReportChildInputIds.add(
+            acceptedOrQueued.queuedInput.id,
+          );
+          if (this.#queuedSubthreadReportChildInputIds.size > 500) {
+            const oldest = this.#queuedSubthreadReportChildInputIds
+              .values()
+              .next().value;
+            if (oldest) this.#queuedSubthreadReportChildInputIds.delete(oldest);
+          }
+        }
         this.#emitThreadEvent(acceptedOrQueued.event);
         this.#notifyWorkspaceThreadSummary(acceptedOrQueued.thread);
       }
@@ -13651,6 +16411,18 @@ export class ThreadHost {
       }
       this.#emitThreadEvent(acceptedOrQueued.event);
       this.#notifyWorkspaceThreadSummary(acceptedOrQueued.thread);
+
+      if (this.#isParentTurnAborted(params.parentTurnId, params.signal)) {
+        await this.#terminalizeTurn({
+          threadId: params.threadId,
+          turnId: acceptedOrQueued.turn.id,
+          status: "interrupted",
+          reason: "parent_interrupted",
+          errorMessage: "Parent turn was interrupted before child launched",
+          dispatchNextQueued: false,
+        }).catch(() => {});
+        throw new SidecarRpcError("ABORTED", "Parent turn was interrupted");
+      }
 
       const resolvedModel =
         effectiveModel !== undefined
@@ -13694,6 +16466,21 @@ export class ThreadHost {
         ? { clientRequestId: acceptedOrQueued.clientRequestId }
         : {}),
     };
+    } finally {
+      if (readOnlyParentWorktreeId) {
+        const remaining =
+          (this.#inFlightReadOnlyChildSpawns.get(readOnlyParentWorktreeId) ??
+            1) - 1;
+        if (remaining <= 0) {
+          this.#inFlightReadOnlyChildSpawns.delete(readOnlyParentWorktreeId);
+        } else {
+          this.#inFlightReadOnlyChildSpawns.set(
+            readOnlyParentWorktreeId,
+            remaining,
+          );
+        }
+      }
+    }
   }
 
   async #launchTurnAsync(params: {
@@ -13721,6 +16508,7 @@ export class ThreadHost {
       entry: ActiveTurnEntry,
     ): Promise<void> => {
       entry.sessionId = sessionToUse.session.id;
+      entry.triggerKind = params.triggerKind;
       entry.resumedFromRemoteSessionId =
         sessionToUse.resumedFromRemoteSessionId;
 
@@ -13811,6 +16599,10 @@ export class ThreadHost {
         environmentManifest: envManifest,
       });
 
+      if (abortController.signal.aborted || this.#closed) {
+        return;
+      }
+
       await sessionToUse.handle.sendTurn({
         turnId,
         prompt: effectivePrompt,
@@ -13822,6 +16614,7 @@ export class ThreadHost {
         executionPolicy: params.executionPolicy,
         gatewayUrl: sessionToUse.gatewayUrl,
         gatewayToken: sessionToUse.gatewayToken,
+        signal: abortController.signal,
       });
     };
 
@@ -13844,6 +16637,25 @@ export class ThreadHost {
           return;
         }
         entry.releaseCheckoutLock = releaseCheckoutLock;
+        entry.heldLeasePaths = leasePaths;
+      }
+
+      // Bound concurrent provider startup for agent-spawned child subthreads so
+      // spawning many children in parallel does not initialize more provider processes
+      // than the SessionPool concurrency limit before acquiring a turn slot.
+      if (
+        thread.environmentConfig["agentSubthread"] === true &&
+        this.#sessionPool
+      ) {
+        const releaseAgentLaunchPermit = await this.#acquireAgentLaunchPermit(
+          abortController.signal,
+        );
+        const entryForPermit = this.#activeTurns.get(turnId);
+        if (!entryForPermit || abortController.signal.aborted || this.#closed) {
+          releaseAgentLaunchPermit();
+          return;
+        }
+        entryForPermit.releaseAgentLaunchPermit = releaseAgentLaunchPermit;
       }
 
       const activeSession = await this.#ensureDriverSessionOutsideQueue({
@@ -14665,6 +17477,10 @@ export class ThreadHost {
         });
       }
 
+      const subthreadToolsEnabled =
+        !params.thread.parentThreadId &&
+        !isUnattendedPrincipal(params.principalKind, params.triggerKind);
+
       if (this.#gateway && this.#connectionRegistry) {
         const issued = this.#gateway.issueSession({
           sessionId,
@@ -14684,6 +17500,20 @@ export class ThreadHost {
                     params.thread.workspaceConnectionId,
                     params.memberId,
                   ),
+              }
+            : {}),
+          ...(subthreadToolsEnabled
+            ? {
+                subthreadToolExecutor: (toolName, args, signal, parentTurnId) =>
+                  this.#executeSubthreadTool({
+                    parentThreadId: params.thread.id,
+                    parentTurnId,
+                    workspaceConnectionId: params.thread.workspaceConnectionId,
+                    memberId: params.memberId,
+                    toolName,
+                    args,
+                    signal,
+                  }),
               }
             : {}),
         });
@@ -14773,6 +17603,25 @@ export class ThreadHost {
                 .map((r) => r.resolvedRootPath)
             : [];
 
+        const connForPrompt = this.#connectionRegistry?.getConnection(
+          params.thread.workspaceConnectionId,
+        );
+        const systemPromptBlocks = [
+          buildBusinessModeContext({
+            workspaceName: connForPrompt?.name ?? null,
+            environmentKind: params.thread.environmentKind,
+            capabilityProfile: params.capabilityProfile,
+          }),
+          buildSubthreadToolsContext({
+            isChildThread: Boolean(params.thread.parentThreadId),
+            subthreadToolsEnabled:
+              subthreadToolsEnabled &&
+              Boolean(gatewayUrl && gatewayToken && this.#gateway),
+          }),
+        ].filter((b): b is string => typeof b === "string" && b.trim().length > 0);
+        const systemPromptAppend =
+          systemPromptBlocks.length > 0 ? systemPromptBlocks.join("\n\n") : null;
+
         const startParams = {
           sessionId,
           threadId: params.thread.id,
@@ -14793,6 +17642,7 @@ export class ThreadHost {
           effort: params.effort,
           gatewayUrl,
           gatewayToken,
+          ...(systemPromptAppend ? { systemPromptAppend } : {}),
           appDataDir: this.#appDataDir,
           resolvedPath: this.#resolvedPath,
           signal: params.abortController.signal,
@@ -15318,30 +18168,42 @@ export class ThreadHost {
     await this.#notifyWorkspaceThreadById(params.threadId);
 
     if (
-      effectiveStatus === "completed" &&
-      snapshot.thread.parentThreadId
+      snapshot.thread.parentThreadId &&
+      (effectiveStatus === "completed" ||
+        effectiveStatus === "failed" ||
+        effectiveStatus === "unknown_outcome" ||
+        effectiveStatus === "interrupted")
     ) {
-      const parent = await this.#store
-        .getThread(snapshot.thread.parentThreadId)
-        .catch(() => null);
-      if (parent) {
-        const parentEv = await this.#store
-          .appendThreadEvent({
-            threadId: parent.id,
-            kind: "thread_updated",
-            payload: {
-              thread: parent,
-              reason: "metadata",
-              childThreadId: snapshot.thread.id,
-              childTitle: snapshot.thread.title,
-              childTurnStatus: effectiveStatus,
-            },
-          })
+      if (effectiveStatus === "completed") {
+        const parent = await this.#store
+          .getThread(snapshot.thread.parentThreadId)
           .catch(() => null);
-        if (parentEv) {
-          this.#emitThreadEvent(parentEv);
+        if (parent) {
+          const parentEv = await this.#store
+            .appendThreadEvent({
+              threadId: parent.id,
+              kind: "thread_updated",
+              payload: {
+                thread: parent,
+                reason: "metadata",
+                childThreadId: snapshot.thread.id,
+                childTitle: snapshot.thread.title,
+                childTurnStatus: effectiveStatus,
+              },
+            })
+            .catch(() => null);
+          if (parentEv) {
+            this.#emitThreadEvent(parentEv);
+          }
         }
       }
+      this.#scheduleSubthreadReportToParent({
+        childThread: snapshot.thread,
+        childTurnId: params.turnId,
+        status: effectiveStatus,
+        assistantMessage: existingAssistantMsg ?? null,
+        errorMessage: effectiveErrorMessage,
+      });
     }
 
     if (effectiveStatus === "failed") {
@@ -15376,7 +18238,9 @@ export class ThreadHost {
       params.dispatchNextQueued !== false &&
       (effectiveStatus === "completed" || effectiveStatus === "interrupted")
     ) {
-      await this.#dispatchNextQueuedInput(params.threadId);
+      await this.#dispatchNextQueuedInput(params.threadId, {
+        afterInterrupt: effectiveStatus === "interrupted",
+      });
     }
 
     return true;
@@ -15660,10 +18524,83 @@ export class ThreadHost {
     }
   }
 
-  async #dispatchNextQueuedInput(threadId: string): Promise<void> {
+  async #dispatchNextQueuedInput(
+    threadId: string,
+    opts?: { readonly afterInterrupt?: boolean },
+  ): Promise<void> {
     if (this.#closed) return;
-    const head = await this.#store.peekHeadQueuedInput(threadId);
-    if (!head) return;
+    let head: QueuedInput | null = null;
+    let isSubthreadReport = false;
+    let isChildSubthreadReportFollowUp = false;
+    let reportSourceChildId: string | undefined;
+    const queuedOwnerThread = await this.#store
+      .getThread(threadId)
+      .catch(() => null);
+    const isChildThread = Boolean(queuedOwnerThread?.parentThreadId);
+    while (true) {
+      head = await this.#store.peekHeadQueuedInput(threadId);
+      if (!head) return;
+      const persistedTrigger = head.triggerKind ?? null;
+      isChildSubthreadReportFollowUp =
+        isChildThread &&
+        (persistedTrigger === "subthread_report" ||
+          this.#queuedSubthreadReportChildInputIds.has(head.id));
+      isSubthreadReport =
+        !isChildThread &&
+        (persistedTrigger === "subthread_report" ||
+          this.#queuedSubthreadReportIds.has(head.id) ||
+          (persistedTrigger === null && isSubthreadReportText(head.text)));
+      if (!isSubthreadReport) {
+        break;
+      }
+      reportSourceChildId =
+        head.sourceChildThreadId ??
+        this.#queuedSubthreadReportSourceChildIds.get(head.id) ??
+        head.text.match(/\nid=([^\s|]+)/)?.[1];
+      const parentThread = await this.#store
+        .getThread(threadId)
+        .catch(() => null);
+      if (!parentThread || parentThread.archivedAt) {
+        const cancelled = await this.#store
+          .cancelQueuedInput({
+            threadId,
+            inputId: head.id,
+            reason: "rejected",
+            errorCode: "ARCHIVED",
+            errorMessage:
+              "Parent thread is archived; skipped queued subthread report",
+          })
+          .catch(() => null);
+        this.#queuedSubthreadReportIds.delete(head.id);
+        this.#queuedSubthreadReportSourceChildIds.delete(head.id);
+        if (!cancelled) return;
+        this.#emitThreadEvent(cancelled.event);
+        await this.#notifyWorkspaceThreadById(threadId);
+        continue;
+      }
+      if (
+        opts?.afterInterrupt ||
+        this.#parentLastTurnUserInterrupted.has(threadId)
+      ) {
+        const cancelled = await this.#store
+          .cancelQueuedInput({
+            threadId,
+            inputId: head.id,
+            reason: "interrupted",
+            errorCode: "INTERRUPTED",
+            errorMessage:
+              "Skipped queued subthread report after parent thread was interrupted",
+          })
+          .catch(() => null);
+        this.#queuedSubthreadReportIds.delete(head.id);
+        this.#queuedSubthreadReportSourceChildIds.delete(head.id);
+        if (!cancelled) return;
+        this.#emitThreadEvent(cancelled.event);
+        await this.#notifyWorkspaceThreadById(threadId);
+        continue;
+      }
+      break;
+    }
     try {
       await this.#submitOrEnqueueSerialized({
         threadId,
@@ -15678,10 +18615,19 @@ export class ThreadHost {
           ? { executionPolicy: head.executionPolicy }
           : {}),
         principalKind: "human",
-        triggerKind: "queued_follow_up",
+        triggerKind:
+          isSubthreadReport || isChildSubthreadReportFollowUp
+            ? "subthread_report"
+            : "queued_follow_up",
+        ...(isSubthreadReport && reportSourceChildId
+          ? { sourceChildThreadId: reportSourceChildId }
+          : {}),
         queuedInputId: head.id,
         mode: "drain_queued",
       });
+      this.#queuedSubthreadReportIds.delete(head.id);
+      this.#queuedSubthreadReportSourceChildIds.delete(head.id);
+      this.#queuedSubthreadReportChildInputIds.delete(head.id);
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       if (/Cannot drain queued input while turn/i.test(errorMessage)) {
@@ -15697,6 +18643,9 @@ export class ThreadHost {
         await this.#notifyWorkspaceThreadById(threadId);
         return;
       }
+      this.#queuedSubthreadReportIds.delete(head.id);
+      this.#queuedSubthreadReportSourceChildIds.delete(head.id);
+      this.#queuedSubthreadReportChildInputIds.delete(head.id);
       const cancelled = await this.#store
         .cancelQueuedInput({
           threadId,
@@ -15770,6 +18719,18 @@ export class ThreadHost {
       if (activeEntry) {
         activeEntry.abortController.abort();
       }
+      this.#parentLastTurnUserInterrupted.add(threadId);
+
+      // Signal the live provider driver BEFORE awaiting SQLite terminalization so
+      // providers like GeminiAcpDriver latch interruptRequested synchronously and
+      // cannot launch an auto-continuation prompt while terminalization is in flight.
+      const session = this.#sessionsByThread.get(threadId);
+      const driverInterruptPromise = session
+        ? this.#runWithDeadline(
+            () => session.handle.interrupt(),
+            this.#interruptTimeoutMs,
+          )
+        : null;
 
       await this.#terminalizeTurn({
         threadId,
@@ -15787,12 +18748,8 @@ export class ThreadHost {
         );
       }
 
-      const session = this.#sessionsByThread.get(threadId);
-      if (session) {
-        const { timedOut } = await this.#runWithDeadline(
-          () => session.handle.interrupt(),
-          this.#interruptTimeoutMs,
-        );
+      if (session && driverInterruptPromise) {
+        const { timedOut } = await driverInterruptPromise;
         if (timedOut) {
           this.#sessionsByThread.delete(threadId);
           void this.#closeActiveSession(
@@ -15810,7 +18767,7 @@ export class ThreadHost {
         .getThread(threadId)
         .catch(() => null);
       if (postTurnThread?.status !== "unknown_outcome") {
-        await this.#dispatchNextQueuedInput(threadId);
+        await this.#dispatchNextQueuedInput(threadId, { afterInterrupt: true });
       }
       return { ok: true as const, interrupted: true };
     });
@@ -15928,6 +18885,9 @@ export class ThreadHost {
     return this.#enqueueThread(params.threadId, async () => {
       await this.#assertThreadPrincipalAccess(params.threadId);
       const res = await this.#store.cancelQueuedInput(params);
+      this.#queuedSubthreadReportIds.delete(params.inputId);
+      this.#queuedSubthreadReportSourceChildIds.delete(params.inputId);
+      this.#queuedSubthreadReportChildInputIds.delete(params.inputId);
       this.#emitThreadEvent(res.event);
       await this.#notifyWorkspaceThreadById(params.threadId);
       await this.#maybeCleanupArchivedThreadAttachments(params.threadId);
@@ -16150,7 +19110,24 @@ export class ThreadHost {
       } catch {
         // Ignore checkout lock release error during shutdown
       }
+      try {
+        active.releaseAgentLaunchPermit?.();
+      } catch {
+        // Ignore agent launch permit release error during shutdown
+      }
     }
+    const pendingAgentWaiters = this.#agentLaunchWaiters.splice(0);
+    for (const waiter of pendingAgentWaiters) {
+      if (waiter.signal && waiter.onAbort) {
+        waiter.signal.removeEventListener("abort", waiter.onAbort);
+      }
+      try {
+        waiter.reject(new Error("ThreadHost is closed"));
+      } catch {
+        // ignore
+      }
+    }
+    this.#agentLaunchInFlight = 0;
     this.#activeTurns.clear();
     for (const waiters of this.#turnInactiveWaiters.values()) {
       for (const resolve of waiters) {
@@ -16165,6 +19142,18 @@ export class ThreadHost {
     this.#deferredTurnLaunches.clear();
     await Promise.allSettled(Array.from(this.#backgroundBatches.values()));
     this.#backgroundBatches.clear();
+    await Promise.allSettled(Array.from(this.#agentSpawnChains.values()));
+    this.#agentSpawnChains.clear();
+    await Promise.allSettled(Array.from(this.#backgroundSubthreadReports));
+    this.#backgroundSubthreadReports.clear();
+    this.#reportedChildTurnIds.clear();
+    this.#consecutiveSubthreadReportsByParent.clear();
+    this.#queuedSubthreadReportIds.clear();
+    this.#queuedSubthreadReportSourceChildIds.clear();
+    this.#queuedSubthreadReportChildInputIds.clear();
+    this.#parentLastTurnUserInterrupted.clear();
+    this.#worktreeRemovingParents.clear();
+    this.#inFlightReadOnlyChildSpawns.clear();
     await Promise.allSettled(Array.from(this.#pendingConnectionRetirements));
     this.#pendingConnectionRetirements.clear();
     await this.#pinSyncChain.catch(() => {});
