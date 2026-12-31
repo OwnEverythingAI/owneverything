@@ -116,6 +116,7 @@ function Workspace() {
               <LiveSyncBridge enabled={signedIn} queryClient={queryClient} />
               <WorkspaceShell
                 modules={enabledModules}
+                uiPlugins={workspace.uiPlugins}
                 signedIn={signedIn}
                 {...(workspace.user ? { userName: workspace.user.name } : {})}
                 {...(signedIn && workspace.console

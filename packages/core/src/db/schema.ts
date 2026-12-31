@@ -6,6 +6,11 @@ import {
   workspaceCustomRecords,
 } from "../workspace/custom-module-schema.ts";
 import {
+  workspaceUiPlugins,
+  workspaceUiPluginRevisions,
+  workspaceUiPluginRevisionEvents,
+} from "../workspace/ui-plugin-schema.ts";
+import {
   workspaceApprovalRuntimeState,
   workspaceApprovals,
   workspaceGrantState,
@@ -78,6 +83,9 @@ export const coreSchema = {
   workspaceApps,
   workspaceCustomModules,
   workspaceCustomRecords,
+  workspaceUiPlugins,
+  workspaceUiPluginRevisions,
+  workspaceUiPluginRevisionEvents,
   workspaceApprovals,
   workspaceApprovalRuntimeState,
   workspaceGrantState,

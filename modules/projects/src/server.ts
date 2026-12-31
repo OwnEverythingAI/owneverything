@@ -32,7 +32,7 @@ import {
 } from "./configuration.ts";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   currentConfiguration,
@@ -128,6 +128,36 @@ export const serverPlugin: ServerPlugin = {
           "FORBIDDEN",
           "This operation is unavailable to managed agents",
         );
+    }
+    function uiPluginAllowedProjectIds(
+      ctx: ActionContext,
+      actionName: string,
+    ): readonly string[] | null {
+      if (ctx.actor.kind !== "user" || !ctx.actor.uiPlugin) return null;
+      const grant = ctx.uiPluginCapabilities?.find(
+        (candidate) => candidate.action === actionName,
+      );
+      if (!grant?.projectIds || grant.projectIds.length === 0) {
+        throw new ActionError(
+          "FORBIDDEN",
+          `Runtime UI Plugin does not hold a project scope for "${actionName}"`,
+        );
+      }
+      if (grant.projectIds.includes("*")) return null;
+      return grant.projectIds;
+    }
+    function requireUiPluginProjectScope(
+      ctx: ActionContext,
+      actionName: string,
+      projectId: string,
+    ) {
+      const allowed = uiPluginAllowedProjectIds(ctx, actionName);
+      if (allowed !== null && !allowed.includes(projectId)) {
+        throw new ActionError(
+          "FORBIDDEN",
+          `Project "${projectId}" is outside this Runtime UI Plugin's approved scope`,
+        );
+      }
     }
     async function member(ctx: ActionContext, id: string | null) {
       return id && (await isWorkspaceMember(ctx.tx, ctx.organizationId, id))
@@ -358,16 +388,23 @@ export const serverPlugin: ServerPlugin = {
       mutation: false,
       riskTier: "read",
       managedAgentCallable: false,
+      uiPluginCallable: true,
+      uiPluginScopeCheck: (grant) => Boolean(grant.projectIds?.length),
       input: ListProjects,
       output: z.array(ProjectRecord),
       authorize: operatorOnly,
-      handler: async (input, ctx) =>
-        ctx.tx
+      handler: async (input, ctx) => {
+        const uiProjectIds = uiPluginAllowedProjectIds(
+          ctx,
+          "projects.project.list",
+        );
+        return ctx.tx
           .select()
           .from(projects)
           .where(
             and(
               scope(ctx),
+              uiProjectIds ? inArray(projects.id, uiProjectIds) : undefined,
               input.after ? gt(projects.id, input.after) : undefined,
               input.companyId
                 ? eq(projects.companyId, input.companyId)
@@ -378,7 +415,8 @@ export const serverPlugin: ServerPlugin = {
             ),
           )
           .orderBy(projects.id)
-          .limit(input.limit),
+          .limit(input.limit);
+      },
     });
     actions.register("projects", {
       name: "projects.task.create",
@@ -387,6 +425,12 @@ export const serverPlugin: ServerPlugin = {
       mutation: true,
       riskTier: "internal_write",
       agentInvocable: true,
+      uiPluginCallable: true,
+      uiPluginScopeCheck: (grant, input) =>
+        Boolean(
+          grant.projectIds?.includes("*") ||
+            grant.projectIds?.includes(input.projectId),
+        ),
       input: CreateTask,
       output: TaskRecord,
       touches: taskTouches,
@@ -461,11 +505,16 @@ export const serverPlugin: ServerPlugin = {
       mutation: true,
       riskTier: "internal_write",
       agentInvocable: true,
+      uiPluginCallable: true,
+      uiPluginScopeCheck: (grant) => Boolean(grant.projectIds?.length),
       input: UpdateTask,
       output: TaskRecord,
       touches: taskTouches,
       authorize: async (input, ctx) => {
-        if (!(await isManagedAgent(ctx))) {
+        const isManaged = await isManagedAgent(ctx);
+        const isUiPlugin =
+          ctx.actor.kind === "user" && Boolean(ctx.actor.uiPlugin);
+        if (!isManaged && !isUiPlugin) {
           await operatorOnly(input, ctx);
           return;
         }
@@ -474,7 +523,14 @@ export const serverPlugin: ServerPlugin = {
           .from(tasks)
           .where(and(eq(tasks.organizationId, ctx.organizationId), eq(tasks.id, input.id)));
         if (!located) throw stale();
-        await managedProject(ctx, located.projectId, true);
+        if (isManaged) await managedProject(ctx, located.projectId, true);
+        if (isUiPlugin) {
+          requireUiPluginProjectScope(
+            ctx,
+            "projects.task.update",
+            located.projectId,
+          );
+        }
       },
       handler: async ({ id, expectedVersion, ...fields }, ctx) => {
         if (fields.assigneeId !== undefined)
@@ -574,14 +630,22 @@ export const serverPlugin: ServerPlugin = {
       permission: "project:read",
       mutation: false,
       riskTier: "read",
+      uiPluginCallable: true,
+      uiPluginScopeCheck: (grant) => Boolean(grant.projectIds?.length),
       input: z.strictObject({ id: z.uuid() }),
       output: TaskRecord.nullable(),
       authorize: async ({ id }, ctx) => {
-        if (!await isManagedAgent(ctx)) return;
+        const isManaged = await isManagedAgent(ctx);
+        const isUiPlugin =
+          ctx.actor.kind === "user" && Boolean(ctx.actor.uiPlugin);
+        if (!isManaged && !isUiPlugin) return;
         const [task] = await ctx.tx.select({ projectId: tasks.projectId }).from(tasks)
           .where(and(eq(tasks.organizationId, ctx.organizationId), eq(tasks.id, id)));
         if (!task) throw new ActionError("NOT_FOUND", "Task is not available");
-        await managedProject(ctx, task.projectId);
+        if (isManaged) await managedProject(ctx, task.projectId);
+        if (isUiPlugin) {
+          requireUiPluginProjectScope(ctx, "projects.task.get", task.projectId);
+        }
       },
       handler: ({ id }, ctx) => readTask(ctx.tx, ctx.organizationId, id),
     });
@@ -592,6 +656,12 @@ export const serverPlugin: ServerPlugin = {
       permission: "project:read",
       mutation: false,
       riskTier: "read",
+      uiPluginCallable: true,
+      uiPluginScopeCheck: (grant, input) =>
+        Boolean(
+          grant.projectIds?.includes("*") ||
+            (input.projectId && grant.projectIds?.includes(input.projectId)),
+        ),
       agent: { defaults: { limit: 20 } },
       input: ListTasks,
       output: z.array(TaskRecord),
@@ -607,16 +677,22 @@ export const serverPlugin: ServerPlugin = {
           );
         }
       },
-      handler: (input, ctx) =>
-        readTasks(
+      handler: (input, ctx) => {
+        const uiProjectIds = uiPluginAllowedProjectIds(
+          ctx,
+          "projects.task.list",
+        );
+        return readTasks(
           ctx.tx,
           ctx.organizationId,
           and(
             input.projectId ? eq(tasks.projectId, input.projectId) : undefined,
+            uiProjectIds ? inArray(tasks.projectId, uiProjectIds) : undefined,
             input.after ? gt(tasks.id, input.after) : undefined,
           ),
           input.limit,
-        ),
+        );
+      },
     });
     actions.register("projects", {
       name: "projects.onboarding.template",

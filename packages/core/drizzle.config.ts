@@ -7,6 +7,7 @@ export default defineConfig({
     "./src/workspace/agent-schema.ts",
     "./src/workspace/app-schema.ts",
     "./src/workspace/custom-module-schema.ts",
+    "./src/workspace/ui-plugin-schema.ts",
     "./src/workspace/approval-schema.ts",
     "./src/workspace/connection-schema.ts",
     "./src/workspace/notification-schema.ts",

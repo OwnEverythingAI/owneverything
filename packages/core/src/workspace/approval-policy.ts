@@ -305,6 +305,7 @@ export interface PolicyEvalInput {
     readonly triggerKind?: "cron" | "manual" | "resumed" | null;
     readonly identityEnabled?: boolean;
     readonly hasApprovedBy?: boolean;
+    readonly isUiPlugin?: boolean;
     readonly forceApproval?: boolean;
     readonly redraftAttempt?: number;
   };
@@ -769,7 +770,7 @@ function evaluateApprovalPolicyInner(
   const isEmergencyPaused = Boolean(input.runtimeState?.emergencyPausedAt);
   if (
     isEmergencyPaused &&
-    input.actor.requesterKind !== "user" &&
+    (input.actor.requesterKind !== "user" || input.actor.isUiPlugin === true) &&
     !input.actor.hasApprovedBy
   ) {
     return {

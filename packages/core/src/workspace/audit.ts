@@ -16,6 +16,7 @@ import {
   PublishAuditConfiguration,
   RecordActivityInput,
   RecordActivityPage,
+  UiPluginChannel,
   type RecordReference,
 } from "@owneverything/contracts";
 import {
@@ -158,6 +159,12 @@ async function page(
           ? PersonalAiChannel.safeParse(rawPersonalAi)
           : null;
       const personalAi = parsedPersonalAi?.success ? parsedPersonalAi.data : null;
+      const rawUiPlugin = actor["uiPlugin"];
+      const parsedUiPlugin =
+        rawUiPlugin !== undefined && rawUiPlugin !== null
+          ? UiPluginChannel.safeParse(rawUiPlugin)
+          : null;
+      const uiPlugin = parsedUiPlugin?.success ? parsedUiPlugin.data : null;
       const auditActor = {
         kind: actor["kind"] as "user" | "agent" | "service",
         id: String(actor["id"]),
@@ -165,6 +172,7 @@ async function page(
         runId: typeof actor["runId"] === "string" ? actor["runId"] : null,
         automationId: automation?.id ?? null,
         ...(personalAi ? { personalAi } : {}),
+        ...(uiPlugin ? { uiPlugin } : {}),
       };
       if (row["kind"] === "event")
         return AuditEvent.parse({
