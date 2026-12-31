@@ -480,7 +480,13 @@ jobs:
             $env:OWNEVERYTHING_SMOKE_CHECK = "1"
             $smokeOutPath = Join-Path $tmpRoot "smoke.out"
             $smokeErrPath = Join-Path $tmpRoot "smoke.err"
-            $smokeProc = Start-Process -FilePath (Join-Path $appDir "owneverything-desktop.exe") -RedirectStandardOutput $smokeOutPath -RedirectStandardError $smokeErrPath -Wait -PassThru -NoNewWindow
+            $smokeProc = Start-Process -FilePath (Join-Path $appDir "owneverything-desktop.exe") -RedirectStandardOutput $smokeOutPath -RedirectStandardError $smokeErrPath -PassThru -NoNewWindow
+            if (-not $smokeProc.WaitForExit(240000)) {
+              try { $smokeProc.Kill($true) } catch {}
+              if (Test-Path $smokeErrPath) { Get-Content -Raw $smokeErrPath | Write-Host }
+              throw "Windows OWNEVERYTHING_SMOKE_CHECK timed out after 240s"
+            }
+            $smokeProc.WaitForExit()
             $smokeOut = if (Test-Path $smokeOutPath) { Get-Content -Raw $smokeOutPath } else { "" }
             $smokeErr = if (Test-Path $smokeErrPath) { Get-Content -Raw $smokeErrPath } else { "" }
             if ($smokeErr) { Write-Host $smokeErr }
@@ -500,8 +506,14 @@ jobs:
             & (Join-Path $pgBin "initdb.exe") -D $pgData -U owneverything --auth=scram-sha-256 "--pwfile=$pgPw" -E UTF8 --no-locale
             if ($LASTEXITCODE -ne 0) { throw "Windows initdb.exe failed" }
 
-            $pgCtlArgs = "-D `"$pgData`" -l `"$pgLog`" -o `"-p $pgPort -h 127.0.0.1`" -w start"
-            $pgCtlProc = Start-Process -FilePath (Join-Path $pgBin "pg_ctl.exe") -ArgumentList $pgCtlArgs -Wait -PassThru -WindowStyle Hidden
+            $pgCtlArgs = "-D `"$pgData`" -l `"$pgLog`" -o `"-p $pgPort -h 127.0.0.1`" -w -t 30 start"
+            $pgCtlProc = Start-Process -FilePath (Join-Path $pgBin "pg_ctl.exe") -ArgumentList $pgCtlArgs -PassThru -WindowStyle Hidden
+            if (-not $pgCtlProc.WaitForExit(60000)) {
+              try { $pgCtlProc.Kill() } catch {}
+              if (Test-Path $pgLog) { Get-Content $pgLog }
+              throw "Windows pg_ctl.exe start timed out after 60s"
+            }
+            $pgCtlProc.WaitForExit()
             if ($pgCtlProc.ExitCode -ne 0) {
               if (Test-Path $pgLog) { Get-Content $pgLog }
               throw "Windows pg_ctl.exe start failed (exit=$($pgCtlProc.ExitCode))"
