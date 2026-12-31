@@ -25,6 +25,7 @@ import { Route as ApiHealthRouteImport } from './routes/api.health'
 import { Route as ApiInvitationsRouteImport } from './routes/api.invitations'
 import { Route as ApiMcpRouteImport } from './routes/api.mcp'
 import { Route as ApiSetupRouteImport } from './routes/api.setup'
+import { Route as UiSlugRouteImport } from './routes/ui.$slug'
 import { Route as ModuleRecordTypeRecordIdRouteImport } from './routes/$module_.$recordType.$recordId'
 import { Route as DotwellKnownOauthProtectedResourceSplatRouteImport } from './routes/[.]well-known.oauth-protected-resource.$'
 import { Route as ApiAuthSplatRouteImport } from './routes/api.auth.$'
@@ -37,6 +38,7 @@ import { Route as ApiInternalTickRouteImport } from './routes/api.internal.tick'
 import { Route as ApiOidcUserinfoRouteImport } from './routes/api.oidc.userinfo'
 import { Route as ApiSlackEventsRouteImport } from './routes/api.slack.events'
 import { Route as ApiSlackInteractionsRouteImport } from './routes/api.slack.interactions'
+import { Route as ApiUiPluginsSplatRouteImport } from './routes/api.ui-plugins.$'
 import { Route as PFSlugRouteImport } from './routes/p.f.$slug'
 import { Route as PUTokenRouteImport } from './routes/p.u.$token'
 import { Route as WebhooksEmailBroadcastsRouteImport } from './routes/webhooks.email.broadcasts'
@@ -53,9 +55,11 @@ import { Route as ApiMcpOauthTokenRouteImport } from './routes/api.mcp.oauth.tok
 import { Route as ApiOpsAlertsSourceRouteImport } from './routes/api.ops.alerts.$source'
 import { Route as ApiStorageLocalTokenRouteImport } from './routes/api.storage.local.$token'
 import { Route as ApiSupportEmailAgentmailRouteImport } from './routes/api.support.email.agentmail'
+import { Route as ApiUiPluginsPluginIdActionsRouteImport } from './routes/api.ui-plugins.$pluginId.actions'
 import { Route as PFSlugConfirmRouteImport } from './routes/p.f.$slug.confirm'
 import { Route as WebhooksEmailAgentmailConnectionIdRouteImport } from './routes/webhooks.email.agentmail.$connectionId'
 import { Route as ApiInboxEmailProviderMailboxIdRouteImport } from './routes/api.inbox.email.$provider.$mailboxId'
+import { Route as ApiUiPluginsPluginIdRevisionsRevisionIdFrameRouteImport } from './routes/api.ui-plugins.$pluginId.revisions.$revisionId.frame'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -140,6 +144,11 @@ const ApiSetupRoute = ApiSetupRouteImport.update({
   path: '/api/setup',
   getParentRoute: () => rootRouteImport,
 } as any)
+const UiSlugRoute = UiSlugRouteImport.update({
+  id: '/ui/$slug',
+  path: '/ui/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ModuleRecordTypeRecordIdRoute =
   ModuleRecordTypeRecordIdRouteImport.update({
     id: '/$module_/$recordType/$recordId',
@@ -201,6 +210,11 @@ const ApiSlackEventsRoute = ApiSlackEventsRouteImport.update({
 const ApiSlackInteractionsRoute = ApiSlackInteractionsRouteImport.update({
   id: '/api/slack/interactions',
   path: '/api/slack/interactions',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiUiPluginsSplatRoute = ApiUiPluginsSplatRouteImport.update({
+  id: '/api/ui-plugins/$',
+  path: '/api/ui-plugins/$',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PFSlugRoute = PFSlugRouteImport.update({
@@ -285,6 +299,12 @@ const ApiSupportEmailAgentmailRoute =
     path: '/api/support/email/agentmail',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiUiPluginsPluginIdActionsRoute =
+  ApiUiPluginsPluginIdActionsRouteImport.update({
+    id: '/api/ui-plugins/$pluginId/actions',
+    path: '/api/ui-plugins/$pluginId/actions',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const PFSlugConfirmRoute = PFSlugConfirmRouteImport.update({
   id: '/confirm',
   path: '/confirm',
@@ -300,6 +320,12 @@ const ApiInboxEmailProviderMailboxIdRoute =
   ApiInboxEmailProviderMailboxIdRouteImport.update({
     id: '/api/inbox/email/$provider/$mailboxId',
     path: '/api/inbox/email/$provider/$mailboxId',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute =
+  ApiUiPluginsPluginIdRevisionsRevisionIdFrameRouteImport.update({
+    id: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame',
+    path: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame',
     getParentRoute: () => rootRouteImport,
   } as any)
 
@@ -320,6 +346,7 @@ export interface FileRoutesByFullPath {
   '/api/invitations': typeof ApiInvitationsRoute
   '/api/mcp': typeof ApiMcpRouteWithChildren
   '/api/setup': typeof ApiSetupRoute
+  '/ui/$slug': typeof UiSlugRoute
   '/$module/$recordType/$recordId': typeof ModuleRecordTypeRecordIdRoute
   '/.well-known/oauth-protected-resource/$': typeof DotwellKnownOauthProtectedResourceSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -332,6 +359,7 @@ export interface FileRoutesByFullPath {
   '/api/oidc/userinfo': typeof ApiOidcUserinfoRoute
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
+  '/api/ui-plugins/$': typeof ApiUiPluginsSplatRoute
   '/p/f/$slug': typeof PFSlugRouteWithChildren
   '/p/u/$token': typeof PUTokenRoute
   '/webhooks/email/broadcasts': typeof WebhooksEmailBroadcastsRoute
@@ -348,9 +376,11 @@ export interface FileRoutesByFullPath {
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/storage/local/$token': typeof ApiStorageLocalTokenRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
+  '/api/ui-plugins/$pluginId/actions': typeof ApiUiPluginsPluginIdActionsRoute
   '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
   '/webhooks/email/agentmail/$connectionId': typeof WebhooksEmailAgentmailConnectionIdRoute
   '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
+  '/api/ui-plugins/$pluginId/revisions/$revisionId/frame': typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -369,6 +399,7 @@ export interface FileRoutesByTo {
   '/api/invitations': typeof ApiInvitationsRoute
   '/api/mcp': typeof ApiMcpRouteWithChildren
   '/api/setup': typeof ApiSetupRoute
+  '/ui/$slug': typeof UiSlugRoute
   '/$module/$recordType/$recordId': typeof ModuleRecordTypeRecordIdRoute
   '/.well-known/oauth-protected-resource/$': typeof DotwellKnownOauthProtectedResourceSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -381,6 +412,7 @@ export interface FileRoutesByTo {
   '/api/oidc/userinfo': typeof ApiOidcUserinfoRoute
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
+  '/api/ui-plugins/$': typeof ApiUiPluginsSplatRoute
   '/p/f/$slug': typeof PFSlugRouteWithChildren
   '/p/u/$token': typeof PUTokenRoute
   '/webhooks/email/broadcasts': typeof WebhooksEmailBroadcastsRoute
@@ -397,9 +429,11 @@ export interface FileRoutesByTo {
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/storage/local/$token': typeof ApiStorageLocalTokenRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
+  '/api/ui-plugins/$pluginId/actions': typeof ApiUiPluginsPluginIdActionsRoute
   '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
   '/webhooks/email/agentmail/$connectionId': typeof WebhooksEmailAgentmailConnectionIdRoute
   '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
+  '/api/ui-plugins/$pluginId/revisions/$revisionId/frame': typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -419,6 +453,7 @@ export interface FileRoutesById {
   '/api/invitations': typeof ApiInvitationsRoute
   '/api/mcp': typeof ApiMcpRouteWithChildren
   '/api/setup': typeof ApiSetupRoute
+  '/ui/$slug': typeof UiSlugRoute
   '/$module_/$recordType/$recordId': typeof ModuleRecordTypeRecordIdRoute
   '/.well-known/oauth-protected-resource/$': typeof DotwellKnownOauthProtectedResourceSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -431,6 +466,7 @@ export interface FileRoutesById {
   '/api/oidc/userinfo': typeof ApiOidcUserinfoRoute
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
+  '/api/ui-plugins/$': typeof ApiUiPluginsSplatRoute
   '/p/f/$slug': typeof PFSlugRouteWithChildren
   '/p/u/$token': typeof PUTokenRoute
   '/webhooks/email/broadcasts': typeof WebhooksEmailBroadcastsRoute
@@ -447,9 +483,11 @@ export interface FileRoutesById {
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/storage/local/$token': typeof ApiStorageLocalTokenRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
+  '/api/ui-plugins/$pluginId/actions': typeof ApiUiPluginsPluginIdActionsRoute
   '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
   '/webhooks/email/agentmail/$connectionId': typeof WebhooksEmailAgentmailConnectionIdRoute
   '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
+  '/api/ui-plugins/$pluginId/revisions/$revisionId/frame': typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -470,6 +508,7 @@ export interface FileRouteTypes {
     | '/api/invitations'
     | '/api/mcp'
     | '/api/setup'
+    | '/ui/$slug'
     | '/$module/$recordType/$recordId'
     | '/.well-known/oauth-protected-resource/$'
     | '/api/auth/$'
@@ -482,6 +521,7 @@ export interface FileRouteTypes {
     | '/api/oidc/userinfo'
     | '/api/slack/events'
     | '/api/slack/interactions'
+    | '/api/ui-plugins/$'
     | '/p/f/$slug'
     | '/p/u/$token'
     | '/webhooks/email/broadcasts'
@@ -498,9 +538,11 @@ export interface FileRouteTypes {
     | '/api/ops/alerts/$source'
     | '/api/storage/local/$token'
     | '/api/support/email/agentmail'
+    | '/api/ui-plugins/$pluginId/actions'
     | '/p/f/$slug/confirm'
     | '/webhooks/email/agentmail/$connectionId'
     | '/api/inbox/email/$provider/$mailboxId'
+    | '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -519,6 +561,7 @@ export interface FileRouteTypes {
     | '/api/invitations'
     | '/api/mcp'
     | '/api/setup'
+    | '/ui/$slug'
     | '/$module/$recordType/$recordId'
     | '/.well-known/oauth-protected-resource/$'
     | '/api/auth/$'
@@ -531,6 +574,7 @@ export interface FileRouteTypes {
     | '/api/oidc/userinfo'
     | '/api/slack/events'
     | '/api/slack/interactions'
+    | '/api/ui-plugins/$'
     | '/p/f/$slug'
     | '/p/u/$token'
     | '/webhooks/email/broadcasts'
@@ -547,9 +591,11 @@ export interface FileRouteTypes {
     | '/api/ops/alerts/$source'
     | '/api/storage/local/$token'
     | '/api/support/email/agentmail'
+    | '/api/ui-plugins/$pluginId/actions'
     | '/p/f/$slug/confirm'
     | '/webhooks/email/agentmail/$connectionId'
     | '/api/inbox/email/$provider/$mailboxId'
+    | '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
   id:
     | '__root__'
     | '/'
@@ -568,6 +614,7 @@ export interface FileRouteTypes {
     | '/api/invitations'
     | '/api/mcp'
     | '/api/setup'
+    | '/ui/$slug'
     | '/$module_/$recordType/$recordId'
     | '/.well-known/oauth-protected-resource/$'
     | '/api/auth/$'
@@ -580,6 +627,7 @@ export interface FileRouteTypes {
     | '/api/oidc/userinfo'
     | '/api/slack/events'
     | '/api/slack/interactions'
+    | '/api/ui-plugins/$'
     | '/p/f/$slug'
     | '/p/u/$token'
     | '/webhooks/email/broadcasts'
@@ -596,9 +644,11 @@ export interface FileRouteTypes {
     | '/api/ops/alerts/$source'
     | '/api/storage/local/$token'
     | '/api/support/email/agentmail'
+    | '/api/ui-plugins/$pluginId/actions'
     | '/p/f/$slug/confirm'
     | '/webhooks/email/agentmail/$connectionId'
     | '/api/inbox/email/$provider/$mailboxId'
+    | '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -618,6 +668,7 @@ export interface RootRouteChildren {
   ApiInvitationsRoute: typeof ApiInvitationsRoute
   ApiMcpRoute: typeof ApiMcpRouteWithChildren
   ApiSetupRoute: typeof ApiSetupRoute
+  UiSlugRoute: typeof UiSlugRoute
   ModuleRecordTypeRecordIdRoute: typeof ModuleRecordTypeRecordIdRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiBillingWebhookRoute: typeof ApiBillingWebhookRoute
@@ -628,6 +679,7 @@ export interface RootRouteChildren {
   ApiOidcUserinfoRoute: typeof ApiOidcUserinfoRoute
   ApiSlackEventsRoute: typeof ApiSlackEventsRoute
   ApiSlackInteractionsRoute: typeof ApiSlackInteractionsRoute
+  ApiUiPluginsSplatRoute: typeof ApiUiPluginsSplatRoute
   PFSlugRoute: typeof PFSlugRouteWithChildren
   PUTokenRoute: typeof PUTokenRoute
   WebhooksEmailBroadcastsRoute: typeof WebhooksEmailBroadcastsRoute
@@ -641,8 +693,10 @@ export interface RootRouteChildren {
   ApiOpsAlertsSourceRoute: typeof ApiOpsAlertsSourceRoute
   ApiStorageLocalTokenRoute: typeof ApiStorageLocalTokenRoute
   ApiSupportEmailAgentmailRoute: typeof ApiSupportEmailAgentmailRoute
+  ApiUiPluginsPluginIdActionsRoute: typeof ApiUiPluginsPluginIdActionsRoute
   WebhooksEmailAgentmailConnectionIdRoute: typeof WebhooksEmailAgentmailConnectionIdRoute
   ApiInboxEmailProviderMailboxIdRoute: typeof ApiInboxEmailProviderMailboxIdRoute
+  ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute: typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -759,6 +813,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSetupRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/ui/$slug': {
+      id: '/ui/$slug'
+      path: '/ui/$slug'
+      fullPath: '/ui/$slug'
+      preLoaderRoute: typeof UiSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/$module_/$recordType/$recordId': {
       id: '/$module_/$recordType/$recordId'
       path: '/$module/$recordType/$recordId'
@@ -841,6 +902,13 @@ declare module '@tanstack/react-router' {
       path: '/api/slack/interactions'
       fullPath: '/api/slack/interactions'
       preLoaderRoute: typeof ApiSlackInteractionsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/ui-plugins/$': {
+      id: '/api/ui-plugins/$'
+      path: '/api/ui-plugins/$'
+      fullPath: '/api/ui-plugins/$'
+      preLoaderRoute: typeof ApiUiPluginsSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/p/f/$slug': {
@@ -955,6 +1023,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSupportEmailAgentmailRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/ui-plugins/$pluginId/actions': {
+      id: '/api/ui-plugins/$pluginId/actions'
+      path: '/api/ui-plugins/$pluginId/actions'
+      fullPath: '/api/ui-plugins/$pluginId/actions'
+      preLoaderRoute: typeof ApiUiPluginsPluginIdActionsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/p/f/$slug/confirm': {
       id: '/p/f/$slug/confirm'
       path: '/confirm'
@@ -974,6 +1049,13 @@ declare module '@tanstack/react-router' {
       path: '/api/inbox/email/$provider/$mailboxId'
       fullPath: '/api/inbox/email/$provider/$mailboxId'
       preLoaderRoute: typeof ApiInboxEmailProviderMailboxIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/ui-plugins/$pluginId/revisions/$revisionId/frame': {
+      id: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
+      path: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
+      fullPath: '/api/ui-plugins/$pluginId/revisions/$revisionId/frame'
+      preLoaderRoute: typeof ApiUiPluginsPluginIdRevisionsRevisionIdFrameRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -1050,6 +1132,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiInvitationsRoute: ApiInvitationsRoute,
   ApiMcpRoute: ApiMcpRouteWithChildren,
   ApiSetupRoute: ApiSetupRoute,
+  UiSlugRoute: UiSlugRoute,
   ModuleRecordTypeRecordIdRoute: ModuleRecordTypeRecordIdRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiBillingWebhookRoute: ApiBillingWebhookRoute,
@@ -1060,6 +1143,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiOidcUserinfoRoute: ApiOidcUserinfoRoute,
   ApiSlackEventsRoute: ApiSlackEventsRoute,
   ApiSlackInteractionsRoute: ApiSlackInteractionsRoute,
+  ApiUiPluginsSplatRoute: ApiUiPluginsSplatRoute,
   PFSlugRoute: PFSlugRouteWithChildren,
   PUTokenRoute: PUTokenRoute,
   WebhooksEmailBroadcastsRoute: WebhooksEmailBroadcastsRoute,
@@ -1073,9 +1157,12 @@ const rootRouteChildren: RootRouteChildren = {
   ApiOpsAlertsSourceRoute: ApiOpsAlertsSourceRoute,
   ApiStorageLocalTokenRoute: ApiStorageLocalTokenRoute,
   ApiSupportEmailAgentmailRoute: ApiSupportEmailAgentmailRoute,
+  ApiUiPluginsPluginIdActionsRoute: ApiUiPluginsPluginIdActionsRoute,
   WebhooksEmailAgentmailConnectionIdRoute:
     WebhooksEmailAgentmailConnectionIdRoute,
   ApiInboxEmailProviderMailboxIdRoute: ApiInboxEmailProviderMailboxIdRoute,
+  ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute:
+    ApiUiPluginsPluginIdRevisionsRevisionIdFrameRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

@@ -22,7 +22,9 @@ import {
   isIntegrationPackV2,
   resolveExternalAppBaseUrl,
   type ExternalAppView,
+  type UiPluginNavSummary,
 } from "@owneverything/contracts";
+import { iconForCustomModule } from "../custom-module-icons.ts";
 import { Avatar } from "@owneverything/ui";
 import {
   BADGE_REFRESH_EVENT,
@@ -258,12 +260,14 @@ function useIntegrationNavLinks(signedIn: boolean): IntegrationNavLink[] {
 export function WorkspaceShell({
   children,
   modules: enabledModules,
+  uiPlugins = [],
   signedIn = false,
   userName,
   hostingConsole,
 }: {
   children: ReactNode;
   modules: readonly WebModule[];
+  uiPlugins?: readonly UiPluginNavSummary[];
   signedIn?: boolean;
   /** Shown in the account menu; its avatar is the menu's trigger. */
   userName?: string;
@@ -280,15 +284,19 @@ export function WorkspaceShell({
     (m) =>
       path === `/${m.manifest.name}` || path.startsWith(`/${m.manifest.name}/`),
   );
+  const activeUiPlugin = uiPlugins.find((p) => path === `/ui/${p.slug}`);
   const isModuleRoot = Boolean(active && path === `/${active.manifest.name}`);
   const ActiveIcon = active?.icon ?? SquaresFour;
   // The last breadcrumb names the view, or the kind of record on a full page.
   const recordType = active && !isModuleRoot ? path.split("/")[2] : undefined;
   const currentLabel = !active
-    ? // Any other address without an app is the not-found page.
-      path === "/"
-      ? "Home"
-      : undefined
+    ? activeUiPlugin
+      ? activeUiPlugin.name
+      : path.startsWith("/ui/")
+        ? path.slice("/ui/".length)
+        : path === "/"
+          ? "Home"
+          : undefined
     : isModuleRoot
       ? // A workspace module names its current view in its own header.
         signedIn && active.layout === "workspace"
@@ -494,9 +502,30 @@ export function WorkspaceShell({
             <House size={19} />
           </Link>
           {appModules.map(renderRailLink)}
-          {appModules.length > 0 && hostModules.length > 0 && (
-            <span className="rail-divider" aria-hidden="true" />
+          {uiPlugins.length > 0 && (
+            <>
+              <span className="rail-divider" aria-hidden="true" />
+              {uiPlugins.map((plugin) => {
+                const PluginIcon = iconForCustomModule(plugin.icon);
+                return (
+                  <Link
+                    key={`ui:${plugin.id}`}
+                    to="/ui/$slug"
+                    params={{ slug: plugin.slug }}
+                    aria-label={plugin.name}
+                    data-tooltip={plugin.name}
+                    activeProps={{ className: "active", "aria-current": "page" }}
+                  >
+                    <PluginIcon size={19} />
+                  </Link>
+                );
+              })}
+            </>
           )}
+          {(appModules.length > 0 || uiPlugins.length > 0) &&
+            hostModules.length > 0 && (
+              <span className="rail-divider" aria-hidden="true" />
+            )}
           {hostModules.map(renderRailLink)}
         </nav>
         <details className="appearance">

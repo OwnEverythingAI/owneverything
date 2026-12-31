@@ -62,9 +62,13 @@ const short = (id: string) => (id.length > 12 ? `${id.slice(0, 8)}…` : id);
 export function actorLabel(actor: Actor): string {
   if (actor.kind === "user") {
     const base = actor.name ?? `Former member ${short(actor.id)}`;
-    return actor.personalAi
-      ? `${base} · via ${actor.personalAi.name} (Personal AI)`
-      : base;
+    if (actor.personalAi) {
+      return `${base} · via ${actor.personalAi.name} (Personal AI)`;
+    }
+    if (actor.uiPlugin) {
+      return `${base} · via UI Plugin ${short(actor.uiPlugin.pluginId)} (rev ${short(actor.uiPlugin.revisionId)})`;
+    }
+    return base;
   }
   if (actor.kind === "agent")
     return `Agent ${short(actor.id)}${actor.runId ? ` · run ${short(actor.runId)}` : ""}`;

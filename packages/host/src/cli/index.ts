@@ -77,3 +77,15 @@ export {
   type RemapOrganizationOptions,
   type RemapOrganizationReport,
 } from "./migrate-org.ts";
+export {
+  initUiPluginFolder,
+  loadUiPluginFolder,
+  pushUiPluginFolder,
+  runUiPluginCli,
+  startUiPluginDevServer,
+  type InitUiPluginOptions,
+  type LoadedUiPluginFolder,
+  type LocalUiPluginDevHandle,
+  type PushUiPluginOptions,
+  type PushUiPluginResult,
+} from "./ui-plugin.ts";

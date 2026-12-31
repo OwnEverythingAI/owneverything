@@ -17,6 +17,17 @@ export {
   type WorkspaceStatus,
 } from "./workspace.ts";
 export { handleAction, actionErrorResponse, readJson } from "./http.ts";
+export {
+  UI_PLUGIN_FRAME_CSP,
+  UI_PLUGIN_MAX_ACTION_REQUEST_BYTES,
+  UI_PLUGIN_MAX_ACTION_RESPONSE_BYTES,
+  applyHostFrameSrcCsp,
+  buildUiPluginFrameHtml,
+  handleUiPluginAction,
+  handleUiPluginFrame,
+  handleUiPluginNotFound,
+  resetUiPluginRateLimitsForTests,
+} from "./ui-plugins.ts";
 export { handleDocumentFileGet } from "./document-files.ts";
 export { handleLocalObjectStorage } from "./local-storage.ts";
 export {
@@ -136,4 +147,7 @@ export {
   slackInteractionHandlers,
   suppressionReconcileHandlers,
   tickHandlers,
+  uiPluginActionHandlers,
+  uiPluginFrameHandlers,
+  uiPluginNotFoundHandlers,
 } from "./routes.ts";

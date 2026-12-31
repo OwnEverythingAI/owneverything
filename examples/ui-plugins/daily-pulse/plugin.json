@@ -1,0 +1,34 @@
+{
+  "slug": "daily-pulse",
+  "name": "Daily Pulse",
+  "description": "Personal daily rhythm (mood, meditation, workout 30-day heatmap + quick log) alongside active project tasks.",
+  "icon": "chart",
+  "sdkVersion": 1,
+  "summary": "Daily Pulse v1: 30-day check-in heatmap, quick-log form, and active project tasks",
+  "capabilities": {
+    "actions": [
+      {
+        "action": "workspace.customModule.record.list",
+        "moduleSlugs": ["daily-checkins"]
+      },
+      {
+        "action": "workspace.customModule.record.create",
+        "moduleSlugs": ["daily-checkins"]
+      },
+      {
+        "action": "projects.project.list",
+        "projectIds": ["*"]
+      },
+      {
+        "action": "projects.task.list",
+        "projectIds": ["*"]
+      },
+      {
+        "action": "projects.task.update",
+        "projectIds": ["*"]
+      }
+    ]
+  },
+  "entry": "index.js",
+  "styles": "styles.css"
+}

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { PersonalAiChannel } from "./entities.ts";
+import { PersonalAiChannel, UiPluginChannel } from "./entities.ts";
 import { RecordReference } from "./records.ts";
 
 /**
@@ -79,6 +79,8 @@ export const AuditActor = z.object({
   automationId: z.string().nullable(),
   /** Present when a member acted through a Personal AI Connection (ADR 0062). */
   personalAi: PersonalAiChannel.nullable().optional(),
+  /** Present when a member acted through a sandboxed Runtime UI Plugin (ADR 0107). */
+  uiPlugin: UiPluginChannel.nullable().optional(),
 });
 
 export const AuditEntry = z.object({

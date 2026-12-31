@@ -60,6 +60,7 @@ export * from "./billing.ts";
 export * from "./broadcasts.ts";
 export * from "./studio.ts";
 export * from "./custom-modules.ts";
+export * from "./ui-plugins.ts";
 export * from "./approvals.ts";
 export * from "./connections.ts";
 export * from "./email-connections.ts";

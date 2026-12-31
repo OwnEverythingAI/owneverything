@@ -24,6 +24,7 @@
     "api:snapshot": "pnpm --filter @owneverything/web exec tsx scripts/api-snapshot.ts",
     "mcp": "pnpm --silent --filter @owneverything/web exec tsx scripts/mcp.ts",
     "create-plugin": "pnpm --filter @owneverything/web exec tsx scripts/create-plugin.ts",
+    "ui-plugin": "pnpm --filter @owneverything/web exec tsx scripts/ui-plugin.ts",
     "installation": "pnpm --filter @owneverything/web exec tsx scripts/installation.ts",
     "backup": "pnpm --filter @owneverything/web exec tsx scripts/backup.ts",
     "stack": "pnpm --filter @owneverything/web exec tsx scripts/stack.ts",

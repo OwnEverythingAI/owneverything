@@ -20,6 +20,7 @@ export { rootRoute } from "./routes/root.tsx";
 export { homeRoute } from "./routes/home.tsx";
 export { moduleRoute } from "./routes/module.tsx";
 export { moduleRecordRoute } from "./routes/module-record.tsx";
+export { uiPluginRoute } from "./routes/ui-plugin.tsx";
 export { loginRoute } from "./routes/login.tsx";
 export { inviteRoute } from "./routes/invite.tsx";
 
