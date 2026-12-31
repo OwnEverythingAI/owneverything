@@ -240,6 +240,8 @@ export function installPipeline({
       "Publish an immutable pipeline revision. Deals in removed stages move to their mapped open stage in the same transaction.",
     mutation: true,
     riskTier: "admin",
+    agentInvocable: false,
+    personalAiCallable: true,
     input: PublishCrmPipeline,
     output: CrmPipelinePublication,
     handler: (input, ctx) =>
@@ -252,6 +254,8 @@ export function installPipeline({
       "Publish an earlier pipeline as a new revision, validated against today's schema, with the same stage-mapping rule.",
     mutation: true,
     riskTier: "admin",
+    agentInvocable: false,
+    personalAiCallable: true,
     input: RevertCrmPipeline,
     output: CrmPipelinePublication,
     handler: async (input, ctx) => {

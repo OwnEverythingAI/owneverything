@@ -794,6 +794,11 @@ select.oe-filter-chip-value {
   gap: 8px 12px;
   margin-top: 4px;
 }
+.oe-ask-ai-thread-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .oe-ask-ai-connection {
   display: flex;
   flex-wrap: wrap;

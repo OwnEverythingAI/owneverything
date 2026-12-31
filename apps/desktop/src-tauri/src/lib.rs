@@ -77,16 +77,30 @@ const DESKTOP_EMBED_INIT_SCRIPT: &str = r#"(function(){
     try {
       var el = document.documentElement;
       if (!el) return;
+      var changed = false;
       if (el.dataset.oeDesktopEmbed !== "1") {
         el.dataset.oeDesktopEmbed = "1";
+        changed = true;
+      }
+      if (el.dataset.oeDesktopThreadBridge !== "1") {
+        el.dataset.oeDesktopThreadBridge = "1";
+        changed = true;
+      }
+      if (changed) {
+        window.dispatchEvent(new CustomEvent("oe-desktop-embed-change"));
       }
       if (!observing && typeof MutationObserver === "function") {
         observing = true;
         new MutationObserver(function(){
-          if (document.documentElement && document.documentElement.dataset.oeDesktopEmbed !== "1") {
-            document.documentElement.dataset.oeDesktopEmbed = "1";
+          var root = document.documentElement;
+          if (!root) return;
+          if (root.dataset.oeDesktopEmbed !== "1") {
+            root.dataset.oeDesktopEmbed = "1";
           }
-        }).observe(el, { attributes: true, attributeFilter: ["data-oe-desktop-embed"] });
+          if (root.dataset.oeDesktopThreadBridge !== "1") {
+            root.dataset.oeDesktopThreadBridge = "1";
+          }
+        }).observe(el, { attributes: true, attributeFilter: ["data-oe-desktop-embed", "data-oe-desktop-thread-bridge"] });
       }
     } catch (_) {}
   }
@@ -97,7 +111,7 @@ const DESKTOP_EMBED_INIT_SCRIPT: &str = r#"(function(){
   window.addEventListener("load", mark, { once: true });
 })();"#;
 const DESKTOP_EMBED_REINFORCE_SCRIPT: &str =
-    r#"try{if(document.documentElement&&document.documentElement.dataset.oeDesktopEmbed!=="1"){document.documentElement.dataset.oeDesktopEmbed="1";}}catch(_){}"#;
+    r#"try{var r=document.documentElement;if(r){var c=false;if(r.dataset.oeDesktopEmbed!=="1"){r.dataset.oeDesktopEmbed="1";c=true;}if(r.dataset.oeDesktopThreadBridge!=="1"){r.dataset.oeDesktopThreadBridge="1";c=true;}if(c){window.dispatchEvent(new CustomEvent("oe-desktop-embed-change"));}}}catch(_){}"#;
 const NOTIFICATION_THREAD_COOLDOWN: Duration = Duration::from_secs(10);
 const NOTIFICATION_APPROVAL_DEDUP_TTL: Duration = Duration::from_secs(300);
 const MAX_NOTIFICATION_DEDUP_ENTRIES: usize = 256;
@@ -1784,10 +1798,19 @@ fn attach_new_window_handler<R: tauri::Runtime>(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartThreadDraftEvent {
+    workspace_id: String,
+    prompt: String,
+    title: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_workspace_child_webview<R: tauri::Runtime>(
     app: &AppHandle<R>,
     label: &str,
+    workspace_id: &str,
     target_url: Url,
     paired_origin: Url,
     console_origin: Option<Url>,
@@ -1808,6 +1831,10 @@ fn build_workspace_child_webview<R: tauri::Runtime>(
         map.insert(label.to_string(), Arc::clone(&policy));
     }
     let nav_policy = Arc::clone(&policy);
+    let nav_app = app.clone();
+    let nav_label = label.to_string();
+    let nav_workspace_id = workspace_id.to_string();
+    let nav_origin = paired_origin.clone();
     let load_policy = Arc::clone(&policy);
     let load_origin = paired_origin.clone();
     let load_label = label.to_string();
@@ -1817,6 +1844,31 @@ fn build_workspace_child_webview<R: tauri::Runtime>(
         .profile_identifier(profile_id)
         .initialization_script(DESKTOP_EMBED_INIT_SCRIPT)
         .on_navigation(move |target| {
+            if target.scheme() == crate::ipc_policy::DESKTOP_START_THREAD_SCHEME {
+                let policy_allows = nav_policy
+                    .lock()
+                    .map(|p| !p.auth_in_progress && p.oauth_callback_port.is_none())
+                    .unwrap_or(false);
+                let on_paired_origin = nav_app
+                    .get_webview(&nav_label)
+                    .and_then(|wv| wv.url().ok())
+                    .is_some_and(|current| is_allowed_remote_navigation(&nav_origin, &current));
+                if policy_allows
+                    && on_paired_origin
+                    && let Some(req) = crate::ipc_policy::parse_desktop_start_thread_url(target)
+                {
+                    let _ = nav_app.emit_to(
+                        "main",
+                        "desktop://start-thread-draft",
+                        StartThreadDraftEvent {
+                            workspace_id: nav_workspace_id.clone(),
+                            prompt: req.prompt,
+                            title: req.title,
+                        },
+                    );
+                }
+                return false;
+            }
             nav_policy
                 .lock()
                 .map(|mut p| p.evaluate_navigation(target))
@@ -2318,6 +2370,7 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
     let builder = build_workspace_child_webview(
         app,
         &label,
+        workspace_id,
         initial_or_nav_url,
         paired_origin,
         console_origin,

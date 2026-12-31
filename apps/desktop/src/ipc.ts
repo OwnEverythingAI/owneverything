@@ -1439,7 +1439,8 @@ export const desktopIpc = {
       | "desktop://tray-action"
       | "desktop://oauth-pairing-state"
       | "desktop://workspace-apps"
-      | "desktop://reload-workspace",
+      | "desktop://reload-workspace"
+      | "desktop://start-thread-draft",
     handler: (payload: T) => void,
   ): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};

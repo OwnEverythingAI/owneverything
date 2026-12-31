@@ -988,8 +988,9 @@ export function installCustomObjectsAndAttributes({
     name: "crm.object.create",
     description: "Create a zero-DDL custom CRM object.",
     mutation: true,
-    riskTier: "admin",
+    riskTier: "internal_write",
     agentInvocable: false,
+    personalAiCallable: true,
     input: CrmObjectCreate,
     output: CrmObject,
     handler: async (input, ctx) => {
@@ -1060,8 +1061,9 @@ export function installCustomObjectsAndAttributes({
     name: "crm.object.update",
     description: "Update a custom CRM object's display names or icon.",
     mutation: true,
-    riskTier: "admin",
+    riskTier: "internal_write",
     agentInvocable: false,
+    personalAiCallable: true,
     input: CrmObjectUpdate,
     output: CrmObject,
     handler: async ({ id, expectedVersion, ...input }, ctx) => {
@@ -1100,6 +1102,7 @@ export function installCustomObjectsAndAttributes({
     mutation: true,
     riskTier: "admin",
     agentInvocable: false,
+    personalAiCallable: true,
     input: CrmObjectArchive,
     output: CrmObject,
     handler: async (input, ctx) => {
@@ -1176,8 +1179,9 @@ export function installCustomObjectsAndAttributes({
     description:
       "Create a typed custom attribute definition on a builtin/custom object or list without DDL.",
     mutation: true,
-    riskTier: "admin",
+    riskTier: "internal_write",
     agentInvocable: false,
+    personalAiCallable: true,
     input: CrmAttributeCreate,
     output: CrmAttributeDefinition,
     handler: async (input, ctx) => {
@@ -1287,8 +1291,9 @@ export function installCustomObjectsAndAttributes({
     name: "crm.attribute.update",
     description: "Update a custom attribute definition's label, config, required flag, or position.",
     mutation: true,
-    riskTier: "admin",
+    riskTier: "internal_write",
     agentInvocable: false,
+    personalAiCallable: true,
     input: CrmAttributeUpdate,
     output: CrmAttributeDefinition,
     handler: async ({ id, expectedVersion, ...input }, ctx) => {
@@ -1339,6 +1344,7 @@ export function installCustomObjectsAndAttributes({
     mutation: true,
     riskTier: "admin",
     agentInvocable: false,
+    personalAiCallable: true,
     input: CrmAttributeArchive,
     output: CrmAttributeDefinition,
     handler: async (input, ctx) => {
