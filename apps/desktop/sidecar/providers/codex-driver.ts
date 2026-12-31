@@ -3253,6 +3253,15 @@ export class CodexDriver implements ProviderDriver {
           params.localApprovalMode,
         );
 
+        const trimmedDeveloperInstructions =
+          typeof params.systemPromptAppend === "string" &&
+          params.systemPromptAppend.trim().length > 0
+            ? params.systemPromptAppend.trim()
+            : null;
+        const developerInstructionsField = trimmedDeveloperInstructions
+          ? { developerInstructions: trimmedDeveloperInstructions }
+          : {};
+
         let threadResp: { thread: { id: string } } & Record<string, unknown>;
         if (params.remoteSessionId) {
           try {
@@ -3265,6 +3274,7 @@ export class CodexDriver implements ProviderDriver {
                 approvalPolicy: policySettings.approvalPolicy,
                 sandbox: policySettings.sandbox,
                 excludeTurns: true,
+                ...developerInstructionsField,
               },
               params.signal,
             );
@@ -3287,6 +3297,7 @@ export class CodexDriver implements ProviderDriver {
                 model: params.model ?? null,
                 approvalPolicy: policySettings.approvalPolicy,
                 sandbox: policySettings.sandbox,
+                ...developerInstructionsField,
               },
               params.signal,
             );
@@ -3299,6 +3310,7 @@ export class CodexDriver implements ProviderDriver {
               model: params.model ?? null,
               approvalPolicy: policySettings.approvalPolicy,
               sandbox: policySettings.sandbox,
+              ...developerInstructionsField,
             },
             params.signal,
           );

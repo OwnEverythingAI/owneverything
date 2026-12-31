@@ -634,6 +634,7 @@ export type DriverErrorCode =
   | "BINARY_MISSING"
   | "UNAUTHENTICATED"
   | "UNSUPPORTED_PROFILE"
+  | "POLICY_DENIED"
   | "RESUME_FAILED"
   | "RATE_LIMITED"
   | "OVERLOADED"
@@ -898,6 +899,8 @@ export interface QueuedInput {
   readonly effortSpecified?: boolean;
   readonly executionPolicy?: ExecutionPolicy | null;
   readonly originatingEnvironmentRevisionId?: string | null;
+  readonly triggerKind?: string | null;
+  readonly sourceChildThreadId?: string | null;
   readonly status: QueuedInputStatus;
   readonly createdAt: string;
   readonly updatedAt: string;

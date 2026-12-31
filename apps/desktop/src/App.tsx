@@ -1469,6 +1469,9 @@ export function App() {
             defaultProviderId={
               activeThread?.providerId ?? providers[0]?.id ?? null
             }
+            providers={providers}
+            providerCatalogs={state.providerCatalogs}
+            onPreviewProvider={cockpitStore.previewProviderCatalog}
             onEditEnvironment={() => setEditEnvNonce((n) => n + 1)}
             onClosePanel={() => {
               if (!activeThread) return;

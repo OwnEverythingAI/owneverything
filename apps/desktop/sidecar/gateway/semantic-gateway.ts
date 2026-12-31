@@ -10,6 +10,11 @@ import {
   isReferenceToolName,
   type ReferenceRepoRoot,
 } from "../reference-tools.ts";
+import {
+  getSubthreadToolDescriptors,
+  isSubthreadToolName,
+  type SubthreadToolExecutor,
+} from "../subthread-tools.ts";
 import type { ThreadStore } from "../store/thread-store.ts";
 import type {
   ThreadEvent,
@@ -151,6 +156,7 @@ export interface GatewaySessionBinding {
   readonly getGrantedFolders?: (() => readonly string[]) | undefined;
   readonly grantedFolders?: readonly string[] | undefined;
   readonly referenceOnly?: boolean | undefined;
+  readonly subthreadToolExecutor?: SubthreadToolExecutor | undefined;
 }
 
 export interface IssuedGatewaySession {
@@ -231,6 +237,7 @@ interface ActiveSessionState {
   readonly referenceRoots: readonly ReferenceRepoRoot[];
   readonly getGrantedFolders: () => readonly string[];
   readonly referenceOnly: boolean;
+  readonly subthreadToolExecutor?: SubthreadToolExecutor | undefined;
   revoked: boolean;
 }
 
@@ -361,11 +368,12 @@ export function evaluateHardBlock(
 
   if (
     isScheduleMutationOrPublishAction(actionName) &&
-    isUnattendedPrincipal(principalKind, triggerKind)
+    (isUnattendedPrincipal(principalKind, triggerKind) ||
+      triggerKind.trim().toLowerCase() === "subthread_report")
   ) {
     return {
       blocked: true,
-      reason: `Action "${actionName}" is blocked for unattended/automation runs`,
+      reason: `Action "${actionName}" is blocked for unattended/automation/subthread-report runs`,
     };
   }
 
@@ -893,6 +901,7 @@ export class SemanticMcpGateway {
       getGrantedFolders:
         binding.getGrantedFolders ?? (() => fallbackGrantedFolders),
       referenceOnly: Boolean(binding.referenceOnly),
+      subthreadToolExecutor: binding.subthreadToolExecutor,
       revoked: false,
     };
     this.#sessions.set(sessionId, state);
@@ -1919,6 +1928,10 @@ export class SemanticMcpGateway {
       return { tools: [] };
     }
 
+    const subthreadToolsActive =
+      Boolean(session.subthreadToolExecutor) &&
+      !isUnattendedPrincipal(session.principalKind, session.triggerKind);
+
     const filteredTools: Array<Record<string, unknown>> = [];
     try {
       const { conn, client } = this.#requireValidSessionForUpstream(
@@ -2014,27 +2027,41 @@ export class SemanticMcpGateway {
         session,
         activeTurnId,
       );
+      const hasLocalFallbackTools =
+        session.referenceRoots.length > 0 || subthreadToolsActive;
       if (
-        session.referenceRoots.length === 0 ||
+        !hasLocalFallbackTools ||
         (err instanceof GatewayAuthError && localConn.status !== "offline")
       ) {
         throw err;
       }
     }
 
+    const existingToolNames = new Set(
+      filteredTools
+        .map((t) => (typeof t["name"] === "string" ? t["name"] : ""))
+        .filter(Boolean),
+    );
+
     if (
       session.referenceRoots.length > 0 &&
       session.executionPolicy.workspaceAuthority.read === "allow"
     ) {
-      const existingNames = new Set(
-        filteredTools
-          .map((t) => (typeof t["name"] === "string" ? t["name"] : ""))
-          .filter(Boolean),
-      );
       for (const refTool of getReferenceToolDescriptors()) {
         const refName = String(refTool["name"]);
-        if (!existingNames.has(refName)) {
+        if (!existingToolNames.has(refName)) {
+          existingToolNames.add(refName);
           filteredTools.push(refTool);
+        }
+      }
+    }
+
+    if (subthreadToolsActive) {
+      for (const subTool of getSubthreadToolDescriptors()) {
+        const subName = String(subTool["name"]);
+        if (!existingToolNames.has(subName)) {
+          existingToolNames.add(subName);
+          filteredTools.push(subTool);
         }
       }
     }
@@ -2170,6 +2197,298 @@ export class SemanticMcpGateway {
         : {};
 
     const activeTurnId = capturedTurnId;
+
+    // 0b. Host-mediated desktop subthread orchestration tools (intercepted before upstream checks)
+    if (isSubthreadToolName(toolName)) {
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected before local subthread tool execution");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+      if (
+        !session.subthreadToolExecutor ||
+        isUnattendedPrincipal(session.principalKind, session.triggerKind)
+      ) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `POLICY_DENIED: Subthread tool "${toolName}" is only available on top-level interactive threads`,
+            },
+          ],
+        };
+      }
+      const isReadOnlySubthreadTool =
+        toolName === "oe_subthread_list" || toolName === "oe_subthread_read";
+      const requiredAuthorityDecision = isReadOnlySubthreadTool
+        ? session.executionPolicy.workspaceAuthority.read
+        : session.executionPolicy.workspaceAuthority.internal_write;
+      if (requiredAuthorityDecision === "deny") {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `POLICY_DENIED: Subthread tool "${toolName}" is disallowed by workspaceAuthority (${isReadOnlySubthreadTool ? "read" : "internal_write"}='deny')`,
+            },
+          ],
+        };
+      }
+
+      const toolCallId =
+        typeof params._meta?.["toolCallId"] === "string" &&
+        params._meta["toolCallId"].trim()
+          ? params._meta["toolCallId"].trim()
+          : typeof rpcId === "string" || typeof rpcId === "number"
+            ? String(rpcId)
+            : randomUUID();
+      const inputSummary = summarizeInput(rawArgs);
+      const riskTier: RiskTier = isReadOnlySubthreadTool
+        ? "read"
+        : "internal_write";
+
+      const startedEv = await this.#store.appendThreadEvent({
+        threadId: session.threadId,
+        turnId: activeTurnId,
+        providerSessionId: session.sessionId,
+        kind: "tool_call",
+        payload: {
+          toolCallId,
+          toolName,
+          canonicalAction: toolName,
+          riskTier,
+          inputSummary,
+          status: "started",
+        },
+      });
+      this.#hooks.onThreadEvent?.(startedEv);
+
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected before subthread tool execution");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+
+      if (requiredAuthorityDecision === "confirm") {
+        const confirmationExecutionId = `subexec-${randomUUID()}`;
+        const interactionId = `dc-${randomUUID()}`;
+        const subArgsHash = sha256Hex(stableStringify(rawArgs));
+        const subRetryKey =
+          typeof rawArgs["retryKey"] === "string" && rawArgs["retryKey"].trim()
+            ? rawArgs["retryKey"].trim()
+            : `sub-${toolCallId}`;
+
+        let resolveWait!: (outcome: {
+          readonly approved: boolean;
+          readonly expired?: boolean;
+          readonly note?: string | undefined;
+        }) => void;
+        const waitPromise = new Promise<{
+          readonly approved: boolean;
+          readonly expired?: boolean;
+          readonly note?: string | undefined;
+        }>((resolve) => {
+          resolveWait = resolve;
+        });
+
+        const pendingEntry: PendingConfirmation = {
+          interactionId,
+          executionId: confirmationExecutionId,
+          threadId: session.threadId,
+          turnId: activeTurnId,
+          sessionId: session.sessionId,
+          canonicalAction: toolName,
+          argsHash: subArgsHash,
+          retryKey: subRetryKey,
+          settled: false,
+          resolve: resolveWait,
+        };
+        const hadPendingForTurn =
+          this.#hasActiveConfirmationForTurn(activeTurnId);
+        this.#pendingConfirmations.set(interactionId, pendingEntry);
+        if (!hadPendingForTurn) {
+          this.#emitTurnWaitingChanged({
+            threadId: session.threadId,
+            turnId: activeTurnId,
+            sessionId: session.sessionId,
+            waiting: true,
+          });
+        }
+        const unsubConfDisc = connTracker.onDisconnect(() => {
+          if (!pendingEntry.settled) {
+            this.#expirePendingConfirmation(pendingEntry, "client_disconnected");
+          }
+        });
+        try {
+          const created = await this.#store.createInteraction({
+            id: interactionId,
+            threadId: session.threadId,
+            turnId: activeTurnId,
+            kind: "desktop_confirmation",
+            title: `Confirm ${toolName} (${riskTier})`,
+            payload: {
+              executionId: confirmationExecutionId,
+              canonicalAction: toolName,
+              viaTool: toolName,
+              riskTier,
+              retryKey: subRetryKey,
+              argsHash: subArgsHash,
+              inputSummary,
+              workspaceConnectionId: session.workspaceConnectionId,
+            },
+            transitionTurnToWaiting: true,
+          });
+          this.#hooks.onThreadEvent?.(created.event);
+        } catch (err) {
+          unsubConfDisc();
+          pendingEntry.settled = true;
+          this.#pendingConfirmations.delete(interactionId);
+          if (!this.#hasActiveConfirmationForTurn(activeTurnId)) {
+            this.#emitTurnWaitingChanged({
+              threadId: session.threadId,
+              turnId: activeTurnId,
+              sessionId: session.sessionId,
+              waiting: false,
+            });
+          }
+          throw err;
+        }
+
+        if (connTracker.isDisconnected() || session.revoked) {
+          this.#expirePendingConfirmation(pendingEntry, "client_disconnected");
+        }
+        const outcome = await waitPromise;
+        unsubConfDisc();
+        if (
+          !outcome.approved ||
+          outcome.expired ||
+          connTracker.isDisconnected() ||
+          session.revoked
+        ) {
+          const deniedMsg = outcome.expired
+            ? "DENIED: Confirmation expired because client disconnected or session was revoked"
+            : `DENIED: User declined ${toolName}${outcome.note ? ` (${outcome.note})` : ""}`;
+          const deniedEv = await this.#store.appendThreadEvent({
+            threadId: session.threadId,
+            turnId: activeTurnId,
+            providerSessionId: session.sessionId,
+            kind: "tool_call",
+            payload: {
+              toolCallId,
+              toolName,
+              canonicalAction: toolName,
+              riskTier,
+              inputSummary,
+              status: "denied",
+              error: deniedMsg,
+            },
+          });
+          this.#hooks.onThreadEvent?.(deniedEv);
+          return {
+            isError: true,
+            content: [{ type: "text", text: deniedMsg }],
+          };
+        }
+        this.#requireValidSessionForLocalTools(session, activeTurnId);
+      }
+
+      const abortController = new AbortController();
+      const unsubDisc = connTracker.onDisconnect(() => {
+        abortController.abort();
+      });
+
+      // Join gateway turn dispatch fencing so fenceTurnAndAwait aborts and awaits
+      // any in-flight subthread spawn/message before finalizing or interrupting the parent turn.
+      let resolveDispatchDone!: () => void;
+      const dispatchDone = new Promise<void>((resolve) => {
+        resolveDispatchDone = resolve;
+      });
+      const dispatchEntry = {
+        executionId: `sub-${toolCallId}`,
+        sessionId: session.sessionId,
+        abortController,
+        done: dispatchDone,
+        phase: "pre_dispatch" as const,
+      };
+      let inflightSet = this.#inflightDispatches.get(activeTurnId);
+      if (!inflightSet) {
+        inflightSet = new Set();
+        this.#inflightDispatches.set(activeTurnId, inflightSet);
+      }
+      inflightSet.add(dispatchEntry);
+
+      let result: Awaited<ReturnType<SubthreadToolExecutor>>;
+      try {
+        result = await session.subthreadToolExecutor(
+          toolName,
+          rawArgs,
+          abortController.signal,
+          activeTurnId,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        result = {
+          isError: true,
+          content: [{ type: "text", text: msg }],
+        };
+      } finally {
+        unsubDisc();
+        inflightSet.delete(dispatchEntry);
+        if (inflightSet.size === 0) {
+          this.#inflightDispatches.delete(activeTurnId);
+        }
+        resolveDispatchDone();
+      }
+
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected during local subthread tool execution");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+
+      const textOut = result.content[0]?.text ?? "";
+      let outputFields: Record<string, unknown> = {};
+      if (result.isError) {
+        outputFields = { error: textOut };
+      } else if (textOut.length > 0) {
+        const spill = await this.#store.spillBlob(textOut);
+        outputFields = spill.spilled
+          ? {
+              output: spill.preview,
+              outputBlobPath: spill.blobPath,
+              outputByteLen: spill.byteLen,
+              outputTruncated: true,
+            }
+          : { output: textOut };
+      }
+
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected before returning subthread tool output");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+
+      const doneEv = await this.#store.appendThreadEvent({
+        threadId: session.threadId,
+        turnId: activeTurnId,
+        providerSessionId: session.sessionId,
+        kind: "tool_call",
+        payload: {
+          toolCallId,
+          toolName,
+          canonicalAction: toolName,
+          riskTier,
+          inputSummary,
+          status: result.isError ? "failed" : "succeeded",
+          ...outputFields,
+        },
+      });
+      this.#hooks.onThreadEvent?.(doneEv);
+
+      if (connTracker.isDisconnected()) {
+        throw new Error("Client disconnected before returning subthread tool output");
+      }
+      this.#requireValidSessionForLocalTools(session, activeTurnId);
+
+      return result;
+    }
 
     // 0. Host-mediated read-only reference repository tools (intercepted before upstream checks)
     if (isReferenceToolName(toolName)) {

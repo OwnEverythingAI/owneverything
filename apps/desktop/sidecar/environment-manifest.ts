@@ -18,11 +18,53 @@ export function sanitizeManifestValue(raw: string, maxLen = 160): string {
   let prev: string;
   do {
     prev = cleaned;
-    cleaned = cleaned.replace(/\[\/?Environment Context\]/gi, "");
+    cleaned = cleaned
+      .replace(/\[\/?Environment Context\]/gi, "")
+      .replace(/\[\/?Business Data Mode\]/gi, "")
+      .replace(/\[\/?Subthreads\]/gi, "");
   } while (cleaned !== prev);
   cleaned = cleaned.replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxLen) return cleaned;
   return `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
+export function buildBusinessModeContext(params: {
+  readonly workspaceName?: string | null;
+  readonly environmentKind: EnvironmentKind;
+  readonly capabilityProfile: CapabilityProfile;
+}): string | null {
+  if (
+    params.environmentKind !== "workspace-only" ||
+    params.capabilityProfile !== "business"
+  ) {
+    return null;
+  }
+  const wsName =
+    typeof params.workspaceName === "string" && params.workspaceName.trim()
+      ? sanitizeManifestValue(params.workspaceName, 80)
+      : "OwnEverything";
+  return [
+    "[Business Data Mode]",
+    `You are connected to OwnEverything workspace "${wsName}" in Business data only mode (no local repository or folder is attached).`,
+    "Use the `owneverything` MCP tools (projects, tasks, documents, memory, CRM, support, automations, and `actions_search` / `actions_read`) to inspect workspace activity and business data.",
+    "Do not call local shell commands or explore local filesystem paths outside MCP tool schemas — local command and filesystem execution are disabled in Business data only mode.",
+    "[/Business Data Mode]",
+  ].join("\n");
+}
+
+export function buildSubthreadToolsContext(params: {
+  readonly isChildThread: boolean;
+  readonly subthreadToolsEnabled: boolean;
+}): string | null {
+  if (params.isChildThread || !params.subthreadToolsEnabled) {
+    return null;
+  }
+  return [
+    "[Subthreads]",
+    "You can delegate tasks or cross-model reviews to OwnEverything Desktop child subthreads using the `owneverything` MCP tools `oe_subthread_list`, `oe_subthread_spawn`, `oe_subthread_read`, and `oe_subthread_message`.",
+    "Call `oe_subthread_list` if you need available provider/model IDs (e.g., Claude, Codex, Antigravity) or existing child subthreads. For local code reviews of your current worktree/folder, use `access: \"read-only\"`. When an agent-spawned subthread finishes, its result is reported back to this parent thread automatically.",
+    "[/Subthreads]",
+  ].join("\n");
 }
 
 function detectAgentsMdRelativePath(rootPath: string): string | null {

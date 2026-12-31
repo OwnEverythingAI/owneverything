@@ -2457,6 +2457,12 @@ export class ClaudeCodeDriver implements ProviderDriver {
           !isPathContainedWithin(path.resolve(dir), resolvedCwd),
       );
 
+      const trimmedSystemPromptAppend =
+        typeof params.systemPromptAppend === "string" &&
+        params.systemPromptAppend.trim().length > 0
+          ? params.systemPromptAppend.trim()
+          : null;
+
       const sdkOptions: ClaudeSdkOptions = {
         cwd: params.cwd,
         ...(extraClaudeDirs.length > 0
@@ -2464,6 +2470,16 @@ export class ClaudeCodeDriver implements ProviderDriver {
           : {}),
         pathToClaudeCodeExecutable: binaryPath,
         ...profileOpts,
+        systemPrompt: trimmedSystemPromptAppend
+          ? {
+              type: "preset" as const,
+              preset: "claude_code" as const,
+              append: trimmedSystemPromptAppend,
+            }
+          : {
+              type: "preset" as const,
+              preset: "claude_code" as const,
+            },
         ...(remoteSessionId ? { resume: remoteSessionId } : {}),
         ...(activeModel ? { model: activeModel } : {}),
         ...(activeEffort ? { effort: activeEffort } : {}),
