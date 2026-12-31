@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  REPO_ROOT,
   compareSemver,
   decideReleasePromotion,
   extractCargoLockPackageVersion,
@@ -89,7 +91,10 @@ test("Cargo.toml and Cargo.lock parsers + live repo version lockstep check", () 
     ),
     "0.9.0",
   );
-  const current = verifyReleaseVersions({ tag: "v0.9.0" });
+  const rootPkg = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+  );
+  const current = verifyReleaseVersions({ tag: `v${rootPkg.version}` });
   assert.equal(current.ok, true, current.errors.join("; "));
   const mismatch = verifyReleaseVersions({ tag: "v9.9.9" });
   assert.equal(mismatch.ok, false);

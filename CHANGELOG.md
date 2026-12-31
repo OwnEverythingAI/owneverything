@@ -11,6 +11,82 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.10.0] - 2026-12-31
+
+### Added
+
+- **Signed macOS (Tier 3 Data Protection Keychain) & Windows desktop release
+  pipeline, brand mark icon, and auto-updater.** Replaced the placeholder
+  desktop app icon with the OwnEverything brand mark, wired inside-out Apple
+  Developer ID signing, notarization, stapling, Mach-O dependency/minimum-OS
+  auditing, and provisioning-profile embedding for Apple Silicon and Intel
+  macOS DMGs, gated Microsoft Artifact Signing (Azure OIDC) for Windows NSIS
+  installers, conditional Rust-only Tauri 2 auto-updates backed by
+  cryptographically verified Ed25519 `.sig` manifests (`latest.json` +
+  `SHA256SUMS`), and a packaged Windows CI smoke test. See
+  [docs/desktop-release-signing.md](docs/desktop-release-signing.md).
+- **Zero-deploy sandboxed Runtime UI Plugins.** Added owner-approved,
+  sandboxed Runtime UI Plugin packages with revisioned publishing,
+  action-bridged iframe execution, and local-first developer workflows. See
+  [ADR 0107](docs/adr/0107-runtime-ui-plugins.md) and
+  [docs/ui-plugins.md](docs/ui-plugins.md).
+- **Desktop agent subthread MCP tools and Business mode ergonomics.** Added
+  agent subthread delegation tools via MCP, improved Business data mode
+  recovery flows, and exposed CRM/Capture modeling actions to Personal AI
+  with direct AskAI-to-Thread launches. See
+  [ADR 0106](docs/adr/0106-desktop-agent-subthread-tools-and-business-mode-ergonomics.md).
+- **Move a local workspace to Cloud.** In Desktop, choose **Bring in a
+  teammate** to copy the entire database to a new, unused workspace on a
+  compatible Cloud installation. Approve the destination in your browser,
+  pair Desktop, then [invite a teammate](docs/team-access.md) from Team &
+  Access. The local copy stays on your computer. Changes to the two copies
+  do not sync.
+  - The workspace must have one owner and no other accounts. If you set
+    your own email address, it must match your verified Cloud email.
+    Desktop updates a generated local identity only in the copy it sends.
+  - Studio media, publisher connections and saved publishing checkpoints
+    prevent transfer. Keep these workspaces in Local Mode.
+  - If pairing is interrupted after a confirmed import, choose **Finish
+    Cloud pairing** to reconnect without uploading again. If Desktop
+    cannot confirm the upload, choose **Check Cloud import** and inspect
+    the destination before retrying. See [ADR 0104](docs/adr/0104-guided-desktop-workspace-imports.md).
+- **Work across repositories in one Desktop thread.** Open a parent folder
+  to discover repositories directly inside it, choose which repositories
+  are writable and create a coordinated set of isolated Git worktrees.
+  Desktop checks the selected paths and revisions before applying edits
+  or running unattended tasks. See [ADR 0101](docs/adr/0101-desktop-multi-repo-environments-and-parent-folders.md).
+- **Review and publish Studio content.** Attach immutable media to a draft
+  and review the full visuals in Approvals Inbox. Publishing requires human
+  approval of a frozen snapshot that excludes internal notes. Destinations
+  default to dry runs. The publishing worker can resume interrupted work
+  with Buffer or the signed webhook bridge. See [ADR 0103](docs/adr/0103-studio-media-publishing-and-approvals.md).
+- **Store media locally or in S3-compatible storage.** The new
+  `ObjectStoragePort` supports staged uploads and temporary previews.
+  Desktop can upload artifacts from a paired device. Local object storage
+  is included in backup and restore. See [ADR 0102](docs/adr/0102-object-storage-capability-port.md).
+
+### Fixed
+
+- **Persisted Desktop model catalogs and provider preview revalidation.**
+  Persisted discovered provider model catalogs across restarts and quietly
+  revalidated models on provider tab preview while preserving lazy startup
+  CLI hygiene. See [ADR 0105](docs/adr/0105-desktop-model-discovery.md).
+- **Windows desktop runtime and credential storage hardening.** Added
+  per-key Windows Credential Manager storage with legacy vault migration,
+  Windows Job Object sidecar process-tree cleanup, pipe-safe `pg_ctl`
+  invocation, `LockFileEx` single-instance locking, and case-insensitive
+  Windows runtime environment passthrough.
+
+### Upgrade
+
+- Back up the workspace and follow the [upgrade procedure](deploy/README.md#upgrade)
+  for both the web and tools images. This version includes a
+  [Studio database migration](modules/studio/drizzle/0001_careless_sentry.sql)
+  and a [Runtime UI Plugins database migration](packages/core/drizzle/0034_runtime_ui_plugins.sql).
+- For Studio media, configure `OWNEVERYTHING_LOCAL_STORAGE_DIR` or the
+  `OWNEVERYTHING_S3_*` settings. See the [environment example](deploy/.env.example)
+  for storage options and the optional `OWNEVERYTHING_STUDIO_ENCRYPTION_KEY`.
+
 ## [0.9.0] - 2026-12-22
 
 ### Added
@@ -1036,7 +1112,13 @@ settings and mailbox rows are unchanged. Migrations: core `0027`, Outbound
   worker is disabled, so containers stop promptly.
 - Projects refresh stale data, and Support guards against conflicting saves.
 
-[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.8.2...v0.9.0
+[0.8.2]: https://github.com/OwnEverythingAI/owneverything/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/OwnEverythingAI/owneverything/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.4...v0.8.0
+[0.7.4]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.0...v0.7.1

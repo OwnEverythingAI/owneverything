@@ -1716,7 +1716,7 @@ export class CodexDriver implements ProviderDriver {
           clientInfo: {
             name: "owneverything-desktop",
             title: "OwnEverything Desktop",
-            version: "0.9.0",
+            version: "0.10.0",
           },
           capabilities: { experimentalApi: true },
         });
@@ -3217,7 +3217,7 @@ export class CodexDriver implements ProviderDriver {
             clientInfo: {
               name: "owneverything-desktop",
               title: "OwnEverything Desktop",
-              version: "0.9.0",
+              version: "0.10.0",
             },
             capabilities: { experimentalApi: true },
           },
