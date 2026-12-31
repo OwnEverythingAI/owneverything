@@ -625,6 +625,8 @@ jobs:
       - name: Install Microsoft Artifact Signing dlib
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $outDir = Join-Path $env:RUNNER_TEMP "trusted-signing"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           nuget install Microsoft.Trusted.Signing.Client -OutputDirectory $outDir -NonInteractive
@@ -641,6 +643,8 @@ jobs:
         env:
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $signScript = (Resolve-Path "apps/desktop/scripts/sign-windows-artifact.ps1").Path
           node apps/desktop/scripts/prepare-release-bundle.mjs `
             --target x86_64-pc-windows-msvc `
@@ -668,6 +672,8 @@ jobs:
       - name: Run desktop TypeScript and Rust tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           pnpm --filter @owneverything/desktop typecheck
           pnpm --filter @owneverything/desktop test
           cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
@@ -681,6 +687,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           pnpm --filter @owneverything/desktop exec tauri build `
             --target x86_64-pc-windows-msvc `
             --bundles nsis `

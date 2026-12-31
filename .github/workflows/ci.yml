@@ -418,6 +418,8 @@ jobs:
       - name: Fetch and verify embedded PG17 (with DLLs) and Node 24 runtimes
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           node apps/desktop/scripts/fetch-postgres-17.mjs --target x86_64-pc-windows-msvc
           node apps/desktop/scripts/fetch-postgres-17.mjs --target x86_64-pc-windows-msvc --check --require-installed
           node apps/desktop/scripts/fetch-node-runtime.mjs --target x86_64-pc-windows-msvc
@@ -425,16 +427,24 @@ jobs:
       - name: Build desktop, sidecar, and local web assets
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           pnpm --filter @owneverything/desktop typecheck
           pnpm --filter @owneverything/desktop build
           pnpm --filter @owneverything/desktop build:local-web
           pnpm --filter @owneverything/desktop test
       - name: Run Rust unit and IPC policy tests on Windows
         shell: pwsh
-        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Build unsigned Windows NSIS installer
         shell: pwsh
-        run: pnpm --filter @owneverything/desktop exec tauri build --bundles nsis --no-sign
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm --filter @owneverything/desktop exec tauri build --bundles nsis --no-sign
       - name: Smoke test bundled Windows PG17 + Node + local web runtime
         shell: pwsh
         run: |
