@@ -53,7 +53,7 @@ export function parseMinisignPubkey(rawPubkey) {
     );
   }
   const alg = bytes.subarray(0, 2).toString("ascii");
-  if (alg !== "RW") {
+  if (alg !== "Ed") {
     throw new Error(`Unsupported minisign public key algorithm '${alg}'`);
   }
   const keyId = bytes.subarray(2, 10);

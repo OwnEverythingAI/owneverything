@@ -11,6 +11,18 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.10.1] - 2026-12-31
+
+### Fixed
+
+- **macOS Tier 3 provisioning profile & updater signature verification.**
+  Replaced `plutil -convert json` in the macOS release audit/signing scripts
+  with a pure XML 1.0 plist parser so Apple Developer ID provisioning profiles
+  containing `<date>` and `<data>` elements decode cleanly, fixed minisign
+  public-key header verification (`Ed`) in `generate-latest-json.mjs` to match
+  `tauri signer sign`, and bounded desktop test concurrency on release and CI
+  runners.
+
 ## [0.10.0] - 2026-12-31
 
 ### Added

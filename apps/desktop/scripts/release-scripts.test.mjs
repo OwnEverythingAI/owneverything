@@ -23,7 +23,7 @@ function makeMinisignTestPair() {
   const spkiDer = publicKey.export({ format: "der", type: "spki" });
   const rawPub = spkiDer.subarray(spkiDer.length - 32);
   const keyId = crypto.randomBytes(8);
-  const pubBlob = Buffer.concat([Buffer.from("RW", "ascii"), keyId, rawPub]);
+  const pubBlob = Buffer.concat([Buffer.from("Ed", "ascii"), keyId, rawPub]);
   const pubText = `untrusted comment: minisign public key\n${pubBlob.toString("base64")}\n`;
   const pubBase64 = Buffer.from(pubText, "utf8").toString("base64");
 

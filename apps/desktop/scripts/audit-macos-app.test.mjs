@@ -4,6 +4,7 @@ import {
   compareDotVersions,
   parseCodesignInfo,
   parseOtoolMinosAndRpaths,
+  parseXmlPlist,
   validateProvisioningProfileObject,
 } from "./audit-macos-app.mjs";
 import { buildReleaseAppEntitlementsPlist } from "./sign-macos-app.mjs";
@@ -164,5 +165,76 @@ test("buildReleaseTauriConfig clears beforeBuildCommand and conditionally config
   assert.equal(
     withUpdaterAndWin.plugins.updater.pubkey,
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkK",
+  );
+});
+
+test("parseXmlPlist decodes Apple Developer ID provisioning profile XML with date and data elements", () => {
+  const sampleCmsXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    "<dict>",
+    "  <key>AppIDName</key>",
+    "  <string>OwnEverything &amp; Desktop</string>",
+    "  <key>CreationDate</key>",
+    "  <date>2026-12-31T17:40:00Z</date>",
+    "  <key>DeveloperCertificates</key>",
+    "  <array>",
+    "    <data>",
+    "      MIIF1jCCBL6gAwIBAgII",
+    "      AQIDBAUGBwgJ",
+    "    </data>",
+    "  </array>",
+    "  <key>Entitlements</key>",
+    "  <dict>",
+    "    <key>com.apple.application-identifier</key>",
+    "    <string>ABCDE12345.com.owneverything.desktop</string>",
+    "    <key>com.apple.developer.team-identifier</key>",
+    "    <string>ABCDE12345</string>",
+    "    <key>keychain-access-groups</key>",
+    "    <array>",
+    "      <string>ABCDE12345.*</string>",
+    "    </array>",
+    "  </dict>",
+    "  <key>ExpirationDate</key>",
+    "  <date>2040-12-31T17:40:00Z</date>",
+    "  <key>IsXcodeManaged</key>",
+    "  <false/>",
+    "  <key>Platform</key>",
+    "  <array>",
+    "    <string>OSX</string>",
+    "  </array>",
+    "  <key>ProvisionsAllDevices</key>",
+    "  <true/>",
+    "  <key>TeamIdentifier</key>",
+    "  <array>",
+    "    <string>ABCDE12345</string>",
+    "  </array>",
+    "  <key>TimeToLive</key>",
+    "  <integer>5110</integer>",
+    "  <key>EmptyDict</key>",
+    "  <dict/>",
+    "  <key>EmptyArray</key>",
+    "  <array/>",
+    "</dict>",
+    "</plist>",
+  ].join("\n");
+
+  const parsed = parseXmlPlist(sampleCmsXml);
+  assert.equal(parsed.AppIDName, "OwnEverything & Desktop");
+  assert.equal(parsed.ExpirationDate, "2040-12-31T17:40:00Z");
+  assert.equal(parsed.DeveloperCertificates[0], "MIIF1jCCBL6gAwIBAgIIAQIDBAUGBwgJ");
+  assert.equal(parsed.IsXcodeManaged, false);
+  assert.equal(parsed.ProvisionsAllDevices, true);
+  assert.equal(parsed.TimeToLive, 5110);
+  assert.deepEqual(parsed.EmptyDict, {});
+  assert.deepEqual(parsed.EmptyArray, []);
+  assert.deepEqual(
+    validateProvisioningProfileObject(parsed, {
+      teamId: "ABCDE12345",
+      bundleId: "com.owneverything.desktop",
+      now: new Date("2026-12-31T18:00:00Z"),
+    }),
+    [],
   );
 });
