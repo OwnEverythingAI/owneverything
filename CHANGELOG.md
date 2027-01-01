@@ -11,6 +11,14 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.10.2] - 2027-01-01
+
+### Fixed
+
+- **Release artifact download filter.** Filtered `actions/download-artifact@v4`
+  in the release publish job to `pattern: desktop-*` so Docker BuildKit summary
+  (`.dockerbuild`) artifacts are not downloaded or attached to GitHub Releases.
+
 ## [0.10.1] - 2026-12-31
 
 ### Fixed
