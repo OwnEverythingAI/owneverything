@@ -748,6 +748,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: release-assets
+          pattern: desktop-*
           merge-multiple: true
       - name: Verify Ed25519 signatures and generate latest.json + SHA256SUMS.txt
         env:
