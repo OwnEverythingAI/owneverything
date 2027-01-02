@@ -87,7 +87,7 @@ export interface AskAiProps {
 /**
  * The agent-first way to do something (ADR 0074).
  *
- * Inside OwnEverything Desktop (when `startThread` is provided), the block
+ * Inside OwnEverything (when `startThread` is provided), the block
  * launches a new Thread directly in this workspace so members learn to run
  * their business from Threads without copying prompts. In a standalone browser,
  * it copies the exact MCP prompt to the clipboard for any external AI client.

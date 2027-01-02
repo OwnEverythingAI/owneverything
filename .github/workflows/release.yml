@@ -322,7 +322,7 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           set -euo pipefail
-          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/OwnEverything Desktop.app"
+          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/OwnEverything.app"
           test -d "$APP_PATH"
 
           node apps/desktop/scripts/sign-macos-app.mjs \
@@ -385,7 +385,7 @@ jobs:
       - name: Smoke test signed and notarized .app on clean PATH
         run: |
           set -euo pipefail
-          APP_SRC="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/OwnEverything Desktop.app"
+          APP_SRC="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/OwnEverything.app"
           TMP_ROOT="$(mktemp -d)"
           PG_DATA="$TMP_ROOT/pgdata"
           PG_SOCK="$TMP_ROOT/pgsock"
@@ -402,7 +402,7 @@ jobs:
           TMP_HOME="$TMP_ROOT/home"
           TMP_DATA="$TMP_ROOT/data"
           mkdir -p "$TMP_HOME" "$TMP_DATA" "$PG_SOCK"
-          APP_DST="$TMP_ROOT/OwnEverything Desktop.app"
+          APP_DST="$TMP_ROOT/OwnEverything.app"
           cp -R "$APP_SRC" "$APP_DST"
 
           SMOKE_OUT="$(
@@ -481,7 +481,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/OwnEverything Desktop.app"
+          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/OwnEverything.app"
           OUT_DIR="$RUNNER_TEMP/release-macos-${{ matrix.arch_label }}"
           mkdir -p "$OUT_DIR"
 
@@ -499,11 +499,11 @@ jobs:
           DMG_PATH="$OUT_DIR/OwnEverything-Desktop-macos-${{ matrix.arch_label }}.dmg"
           rm -rf "$DMG_STAGE" "$DMG_PATH"
           mkdir -p "$DMG_STAGE"
-          cp -R "$APP_PATH" "$DMG_STAGE/OwnEverything Desktop.app"
+          cp -R "$APP_PATH" "$DMG_STAGE/OwnEverything.app"
           ln -s /Applications "$DMG_STAGE/Applications"
 
           for attempt in 1 2 3; do
-            if hdiutil create -volname "OwnEverything Desktop" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"; then
+            if hdiutil create -volname "OwnEverything" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then

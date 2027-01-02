@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OwnEverything Desktop",
+  "productName": "OwnEverything",
   "version": "0.10.2",
   "identifier": "com.owneverything.desktop",
   "build": {
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "OwnEverything Desktop",
+        "title": "OwnEverything",
         "useHttpsScheme": true,
         "width": 1220,
         "height": 820,

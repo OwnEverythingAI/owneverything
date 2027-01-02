@@ -403,7 +403,7 @@ function printHelp() {
     [
       "Usage: node apps/desktop/scripts/fetch-node-runtime.mjs [options]",
       "",
-      "Fetch and verify bundled Node 24 LTS runtime binary for OwnEverything Desktop.",
+      "Fetch and verify bundled Node 24 LTS runtime binary for OwnEverything.",
       "",
       "Options:",
       "  --target <triple>       Target triple (default: auto-detected host)",

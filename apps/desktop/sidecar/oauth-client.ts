@@ -5,7 +5,7 @@ const DISCOVERY_TIMEOUT_MS = 5_000;
 const TOKEN_TIMEOUT_MS = 10_000;
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_LOGIN_HTML_BYTES = 512 * 1024;
-const DEFAULT_CLIENT_NAME = "OwnEverything Desktop";
+const DEFAULT_CLIENT_NAME = "OwnEverything";
 const DEFAULT_MANAGED_CONSOLE_ORIGIN = "https://cloud.owneverything.ai";
 
 export interface PrepareOAuthPairingParams {

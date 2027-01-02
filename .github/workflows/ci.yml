@@ -280,7 +280,7 @@ jobs:
       - name: Audit packaged Mach-O dependencies and bundle invariants
         run: |
           node apps/desktop/scripts/audit-macos-app.mjs \
-            --app "apps/desktop/src-tauri/target/release/bundle/macos/OwnEverything Desktop.app" \
+            --app "apps/desktop/src-tauri/target/release/bundle/macos/OwnEverything.app" \
             --unsigned \
             --arch arm64
       - name: Smoke test packaged .app on clean PATH
@@ -302,8 +302,8 @@ jobs:
           TMP_HOME="$TMP_ROOT/home"
           TMP_DATA="$TMP_ROOT/data"
           mkdir -p "$TMP_HOME" "$TMP_DATA" "$PG_SOCK"
-          APP_SRC="apps/desktop/src-tauri/target/release/bundle/macos/OwnEverything Desktop.app"
-          APP_DST="$TMP_ROOT/OwnEverything Desktop.app"
+          APP_SRC="apps/desktop/src-tauri/target/release/bundle/macos/OwnEverything.app"
+          APP_DST="$TMP_ROOT/OwnEverything.app"
           cp -R "$APP_SRC" "$APP_DST"
           test -x "$APP_DST/Contents/MacOS/owneverything-desktop"
           test -x "$APP_DST/Contents/MacOS/node"

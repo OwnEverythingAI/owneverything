@@ -69,7 +69,7 @@ export function buildLeadCoordinatorPromptPrefix(
 
   const lines: string[] = [
     "[Lead coordinator mode]",
-    "This thread is pinned as a Lead coordinator in OwnEverything Desktop.",
+    "This thread is pinned as a Lead coordinator in OwnEverything.",
   ];
 
   if (activeRepos.length > 0) {

@@ -1018,7 +1018,7 @@ export function SettingsView({
                 )
               ) : (
                 <div className="muted">
-                  Verify whether a newer signed release of OwnEverything Desktop is available.
+                  Verify whether a newer signed release of OwnEverything is available.
                 </div>
               )}
               {updateError && (

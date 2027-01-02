@@ -383,7 +383,7 @@ function buildDesktopHandoffHtml(nonce: string): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="referrer" content="no-referrer" />
-  <title>OwnEverything Desktop Sign-In</title>
+  <title>OwnEverything Sign-In</title>
   <style nonce="${nonce}">
     body {
       margin: 0;
@@ -401,7 +401,7 @@ function buildDesktopHandoffHtml(nonce: string): string {
   </style>
 </head>
 <body>
-  <div id="status">Waiting for OwnEverything Desktop verification…</div>
+  <div id="status">Waiting for OwnEverything verification…</div>
   <script nonce="${nonce}">
     (function () {
       var hash = window.location.hash ? window.location.hash.slice(1) : "";
@@ -413,7 +413,7 @@ function buildDesktopHandoffHtml(nonce: string): string {
       var next = params.get("next") || "/";
       var statusEl = document.getElementById("status");
       if (!token) {
-        if (statusEl) statusEl.textContent = "Open this link from OwnEverything Desktop to sign in.";
+        if (statusEl) statusEl.textContent = "Open this link from OwnEverything to sign in.";
         return;
       }
       var completed = false;

@@ -675,7 +675,7 @@ export class WorkspaceConnectionRegistry {
             name: "Local Owner",
             email: ownerEmail,
             password: ownerPassword,
-            tokenName: "OwnEverything Desktop",
+            tokenName: "OwnEverything",
             fetchFn: this.#fetchFn,
           });
           if (this.#isStaleOp("local", mySeq, expectedEntry)) {

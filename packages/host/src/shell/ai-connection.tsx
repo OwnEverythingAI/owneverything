@@ -47,7 +47,7 @@ function readDesktopThreadBridgeFlag(): boolean {
 
 /**
  * Tells every "Ask your AI" block (ADR 0074) whether the workspace is embedded
- * inside OwnEverything Desktop with the Thread bridge active (switching blocks
+ * inside OwnEverything with the Thread bridge active (switching blocks
  * to "Start a thread") or running standalone in a browser (showing whether this
  * member has an active Personal AI Connection and linking to connect one).
  */

@@ -61,7 +61,7 @@ export function buildSubthreadToolsContext(params: {
   }
   return [
     "[Subthreads]",
-    "You can delegate tasks or cross-model reviews to OwnEverything Desktop child subthreads using the `owneverything` MCP tools `oe_subthread_list`, `oe_subthread_spawn`, `oe_subthread_read`, and `oe_subthread_message`.",
+    "You can delegate tasks or cross-model reviews to OwnEverything child subthreads using the `owneverything` MCP tools `oe_subthread_list`, `oe_subthread_spawn`, `oe_subthread_read`, and `oe_subthread_message`.",
     "Call `oe_subthread_list` if you need available provider/model IDs (e.g., Claude, Codex, Antigravity) or existing child subthreads. For local code reviews of your current worktree/folder, use `access: \"read-only\"`. When an agent-spawned subthread finishes, its result is reported back to this parent thread automatically.",
     "[/Subthreads]",
   ].join("\n");

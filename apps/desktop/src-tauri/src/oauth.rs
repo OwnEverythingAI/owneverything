@@ -410,7 +410,7 @@ async fn handle_callback_connection(
             &format_html_response(
                 "400 Bad Request",
                 "Sign-in verification failed",
-                "OAuth state verification failed. Please return to OwnEverything Desktop and try again.",
+                "OAuth state verification failed. Please return to OwnEverything and try again.",
             ),
         )
         .await;
@@ -426,7 +426,7 @@ async fn handle_callback_connection(
                 &format_html_response(
                     "200 OK",
                     "Sign-in cancelled",
-                    "You cancelled the sign-in request. Returning to OwnEverything Desktop...",
+                    "You cancelled the sign-in request. Returning to OwnEverything...",
                 ),
             )
             .await;
@@ -440,7 +440,7 @@ async fn handle_callback_connection(
             &format_html_response(
                 "400 Bad Request",
                 "Sign-in failed",
-                "Could not complete sign-in. Please return to OwnEverything Desktop.",
+                "Could not complete sign-in. Please return to OwnEverything.",
             ),
         )
         .await;
@@ -453,7 +453,7 @@ async fn handle_callback_connection(
             &format_html_response(
                 "200 OK",
                 "Sign-in complete",
-                "Sign-in complete — you can close this tab and return to OwnEverything Desktop.",
+                "Sign-in complete — you can close this tab and return to OwnEverything.",
             ),
         )
         .await;

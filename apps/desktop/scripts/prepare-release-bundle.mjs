@@ -68,9 +68,8 @@ export function buildReleaseTauriConfig({
   };
 
   if (windowsSignScript.trim()) {
-    // Use Tauri 2's structured CommandWithOptions object notation so paths containing
-    // spaces (such as `OwnEverything Desktop_0.9.0_x64-setup.exe`) are passed via argv
-    // without shell-splitting or quoting bugs.
+    // Use Tauri 2's structured CommandWithOptions object notation so paths
+    // containing spaces are passed via argv without shell-splitting or quoting bugs.
     config.bundle.windows = {
       signCommand: {
         cmd: "powershell.exe",

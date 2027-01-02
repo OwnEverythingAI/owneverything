@@ -106,7 +106,7 @@ test("desktop_session scope requires loopback redirect, shows explicit consent, 
       clientId === "client_desktop"
         ? {
             clientId,
-            clientName: "OwnEverything Desktop",
+            clientName: "OwnEverything",
             redirectUris: [
               "http://127.0.0.1:45555/oauth/callback",
               "https://thirdparty.example/cb",
@@ -147,7 +147,7 @@ test("desktop_session scope requires loopback redirect, shows explicit consent, 
         id: "tok_123",
         organizationId,
         userId: "user_1",
-        name: "OwnEverything Desktop",
+        name: "OwnEverything",
         clientId: "client_desktop",
         tokenPrefix: "oe_user_test",
         expiresAt: null,

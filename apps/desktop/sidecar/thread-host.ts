@@ -26,6 +26,7 @@ import {
   validateWorkspaceEnvironmentInput,
 } from "./environments.ts";
 import {
+  AGY_TOOLS_LIST_UPSTREAM_TIMEOUT_MS,
   isUnattendedPrincipal,
   type SemanticMcpGateway,
 } from "./gateway/semantic-gateway.ts";
@@ -17492,6 +17493,9 @@ export class ThreadHost {
           executionPolicy: params.executionPolicy,
           principalKind: params.principalKind,
           triggerKind: params.triggerKind,
+          ...(params.providerId === "agy"
+            ? { toolsListUpstreamTimeoutMs: AGY_TOOLS_LIST_UPSTREAM_TIMEOUT_MS }
+            : {}),
           ...(gatewayReferenceRoots.length > 0
             ? {
                 referenceRoots: gatewayReferenceRoots,

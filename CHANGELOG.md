@@ -11,6 +11,28 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+### Changed
+
+- **Desktop app branding renamed to OwnEverything.** Renamed the desktop app
+  display name, window title, macOS `.app` bundle (`OwnEverything.app`), DMG
+  volume name, tray labels, and sign-in copy from `OwnEverything Desktop` to
+  `OwnEverything` while preserving `com.owneverything.desktop`, Keychain access
+  groups, and `OwnEverything-Desktop-*` release asset filenames. Existing macOS
+  installations updating via the in-app updater replace the app contents in
+  place (keeping their existing `/Applications/OwnEverything Desktop.app` folder
+  name until reinstalled from a DMG) and immediately display `OwnEverything` in
+  macOS UI.
+
+### Fixed
+
+- **MCP tool catalog pre-warming and `agy` connect timeout reliability.**
+  Pre-warms and caches workspace MCP full catalog and hybrid `tools/list`
+  descriptors in parallel on connection/reconnect, aborts and clears pending
+  fetches on disconnect or role change, isolates `oe_run_` agent run catalog
+  versions from the shared cache, and applies a 3.8s `tools/list` deadline for
+  `agy` sessions so slow remote workspaces stay under `agy`'s 5-second MCP
+  connect cutoff.
+
 ## [0.10.2] - 2027-01-01
 
 ### Fixed

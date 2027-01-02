@@ -443,7 +443,7 @@ export async function bootstrapLocalOwnerAccount(
   const name = params.name?.trim() || "Local Owner";
   const email = params.email.trim().toLowerCase();
   const password = params.password;
-  const tokenName = params.tokenName?.trim() || "OwnEverything Desktop";
+  const tokenName = params.tokenName?.trim() || "OwnEverything";
 
   if (!email) {
     throw new Error("Local owner email is required");

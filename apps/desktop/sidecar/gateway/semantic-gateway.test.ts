@@ -3227,4 +3227,1567 @@ describe("SemanticMcpGateway", () => {
       await store.close();
     }
   });
+
+  it("prewarmCatalog warms full catalog and hybrid tools in parallel, serves cached tools/list with per-session filtering, isolates upstreamClient, and invalidates cleanly", async () => {
+    const appDataDir = makeTempDir("oe-gw-prewarm-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+
+    let allFetchCount = 0;
+    let hybridFetchCount = 0;
+    let inFlightCount = 0;
+    let maxConcurrent = 0;
+    let currentVersion = "v1";
+    let includeExtraTool = false;
+    const sockets = new Set<Socket>();
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      }
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        const body = JSON.parse(bodyText) as { action?: string };
+        if (body.action === "workspace.member.whoami") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result: { memberId: "member-alice", role: "owner" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: [{ id: "member-alice", role: "owner" }] }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/mcp") {
+        const rpc = JSON.parse(bodyText) as { id: unknown; method: string };
+        const toolsMode = url.searchParams.get("tools") ?? "hybrid";
+        if (rpc.method === "tools/list") {
+          inFlightCount += 1;
+          maxConcurrent = Math.max(maxConcurrent, inFlightCount);
+          await new Promise((r) => setTimeout(r, 40));
+          inFlightCount -= 1;
+
+          const baseTools = [
+            {
+              name: "crm_deal_search",
+              description: "Search CRM deals",
+              inputSchema: { type: "object", properties: {} },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.search",
+                  riskTier: "read",
+                  mutation: false,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+            {
+              name: "automations_schedule_create",
+              description: "Create schedule",
+              inputSchema: { type: "object", properties: {} },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "automations.schedule.create",
+                  riskTier: "internal_write",
+                  mutation: true,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+            ...(includeExtraTool
+              ? [
+                  {
+                    name: "projects_task_search",
+                    description: "Search tasks",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "projects.task.search",
+                        riskTier: "read",
+                        mutation: false,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ];
+
+          if (toolsMode === "all") {
+            allFetchCount += 1;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  tools: baseTools,
+                  _meta: { "owneverything/catalogVersion": currentVersion },
+                },
+              }),
+            );
+            return;
+          }
+
+          hybridFetchCount += 1;
+          const authHeader = String(req.headers.authorization ?? "");
+          const hybridList = authHeader.includes("oe_run_scoped")
+            ? [baseTools[0]!]
+            : [
+                {
+                  name: "actions_search",
+                  description: "Search actions",
+                  inputSchema: { type: "object", properties: {} },
+                },
+                ...baseTools,
+              ];
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: hybridList,
+                _meta: { "owneverything/catalogVersion": currentVersion },
+              },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        baseUrl,
+      );
+
+      // 1. prewarmCatalog fetches full catalog and hybrid list in parallel
+      await gateway.prewarmCatalog(conn.id);
+      assert.equal(allFetchCount, 1);
+      assert.equal(hybridFetchCount, 1);
+      assert.equal(maxConcurrent, 2);
+
+      const humanSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "code-execution",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        subthreadToolExecutor: async () => ({
+          content: [{ type: "text", text: "{}" }],
+        }),
+      });
+
+      const unattendedSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "scheduled",
+      });
+
+      // 2. Both sessions hit cache (zero additional upstream fetches) yet enforce per-session hard-blocks
+      const humanListRes = await fetch(humanSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${humanSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "h-1", method: "tools/list", params: {} }),
+      });
+      const humanTools = (
+        (await humanListRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(humanTools.includes("actions_search"));
+      assert.ok(humanTools.includes("crm_deal_search"));
+      assert.ok(humanTools.includes("automations_schedule_create"));
+      assert.ok(humanTools.includes("oe_subthread_list"));
+
+      const unattendedListRes = await fetch(unattendedSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${unattendedSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "u-1", method: "tools/list", params: {} }),
+      });
+      const unattendedTools = (
+        (await unattendedListRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(unattendedTools.includes("crm_deal_search"));
+      assert.equal(unattendedTools.includes("automations_schedule_create"), false);
+      assert.equal(unattendedTools.includes("oe_subthread_list"), false);
+      assert.equal(allFetchCount, 1);
+      assert.equal(hybridFetchCount, 1);
+
+      // 3. Session with custom upstreamClient (oe_run_) bypasses shared hybrid cache
+      const { WorkspaceClient } = await import("../workspace-client.ts");
+      const scopedClient = new WorkspaceClient({
+        workspaceId: conn.id,
+        baseUrl,
+        token: "oe_run_scoped_token",
+      });
+      const scopedSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        upstreamClient: scopedClient,
+      });
+      const scopedListRes = await fetch(scopedSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${scopedSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "s-1", method: "tools/list", params: {} }),
+      });
+      const scopedTools = (
+        (await scopedListRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.deepEqual(scopedTools, ["crm_deal_search"]);
+      assert.equal(hybridFetchCount, 2);
+
+      // 4. notifications/tools/list_changed invalidates both catalog and hybrid caches
+      includeExtraTool = true;
+      currentVersion = "v2";
+      const notifRes = await fetch(humanSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${humanSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/tools/list_changed",
+          params: {},
+        }),
+      });
+      assert.equal(notifRes.status, 202);
+
+      const refreshedListRes = await fetch(humanSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${humanSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "h-2", method: "tools/list", params: {} }),
+      });
+      const refreshedTools = (
+        (await refreshedListRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(refreshedTools.includes("projects_task_search"));
+      assert.equal(allFetchCount, 2);
+      assert.equal(hybridFetchCount, 3);
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
+
+  it("bounds slow tools/list upstream waits with local fallback on cold cache and stale cache fallback on TTL expiry without aborting background refresh", async () => {
+    const appDataDir = makeTempDir("oe-gw-timeout-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+
+    let upstreamDelayMs = 220;
+    let currentVersion = "v1";
+    let includeUpdatedTool = false;
+    const diagnostics: string[] = [];
+    const sockets = new Set<Socket>();
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      }
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        const body = JSON.parse(bodyText) as { action?: string };
+        if (body.action === "workspace.member.whoami") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result: { memberId: "member-alice", role: "owner" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: [{ id: "member-alice", role: "owner" }] }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/mcp") {
+        const rpc = JSON.parse(bodyText) as { id: unknown; method: string };
+        const toolsMode = url.searchParams.get("tools") ?? "hybrid";
+        if (rpc.method === "tools/list") {
+          if (upstreamDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, upstreamDelayMs));
+          }
+          const tools = [
+            {
+              name: "crm_deal_search",
+              description: "Search CRM deals",
+              inputSchema: { type: "object", properties: {} },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.search",
+                  riskTier: "read",
+                  mutation: false,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+            ...(includeUpdatedTool
+              ? [
+                  {
+                    name: "memory_entry_search",
+                    description: "Search memory",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "memory.entry.search",
+                        riskTier: "read",
+                        mutation: false,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ];
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools:
+                  toolsMode === "all"
+                    ? tools
+                    : [
+                        {
+                          name: "actions_search",
+                          description: "Search actions",
+                          inputSchema: { type: "object", properties: {} },
+                        },
+                        ...tools,
+                      ],
+                _meta: { "owneverything/catalogVersion": currentVersion },
+              },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hybridToolsCacheTtlMs: 30,
+      toolsListUpstreamTimeoutMs: 60,
+      hooks: {
+        onDiagnostic: (msg) => diagnostics.push(msg),
+      },
+    });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        baseUrl,
+      );
+
+      const session = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "code-execution",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        subthreadToolExecutor: async () => ({
+          content: [{ type: "text", text: "{}" }],
+        }),
+      });
+
+      // 1. Cold cache + slow upstream (220ms) exceeds 60ms deadline -> returns local subthread tools quickly
+      const t0 = Date.now();
+      const coldRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "cold-1", method: "tools/list", params: {} }),
+      });
+      const coldElapsedMs = Date.now() - t0;
+      const coldTools = (
+        (await coldRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(coldElapsedMs < 180, `expected bounded cold fallback, got ${coldElapsedMs}ms`);
+      assert.ok(coldTools.includes("oe_subthread_list"));
+      assert.equal(coldTools.includes("crm_deal_search"), false);
+      assert.ok(diagnostics.some((d) => d.includes("local fallback")));
+
+      // 2. Background fetch finishes and warms cache -> subsequent tools/list returns immediately with full tools
+      await new Promise((r) => setTimeout(r, 240));
+      // Wait slightly past 30ms TTL so we also test stale-while-revalidate when upstream is slow again
+      const warmRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "warm-1", method: "tools/list", params: {} }),
+      });
+      const warmTools = (
+        (await warmRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(warmTools.includes("crm_deal_search"));
+      assert.ok(warmTools.includes("actions_search"));
+      assert.ok(warmTools.includes("oe_subthread_list"));
+
+      // 3. Stale TTL + slow upstream refresh serves stale cached tools within deadline, then background refresh updates cache
+      includeUpdatedTool = true;
+      currentVersion = "v2";
+      await new Promise((r) => setTimeout(r, 50));
+      const t1 = Date.now();
+      const staleRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "stale-1", method: "tools/list", params: {} }),
+      });
+      const staleElapsedMs = Date.now() - t1;
+      const staleTools = (
+        (await staleRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(staleElapsedMs < 180, `expected bounded stale fallback, got ${staleElapsedMs}ms`);
+      assert.ok(staleTools.includes("crm_deal_search"));
+      assert.ok(staleTools.includes("oe_subthread_list"));
+      assert.ok(diagnostics.some((d) => d.includes("returning cached tools")));
+
+      // After background refresh finishes (hybrid + catalog reconciliation), updated tool is available from cache
+      upstreamDelayMs = 0;
+      await new Promise((r) => setTimeout(r, 320));
+      const updatedRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "updated-1", method: "tools/list", params: {} }),
+      });
+      const updatedTools = (
+        (await updatedRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(updatedTools.includes("memory_entry_search"));
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
+
+  it("scopes tools/list deadline per session, isolates oe_run_ catalogVersion, coalesces stale refreshes, ignores _meta, aborts hung fetches on disconnect, and fails closed on role/auth/offline/invalidation/age changes", async () => {
+    const appDataDir = makeTempDir("oe-gw-review-fixes-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+
+    let currentRole: "owner" | "viewer" = "owner";
+    let upstreamMode: "ok" | "slow" | "hang" | "unauth" = "ok";
+    let slowDelayMs = 140;
+    let allFetchCount = 0;
+    let hybridFetchCount = 0;
+    let onToolsListHit: (() => void) | null = null;
+    const sockets = new Set<Socket>();
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      }
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: { memberId: "member-alice", role: currentRole },
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/mcp") {
+        const rpc = JSON.parse(bodyText) as { id: unknown; method: string };
+        const toolsMode = url.searchParams.get("tools") ?? "hybrid";
+        const auth = String(req.headers.authorization ?? "");
+        const isRunToken = auth.includes("oe_run_diff_ver");
+
+        if (rpc.method === "tools/call") {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-OwnEverything-Catalog-Version": isRunToken
+              ? "agent-run-v99"
+              : `member-${currentRole}-v1`,
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+                structuredContent: { ok: true },
+              },
+            }),
+          );
+          return;
+        }
+
+        if (rpc.method === "tools/list") {
+          onToolsListHit?.();
+          if (!isRunToken) {
+            if (toolsMode === "all") allFetchCount += 1;
+            else hybridFetchCount += 1;
+          }
+          if (upstreamMode === "unauth") {
+            res.writeHead(401, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Token revoked upstream" }));
+            return;
+          }
+          if (upstreamMode === "hang") {
+            // Leave open until aborted by gateway disconnect/timeout
+            return;
+          }
+          if (upstreamMode === "slow") {
+            await new Promise((r) => setTimeout(r, slowDelayMs));
+          }
+
+          const tools = [
+            {
+              name: "crm_deal_search",
+              description: "Search deals",
+              inputSchema: { type: "object", properties: {} },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.search",
+                  riskTier: "read",
+                  mutation: false,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+            ...(currentRole === "owner" && !isRunToken
+              ? [
+                  {
+                    name: "crm_deal_update",
+                    description: "Update deal",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "crm.deal.update",
+                        riskTier: "internal_write",
+                        mutation: true,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ];
+
+          const version = isRunToken
+            ? "agent-run-v99"
+            : `member-${currentRole}-v1`;
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-OwnEverything-Catalog-Version": version,
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools:
+                  toolsMode === "all"
+                    ? tools
+                    : [
+                        ...(currentRole === "owner" && !isRunToken
+                          ? [
+                              {
+                                name: "actions_run",
+                                description: "Run action",
+                                inputSchema: { type: "object", properties: {} },
+                              },
+                            ]
+                          : []),
+                        ...tools,
+                      ],
+                _meta: { "owneverything/catalogVersion": version },
+              },
+            }),
+          );
+          return;
+        }
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hybridToolsCacheTtlMs: 30,
+      hybridToolsMaxStaleAgeMs: 120,
+      upstreamCatalogFetchTimeoutMs: 500,
+    });
+
+    const refDir = makeTempDir("oe-gw-ref-offline-");
+    fs.writeFileSync(path.join(refDir, "README.md"), "# ref\n");
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        baseUrl,
+      );
+
+      // 1. Per-session deadline: non-agy waits past 50ms and gets full tools; agy without fallback fails fast before 50ms
+      upstreamMode = "slow";
+      slowDelayMs = 130;
+      const agyNoFallback = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        toolsListUpstreamTimeoutMs: 45,
+      });
+      const claudeSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "code-execution",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        subthreadToolExecutor: async () => ({
+          content: [{ type: "text", text: "{}" }],
+        }),
+      });
+
+      const tAgy0 = Date.now();
+      const agyColdFailRes = await fetch(agyNoFallback.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyNoFallback.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "agy-nf", method: "tools/list", params: {} }),
+      });
+      const agyColdElapsed = Date.now() - tAgy0;
+      const agyColdJson = (await agyColdFailRes.json()) as {
+        error?: { code: number; message: string };
+      };
+      assert.ok(agyColdElapsed < 110, `expected agy fail-fast, got ${agyColdElapsed}ms`);
+      assert.match(agyColdJson.error?.message ?? "", /timed out/i);
+
+      // Wait for background fetch to settle, invalidate, then verify non-agy waits 130ms and gets full tools
+      await new Promise((r) => setTimeout(r, 150));
+      gateway.invalidateCatalog(conn.id);
+      const claudeRes = await fetch(claudeSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${claudeSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "claude-1", method: "tools/list", params: {} }),
+      });
+      const claudeTools = (
+        (await claudeRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(claudeTools.includes("crm_deal_search"));
+      assert.ok(claudeTools.includes("oe_subthread_list"));
+
+      // 2. `_meta: { progressToken }` still hits the shared cache (0 extra upstream fetches)
+      upstreamMode = "ok";
+      const allBeforeMeta = allFetchCount;
+      const hybridBeforeMeta = hybridFetchCount;
+      const metaListRes = await fetch(claudeSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${claudeSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "meta-1",
+          method: "tools/list",
+          params: { _meta: { progressToken: "tok-1" } },
+        }),
+      });
+      const metaTools = (
+        (await metaListRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(metaTools.includes("crm_deal_search"));
+      assert.equal(allFetchCount, allBeforeMeta);
+      assert.equal(hybridFetchCount, hybridBeforeMeta);
+
+      // 3. `oe_run_` (upstreamClient) with a different catalogVersion must NOT wipe the shared cache
+      const { WorkspaceClient } = await import("../workspace-client.ts");
+      const runClient = new WorkspaceClient({
+        workspaceId: conn.id,
+        baseUrl,
+        token: "oe_run_diff_ver_tok",
+      });
+      const runSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        upstreamClient: runClient,
+      });
+      await fetch(runSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "run-list", method: "tools/list", params: {} }),
+      });
+      await fetch(runSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-call",
+          method: "tools/call",
+          params: { name: "crm_deal_search", arguments: {} },
+        }),
+      });
+      assert.equal(allFetchCount, allBeforeMeta);
+      assert.equal(hybridFetchCount, hybridBeforeMeta);
+
+      // 4. Concurrent stale refreshes coalesce into ONE upstream hybrid fetch
+      await new Promise((r) => setTimeout(r, 45));
+      upstreamMode = "slow";
+      slowDelayMs = 60;
+      const hybridBeforeBurst = hybridFetchCount;
+      await Promise.all(
+        Array.from({ length: 6 }, (_, i) =>
+          fetch(claudeSession.url, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${claudeSession.token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: `burst-${i}`,
+              method: "tools/list",
+              params: {},
+            }),
+          }),
+        ),
+      );
+      assert.equal(hybridFetchCount - hybridBeforeBurst, 1);
+
+      // 5. Upstream 401/403 must NOT serve stale cached tools
+      await new Promise((r) => setTimeout(r, 45));
+      upstreamMode = "unauth";
+      const unauthRes = await fetch(agyNoFallback.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyNoFallback.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "unauth-1", method: "tools/list", params: {} }),
+      });
+      const unauthJson = (await unauthRes.json()) as { error?: { message: string } };
+      assert.ok(unauthJson.error, "Expected 401 upstream failure not to serve stale cache");
+
+      // 6. Mid-request invalidation blocks stale fallback on timeout
+      upstreamMode = "ok";
+      await gateway.prewarmCatalog(conn.id);
+      await new Promise((r) => setTimeout(r, 45));
+      upstreamMode = "slow";
+      slowDelayMs = 140;
+      let invalidatedOnce = false;
+      onToolsListHit = () => {
+        if (!invalidatedOnce) {
+          invalidatedOnce = true;
+          gateway.invalidateCatalog(conn.id);
+        }
+      };
+      const invTimeoutRes = await fetch(agyNoFallback.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyNoFallback.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "inv-mid", method: "tools/list", params: {} }),
+      });
+      onToolsListHit = null;
+      const invTimeoutJson = (await invTimeoutRes.json()) as { error?: { message: string } };
+      assert.ok(invTimeoutJson.error, "Expected mid-request invalidation to prevent stale fallback");
+
+      // 7. Max stale age prevents serving overly old cached tools
+      upstreamMode = "ok";
+      await gateway.prewarmCatalog(conn.id);
+      await new Promise((r) => setTimeout(r, 145)); // > hybridToolsMaxStaleAgeMs (120ms)
+      upstreamMode = "slow";
+      slowDelayMs = 140;
+      const maxAgeRes = await fetch(agyNoFallback.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyNoFallback.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "max-age", method: "tools/list", params: {} }),
+      });
+      const maxAgeJson = (await maxAgeRes.json()) as { error?: { message: string } };
+      assert.ok(maxAgeJson.error, "Expected stale entry past max age not to be served");
+      await new Promise((r) => setTimeout(r, 160));
+
+      // 8. Going offline mid-request with reference roots must NOT serve stale workspace tools
+      upstreamMode = "ok";
+      await gateway.prewarmCatalog(conn.id);
+      const agyRefSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "folder-read",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        referenceRoots: [
+          { repositoryId: "r1", shortTag: "r1", name: "R1", rootPath: refDir },
+        ],
+        grantedFolders: [refDir],
+        toolsListUpstreamTimeoutMs: 45,
+      });
+      await new Promise((r) => setTimeout(r, 45));
+      upstreamMode = "hang";
+      let markedOffline = false;
+      onToolsListHit = () => {
+        if (!markedOffline) {
+          markedOffline = true;
+          void registry.markOffline(conn.id);
+        }
+      };
+      const offlineMidRes = await fetch(agyRefSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyRefSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "off-mid", method: "tools/list", params: {} }),
+      });
+      onToolsListHit = null;
+      const offlineMidTools = (
+        (await offlineMidRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.deepEqual(offlineMidTools, [
+        "oe_ref_list_files",
+        "oe_ref_read_file",
+        "oe_ref_search",
+      ]);
+
+      // 9. Reconnect after hung fetch drops the dead promise & role downgrade invalidates owner tools
+      currentRole = "viewer";
+      upstreamMode = "ok";
+      const reconnected = await registry.connectPaired({
+        id: conn.id,
+        name: conn.name,
+        baseUrl,
+        token: "oe_user_gateway_token",
+      });
+      const viewerSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: reconnected.id,
+        memberId: reconnected.memberId,
+        generation: reconnected.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      const viewerRes = await fetch(viewerSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${viewerSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "viewer-1", method: "tools/list", params: {} }),
+      });
+      const viewerTools = (
+        (await viewerRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(viewerTools.includes("crm_deal_search"));
+      assert.equal(viewerTools.includes("actions_run"), false);
+      assert.equal(viewerTools.includes("crm_deal_update"), false);
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
+
+  it("soft invalidation preserves concurrent tools/list & tools/call, and run-only sessions refresh on run catalog drift", async () => {
+    const appDataDir = makeTempDir("oe-gw-soft-invalidation-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+
+    let delayMs = 0;
+    let memberVersion = "member-v1";
+    let runVersion = "run-v1";
+    let includeProjectsTool = false;
+    let includeIndirectReportAction = false;
+    let includeRunOnlyDirectTool = false;
+    let allFetchCount = 0;
+    let hybridFetchCount = 0;
+    const sockets = new Set<import("node:net").Socket>();
+
+    const server = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      let rawBody = "";
+      for await (const chunk of req) rawBody += String(chunk);
+
+      if (url.pathname === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: { memberId: "member-soft-1", role: "owner" },
+          }),
+        );
+        return;
+      }
+
+      if (url.pathname === "/api/mcp") {
+        const rpc = JSON.parse(rawBody || "{}") as {
+          id?: unknown;
+          method?: string;
+        };
+        const isRunToken = String(req.headers.authorization ?? "").includes(
+          "oe_run_",
+        );
+        const version = isRunToken ? runVersion : memberVersion;
+
+        if (rpc.method === "tools/call") {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-OwnEverything-Catalog-Version": version,
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+                structuredContent: { ok: true },
+              },
+            }),
+          );
+          return;
+        }
+
+        if (rpc.method === "tools/list") {
+          const mode = url.searchParams.get("tools");
+          if (!isRunToken) {
+            if (mode === "all") allFetchCount += 1;
+            else hybridFetchCount += 1;
+          }
+          const snapIncludeProjects = includeProjectsTool;
+          const snapIncludeIndirectReport = includeIndirectReportAction;
+          const snapIncludeRunOnlyDirect = includeRunOnlyDirectTool;
+          const snapVersion = version;
+          if (delayMs > 0) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+
+          const directTools = [
+            {
+              name: "crm_deal_search",
+              description: "Search deals",
+              inputSchema: { type: "object", properties: {} },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.search",
+                  riskTier: "read",
+                  mutation: false,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+            ...(snapIncludeProjects
+              ? [
+                  {
+                    name: "projects_task_search",
+                    description: "Search tasks",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "projects.task.search",
+                        riskTier: "read",
+                        mutation: false,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ];
+
+          const allTools = [
+            ...directTools,
+            ...(snapIncludeIndirectReport
+              ? [
+                  {
+                    name: "reports_thing_get",
+                    description: "Get report thing",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "reports.thing.get",
+                        riskTier: "read",
+                        mutation: false,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ];
+
+          const hybridDirectTools =
+            isRunToken && snapIncludeRunOnlyDirect
+              ? [
+                  ...directTools,
+                  {
+                    name: "x_y_get",
+                    description: "Run-only direct tool",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "x.y.get",
+                        riskTier: "read",
+                        mutation: false,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : directTools;
+
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-OwnEverything-Catalog-Version": snapVersion,
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools:
+                  mode === "all"
+                    ? allTools
+                    : [
+                        {
+                          name: "actions_search",
+                          description: "Search actions",
+                          inputSchema: { type: "object", properties: {} },
+                        },
+                        ...hybridDirectTools,
+                      ],
+                _meta: { "owneverything/catalogVersion": snapVersion },
+              },
+            }),
+          );
+          return;
+        }
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const diagnostics: string[] = [];
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      catalogCacheTtlMs: 250,
+      hybridToolsCacheTtlMs: 30,
+      hooks: {
+        onDiagnostic: (msg) => diagnostics.push(msg),
+      },
+    });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        baseUrl,
+      );
+
+      const sessionWithLocal = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "code-execution",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        subthreadToolExecutor: async () => ({
+          content: [{ type: "text", text: "{}" }],
+        }),
+      });
+      const peerSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      // 1. Soft invalidateCatalog during cold tools/list on a session with local tools must not abort or drop workspace tools
+      delayMs = 150;
+      const coldListPromise = fetch(sessionWithLocal.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionWithLocal.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "cold-list-soft-inv",
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      gateway.invalidateCatalog(conn.id);
+      const coldListRes = await coldListPromise;
+      const coldListTools = (
+        (await coldListRes.json()) as {
+          result: { tools: Array<{ name: string }> };
+        }
+      ).result.tools.map((t) => t.name);
+      assert.ok(coldListTools.includes("crm_deal_search"));
+      assert.ok(coldListTools.includes("oe_subthread_list"));
+      assert.equal(diagnostics.length, 0);
+
+      // 2. Peer notifications/tools/list_changed and abortInFlight invalidation while connected must not fail an active tools/call
+      gateway.invalidateCatalog(conn.id);
+      const callDuringListChangedPromise = fetch(peerSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${peerSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "call-soft-inv",
+          method: "tools/call",
+          params: { name: "actions_search", arguments: {} },
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      await fetch(sessionWithLocal.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionWithLocal.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/tools/list_changed",
+          params: {},
+        }),
+      });
+      const callSoftRes = await callDuringListChangedPromise;
+      const callSoftJson = (await callSoftRes.json()) as {
+        result?: { isError?: boolean };
+        error?: { message: string };
+      };
+      assert.equal(callSoftJson.error, undefined);
+      assert.notEqual(callSoftJson.result?.isError, true);
+
+      // Same check when abortInFlight=true fires (e.g. system_wake) while the connection stays connected
+      gateway.invalidateCatalog(conn.id);
+      const callDuringAbortPromise = fetch(peerSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${peerSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "call-hard-inv-retry",
+          method: "tools/call",
+          params: { name: "actions_search", arguments: {} },
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      gateway.invalidateCatalog(conn.id, { abortInFlight: true });
+      const callAbortRes = await callDuringAbortPromise;
+      const callAbortJson = (await callAbortRes.json()) as {
+        result?: { isError?: boolean };
+        error?: { message: string };
+      };
+      assert.equal(callAbortJson.error, undefined);
+      assert.notEqual(callAbortJson.result?.isError, true);
+
+      // 3. Run-only sessions refresh the catalog when their own run catalogVersion drifts (or a brand-new agent sees a new tool)
+      delayMs = 0;
+      await gateway.prewarmCatalog(conn.id);
+      const { WorkspaceClient } = await import("../workspace-client.ts");
+      const runSessionA = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        actorKind: "agent",
+        agentId: "agent-a",
+        upstreamClient: new WorkspaceClient({
+          workspaceId: conn.id,
+          baseUrl,
+          token: "oe_run_agent_a",
+        }),
+      });
+
+      const allBeforeRunBaseline = allFetchCount;
+      const hybridBeforeRunBaseline = hybridFetchCount;
+      const runBeforeRes = await fetch(runSessionA.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSessionA.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-a-before",
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      const runBeforeTools = (
+        (await runBeforeRes.json()) as {
+          result: { tools: Array<{ name: string }> };
+        }
+      ).result.tools.map((t) => t.name);
+      assert.ok(runBeforeTools.includes("crm_deal_search"));
+      assert.equal(runBeforeTools.includes("projects_task_search"), false);
+      // Steady-state member-vs-run version difference must not wipe shared cache
+      assert.equal(allFetchCount, allBeforeRunBaseline);
+      assert.equal(hybridFetchCount, hybridBeforeRunBaseline);
+
+      // Upstream adds projects_task_search and bumps both member & run catalog versions
+      includeProjectsTool = true;
+      memberVersion = "member-v2";
+      runVersion = "run-v2";
+
+      const runAfterRes = await fetch(runSessionA.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSessionA.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-a-after",
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      const runAfterTools = (
+        (await runAfterRes.json()) as {
+          result: { tools: Array<{ name: string }> };
+        }
+      ).result.tools.map((t) => t.name);
+      assert.ok(runAfterTools.includes("projects_task_search"));
+      assert.equal(allFetchCount, allBeforeRunBaseline + 1);
+
+      const newToolCallRes = await fetch(runSessionA.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSessionA.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-a-call-new",
+          method: "tools/call",
+          params: { name: "projects_task_search", arguments: {} },
+        }),
+      });
+      const newToolCallJson = (await newToolCallRes.json()) as {
+        result?: { isError?: boolean };
+        error?: { message: string };
+      };
+      assert.equal(newToolCallJson.error, undefined);
+      assert.notEqual(newToolCallJson.result?.isError, true);
+
+      // 4. Two alternating run agents with a direct tool the member lacks must not refetch or wipe shared cache within the TTL
+      includeProjectsTool = false;
+      includeIndirectReportAction = false;
+      includeRunOnlyDirectTool = true;
+      memberVersion = "member-v3";
+      runVersion = "run-v3";
+      gateway.invalidateCatalog(conn.id);
+      await gateway.prewarmCatalog(conn.id);
+
+      const runSessionB = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        actorKind: "agent",
+        agentId: "agent-b",
+        upstreamClient: new WorkspaceClient({
+          workspaceId: conn.id,
+          baseUrl,
+          token: "oe_run_agent_b",
+        }),
+      });
+      const allBeforeAlternating = allFetchCount;
+      const hybridBeforeAlternating = hybridFetchCount;
+      for (let i = 0; i < 4; i++) {
+        await fetch(runSessionA.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${runSessionA.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `alt-a-${i}`,
+            method: "tools/list",
+            params: {},
+          }),
+        });
+        await fetch(runSessionB.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${runSessionB.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `alt-b-${i}`,
+            method: "tools/list",
+            params: {},
+          }),
+        });
+      }
+      assert.equal(allFetchCount, allBeforeAlternating);
+      assert.equal(hybridFetchCount, hybridBeforeAlternating);
+
+      // 5. After catalogCacheTtlMs expires, a first-run agent can call a newly added indirect action not listed in tools/list
+      includeRunOnlyDirectTool = false;
+      includeIndirectReportAction = true;
+      memberVersion = "member-v4";
+      runVersion = "run-v4";
+      await new Promise((r) => setTimeout(r, 280));
+
+      const runSessionC = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        actorKind: "agent",
+        agentId: "agent-c",
+        upstreamClient: new WorkspaceClient({
+          workspaceId: conn.id,
+          baseUrl,
+          token: "oe_run_agent_c",
+        }),
+      });
+      const indirectRes = await fetch(runSessionC.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSessionC.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-c-indirect",
+          method: "tools/call",
+          params: {
+            name: "actions_read",
+            arguments: { action: "reports.thing.get", input: {} },
+          },
+        }),
+      });
+      const indirectJson = (await indirectRes.json()) as {
+        result?: { isError?: boolean; content?: Array<{ text: string }> };
+        error?: { message: string };
+      };
+      assert.equal(indirectJson.error, undefined);
+      assert.notEqual(
+        indirectJson.result?.isError,
+        true,
+        `Expected new indirect action to succeed after catalog TTL, got: ${indirectJson.result?.content?.[0]?.text}`,
+      );
+      assert.equal(allFetchCount, allBeforeAlternating + 1);
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
 });

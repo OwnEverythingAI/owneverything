@@ -12926,4 +12926,161 @@ process.stdout.write(JSON.stringify({ cwd: fs.realpathSync(process.cwd()) }));
     assert.equal(scrubbed["OWNEVERYTHING_RUN_TOKEN"], "oe_run_test_tok");
     assert.equal(scrubbed["OWNEVERYTHING_MCP_CONFIG"], undefined);
   });
+
+  it("prewarms SemanticMcpGateway full catalog and hybrid tools automatically when a paired workspace connects on initialize", async () => {
+    const appDataDir = makeTempDir("oe-sidecar-prewarm-");
+    const seenMcpModes = new Set<string>();
+    const sockets = new Set<Socket>();
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      }
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        const body = JSON.parse(bodyText) as { action?: string };
+        if (body.action === "workspace.member.whoami") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result: { memberId: "member-1", role: "owner" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: {} }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/mcp") {
+        const rpc = JSON.parse(bodyText) as { id: unknown; method: string };
+        const mode = url.searchParams.get("tools") ?? "hybrid";
+        if (rpc.method === "tools/list") {
+          seenMcpModes.add(mode);
+          const tools = [
+            {
+              name: "crm_deal_search",
+              description: "Search deals",
+              inputSchema: { type: "object", properties: {} },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.search",
+                  riskTier: "read",
+                  mutation: false,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+          ];
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools:
+                  mode === "all"
+                    ? tools
+                    : [
+                        {
+                          name: "actions_search",
+                          description: "Search actions",
+                          inputSchema: { type: "object", properties: {} },
+                        },
+                        ...tools,
+                      ],
+                _meta: { "owneverything/catalogVersion": "prewarm-v1" },
+              },
+            }),
+          );
+          return;
+        }
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found" }));
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const indexPath = path.join(
+      path.dirname(new URL(import.meta.url).pathname),
+      "index.ts",
+    );
+    const child = spawn(process.execPath, [indexPath], {
+      cwd: appDataDir,
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const messages: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    const waitUntil = async (cond: () => boolean, timeoutMs = 5_000) => {
+      const start = Date.now();
+      while (!cond()) {
+        if (Date.now() - start > timeoutMs) {
+          throw new Error("Timed out waiting for sidecar condition");
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    try {
+      await waitUntil(() => messages.some((m) => m["type"] === "ready"));
+
+      child.stdin.write(
+        `${JSON.stringify({
+          id: "init-prewarm",
+          method: "initialize",
+          params: {
+            protocolVersion: 1,
+            appDataDir,
+            workspaces: [
+              {
+                id: "ws-prewarm",
+                name: "Prewarm HQ",
+                baseUrl,
+                token: "oe_user_prewarm_tok",
+              },
+            ],
+          },
+        })}\n`,
+      );
+
+      await waitUntil(() =>
+        messages.some((m) => m["type"] === "response" && m["id"] === "init-prewarm"),
+      );
+      const initResp = messages.find((m) => m["id"] === "init-prewarm")!;
+      assert.equal(initResp["ok"], true);
+
+      await waitUntil(() => seenMcpModes.has("all") && seenMcpModes.has("hybrid"));
+      assert.equal(seenMcpModes.has("all"), true);
+      assert.equal(seenMcpModes.has("hybrid"), true);
+
+      child.stdin.write(`${JSON.stringify({ id: "shut-1", method: "shutdown" })}\n`);
+      await waitUntil(() =>
+        messages.some((m) => m["type"] === "response" && m["id"] === "shut-1"),
+      );
+    } finally {
+      child.kill("SIGTERM");
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
 });

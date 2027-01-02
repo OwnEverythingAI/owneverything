@@ -144,7 +144,7 @@ export function isTauriRuntime(): boolean {
 function getInternals(): TauriInternals {
   if (!isTauriRuntime() || !window.__TAURI_INTERNALS__) {
     throw new Error(
-      "Tauri desktop runtime is unavailable; launch via the OwnEverything Desktop app.",
+      "Tauri desktop runtime is unavailable; launch via the OwnEverything app.",
     );
   }
   return window.__TAURI_INTERNALS__;
