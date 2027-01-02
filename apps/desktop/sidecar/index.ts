@@ -176,6 +176,7 @@ async function main(): Promise<void> {
   let threadHost: ThreadHost | null = null;
   let githubClient: DesktopGitHubClient | null = null;
   let unsubscribeRevocation: (() => void) | null = null;
+  let unsubscribeConnectionPrewarm: (() => void) | null = null;
   let resolvedPath = process.env["PATH"] ?? "";
   let providerOverrides: Record<string, string> = {};
   const byokCredentials: Partial<Record<ByokProviderId, string | null>> = {};
@@ -327,6 +328,8 @@ async function main(): Promise<void> {
   const closeThreadRuntime = async (): Promise<void> => {
     unsubscribeRevocation?.();
     unsubscribeRevocation = null;
+    unsubscribeConnectionPrewarm?.();
+    unsubscribeConnectionPrewarm = null;
     localRuntime.setProcessLedger(undefined);
     runner.setVerifyDeviceGrant(() => false);
     runner.setResolveDeviceGrant(undefined);
@@ -631,6 +634,24 @@ async function main(): Promise<void> {
             },
           });
           await gateway.start();
+
+          const activeGateway = gateway;
+          const scheduleCatalogPrewarm = (workspaceConnectionId: string): void => {
+            if (gateway !== activeGateway) return;
+            void activeGateway.prewarmCatalog(workspaceConnectionId).catch((err) => {
+              if (gateway !== activeGateway) return;
+              logDiagnostic(
+                `MCP catalog prewarm failed for "${workspaceConnectionId}": ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            });
+          };
+          unsubscribeConnectionPrewarm = connectionRegistry.onChange((conn) => {
+            if (conn.status === "connected") {
+              scheduleCatalogPrewarm(conn.id);
+            }
+          });
 
           runner.setProcessLedger(ledger);
           runner.setThreadStore(store);

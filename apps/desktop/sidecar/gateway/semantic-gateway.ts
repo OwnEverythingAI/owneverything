@@ -121,6 +121,9 @@ const ALWAYS_BLOCKED_PREFIXES = [
 const MODULE_OR_TYPE_RE = /^[a-z][a-z0-9-]{0,79}$/;
 const RECORD_ID_RE = /^[^\s\u0000-\u001f\u007f]+$/;
 
+const DEFAULT_HYBRID_TOOLS_CACHE_TTL_MS = 300_000;
+const DEFAULT_TOOLS_LIST_UPSTREAM_TIMEOUT_MS = 3_800;
+
 export interface CatalogActionMeta {
   readonly mcpName: string;
   readonly canonicalName: string;
@@ -135,6 +138,13 @@ interface ConnectionCatalog {
   readonly catalogVersion: string | null;
   readonly byName: ReadonlyMap<string, CatalogActionMeta>;
   readonly entries: readonly CatalogActionMeta[];
+}
+
+interface CachedHybridTools {
+  readonly key: string;
+  readonly catalogVersion: string | null;
+  readonly rawTools: readonly Record<string, unknown>[];
+  readonly fetchedAtMs: number;
 }
 
 export interface GatewaySessionBinding {
@@ -216,6 +226,15 @@ export interface SemanticMcpGatewayOptions {
   readonly maxBodyBytes?: number | undefined;
   readonly externalReadPolicy?: ExternalReadPolicy | undefined;
   readonly hooks?: SemanticMcpGatewayHooks | undefined;
+  /** Cache TTL in ms for workspace hybrid `tools/list` results (default 60s). */
+  readonly hybridToolsCacheTtlMs?: number | undefined;
+  /**
+   * Soft upstream deadline in ms for `tools/list` when a fallback (stale cached
+   * tools or local subthread/reference tools) is available, keeping responses
+   * inside strict ACP client connect budgets such as `agy`'s 5s timeout
+   * (default 3800ms).
+   */
+  readonly toolsListUpstreamTimeoutMs?: number | undefined;
 }
 
 interface ActiveSessionState {
@@ -712,12 +731,18 @@ export class SemanticMcpGateway {
   readonly #maxBodyBytes: number;
   readonly #externalReadPolicy: ExternalReadPolicy;
   readonly #hooks: SemanticMcpGatewayHooks;
+  readonly #hybridToolsCacheTtlMs: number;
+  readonly #toolsListUpstreamTimeoutMs: number;
 
   readonly #sessions = new Map<string, ActiveSessionState>();
   readonly #fencedTurns = new Map<string, Set<string>>();
   readonly #fencedTurnIds = new Set<string>();
   readonly #catalogs = new Map<string, ConnectionCatalog>();
   readonly #pendingCatalogFetches = new Map<string, Promise<ConnectionCatalog>>();
+  readonly #hybridTools = new Map<string, CachedHybridTools>();
+  readonly #pendingHybridFetches = new Map<string, Promise<CachedHybridTools>>();
+  readonly #catalogEpoch = new Map<string, number>();
+  readonly #shutdownController = new AbortController();
   readonly #pendingConfirmations = new Map<string, PendingConfirmation>();
   readonly #inflightDispatches = new Map<
     string,
@@ -745,6 +770,11 @@ export class SemanticMcpGateway {
     this.#maxBodyBytes = options.maxBodyBytes ?? 2 * 1024 * 1024;
     this.#externalReadPolicy = options.externalReadPolicy ?? "external_effect";
     this.#hooks = options.hooks ?? {};
+    this.#hybridToolsCacheTtlMs =
+      options.hybridToolsCacheTtlMs ?? DEFAULT_HYBRID_TOOLS_CACHE_TTL_MS;
+    this.#toolsListUpstreamTimeoutMs =
+      options.toolsListUpstreamTimeoutMs ??
+      DEFAULT_TOOLS_LIST_UPSTREAM_TIMEOUT_MS;
 
     this.#unsubscribeRevocation = this.#registry.onRevocation((ev) => {
       this.revokeConnectionSessions(
@@ -806,8 +836,13 @@ export class SemanticMcpGateway {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#shutdownController.abort();
     this.#unsubscribeRevocation?.();
     this.#unsubscribeRevocation = null;
+    this.#catalogs.clear();
+    this.#pendingCatalogFetches.clear();
+    this.#hybridTools.clear();
+    this.#pendingHybridFetches.clear();
 
     for (const session of this.#sessions.values()) {
       session.revoked = true;
@@ -1121,10 +1156,27 @@ export class SemanticMcpGateway {
   }
 
   invalidateCatalog(workspaceConnectionId: string): void {
+    const nextEpoch = (this.#catalogEpoch.get(workspaceConnectionId) ?? 0) + 1;
+    this.#catalogEpoch.set(workspaceConnectionId, nextEpoch);
     const prefix = `${workspaceConnectionId}:`;
     for (const key of Array.from(this.#catalogs.keys())) {
       if (key.startsWith(prefix)) {
         this.#catalogs.delete(key);
+      }
+    }
+    for (const key of Array.from(this.#pendingCatalogFetches.keys())) {
+      if (key.startsWith(prefix)) {
+        this.#pendingCatalogFetches.delete(key);
+      }
+    }
+    for (const key of Array.from(this.#hybridTools.keys())) {
+      if (key.startsWith(prefix)) {
+        this.#hybridTools.delete(key);
+      }
+    }
+    for (const key of Array.from(this.#pendingHybridFetches.keys())) {
+      if (key.startsWith(prefix)) {
+        this.#pendingHybridFetches.delete(key);
       }
     }
   }
@@ -1134,13 +1186,34 @@ export class SemanticMcpGateway {
   }
 
   async prewarmCatalog(workspaceConnectionId: string): Promise<void> {
+    if (this.#closed) return;
     const conn = this.#registry.getConnection(workspaceConnectionId);
     if (!conn || conn.status !== "connected") {
       throw new Error(
         `Cannot load catalog: connection "${workspaceConnectionId}" is not connected`,
       );
     }
-    await this.#ensureCatalog(conn);
+    const catalogPromise = this.#ensureCatalog(conn);
+    const hybridPromise = this.#ensureHybridTools(conn).catch((err) => {
+      if (!this.#closed) {
+        this.#hooks.onDiagnostic?.(
+          `Hybrid tools prewarm skipped for "${conn.id}": ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+      return null;
+    });
+    const [catalog, hybrid] = await Promise.all([catalogPromise, hybridPromise]);
+    if (
+      !this.#closed &&
+      hybrid &&
+      hybrid.catalogVersion &&
+      catalog.catalogVersion !== null &&
+      hybrid.catalogVersion !== catalog.catalogVersion
+    ) {
+      await this.#ensureCatalog(conn, true);
+    }
   }
 
   async resolveConfirmation(params: ResolveConfirmationParams): Promise<void> {
@@ -1741,6 +1814,7 @@ export class SemanticMcpGateway {
       );
     }
 
+    const fetchEpoch = this.#catalogEpoch.get(conn.id) ?? 0;
     const promise = (async () => {
       let headerCatalogVersion: string | null = null;
       const rpcResp = await client.callMcp<{
@@ -1762,6 +1836,7 @@ export class SemanticMcpGateway {
         {
           tools: "all",
           meta: true,
+          signal: this.#shutdownController.signal,
           onResponseHeaders: (headers) => {
             headerCatalogVersion =
               this.#extractObservedCatalogVersion(headers) ?? null;
@@ -1875,7 +1950,12 @@ export class SemanticMcpGateway {
         byName,
         entries,
       };
-      this.#catalogs.set(key, catalog);
+      if (
+        !this.#closed &&
+        (this.#catalogEpoch.get(conn.id) ?? 0) === fetchEpoch
+      ) {
+        this.#catalogs.set(key, catalog);
+      }
       return catalog;
     })();
 
@@ -1887,6 +1967,140 @@ export class SemanticMcpGateway {
         this.#pendingCatalogFetches.delete(key);
       }
     }
+  }
+
+  async #ensureHybridTools(
+    conn: WorkspaceConnectionRecord,
+    forceRefresh = false,
+  ): Promise<CachedHybridTools> {
+    const key = `${conn.id}:${conn.generation}`;
+    if (!forceRefresh) {
+      const cached = this.#hybridTools.get(key);
+      if (
+        cached &&
+        Date.now() - cached.fetchedAtMs < this.#hybridToolsCacheTtlMs
+      ) {
+        return cached;
+      }
+      const inflight = this.#pendingHybridFetches.get(key);
+      if (inflight) return inflight;
+    }
+
+    const client = this.#registry.getClient(conn.id, {
+      memberId: conn.memberId,
+      generation: conn.generation,
+    });
+    if (!client) {
+      throw new GatewayAuthError(
+        `Workspace connection "${conn.id}" is not connected`,
+      );
+    }
+
+    const fetchEpoch = this.#catalogEpoch.get(conn.id) ?? 0;
+    const promise = (async () => {
+      let observedHeaderVersion: string | null = null;
+      const hybridResp = await client.callMcp<{
+        result?: {
+          tools?: Array<Record<string, unknown>>;
+          _meta?: Record<string, unknown>;
+        };
+        error?: { message?: string };
+      }>(
+        {
+          jsonrpc: "2.0",
+          id: `list-${randomUUID()}`,
+          method: "tools/list",
+          params: {},
+        },
+        {
+          tools: "hybrid",
+          meta: true,
+          signal: this.#shutdownController.signal,
+          onResponseHeaders: (headers) => {
+            observedHeaderVersion = this.#extractObservedCatalogVersion(headers);
+          },
+        },
+      );
+
+      if (hybridResp?.error) {
+        throw new Error(
+          hybridResp.error.message ?? "Upstream hybrid tools/list failed",
+        );
+      }
+
+      const catalogVersion =
+        observedHeaderVersion ??
+        this.#extractObservedCatalogVersion(undefined, hybridResp?.result);
+      const rawTools = Array.isArray(hybridResp?.result?.tools)
+        ? hybridResp.result.tools
+        : [];
+      const entry: CachedHybridTools = {
+        key,
+        catalogVersion,
+        rawTools,
+        fetchedAtMs: Date.now(),
+      };
+      if (
+        !this.#closed &&
+        (this.#catalogEpoch.get(conn.id) ?? 0) === fetchEpoch
+      ) {
+        this.#hybridTools.set(key, entry);
+      }
+      return entry;
+    })();
+
+    this.#pendingHybridFetches.set(key, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.#pendingHybridFetches.get(key) === promise) {
+        this.#pendingHybridFetches.delete(key);
+      }
+    }
+  }
+
+  #filterHybridTools(
+    catalog: ConnectionCatalog,
+    rawTools: readonly Record<string, unknown>[],
+    session: ActiveSessionState,
+  ): Array<Record<string, unknown>> {
+    const out: Array<Record<string, unknown>> = [];
+    for (const tool of rawTools) {
+      if (!tool || typeof tool !== "object") continue;
+      const name = typeof tool["name"] === "string" ? tool["name"] : "";
+      if (!name) continue;
+
+      if (!HYBRID_META_TOOLS.has(name)) {
+        const metaAction = (
+          tool["_meta"] as Record<string, unknown> | undefined
+        )?.["owneverything/action"] as Record<string, unknown> | undefined;
+        const canonicalCandidate =
+          typeof metaAction?.["canonicalName"] === "string"
+            ? metaAction["canonicalName"]
+            : (this.#lookupCatalogAction(catalog, name)?.canonicalName ?? name);
+        const block = evaluateHardBlock(
+          canonicalCandidate,
+          session.principalKind,
+          session.triggerKind,
+        );
+        if (block.blocked) continue;
+        if (!this.#lookupCatalogAction(catalog, canonicalCandidate)) continue;
+      }
+
+      const cleaned: Record<string, unknown> = { ...tool };
+      if (cleaned["_meta"] && typeof cleaned["_meta"] === "object") {
+        const metaCopy = { ...(cleaned["_meta"] as Record<string, unknown>) };
+        delete metaCopy["owneverything/action"];
+        delete metaCopy["owneverything/catalogVersion"];
+        if (Object.keys(metaCopy).length === 0) {
+          delete cleaned["_meta"];
+        } else {
+          cleaned["_meta"] = metaCopy;
+        }
+      }
+      out.push(cleaned);
+    }
+    return out;
   }
 
   #lookupCatalogAction(
@@ -1931,105 +2145,216 @@ export class SemanticMcpGateway {
     const subthreadToolsActive =
       Boolean(session.subthreadToolExecutor) &&
       !isUnattendedPrincipal(session.principalKind, session.triggerKind);
+    const hasLocalFallbackTools =
+      session.referenceRoots.length > 0 || subthreadToolsActive;
 
     const filteredTools: Array<Record<string, unknown>> = [];
+    let staleFallback: {
+      readonly catalog: ConnectionCatalog;
+      readonly rawTools: readonly Record<string, unknown>[];
+    } | null = null;
     try {
       const { conn, client } = this.#requireValidSessionForUpstream(
         session,
         activeTurnId,
       );
 
-      let catalog = await this.#ensureCatalog(conn);
-      this.#requireValidSessionForUpstream(session, activeTurnId);
+      const hasCustomParams =
+        rawParams !== undefined &&
+        rawParams !== null &&
+        (typeof rawParams !== "object" ||
+          Array.isArray(rawParams) ||
+          Object.keys(rawParams as Record<string, unknown>).length > 0);
+      const canUseSharedHybridCache = !session.upstreamClient && !hasCustomParams;
+      const cacheKey = `${conn.id}:${conn.generation}`;
+      const cachedCatalog = this.#catalogs.get(cacheKey) ?? null;
+      const cachedHybrid = canUseSharedHybridCache
+        ? (this.#hybridTools.get(cacheKey) ?? null)
+        : null;
+      const isHybridVersionCompatible =
+        cachedCatalog !== null &&
+        cachedHybrid !== null &&
+        (cachedHybrid.catalogVersion === null ||
+          cachedCatalog.catalogVersion === null ||
+          cachedHybrid.catalogVersion === cachedCatalog.catalogVersion);
 
-      let observedHeaderVersion: string | null = null;
-      const hybridResp = await client.callMcp<{
-        result?: {
-          tools?: Array<Record<string, unknown>>;
-          _meta?: Record<string, unknown>;
-        };
-        error?: { message?: string };
-      }>(
-        {
-          jsonrpc: "2.0",
-          id: `list-${randomUUID()}`,
-          method: "tools/list",
-          params: rawParams ?? {},
-        },
-        {
-          tools: "hybrid",
-          meta: true,
-          onResponseHeaders: (headers) => {
-            observedHeaderVersion = this.#extractObservedCatalogVersion(headers);
-          },
-        },
-      );
-
-      if (hybridResp?.error) {
-        throw new Error(
-          hybridResp.error.message ?? "Upstream hybrid tools/list failed",
-        );
-      }
-
-      const upstreamVersion =
-        observedHeaderVersion ??
-        this.#extractObservedCatalogVersion(undefined, hybridResp?.result);
       if (
-        upstreamVersion &&
-        catalog.catalogVersion !== null &&
-        upstreamVersion !== catalog.catalogVersion
+        isHybridVersionCompatible &&
+        Date.now() - cachedHybrid.fetchedAtMs < this.#hybridToolsCacheTtlMs
       ) {
-        this.#requireValidSessionForUpstream(session, activeTurnId);
-        catalog = await this.#ensureCatalog(conn, true);
-      }
-
-      const rawTools = Array.isArray(hybridResp?.result?.tools)
-        ? hybridResp.result.tools
-        : [];
-
-      for (const tool of rawTools) {
-        if (!tool || typeof tool !== "object") continue;
-        const name = typeof tool["name"] === "string" ? tool["name"] : "";
-        if (!name) continue;
-
-        if (!HYBRID_META_TOOLS.has(name)) {
-          const metaAction = (
-            tool["_meta"] as Record<string, unknown> | undefined
-          )?.["owneverything/action"] as Record<string, unknown> | undefined;
-          const canonicalCandidate =
-            typeof metaAction?.["canonicalName"] === "string"
-              ? metaAction["canonicalName"]
-              : (this.#lookupCatalogAction(catalog, name)?.canonicalName ?? name);
-          const block = evaluateHardBlock(
-            canonicalCandidate,
-            session.principalKind,
-            session.triggerKind,
-          );
-          if (block.blocked) continue;
-          if (!this.#lookupCatalogAction(catalog, canonicalCandidate)) continue;
+        filteredTools.push(
+          ...this.#filterHybridTools(cachedCatalog, cachedHybrid.rawTools, session),
+        );
+      } else {
+        if (isHybridVersionCompatible) {
+          staleFallback = {
+            catalog: cachedCatalog,
+            rawTools: cachedHybrid.rawTools,
+          };
         }
 
-        const cleaned: Record<string, unknown> = { ...tool };
-        if (cleaned["_meta"] && typeof cleaned["_meta"] === "object") {
-          const metaCopy = { ...(cleaned["_meta"] as Record<string, unknown>) };
-          delete metaCopy["owneverything/action"];
-          delete metaCopy["owneverything/catalogVersion"];
-          if (Object.keys(metaCopy).length === 0) {
-            delete cleaned["_meta"];
-          } else {
-            cleaned["_meta"] = metaCopy;
+        const fetchUpstream = async (): Promise<{
+          readonly catalog: ConnectionCatalog;
+          readonly rawTools: readonly Record<string, unknown>[];
+        }> => {
+          if (canUseSharedHybridCache) {
+            const [initialCatalog, hybrid] = await Promise.all([
+              this.#ensureCatalog(conn),
+              this.#ensureHybridTools(conn, Boolean(cachedHybrid)),
+            ]);
+            this.#requireValidSessionForUpstream(session, activeTurnId);
+            let catalog = initialCatalog;
+            if (
+              hybrid.catalogVersion &&
+              catalog.catalogVersion !== null &&
+              hybrid.catalogVersion !== catalog.catalogVersion
+            ) {
+              catalog = await this.#ensureCatalog(conn, true);
+              this.#requireValidSessionForUpstream(session, activeTurnId);
+            }
+            return { catalog, rawTools: hybrid.rawTools };
           }
+
+          let observedHeaderVersion: string | null = null;
+          const [initialCatalog, hybridResp] = await Promise.all([
+            this.#ensureCatalog(conn),
+            client.callMcp<{
+              result?: {
+                tools?: Array<Record<string, unknown>>;
+                _meta?: Record<string, unknown>;
+              };
+              error?: { message?: string };
+            }>(
+              {
+                jsonrpc: "2.0",
+                id: `list-${randomUUID()}`,
+                method: "tools/list",
+                params: rawParams ?? {},
+              },
+              {
+                tools: "hybrid",
+                meta: true,
+                signal: this.#shutdownController.signal,
+                onResponseHeaders: (headers) => {
+                  observedHeaderVersion =
+                    this.#extractObservedCatalogVersion(headers);
+                },
+              },
+            ),
+          ]);
+          this.#requireValidSessionForUpstream(session, activeTurnId);
+
+          if (hybridResp?.error) {
+            throw new Error(
+              hybridResp.error.message ?? "Upstream hybrid tools/list failed",
+            );
+          }
+
+          let catalog = initialCatalog;
+          const upstreamVersion =
+            observedHeaderVersion ??
+            this.#extractObservedCatalogVersion(undefined, hybridResp?.result);
+          if (
+            upstreamVersion &&
+            catalog.catalogVersion !== null &&
+            upstreamVersion !== catalog.catalogVersion
+          ) {
+            catalog = await this.#ensureCatalog(conn, true);
+            this.#requireValidSessionForUpstream(session, activeTurnId);
+          }
+
+          const rawTools = Array.isArray(hybridResp?.result?.tools)
+            ? hybridResp.result.tools
+            : [];
+          return { catalog, rawTools };
+        };
+
+        const canBoundWait =
+          this.#toolsListUpstreamTimeoutMs > 0 &&
+          (staleFallback !== null || hasLocalFallbackTools);
+        const upstreamPromise = fetchUpstream();
+
+        if (canBoundWait) {
+          const TIMED_OUT = Symbol("tools_list_upstream_timeout");
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let outcome:
+            | {
+                readonly catalog: ConnectionCatalog;
+                readonly rawTools: readonly Record<string, unknown>[];
+              }
+            | typeof TIMED_OUT;
+          try {
+            outcome = await Promise.race([
+              upstreamPromise,
+              new Promise<typeof TIMED_OUT>((resolve) => {
+                timer = setTimeout(
+                  () => resolve(TIMED_OUT),
+                  this.#toolsListUpstreamTimeoutMs,
+                );
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+
+          if (outcome === TIMED_OUT) {
+            // Let shared prewarm/refresh finish in the background without unhandled rejections.
+            void upstreamPromise.catch(() => {});
+            this.#requireValidSessionForLocalTools(session, activeTurnId);
+            this.#hooks.onDiagnostic?.(
+              `Upstream tools/list exceeded ${this.#toolsListUpstreamTimeoutMs}ms for "${conn.id}"; returning ${
+                staleFallback ? "cached" : "local fallback"
+              } tools while refresh continues in background`,
+            );
+            if (staleFallback) {
+              filteredTools.push(
+                ...this.#filterHybridTools(
+                  staleFallback.catalog,
+                  staleFallback.rawTools,
+                  session,
+                ),
+              );
+            }
+          } else {
+            filteredTools.push(
+              ...this.#filterHybridTools(
+                outcome.catalog,
+                outcome.rawTools,
+                session,
+              ),
+            );
+          }
+        } else {
+          const outcome = await upstreamPromise;
+          filteredTools.push(
+            ...this.#filterHybridTools(
+              outcome.catalog,
+              outcome.rawTools,
+              session,
+            ),
+          );
         }
-        filteredTools.push(cleaned);
       }
     } catch (err) {
       const localConn = this.#requireValidSessionForLocalTools(
         session,
         activeTurnId,
       );
-      const hasLocalFallbackTools =
-        session.referenceRoots.length > 0 || subthreadToolsActive;
-      if (
+      if (staleFallback && !(err instanceof GatewayAuthError) && localConn.status === "connected") {
+        this.#hooks.onDiagnostic?.(
+          `Upstream tools/list failed for "${localConn.id}" (${
+            err instanceof Error ? err.message : String(err)
+          }); serving cached tools`,
+        );
+        filteredTools.push(
+          ...this.#filterHybridTools(
+            staleFallback.catalog,
+            staleFallback.rawTools,
+            session,
+          ),
+        );
+      } else if (
         !hasLocalFallbackTools ||
         (err instanceof GatewayAuthError && localConn.status !== "offline")
       ) {
