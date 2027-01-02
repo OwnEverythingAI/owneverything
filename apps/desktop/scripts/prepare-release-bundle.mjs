@@ -68,9 +68,8 @@ export function buildReleaseTauriConfig({
   };
 
   if (windowsSignScript.trim()) {
-    // Use Tauri 2's structured CommandWithOptions object notation so paths containing
-    // spaces in paths or custom product names are passed via argv
-    // without shell-splitting or quoting bugs.
+    // Use Tauri 2's structured CommandWithOptions object notation so paths
+    // containing spaces are passed via argv without shell-splitting or quoting bugs.
     config.bundle.windows = {
       signCommand: {
         cmd: "powershell.exe",

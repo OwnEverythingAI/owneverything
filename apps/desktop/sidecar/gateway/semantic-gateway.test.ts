@@ -3754,4 +3754,491 @@ describe("SemanticMcpGateway", () => {
       await store.close();
     }
   });
+
+  it("scopes tools/list deadline per session, isolates oe_run_ catalogVersion, coalesces stale refreshes, ignores _meta, aborts hung fetches on disconnect, and fails closed on role/auth/offline/invalidation/age changes", async () => {
+    const appDataDir = makeTempDir("oe-gw-review-fixes-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+
+    let currentRole: "owner" | "viewer" = "owner";
+    let upstreamMode: "ok" | "slow" | "hang" | "unauth" = "ok";
+    let slowDelayMs = 140;
+    let allFetchCount = 0;
+    let hybridFetchCount = 0;
+    let onToolsListHit: (() => void) | null = null;
+    const sockets = new Set<Socket>();
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      }
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: { memberId: "member-alice", role: currentRole },
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/mcp") {
+        const rpc = JSON.parse(bodyText) as { id: unknown; method: string };
+        const toolsMode = url.searchParams.get("tools") ?? "hybrid";
+        const auth = String(req.headers.authorization ?? "");
+        const isRunToken = auth.includes("oe_run_diff_ver");
+
+        if (rpc.method === "tools/call") {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-OwnEverything-Catalog-Version": isRunToken
+              ? "agent-run-v99"
+              : `member-${currentRole}-v1`,
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+                structuredContent: { ok: true },
+              },
+            }),
+          );
+          return;
+        }
+
+        if (rpc.method === "tools/list") {
+          onToolsListHit?.();
+          if (!isRunToken) {
+            if (toolsMode === "all") allFetchCount += 1;
+            else hybridFetchCount += 1;
+          }
+          if (upstreamMode === "unauth") {
+            res.writeHead(401, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Token revoked upstream" }));
+            return;
+          }
+          if (upstreamMode === "hang") {
+            // Leave open until aborted by gateway disconnect/timeout
+            return;
+          }
+          if (upstreamMode === "slow") {
+            await new Promise((r) => setTimeout(r, slowDelayMs));
+          }
+
+          const tools = [
+            {
+              name: "crm_deal_search",
+              description: "Search deals",
+              inputSchema: { type: "object", properties: {} },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.search",
+                  riskTier: "read",
+                  mutation: false,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+            ...(currentRole === "owner" && !isRunToken
+              ? [
+                  {
+                    name: "crm_deal_update",
+                    description: "Update deal",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "crm.deal.update",
+                        riskTier: "internal_write",
+                        mutation: true,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ];
+
+          const version = isRunToken
+            ? "agent-run-v99"
+            : `member-${currentRole}-v1`;
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-OwnEverything-Catalog-Version": version,
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools:
+                  toolsMode === "all"
+                    ? tools
+                    : [
+                        ...(currentRole === "owner" && !isRunToken
+                          ? [
+                              {
+                                name: "actions_run",
+                                description: "Run action",
+                                inputSchema: { type: "object", properties: {} },
+                              },
+                            ]
+                          : []),
+                        ...tools,
+                      ],
+                _meta: { "owneverything/catalogVersion": version },
+              },
+            }),
+          );
+          return;
+        }
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hybridToolsCacheTtlMs: 30,
+      hybridToolsMaxStaleAgeMs: 120,
+      upstreamCatalogFetchTimeoutMs: 500,
+    });
+
+    const refDir = makeTempDir("oe-gw-ref-offline-");
+    fs.writeFileSync(path.join(refDir, "README.md"), "# ref\n");
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        baseUrl,
+      );
+
+      // 1. Per-session deadline: non-agy waits past 50ms and gets full tools; agy without fallback fails fast before 50ms
+      upstreamMode = "slow";
+      slowDelayMs = 130;
+      const agyNoFallback = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        toolsListUpstreamTimeoutMs: 45,
+      });
+      const claudeSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "code-execution",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        subthreadToolExecutor: async () => ({
+          content: [{ type: "text", text: "{}" }],
+        }),
+      });
+
+      const tAgy0 = Date.now();
+      const agyColdFailRes = await fetch(agyNoFallback.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyNoFallback.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "agy-nf", method: "tools/list", params: {} }),
+      });
+      const agyColdElapsed = Date.now() - tAgy0;
+      const agyColdJson = (await agyColdFailRes.json()) as {
+        error?: { code: number; message: string };
+      };
+      assert.ok(agyColdElapsed < 110, `expected agy fail-fast, got ${agyColdElapsed}ms`);
+      assert.match(agyColdJson.error?.message ?? "", /timed out/i);
+
+      // Wait for background fetch to settle, invalidate, then verify non-agy waits 130ms and gets full tools
+      await new Promise((r) => setTimeout(r, 150));
+      gateway.invalidateCatalog(conn.id);
+      const claudeRes = await fetch(claudeSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${claudeSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "claude-1", method: "tools/list", params: {} }),
+      });
+      const claudeTools = (
+        (await claudeRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(claudeTools.includes("crm_deal_search"));
+      assert.ok(claudeTools.includes("oe_subthread_list"));
+
+      // 2. `_meta: { progressToken }` still hits the shared cache (0 extra upstream fetches)
+      upstreamMode = "ok";
+      const allBeforeMeta = allFetchCount;
+      const hybridBeforeMeta = hybridFetchCount;
+      const metaListRes = await fetch(claudeSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${claudeSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "meta-1",
+          method: "tools/list",
+          params: { _meta: { progressToken: "tok-1" } },
+        }),
+      });
+      const metaTools = (
+        (await metaListRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(metaTools.includes("crm_deal_search"));
+      assert.equal(allFetchCount, allBeforeMeta);
+      assert.equal(hybridFetchCount, hybridBeforeMeta);
+
+      // 3. `oe_run_` (upstreamClient) with a different catalogVersion must NOT wipe the shared cache
+      const { WorkspaceClient } = await import("../workspace-client.ts");
+      const runClient = new WorkspaceClient({
+        workspaceId: conn.id,
+        baseUrl,
+        token: "oe_run_diff_ver_tok",
+      });
+      const runSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        upstreamClient: runClient,
+      });
+      await fetch(runSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "run-list", method: "tools/list", params: {} }),
+      });
+      await fetch(runSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-call",
+          method: "tools/call",
+          params: { name: "crm_deal_search", arguments: {} },
+        }),
+      });
+      assert.equal(allFetchCount, allBeforeMeta);
+      assert.equal(hybridFetchCount, hybridBeforeMeta);
+
+      // 4. Concurrent stale refreshes coalesce into ONE upstream hybrid fetch
+      await new Promise((r) => setTimeout(r, 45));
+      upstreamMode = "slow";
+      slowDelayMs = 60;
+      const hybridBeforeBurst = hybridFetchCount;
+      await Promise.all(
+        Array.from({ length: 6 }, (_, i) =>
+          fetch(claudeSession.url, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${claudeSession.token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: `burst-${i}`,
+              method: "tools/list",
+              params: {},
+            }),
+          }),
+        ),
+      );
+      assert.equal(hybridFetchCount - hybridBeforeBurst, 1);
+
+      // 5. Upstream 401/403 must NOT serve stale cached tools
+      await new Promise((r) => setTimeout(r, 45));
+      upstreamMode = "unauth";
+      const unauthRes = await fetch(agyNoFallback.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyNoFallback.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "unauth-1", method: "tools/list", params: {} }),
+      });
+      const unauthJson = (await unauthRes.json()) as { error?: { message: string } };
+      assert.ok(unauthJson.error, "Expected 401 upstream failure not to serve stale cache");
+
+      // 6. Mid-request invalidation blocks stale fallback on timeout
+      upstreamMode = "ok";
+      await gateway.prewarmCatalog(conn.id);
+      await new Promise((r) => setTimeout(r, 45));
+      upstreamMode = "slow";
+      slowDelayMs = 140;
+      let invalidatedOnce = false;
+      onToolsListHit = () => {
+        if (!invalidatedOnce) {
+          invalidatedOnce = true;
+          gateway.invalidateCatalog(conn.id);
+        }
+      };
+      const invTimeoutRes = await fetch(agyNoFallback.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyNoFallback.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "inv-mid", method: "tools/list", params: {} }),
+      });
+      onToolsListHit = null;
+      const invTimeoutJson = (await invTimeoutRes.json()) as { error?: { message: string } };
+      assert.ok(invTimeoutJson.error, "Expected mid-request invalidation to prevent stale fallback");
+
+      // 7. Max stale age prevents serving overly old cached tools
+      upstreamMode = "ok";
+      await gateway.prewarmCatalog(conn.id);
+      await new Promise((r) => setTimeout(r, 145)); // > hybridToolsMaxStaleAgeMs (120ms)
+      upstreamMode = "slow";
+      slowDelayMs = 140;
+      const maxAgeRes = await fetch(agyNoFallback.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyNoFallback.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "max-age", method: "tools/list", params: {} }),
+      });
+      const maxAgeJson = (await maxAgeRes.json()) as { error?: { message: string } };
+      assert.ok(maxAgeJson.error, "Expected stale entry past max age not to be served");
+      await new Promise((r) => setTimeout(r, 160));
+
+      // 8. Going offline mid-request with reference roots must NOT serve stale workspace tools
+      upstreamMode = "ok";
+      await gateway.prewarmCatalog(conn.id);
+      const agyRefSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "folder-read",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        referenceRoots: [
+          { repositoryId: "r1", shortTag: "r1", name: "R1", rootPath: refDir },
+        ],
+        grantedFolders: [refDir],
+        toolsListUpstreamTimeoutMs: 45,
+      });
+      await new Promise((r) => setTimeout(r, 45));
+      upstreamMode = "hang";
+      let markedOffline = false;
+      onToolsListHit = () => {
+        if (!markedOffline) {
+          markedOffline = true;
+          void registry.markOffline(conn.id);
+        }
+      };
+      const offlineMidRes = await fetch(agyRefSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agyRefSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "off-mid", method: "tools/list", params: {} }),
+      });
+      onToolsListHit = null;
+      const offlineMidTools = (
+        (await offlineMidRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.deepEqual(offlineMidTools, [
+        "oe_ref_list_files",
+        "oe_ref_read_file",
+        "oe_ref_search",
+      ]);
+
+      // 9. Reconnect after hung fetch drops the dead promise & role downgrade invalidates owner tools
+      currentRole = "viewer";
+      upstreamMode = "ok";
+      const reconnected = await registry.connectPaired({
+        id: conn.id,
+        name: conn.name,
+        baseUrl,
+        token: "oe_user_gateway_token",
+      });
+      const viewerSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: reconnected.id,
+        memberId: reconnected.memberId,
+        generation: reconnected.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      const viewerRes = await fetch(viewerSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${viewerSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "viewer-1", method: "tools/list", params: {} }),
+      });
+      const viewerTools = (
+        (await viewerRes.json()) as { result: { tools: Array<{ name: string }> } }
+      ).result.tools.map((t) => t.name);
+      assert.ok(viewerTools.includes("crm_deal_search"));
+      assert.equal(viewerTools.includes("actions_run"), false);
+      assert.equal(viewerTools.includes("crm_deal_update"), false);
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
 });

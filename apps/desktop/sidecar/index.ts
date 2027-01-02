@@ -926,6 +926,9 @@ async function main(): Promise<void> {
         case "system_wake": {
           if (connectionRegistry) {
             const conns = connectionRegistry.listConnections();
+            for (const c of conns) {
+              gateway?.invalidateCatalog(c.id);
+            }
             await Promise.allSettled(
               conns.map((c) => refreshConnectionIfEligible(c.id)),
             );
@@ -1136,9 +1139,13 @@ async function main(): Promise<void> {
           const params = (cmd.params ?? {}) as { readonly connectionId?: string };
           if (connectionRegistry) {
             if (params.connectionId) {
+              gateway?.invalidateCatalog(params.connectionId);
               await refreshConnectionIfEligible(params.connectionId);
             } else {
               const conns = connectionRegistry.listConnections();
+              for (const c of conns) {
+                gateway?.invalidateCatalog(c.id);
+              }
               await Promise.allSettled(
                 conns.map((c) => refreshConnectionIfEligible(c.id)),
               );
