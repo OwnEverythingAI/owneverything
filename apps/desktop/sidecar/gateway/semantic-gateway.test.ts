@@ -4241,4 +4241,436 @@ describe("SemanticMcpGateway", () => {
       await store.close();
     }
   });
+
+  it("soft invalidation preserves concurrent tools/list & tools/call, and run-only sessions refresh on run catalog drift", async () => {
+    const appDataDir = makeTempDir("oe-gw-soft-invalidation-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+
+    let delayMs = 0;
+    let memberVersion = "member-v1";
+    let runVersion = "run-v1";
+    let includeProjectsTool = false;
+    let allFetchCount = 0;
+    let hybridFetchCount = 0;
+    const sockets = new Set<import("node:net").Socket>();
+
+    const server = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      let rawBody = "";
+      for await (const chunk of req) rawBody += String(chunk);
+
+      if (url.pathname === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: { memberId: "member-soft-1", role: "owner" },
+          }),
+        );
+        return;
+      }
+
+      if (url.pathname === "/api/mcp") {
+        const rpc = JSON.parse(rawBody || "{}") as {
+          id?: unknown;
+          method?: string;
+        };
+        const isRunToken = String(req.headers.authorization ?? "").includes(
+          "oe_run_",
+        );
+        const version = isRunToken ? runVersion : memberVersion;
+
+        if (rpc.method === "tools/call") {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-OwnEverything-Catalog-Version": version,
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+                structuredContent: { ok: true },
+              },
+            }),
+          );
+          return;
+        }
+
+        if (rpc.method === "tools/list") {
+          const mode = url.searchParams.get("tools");
+          if (!isRunToken) {
+            if (mode === "all") allFetchCount += 1;
+            else hybridFetchCount += 1;
+          }
+          const snapIncludeProjects = includeProjectsTool;
+          const snapVersion = version;
+          if (delayMs > 0) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+
+          const tools = [
+            {
+              name: "crm_deal_search",
+              description: "Search deals",
+              inputSchema: { type: "object", properties: {} },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.search",
+                  riskTier: "read",
+                  mutation: false,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+            ...(snapIncludeProjects
+              ? [
+                  {
+                    name: "projects_task_search",
+                    description: "Search tasks",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "projects.task.search",
+                        riskTier: "read",
+                        mutation: false,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ];
+
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-OwnEverything-Catalog-Version": snapVersion,
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools:
+                  mode === "all"
+                    ? tools
+                    : [
+                        {
+                          name: "actions_search",
+                          description: "Search actions",
+                          inputSchema: { type: "object", properties: {} },
+                        },
+                        ...tools,
+                      ],
+                _meta: { "owneverything/catalogVersion": snapVersion },
+              },
+            }),
+          );
+          return;
+        }
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const diagnostics: string[] = [];
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hybridToolsCacheTtlMs: 30,
+      hooks: {
+        onDiagnostic: (msg) => diagnostics.push(msg),
+      },
+    });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        baseUrl,
+      );
+
+      const sessionWithLocal = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "code-execution",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+        subthreadToolExecutor: async () => ({
+          content: [{ type: "text", text: "{}" }],
+        }),
+      });
+      const peerSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      // 1. Soft invalidateCatalog during cold tools/list on a session with local tools must not abort or drop workspace tools
+      delayMs = 150;
+      const coldListPromise = fetch(sessionWithLocal.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionWithLocal.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "cold-list-soft-inv",
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      gateway.invalidateCatalog(conn.id);
+      const coldListRes = await coldListPromise;
+      const coldListTools = (
+        (await coldListRes.json()) as {
+          result: { tools: Array<{ name: string }> };
+        }
+      ).result.tools.map((t) => t.name);
+      assert.ok(coldListTools.includes("crm_deal_search"));
+      assert.ok(coldListTools.includes("oe_subthread_list"));
+      assert.equal(diagnostics.length, 0);
+
+      // 2. Peer notifications/tools/list_changed and abortInFlight invalidation while connected must not fail an active tools/call
+      gateway.invalidateCatalog(conn.id);
+      const callDuringListChangedPromise = fetch(peerSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${peerSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "call-soft-inv",
+          method: "tools/call",
+          params: { name: "actions_search", arguments: {} },
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      await fetch(sessionWithLocal.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionWithLocal.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/tools/list_changed",
+          params: {},
+        }),
+      });
+      const callSoftRes = await callDuringListChangedPromise;
+      const callSoftJson = (await callSoftRes.json()) as {
+        result?: { isError?: boolean };
+        error?: { message: string };
+      };
+      assert.equal(callSoftJson.error, undefined);
+      assert.notEqual(callSoftJson.result?.isError, true);
+
+      // Same check when abortInFlight=true fires (e.g. system_wake) while the connection stays connected
+      gateway.invalidateCatalog(conn.id);
+      const callDuringAbortPromise = fetch(peerSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${peerSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "call-hard-inv-retry",
+          method: "tools/call",
+          params: { name: "actions_search", arguments: {} },
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      gateway.invalidateCatalog(conn.id, { abortInFlight: true });
+      const callAbortRes = await callDuringAbortPromise;
+      const callAbortJson = (await callAbortRes.json()) as {
+        result?: { isError?: boolean };
+        error?: { message: string };
+      };
+      assert.equal(callAbortJson.error, undefined);
+      assert.notEqual(callAbortJson.result?.isError, true);
+
+      // 3. Run-only sessions refresh the catalog when their own run catalogVersion drifts (or a brand-new agent sees a new tool)
+      delayMs = 0;
+      await gateway.prewarmCatalog(conn.id);
+      const { WorkspaceClient } = await import("../workspace-client.ts");
+      const runSessionA = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        actorKind: "agent",
+        agentId: "agent-a",
+        upstreamClient: new WorkspaceClient({
+          workspaceId: conn.id,
+          baseUrl,
+          token: "oe_run_agent_a",
+        }),
+      });
+
+      const allBeforeRunBaseline = allFetchCount;
+      const hybridBeforeRunBaseline = hybridFetchCount;
+      const runBeforeRes = await fetch(runSessionA.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSessionA.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-a-before",
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      const runBeforeTools = (
+        (await runBeforeRes.json()) as {
+          result: { tools: Array<{ name: string }> };
+        }
+      ).result.tools.map((t) => t.name);
+      assert.ok(runBeforeTools.includes("crm_deal_search"));
+      assert.equal(runBeforeTools.includes("projects_task_search"), false);
+      // Steady-state member-vs-run version difference must not wipe shared cache
+      assert.equal(allFetchCount, allBeforeRunBaseline);
+      assert.equal(hybridFetchCount, hybridBeforeRunBaseline);
+
+      // Upstream adds projects_task_search and bumps both member & run catalog versions
+      includeProjectsTool = true;
+      memberVersion = "member-v2";
+      runVersion = "run-v2";
+
+      const runAfterRes = await fetch(runSessionA.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSessionA.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-a-after",
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      const runAfterTools = (
+        (await runAfterRes.json()) as {
+          result: { tools: Array<{ name: string }> };
+        }
+      ).result.tools.map((t) => t.name);
+      assert.ok(runAfterTools.includes("projects_task_search"));
+      assert.equal(allFetchCount, allBeforeRunBaseline + 1);
+
+      const newToolCallRes = await fetch(runSessionA.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSessionA.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-a-call-new",
+          method: "tools/call",
+          params: { name: "projects_task_search", arguments: {} },
+        }),
+      });
+      const newToolCallJson = (await newToolCallRes.json()) as {
+        result?: { isError?: boolean };
+        error?: { message: string };
+      };
+      assert.equal(newToolCallJson.error, undefined);
+      assert.notEqual(newToolCallJson.result?.isError, true);
+
+      // A brand-new agent (agent-b) running when cached catalog is stale still refreshes when seeing an uncataloged tool
+      includeProjectsTool = false;
+      memberVersion = "member-v3";
+      runVersion = "run-v3";
+      await gateway.prewarmCatalog(conn.id);
+      includeProjectsTool = true;
+      memberVersion = "member-v4";
+      runVersion = "run-v4";
+      const runSessionB = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        actorKind: "agent",
+        agentId: "agent-b",
+        upstreamClient: new WorkspaceClient({
+          workspaceId: conn.id,
+          baseUrl,
+          token: "oe_run_agent_b",
+        }),
+      });
+      const runBRes = await fetch(runSessionB.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runSessionB.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "run-b-first",
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      const runBTools = (
+        (await runBRes.json()) as {
+          result: { tools: Array<{ name: string }> };
+        }
+      ).result.tools.map((t) => t.name);
+      assert.ok(runBTools.includes("projects_task_search"));
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
 });

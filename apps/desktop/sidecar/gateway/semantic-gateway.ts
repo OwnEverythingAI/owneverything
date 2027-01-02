@@ -763,6 +763,7 @@ export class SemanticMcpGateway {
   readonly #hybridTools = new Map<string, CachedHybridTools>();
   readonly #pendingHybridFetches = new Map<string, Promise<CachedHybridTools>>();
   readonly #catalogEpoch = new Map<string, number>();
+  readonly #runPrincipalCatalogVersions = new Map<string, string>();
   readonly #connectionFetchControllers = new Map<string, AbortController>();
   readonly #lastObservedConnectionState = new Map<
     string,
@@ -827,7 +828,7 @@ export class SemanticMcpGateway {
         ev.previousMemberId,
         ev.previousGeneration,
       );
-      this.invalidateCatalog(ev.workspaceConnectionId);
+      this.invalidateCatalog(ev.workspaceConnectionId, { abortInFlight: true });
     });
 
     this.#unsubscribeChange = this.#registry.onChange((conn) => {
@@ -840,7 +841,7 @@ export class SemanticMcpGateway {
       });
       if (conn.status !== "connected") {
         // Drop and abort any hung/in-flight prewarm or catalog fetches when leaving connected.
-        this.invalidateCatalog(conn.id);
+        this.invalidateCatalog(conn.id, { abortInFlight: true });
         return;
       }
       if (
@@ -850,7 +851,11 @@ export class SemanticMcpGateway {
           prev.memberId !== conn.memberId ||
           prev.generation !== conn.generation)
       ) {
-        this.invalidateCatalog(conn.id);
+        const abortInFlight =
+          prev.status !== "connected" ||
+          prev.memberId !== conn.memberId ||
+          prev.generation !== conn.generation;
+        this.invalidateCatalog(conn.id, { abortInFlight });
       }
     });
   }
@@ -918,6 +923,7 @@ export class SemanticMcpGateway {
     this.#pendingCatalogFetches.clear();
     this.#hybridTools.clear();
     this.#pendingHybridFetches.clear();
+    this.#runPrincipalCatalogVersions.clear();
     this.#lastObservedConnectionState.clear();
 
     for (const session of this.#sessions.values()) {
@@ -1254,6 +1260,10 @@ export class SemanticMcpGateway {
       this.#connectionFetchControllers.delete(workspaceConnectionId);
       controller.abort();
     }
+    this.#clearPendingCatalogFetches(workspaceConnectionId);
+  }
+
+  #clearPendingCatalogFetches(workspaceConnectionId: string): void {
     const prefix = `${workspaceConnectionId}:`;
     for (const key of Array.from(this.#pendingCatalogFetches.keys())) {
       if (key.startsWith(prefix)) {
@@ -1267,10 +1277,17 @@ export class SemanticMcpGateway {
     }
   }
 
-  invalidateCatalog(workspaceConnectionId: string): void {
+  invalidateCatalog(
+    workspaceConnectionId: string,
+    options?: { readonly abortInFlight?: boolean },
+  ): void {
     const nextEpoch = (this.#catalogEpoch.get(workspaceConnectionId) ?? 0) + 1;
     this.#catalogEpoch.set(workspaceConnectionId, nextEpoch);
-    this.#abortConnectionCatalogFetches(workspaceConnectionId);
+    if (options?.abortInFlight) {
+      this.#abortConnectionCatalogFetches(workspaceConnectionId);
+    } else {
+      this.#clearPendingCatalogFetches(workspaceConnectionId);
+    }
     const prefix = `${workspaceConnectionId}:`;
     for (const key of Array.from(this.#catalogs.keys())) {
       if (key.startsWith(prefix)) {
@@ -1282,6 +1299,89 @@ export class SemanticMcpGateway {
         this.#hybridTools.delete(key);
       }
     }
+    for (const key of Array.from(this.#runPrincipalCatalogVersions.keys())) {
+      if (key.startsWith(prefix)) {
+        this.#runPrincipalCatalogVersions.delete(key);
+      }
+    }
+  }
+
+  #runPrincipalKey(
+    conn: WorkspaceConnectionRecord,
+    session: ActiveSessionState,
+  ): string {
+    return `${conn.id}:${conn.generation}:${session.agentId ?? session.actorKind}`;
+  }
+
+  #observeRunPrincipalCatalogVersion(
+    conn: WorkspaceConnectionRecord,
+    session: ActiveSessionState,
+    observed: string | null,
+  ): "drifted" | "initialized" | "unchanged" {
+    if (!observed) return "unchanged";
+    const runKey = this.#runPrincipalKey(conn, session);
+    const prev = this.#runPrincipalCatalogVersions.get(runKey);
+    if (prev === undefined) {
+      this.#runPrincipalCatalogVersions.set(runKey, observed);
+      return "initialized";
+    }
+    if (prev !== observed) {
+      this.invalidateCatalog(conn.id);
+      this.#runPrincipalCatalogVersions.set(runKey, observed);
+      return "drifted";
+    }
+    return "unchanged";
+  }
+
+  #hasUncatalogedPermittedTool(
+    catalog: ConnectionCatalog,
+    rawTools: readonly Record<string, unknown>[],
+    session: ActiveSessionState,
+  ): boolean {
+    for (const tool of rawTools) {
+      if (!tool || typeof tool !== "object") continue;
+      const name = typeof tool["name"] === "string" ? tool["name"] : "";
+      if (!name || HYBRID_META_TOOLS.has(name)) continue;
+      const metaAction = (
+        tool["_meta"] as Record<string, unknown> | undefined
+      )?.["owneverything/action"] as Record<string, unknown> | undefined;
+      const canonicalCandidate =
+        typeof metaAction?.["canonicalName"] === "string"
+          ? metaAction["canonicalName"]
+          : name;
+      if (
+        evaluateHardBlock(
+          canonicalCandidate,
+          session.principalKind,
+          session.triggerKind,
+        ).blocked
+      ) {
+        continue;
+      }
+      if (!this.#lookupCatalogAction(catalog, canonicalCandidate)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #isConnectionAbortRetryable(
+    err: unknown,
+    conn: WorkspaceConnectionRecord,
+  ): boolean {
+    if (this.#closed) return false;
+    const isAbort =
+      err instanceof Error &&
+      (err.name === "AbortError" ||
+        err.message.toLowerCase().includes("aborted"));
+    if (!isAbort) return false;
+    const latest = this.#registry.getConnection(conn.id);
+    return Boolean(
+      latest &&
+        latest.status === "connected" &&
+        latest.memberId === conn.memberId &&
+        latest.generation === conn.generation,
+    );
   }
 
   notifyToolsListChanged(workspaceConnectionId: string): void {
@@ -1315,7 +1415,15 @@ export class SemanticMcpGateway {
       catalog.catalogVersion !== null &&
       hybrid.catalogVersion !== catalog.catalogVersion
     ) {
-      await this.#ensureCatalog(conn, true);
+      const cacheKey = `${conn.id}:${conn.generation}`;
+      if (this.#catalogs.get(cacheKey)?.catalogVersion === catalog.catalogVersion) {
+        this.#catalogs.delete(cacheKey);
+      }
+      this.#hybridTools.delete(cacheKey);
+      await Promise.all([
+        this.#ensureCatalog(conn),
+        this.#ensureHybridTools(conn).catch(() => null),
+      ]);
     }
   }
 
@@ -2350,12 +2458,16 @@ export class SemanticMcpGateway {
           };
         }
 
-        const fetchUpstream = async (): Promise<{
+        const fetchUpstreamOnce = async (): Promise<{
           readonly catalog: ConnectionCatalog;
           readonly rawTools: readonly Record<string, unknown>[];
         }> => {
           if (canUseSharedHybridCache) {
-            // Do not pass forceRefresh=true here so concurrent stale lists coalesce onto one fetch.
+            // If cached hybrid version disagrees with cached catalog, drop the stale
+            // hybrid entry so we force a refresh while still coalescing concurrent callers.
+            if (cachedHybrid !== null && !isHybridVersionCompatible) {
+              this.#hybridTools.delete(cacheKey);
+            }
             const [initialCatalog, hybrid] = await Promise.all([
               this.#ensureCatalog(conn),
               this.#ensureHybridTools(conn),
@@ -2367,13 +2479,20 @@ export class SemanticMcpGateway {
               catalog.catalogVersion !== null &&
               hybrid.catalogVersion !== catalog.catalogVersion
             ) {
-              catalog = await this.#ensureCatalog(conn, true);
+              if (
+                this.#catalogs.get(cacheKey)?.catalogVersion ===
+                catalog.catalogVersion
+              ) {
+                this.#catalogs.delete(cacheKey);
+              }
+              catalog = await this.#ensureCatalog(conn);
               this.#requireValidSessionForUpstream(session, activeTurnId);
             }
             return { catalog, rawTools: hybrid.rawTools };
           }
 
           let observedHeaderVersion: string | null = null;
+          const catalogEpochBefore = this.#catalogEpoch.get(conn.id) ?? 0;
           const [initialCatalog, hybridResp] = await Promise.all([
             this.#ensureCatalog(conn),
             client.callMcp<{
@@ -2408,27 +2527,82 @@ export class SemanticMcpGateway {
             );
           }
 
-          let catalog = initialCatalog;
-          // Never compare scoped `oe_run_` (session.upstreamClient) catalog versions against
-          // the member's shared catalog: principal-scoped versions legitimately differ.
-          if (!session.upstreamClient) {
-            const upstreamVersion =
-              observedHeaderVersion ??
-              this.#extractObservedCatalogVersion(undefined, hybridResp?.result);
-            if (
-              upstreamVersion &&
-              catalog.catalogVersion !== null &&
-              upstreamVersion !== catalog.catalogVersion
-            ) {
-              catalog = await this.#ensureCatalog(conn, true);
-              this.#requireValidSessionForUpstream(session, activeTurnId);
-            }
-          }
-
           const rawTools = Array.isArray(hybridResp?.result?.tools)
             ? hybridResp.result.tools
             : [];
+          let catalog = initialCatalog;
+          const upstreamVersion =
+            observedHeaderVersion ??
+            this.#extractObservedCatalogVersion(undefined, hybridResp?.result);
+          if (session.upstreamClient) {
+            // Track run-principal catalog versions independently so run-only devices still
+            // refresh when the run principal's catalog drifts, without wiping on steady-state
+            // member-vs-run version differences.
+            const runVersionState = this.#observeRunPrincipalCatalogVersion(
+              conn,
+              session,
+              upstreamVersion,
+            );
+            if (runVersionState === "drifted") {
+              catalog = await this.#ensureCatalog(conn);
+              this.#requireValidSessionForUpstream(session, activeTurnId);
+            } else if (
+              (this.#catalogEpoch.get(conn.id) ?? 0) !== catalogEpochBefore
+            ) {
+              catalog = await this.#ensureCatalog(conn);
+              this.#requireValidSessionForUpstream(session, activeTurnId);
+            } else if (
+              runVersionState === "initialized" &&
+              cachedCatalog !== null &&
+              initialCatalog === cachedCatalog &&
+              this.#hasUncatalogedPermittedTool(catalog, rawTools, session)
+            ) {
+              this.invalidateCatalog(conn.id);
+              if (upstreamVersion) {
+                this.#runPrincipalCatalogVersions.set(
+                  this.#runPrincipalKey(conn, session),
+                  upstreamVersion,
+                );
+              }
+              catalog = await this.#ensureCatalog(conn);
+              this.#requireValidSessionForUpstream(session, activeTurnId);
+            }
+          } else if (
+            upstreamVersion &&
+            catalog.catalogVersion !== null &&
+            upstreamVersion !== catalog.catalogVersion
+          ) {
+            if (
+              this.#catalogs.get(cacheKey)?.catalogVersion ===
+              catalog.catalogVersion
+            ) {
+              this.#catalogs.delete(cacheKey);
+            }
+            catalog = await this.#ensureCatalog(conn);
+            this.#requireValidSessionForUpstream(session, activeTurnId);
+          } else if (
+            (this.#catalogEpoch.get(conn.id) ?? 0) !== catalogEpochBefore
+          ) {
+            catalog = await this.#ensureCatalog(conn);
+            this.#requireValidSessionForUpstream(session, activeTurnId);
+          }
+
           return { catalog, rawTools };
+        };
+
+        const fetchUpstream = async (): Promise<{
+          readonly catalog: ConnectionCatalog;
+          readonly rawTools: readonly Record<string, unknown>[];
+        }> => {
+          try {
+            return await fetchUpstreamOnce();
+          } catch (err) {
+            if (this.#isConnectionAbortRetryable(err, conn)) {
+              this.#requireValidSessionForUpstream(session, activeTurnId);
+              return await fetchUpstreamOnce();
+            }
+            throw err;
+          }
         };
 
         const effectiveTimeoutMs =
@@ -3148,26 +3322,36 @@ export class SemanticMcpGateway {
       activeTurnId,
     );
 
-    const catalog = await this.#ensureCatalog(conn);
+    let catalog: ConnectionCatalog;
+    try {
+      catalog = await this.#ensureCatalog(conn);
+    } catch (err) {
+      if (this.#isConnectionAbortRetryable(err, conn)) {
+        this.#requireValidSessionForUpstream(session, activeTurnId);
+        catalog = await this.#ensureCatalog(conn);
+      } else {
+        throw err;
+      }
+    }
     this.#requireValidSessionForUpstream(session, activeTurnId);
 
     const observeResponseCatalog = async (
       headers?: Headers,
       rpcResult?: unknown,
     ): Promise<void> => {
-      if (session.upstreamClient) {
-        // Agent-scoped `oe_run_` principals can report a distinct catalogVersion
-        // from the member's shared catalog; never wipe the shared cache on it.
-        return;
-      }
-      if (
-        this.#observeCatalogVersion(
-          conn.id,
-          catalog.catalogVersion,
-          headers,
-          rpcResult,
-        )
-      ) {
+      const drifted = session.upstreamClient
+        ? this.#observeRunPrincipalCatalogVersion(
+            conn,
+            session,
+            this.#extractObservedCatalogVersion(headers, rpcResult),
+          ) === "drifted"
+        : this.#observeCatalogVersion(
+            conn.id,
+            catalog.catalogVersion,
+            headers,
+            rpcResult,
+          );
+      if (drifted) {
         const latestConn = this.#registry.getConnection(conn.id);
         if (
           latestConn &&
@@ -3175,7 +3359,7 @@ export class SemanticMcpGateway {
           latestConn.memberId === session.memberId &&
           latestConn.generation === session.generation
         ) {
-          await this.#ensureCatalog(latestConn, true).catch(() => {});
+          await this.#ensureCatalog(latestConn).catch(() => {});
         }
       }
     };
