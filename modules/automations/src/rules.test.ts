@@ -39,6 +39,7 @@ import {
   buildAutomationExecutionCall,
   buildCatalog,
   checkAutomation,
+  filterPublishedAutomations,
   mapInput,
   matches,
   parseExternalToolAction,
@@ -1686,3 +1687,48 @@ test(
     }
   },
 );
+
+const publishedRules = [
+  { id: "a", name: "Route new deals", enabled: true, event: "crm.deal.changed", action: "projects.task.create" },
+  { id: "b", name: "Notify support", enabled: false, event: "support.ticket.changed", action: "messaging.message.send" },
+  { id: "c", name: "Follow up", enabled: true, event: "support.ticket.created", action: "projects.task.create" },
+];
+
+test("published automation filters match name, event and action ignoring case and padding", () => {
+  for (const [query, ids] of [
+    ["   ", ["a", "b", "c"]],
+    ["  New DEALS ", ["a"]],
+    ["SUPPORT.TICKET", ["b", "c"]],
+    ["projects.task", ["a", "c"]],
+    ["no match", []],
+  ] as const) {
+    const { visible } = filterPublishedAutomations(publishedRules, query, "all");
+    assert.deepEqual(visible.map((rule) => rule.id), ids);
+  }
+});
+
+test("status counts reflect the search and are independent of the active status", () => {
+  for (const status of ["all", "enabled", "disabled"] as const) {
+    const { visible, counts } = filterPublishedAutomations(publishedRules, "support", status);
+    assert.deepEqual(counts, { all: 2, enabled: 1, disabled: 1 });
+    assert.equal(visible.length, counts[status]);
+    const expected = { all: ["b", "c"], enabled: ["c"], disabled: ["b"] };
+    assert.deepEqual(visible.map((rule) => rule.id), expected[status]);
+  }
+});
+
+test("an empty filter result keeps alternative counts and leaves the published revision intact", () => {
+  const rules = Object.freeze(publishedRules.map((rule) => Object.freeze({ ...rule })));
+  assert.deepEqual(filterPublishedAutomations(rules, "projects.task", "disabled"), {
+    visible: [],
+    counts: { all: 2, enabled: 2, disabled: 0 },
+  });
+  assert.deepEqual(filterPublishedAutomations(rules, "", "all"), {
+    visible: publishedRules,
+    counts: { all: 3, enabled: 2, disabled: 1 },
+  });
+  assert.deepEqual(filterPublishedAutomations([], "", "all"), {
+    visible: [],
+    counts: { all: 0, enabled: 0, disabled: 0 },
+  });
+});

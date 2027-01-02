@@ -484,3 +484,30 @@ export function canonical(value: unknown): string {
       .join(",")}}`;
   return JSON.stringify(value) ?? "null";
 }
+
+export type AutomationStatusFilter = "all" | "enabled" | "disabled";
+
+/** Each status count describes the results of switching to it with the current search. */
+export function filterPublishedAutomations<
+  T extends Pick<AutomationDraft, "name" | "event" | "action" | "enabled">,
+>(
+  rules: readonly T[],
+  query: string,
+  status: AutomationStatusFilter,
+) {
+  const needle = query.trim().toLowerCase();
+  const counts = { all: 0, enabled: 0, disabled: 0 };
+  const visible = rules.filter((rule) => {
+    if (
+      needle &&
+      !rule.name.toLowerCase().includes(needle) &&
+      !rule.event.toLowerCase().includes(needle) &&
+      !rule.action.toLowerCase().includes(needle)
+    ) return false;
+    const ruleStatus = rule.enabled ? "enabled" : "disabled";
+    counts.all++;
+    counts[ruleStatus]++;
+    return status === "all" || status === ruleStatus;
+  });
+  return { visible, counts };
+}

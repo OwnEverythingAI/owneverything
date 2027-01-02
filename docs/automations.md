@@ -28,11 +28,13 @@ scheduling or templating; anything more is a [plugin](plugins.md).
 
 The Automations app at `/automations` builds this from pickers; you do not
 write JSON by hand. The event and the action are chosen from searchable lists:
-type part of a name, such as `ticket`. Its sidebar has three views:
+type part of a name, such as `ticket`. The sidebar includes these views.
 
 - **Published automations** lists the rules in the current revision: the event
   and action, the responsible member, runs and failures in this revision, and
-  whether the rule is enabled. Members who can publish open a rule to edit it,
+  whether the rule is enabled. Search by rule name, event or action. The **All**,
+  **Enabled** and **Disabled** counts reflect your search. Filtering changes only
+  the list you see. Members who can publish open a rule to edit it,
   enable or disable it from its row, and add one with **New automation**.
   Other members open a rule to read its conditions, input and last error.
 - **Run log** shows the 50 most recent runs with their outcome, attempts and
