@@ -1,6 +1,6 @@
-# OwnEverything Desktop Release & Code Signing Runbook
+# OwnEverything Release & Code Signing Runbook
 
-This guide describes how tagged releases (`vX.Y.Z` or `vX.Y.Z-rc.N`) build, sign, notarize, and publish OwnEverything Desktop installers and auto-updater artifacts through `.github/workflows/release.yml`.
+This guide describes how tagged releases (`vX.Y.Z` or `vX.Y.Z-rc.N`) build, sign, notarize, and publish OwnEverything desktop installers and auto-updater artifacts through `.github/workflows/release.yml`.
 
 ## Overview
 

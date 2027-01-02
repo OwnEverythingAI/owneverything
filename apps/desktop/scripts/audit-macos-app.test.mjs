@@ -38,7 +38,7 @@ test("parseOtoolMinosAndRpaths extracts LC_BUILD_VERSION, LC_VERSION_MIN_MACOSX,
 
 test("parseCodesignInfo parses Developer ID, Hardened Runtime, TeamIdentifier, and Timestamp", () => {
   const signedSample = [
-    "Executable=/tmp/OwnEverything Desktop.app/Contents/MacOS/owneverything-desktop",
+    "Executable=/tmp/OwnEverything.app/Contents/MacOS/owneverything-desktop",
     "Identifier=com.owneverything.desktop",
     "CodeDirectory v=20500 size=1234 flags=0x10000(runtime) hashes=12+3 location=embedded",
     "Authority=Developer ID Application: Example Corp (ABCDE12345)",

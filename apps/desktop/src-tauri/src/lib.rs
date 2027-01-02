@@ -340,7 +340,7 @@ impl fmt::Display for InstanceLockError {
             Self::AlreadyRunning(path) => {
                 write!(
                     f,
-                    "OwnEverything Desktop is already running (lock held at '{}')",
+                    "OwnEverything is already running (lock held at '{}')",
                     path.display()
                 )
             }
@@ -4518,7 +4518,7 @@ async fn desktop_reset_secret_storage_recovery<R: tauri::Runtime>(
 
     let relaunch_required = !store_available;
     let message = if relaunch_required {
-        "Cleared the saved secret storage backend pin. Relaunch OwnEverything Desktop to start fresh on this build's secret store (existing paired workspace tokens and BYOK keys will need to be re-entered or re-imported).".to_string()
+        "Cleared the saved secret storage backend pin. Relaunch OwnEverything to start fresh on this build's secret store (existing paired workspace tokens and BYOK keys will need to be re-entered or re-imported).".to_string()
     } else if cluster_initialized && !has_local_secrets(state.token_store.as_ref()) {
         format!(
             "Cleared the saved secret storage backend pin. Your existing PostgreSQL database at '{}' still requires its original local keys; import legacy Keychain secrets or archive/move that data directory before re-initializing Local Mode.",
@@ -4866,7 +4866,7 @@ fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) -> Option<TrayMenuHand
         .build(app)
         .ok()?;
     let sep2 = PredefinedMenuItem::separator(app).ok()?;
-    let quit_item = MenuItemBuilder::with_id("quit", "Quit OwnEverything Desktop")
+    let quit_item = MenuItemBuilder::with_id("quit", "Quit OwnEverything")
         .build(app)
         .ok()?;
     let menu = MenuBuilder::new(app)
@@ -4883,7 +4883,7 @@ fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) -> Option<TrayMenuHand
         .ok()?;
 
     let mut builder = TrayIconBuilder::with_id("oe-desktop-tray")
-        .tooltip("OwnEverything Desktop")
+        .tooltip("OwnEverything")
         .menu(&menu)
         .on_menu_event(move |app_handle, event| {
             if state.shutting_down.load(Ordering::SeqCst) {
@@ -5222,7 +5222,7 @@ pub fn run() {
         let (data_dir, cleanup_data_dir) = match resolve_smoke_data_dir() {
             Ok(res) => res,
             Err(err) => {
-                eprintln!("OwnEverything Desktop smoke check failed: {err}");
+                eprintln!("OwnEverything smoke check failed: {err}");
                 std::process::exit(1);
             }
         };
@@ -5295,7 +5295,7 @@ pub fn run() {
                 std::process::exit(0);
             }
             Err(err) => {
-                eprintln!("OwnEverything Desktop smoke check failed: {err}");
+                eprintln!("OwnEverything smoke check failed: {err}");
                 std::process::exit(1);
             }
         }
@@ -5320,7 +5320,7 @@ pub fn run() {
                 Ok(Some(cfg)) => (cfg, None),
                 Ok(None) => (DesktopConfig::default(), None),
                 Err(err) => {
-                    eprintln!("OwnEverything Desktop: {err}");
+                    eprintln!("OwnEverything: {err}");
                     (DesktopConfig::default(), Some(err))
                 }
             };
@@ -5336,7 +5336,7 @@ pub fn run() {
                 Ok(guard) => guard,
                 Err(InstanceLockError::AlreadyRunning(path)) => {
                     eprintln!(
-                        "OwnEverything Desktop is already running (lock held at '{}'); exiting duplicate launch.",
+                        "OwnEverything is already running (lock held at '{}'); exiting duplicate launch.",
                         path.display()
                     );
                     std::process::exit(0);
@@ -5372,7 +5372,7 @@ pub fn run() {
                         }
                         Err(err) => {
                             eprintln!(
-                                "OwnEverything Desktop: failed to persist secret storage backend pin (preserving any migrated source vault): {err}"
+                                "OwnEverything: failed to persist secret storage backend pin (preserving any migrated source vault): {err}"
                             );
                         }
                     }
@@ -5657,7 +5657,7 @@ pub fn run() {
             desktop_install_update,
         ])
         .build(desktop_context())
-        .expect("error while building OwnEverything Desktop");
+        .expect("error while building OwnEverything");
 
     app.run(|app_handle, event| {
         if !matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {

@@ -139,6 +139,7 @@ test("generateLatestManifestAndChecksums cryptographically verifies minisign .si
     });
 
     assert.equal(manifest.version, "0.9.1");
+    assert.equal(manifest.notes, "OwnEverything v0.9.1");
     assert.deepEqual(Object.keys(manifest.platforms).sort(), [
       "darwin-aarch64",
       "darwin-x86_64",

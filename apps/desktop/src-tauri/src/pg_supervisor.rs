@@ -416,7 +416,7 @@ pub(crate) fn pg_command(program: &Path) -> Command {
 }
 
 pub fn build_postgresql_auto_conf(_run_dir: &Path) -> String {
-    "# Managed by OwnEverything Desktop\n\
+    "# Managed by OwnEverything\n\
      listen_addresses = '127.0.0.1'\n\
      max_connections = 30\n\
      shared_buffers = '64MB'\n\
@@ -428,7 +428,7 @@ pub fn build_postgresql_auto_conf(_run_dir: &Path) -> String {
 }
 
 pub fn build_pg_hba_conf() -> &'static str {
-    "# Managed by OwnEverything Desktop — local scram-sha-256 only\n\
+    "# Managed by OwnEverything — local scram-sha-256 only\n\
      local   all   all                 scram-sha-256\n\
      host    all   all   127.0.0.1/32  scram-sha-256\n"
 }

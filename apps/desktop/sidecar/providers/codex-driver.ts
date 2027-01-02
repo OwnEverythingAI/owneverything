@@ -1715,7 +1715,7 @@ export class CodexDriver implements ProviderDriver {
         await sendDiscoveryRpc("initialize", {
           clientInfo: {
             name: "owneverything-desktop",
-            title: "OwnEverything Desktop",
+            title: "OwnEverything",
             version: "0.10.2",
           },
           capabilities: { experimentalApi: true },
@@ -3216,7 +3216,7 @@ export class CodexDriver implements ProviderDriver {
           {
             clientInfo: {
               name: "owneverything-desktop",
-              title: "OwnEverything Desktop",
+              title: "OwnEverything",
               version: "0.10.2",
             },
             capabilities: { experimentalApi: true },

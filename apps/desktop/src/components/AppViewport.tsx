@@ -283,7 +283,7 @@ export function AppViewport({
                     "Could not complete workspace sign-in. Retry sign-in or paste a Personal AI token.")
                   : oauthFlow.status === "exchanging"
                     ? "Finishing OAuth token exchange and opening your workspace…"
-                    : "Your browser should open to finish signing in. Once you approve access, OwnEverything Desktop will sign in automatically."}
+                    : "Your browser should open to finish signing in. Once you approve access, OwnEverything will sign in automatically."}
               </p>
 
               {copyError && (

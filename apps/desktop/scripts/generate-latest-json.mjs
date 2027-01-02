@@ -188,7 +188,7 @@ export async function generateLatestManifestAndChecksums({
 
   const manifest = {
     version,
-    notes: notes || `OwnEverything Desktop ${tag}`,
+    notes: notes || `OwnEverything ${tag}`,
     pub_date: pubDate,
     platforms,
   };

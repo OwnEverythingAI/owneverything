@@ -538,7 +538,7 @@ fn ensure_owner_only_dir(dir: &Path) -> Result<(), String> {
     }
     if meta.mode() & 0o077 != 0 {
         eprintln!(
-            "OwnEverything Desktop: tightening loose permissions on secret vault directory '{}'",
+            "OwnEverything: tightening loose permissions on secret vault directory '{}'",
             dir.display()
         );
         let rc = unsafe { libc::fchmod(dir_file.as_raw_fd(), 0o700) };
@@ -681,7 +681,7 @@ impl FileVaultBackend {
         }
         if meta.mode() & 0o077 != 0 {
             eprintln!(
-                "OwnEverything Desktop: tightening loose permissions on local secret vault '{}'",
+                "OwnEverything: tightening loose permissions on local secret vault '{}'",
                 self.vault_path.display()
             );
             let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
@@ -1914,7 +1914,7 @@ pub fn finalize_file_vault_migration_cleanup(source_path: &Path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
             eprintln!(
-                "OwnEverything Desktop: unable to remove migrated local secret file '{}': {err}",
+                "OwnEverything: unable to remove migrated local secret file '{}': {err}",
                 source_path.display()
             );
         }

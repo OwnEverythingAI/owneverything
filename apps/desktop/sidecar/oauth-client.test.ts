@@ -117,7 +117,7 @@ describe("prepareOAuthPairing", () => {
         res.end(
           JSON.stringify({
             client_id: "client_abc123",
-            client_name: "OwnEverything Desktop",
+            client_name: "OwnEverything",
             redirect_uris: captured.registerBody["redirect_uris"],
             token_endpoint_auth_method: "none",
           }),
@@ -172,7 +172,7 @@ describe("prepareOAuthPairing", () => {
 
       assert.equal(captured.registerContentType, "application/json");
       assert.deepEqual(captured.registerBody, {
-        client_name: "OwnEverything Desktop",
+        client_name: "OwnEverything",
         redirect_uris: [redirectUri],
         token_endpoint_auth_method: "none",
       });
@@ -185,7 +185,7 @@ describe("prepareOAuthPairing", () => {
 
       assert.deepEqual(result, {
         clientId: "client_abc123",
-        clientName: "OwnEverything Desktop",
+        clientName: "OwnEverything",
         codeChallenge: expectedChallenge,
         consoleOrigin: "https://console.example.com",
         oidcOrigin: "https://idp.example.com",
@@ -236,7 +236,7 @@ describe("prepareOAuthPairing", () => {
       });
 
       assert.equal(result.clientId, "client_ssr_1");
-      assert.equal(result.clientName, "OwnEverything Desktop");
+      assert.equal(result.clientName, "OwnEverything");
       assert.equal(result.consoleOrigin, "https://console-ssr.example.com");
       assert.equal(
         result.oidcOrigin,
@@ -357,7 +357,7 @@ describe("prepareOAuthPairing", () => {
     const srv = await startTestServer((req, res) => {
       if (req.url === "/api/mcp/oauth/register") {
         res.writeHead(201, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ client_name: "OwnEverything Desktop" }));
+        res.end(JSON.stringify({ client_name: "OwnEverything" }));
         return;
       }
       res.writeHead(404);
@@ -552,7 +552,7 @@ describe("Sidecar NDJSON RPC oauth_prepare_pairing & oauth_exchange_code", () =>
         res.end(
           JSON.stringify({
             client_id: "rpc_client_1",
-            client_name: "OwnEverything Desktop",
+            client_name: "OwnEverything",
           }),
         );
         return;
@@ -678,7 +678,7 @@ describe("exchangeOAuthCode desktop handoff challenge & fetchDesktopEnabledApps"
         res.end(
           JSON.stringify({
             client_id: "client_cap",
-            client_name: "OwnEverything Desktop",
+            client_name: "OwnEverything",
           }),
         );
         return;

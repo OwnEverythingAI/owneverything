@@ -635,7 +635,7 @@ function printHelp() {
     [
       "Usage: node apps/desktop/scripts/fetch-postgres-17.mjs [options]",
       "",
-      "Fetch and verify embedded PostgreSQL 17 binaries for OwnEverything Desktop.",
+      "Fetch and verify embedded PostgreSQL 17 binaries for OwnEverything.",
       "",
       "Options:",
       "  --target <triple>       Target triple (default: auto-detected host)",

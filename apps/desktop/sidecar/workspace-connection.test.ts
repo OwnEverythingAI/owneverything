@@ -236,7 +236,7 @@ describe("WorkspaceConnectionRegistry", () => {
               result: {
                 id: "tok-local-1",
                 userId: "user-local-owner",
-                name: "OwnEverything Desktop",
+                name: "OwnEverything",
                 secret: issuedSecret,
               },
             }),

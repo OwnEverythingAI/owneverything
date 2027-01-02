@@ -546,7 +546,7 @@ function renderConsentHtml(input: {
       <li>Grants operational reads, writes, external actions, agent triggers, and approval management allowed by your current role.</li>
       ${
         requestsDesktopSession
-          ? "<li><strong>Desktop WebView session:</strong> Also signs the embedded OwnEverything Desktop app in as your member account (with full browser workspace access, including workspace administration if you are an owner).</li>"
+          ? "<li><strong>Desktop WebView session:</strong> Also signs the embedded OwnEverything app in as your member account (with full browser workspace access, including workspace administration if you are an owner).</li>"
           : "<li>Workspace security administration (team roles, vault secrets, credentials, budgets, and app installs) remains browser- or CLI-only.</li>"
       }
       <li>Every MCP call is audited as your member account via this Personal AI Connection, which you can revoke any time in Agents → Connect your AI.</li>
