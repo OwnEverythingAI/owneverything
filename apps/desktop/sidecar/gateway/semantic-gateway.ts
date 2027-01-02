@@ -121,6 +121,7 @@ const ALWAYS_BLOCKED_PREFIXES = [
 const MODULE_OR_TYPE_RE = /^[a-z][a-z0-9-]{0,79}$/;
 const RECORD_ID_RE = /^[^\s\u0000-\u001f\u007f]+$/;
 
+const DEFAULT_CATALOG_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_HYBRID_TOOLS_CACHE_TTL_MS = 60_000;
 const DEFAULT_HYBRID_TOOLS_MAX_STALE_AGE_MS = 10 * 60_000;
 const DEFAULT_UPSTREAM_CATALOG_FETCH_TIMEOUT_MS = 30_000;
@@ -140,6 +141,7 @@ interface ConnectionCatalog {
   readonly catalogVersion: string | null;
   readonly byName: ReadonlyMap<string, CatalogActionMeta>;
   readonly entries: readonly CatalogActionMeta[];
+  readonly fetchedAtMs: number;
 }
 
 interface CachedHybridTools {
@@ -235,6 +237,8 @@ export interface SemanticMcpGatewayOptions {
   readonly maxBodyBytes?: number | undefined;
   readonly externalReadPolicy?: ExternalReadPolicy | undefined;
   readonly hooks?: SemanticMcpGatewayHooks | undefined;
+  /** Cache TTL in ms for workspace full catalog (`tools=all`) results (default 5 minutes). */
+  readonly catalogCacheTtlMs?: number | undefined;
   /** Cache TTL in ms for workspace hybrid `tools/list` results (default 60s). */
   readonly hybridToolsCacheTtlMs?: number | undefined;
   /**
@@ -750,6 +754,7 @@ export class SemanticMcpGateway {
   readonly #maxBodyBytes: number;
   readonly #externalReadPolicy: ExternalReadPolicy;
   readonly #hooks: SemanticMcpGatewayHooks;
+  readonly #catalogCacheTtlMs: number;
   readonly #hybridToolsCacheTtlMs: number;
   readonly #hybridToolsMaxStaleAgeMs: number;
   readonly #toolsListUpstreamTimeoutMs: number | null;
@@ -803,6 +808,8 @@ export class SemanticMcpGateway {
     this.#maxBodyBytes = options.maxBodyBytes ?? 2 * 1024 * 1024;
     this.#externalReadPolicy = options.externalReadPolicy ?? "external_effect";
     this.#hooks = options.hooks ?? {};
+    this.#catalogCacheTtlMs =
+      options.catalogCacheTtlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS;
     this.#hybridToolsCacheTtlMs =
       options.hybridToolsCacheTtlMs ?? DEFAULT_HYBRID_TOOLS_CACHE_TTL_MS;
     this.#hybridToolsMaxStaleAgeMs =
@@ -1299,6 +1306,11 @@ export class SemanticMcpGateway {
         this.#hybridTools.delete(key);
       }
     }
+    this.#clearRunPrincipalCatalogVersions(workspaceConnectionId);
+  }
+
+  #clearRunPrincipalCatalogVersions(workspaceConnectionId: string): void {
+    const prefix = `${workspaceConnectionId}:`;
     for (const key of Array.from(this.#runPrincipalCatalogVersions.keys())) {
       if (key.startsWith(prefix)) {
         this.#runPrincipalCatalogVersions.delete(key);
@@ -1317,50 +1329,18 @@ export class SemanticMcpGateway {
     conn: WorkspaceConnectionRecord,
     session: ActiveSessionState,
     observed: string | null,
-  ): "drifted" | "initialized" | "unchanged" {
-    if (!observed) return "unchanged";
+  ): boolean {
+    if (!observed) return false;
     const runKey = this.#runPrincipalKey(conn, session);
     const prev = this.#runPrincipalCatalogVersions.get(runKey);
     if (prev === undefined) {
       this.#runPrincipalCatalogVersions.set(runKey, observed);
-      return "initialized";
+      return false;
     }
     if (prev !== observed) {
       this.invalidateCatalog(conn.id);
       this.#runPrincipalCatalogVersions.set(runKey, observed);
-      return "drifted";
-    }
-    return "unchanged";
-  }
-
-  #hasUncatalogedPermittedTool(
-    catalog: ConnectionCatalog,
-    rawTools: readonly Record<string, unknown>[],
-    session: ActiveSessionState,
-  ): boolean {
-    for (const tool of rawTools) {
-      if (!tool || typeof tool !== "object") continue;
-      const name = typeof tool["name"] === "string" ? tool["name"] : "";
-      if (!name || HYBRID_META_TOOLS.has(name)) continue;
-      const metaAction = (
-        tool["_meta"] as Record<string, unknown> | undefined
-      )?.["owneverything/action"] as Record<string, unknown> | undefined;
-      const canonicalCandidate =
-        typeof metaAction?.["canonicalName"] === "string"
-          ? metaAction["canonicalName"]
-          : name;
-      if (
-        evaluateHardBlock(
-          canonicalCandidate,
-          session.principalKind,
-          session.triggerKind,
-        ).blocked
-      ) {
-        continue;
-      }
-      if (!this.#lookupCatalogAction(catalog, canonicalCandidate)) {
-        return true;
-      }
+      return true;
     }
     return false;
   }
@@ -2010,7 +1990,13 @@ export class SemanticMcpGateway {
     const key = `${conn.id}:${conn.generation}`;
     if (!forceRefresh) {
       const cached = this.#catalogs.get(key);
-      if (cached) return cached;
+      if (
+        cached &&
+        (this.#catalogCacheTtlMs <= 0 ||
+          Date.now() - cached.fetchedAtMs < this.#catalogCacheTtlMs)
+      ) {
+        return cached;
+      }
       const inflight = this.#pendingCatalogFetches.get(key);
       if (inflight) return inflight;
     }
@@ -2160,12 +2146,17 @@ export class SemanticMcpGateway {
         catalogVersion,
         byName,
         entries,
+        fetchedAtMs: Date.now(),
       };
       if (
         !this.#closed &&
         (this.#catalogEpoch.get(conn.id) ?? 0) === fetchEpoch
       ) {
+        const previous = this.#catalogs.get(key);
         this.#catalogs.set(key, catalog);
+        if (previous && previous.catalogVersion !== catalog.catalogVersion) {
+          this.#clearRunPrincipalCatalogVersions(conn.id);
+        }
       }
       return catalog;
     })();
@@ -2441,8 +2432,14 @@ export class SemanticMcpGateway {
           cachedCatalog.catalogVersion === null ||
           cachedHybrid.catalogVersion === cachedCatalog.catalogVersion);
 
+      const isCatalogFresh =
+        cachedCatalog !== null &&
+        (this.#catalogCacheTtlMs <= 0 ||
+          Date.now() - cachedCatalog.fetchedAtMs < this.#catalogCacheTtlMs);
+
       if (
         isHybridVersionCompatible &&
+        isCatalogFresh &&
         Date.now() - cachedHybrid.fetchedAtMs < this.#hybridToolsCacheTtlMs
       ) {
         filteredTools.push(
@@ -2538,32 +2535,14 @@ export class SemanticMcpGateway {
             // Track run-principal catalog versions independently so run-only devices still
             // refresh when the run principal's catalog drifts, without wiping on steady-state
             // member-vs-run version differences.
-            const runVersionState = this.#observeRunPrincipalCatalogVersion(
-              conn,
-              session,
-              upstreamVersion,
-            );
-            if (runVersionState === "drifted") {
-              catalog = await this.#ensureCatalog(conn);
-              this.#requireValidSessionForUpstream(session, activeTurnId);
-            } else if (
+            if (
+              this.#observeRunPrincipalCatalogVersion(
+                conn,
+                session,
+                upstreamVersion,
+              ) ||
               (this.#catalogEpoch.get(conn.id) ?? 0) !== catalogEpochBefore
             ) {
-              catalog = await this.#ensureCatalog(conn);
-              this.#requireValidSessionForUpstream(session, activeTurnId);
-            } else if (
-              runVersionState === "initialized" &&
-              cachedCatalog !== null &&
-              initialCatalog === cachedCatalog &&
-              this.#hasUncatalogedPermittedTool(catalog, rawTools, session)
-            ) {
-              this.invalidateCatalog(conn.id);
-              if (upstreamVersion) {
-                this.#runPrincipalCatalogVersions.set(
-                  this.#runPrincipalKey(conn, session),
-                  upstreamVersion,
-                );
-              }
               catalog = await this.#ensureCatalog(conn);
               this.#requireValidSessionForUpstream(session, activeTurnId);
             }
@@ -3344,7 +3323,7 @@ export class SemanticMcpGateway {
             conn,
             session,
             this.#extractObservedCatalogVersion(headers, rpcResult),
-          ) === "drifted"
+          )
         : this.#observeCatalogVersion(
             conn.id,
             catalog.catalogVersion,

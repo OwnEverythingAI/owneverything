@@ -4252,6 +4252,8 @@ describe("SemanticMcpGateway", () => {
     let memberVersion = "member-v1";
     let runVersion = "run-v1";
     let includeProjectsTool = false;
+    let includeIndirectReportAction = false;
+    let includeRunOnlyDirectTool = false;
     let allFetchCount = 0;
     let hybridFetchCount = 0;
     const sockets = new Set<import("node:net").Socket>();
@@ -4306,12 +4308,14 @@ describe("SemanticMcpGateway", () => {
             else hybridFetchCount += 1;
           }
           const snapIncludeProjects = includeProjectsTool;
+          const snapIncludeIndirectReport = includeIndirectReportAction;
+          const snapIncludeRunOnlyDirect = includeRunOnlyDirectTool;
           const snapVersion = version;
           if (delayMs > 0) {
             await new Promise((r) => setTimeout(r, delayMs));
           }
 
-          const tools = [
+          const directTools = [
             {
               name: "crm_deal_search",
               description: "Search deals",
@@ -4346,6 +4350,49 @@ describe("SemanticMcpGateway", () => {
               : []),
           ];
 
+          const allTools = [
+            ...directTools,
+            ...(snapIncludeIndirectReport
+              ? [
+                  {
+                    name: "reports_thing_get",
+                    description: "Get report thing",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "reports.thing.get",
+                        riskTier: "read",
+                        mutation: false,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ];
+
+          const hybridDirectTools =
+            isRunToken && snapIncludeRunOnlyDirect
+              ? [
+                  ...directTools,
+                  {
+                    name: "x_y_get",
+                    description: "Run-only direct tool",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "x.y.get",
+                        riskTier: "read",
+                        mutation: false,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ]
+              : directTools;
+
           res.writeHead(200, {
             "Content-Type": "application/json",
             "X-OwnEverything-Catalog-Version": snapVersion,
@@ -4357,14 +4404,14 @@ describe("SemanticMcpGateway", () => {
               result: {
                 tools:
                   mode === "all"
-                    ? tools
+                    ? allTools
                     : [
                         {
                           name: "actions_search",
                           description: "Search actions",
                           inputSchema: { type: "object", properties: {} },
                         },
-                        ...tools,
+                        ...hybridDirectTools,
                       ],
                 _meta: { "owneverything/catalogVersion": snapVersion },
               },
@@ -4389,6 +4436,7 @@ describe("SemanticMcpGateway", () => {
     const gateway = new SemanticMcpGateway({
       registry,
       store,
+      catalogCacheTtlMs: 250,
       hybridToolsCacheTtlMs: 30,
       hooks: {
         onDiagnostic: (msg) => diagnostics.push(msg),
@@ -4618,14 +4666,15 @@ describe("SemanticMcpGateway", () => {
       assert.equal(newToolCallJson.error, undefined);
       assert.notEqual(newToolCallJson.result?.isError, true);
 
-      // A brand-new agent (agent-b) running when cached catalog is stale still refreshes when seeing an uncataloged tool
+      // 4. Two alternating run agents with a direct tool the member lacks must not refetch or wipe shared cache within the TTL
       includeProjectsTool = false;
+      includeIndirectReportAction = false;
+      includeRunOnlyDirectTool = true;
       memberVersion = "member-v3";
       runVersion = "run-v3";
+      gateway.invalidateCatalog(conn.id);
       await gateway.prewarmCatalog(conn.id);
-      includeProjectsTool = true;
-      memberVersion = "member-v4";
-      runVersion = "run-v4";
+
       const runSessionB = gateway.issueSession({
         threadId,
         turnId,
@@ -4646,25 +4695,93 @@ describe("SemanticMcpGateway", () => {
           token: "oe_run_agent_b",
         }),
       });
-      const runBRes = await fetch(runSessionB.url, {
+      const allBeforeAlternating = allFetchCount;
+      const hybridBeforeAlternating = hybridFetchCount;
+      for (let i = 0; i < 4; i++) {
+        await fetch(runSessionA.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${runSessionA.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `alt-a-${i}`,
+            method: "tools/list",
+            params: {},
+          }),
+        });
+        await fetch(runSessionB.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${runSessionB.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `alt-b-${i}`,
+            method: "tools/list",
+            params: {},
+          }),
+        });
+      }
+      assert.equal(allFetchCount, allBeforeAlternating);
+      assert.equal(hybridFetchCount, hybridBeforeAlternating);
+
+      // 5. After catalogCacheTtlMs expires, a first-run agent can call a newly added indirect action not listed in tools/list
+      includeRunOnlyDirectTool = false;
+      includeIndirectReportAction = true;
+      memberVersion = "member-v4";
+      runVersion = "run-v4";
+      await new Promise((r) => setTimeout(r, 280));
+
+      const runSessionC = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        actorKind: "agent",
+        agentId: "agent-c",
+        upstreamClient: new WorkspaceClient({
+          workspaceId: conn.id,
+          baseUrl,
+          token: "oe_run_agent_c",
+        }),
+      });
+      const indirectRes = await fetch(runSessionC.url, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${runSessionB.token}`,
+          Authorization: `Bearer ${runSessionC.token}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
-          id: "run-b-first",
-          method: "tools/list",
-          params: {},
+          id: "run-c-indirect",
+          method: "tools/call",
+          params: {
+            name: "actions_read",
+            arguments: { action: "reports.thing.get", input: {} },
+          },
         }),
       });
-      const runBTools = (
-        (await runBRes.json()) as {
-          result: { tools: Array<{ name: string }> };
-        }
-      ).result.tools.map((t) => t.name);
-      assert.ok(runBTools.includes("projects_task_search"));
+      const indirectJson = (await indirectRes.json()) as {
+        result?: { isError?: boolean; content?: Array<{ text: string }> };
+        error?: { message: string };
+      };
+      assert.equal(indirectJson.error, undefined);
+      assert.notEqual(
+        indirectJson.result?.isError,
+        true,
+        `Expected new indirect action to succeed after catalog TTL, got: ${indirectJson.result?.content?.[0]?.text}`,
+      );
+      assert.equal(allFetchCount, allBeforeAlternating + 1);
     } finally {
       await gateway.close();
       for (const s of sockets) s.destroy();
