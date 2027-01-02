@@ -750,7 +750,7 @@ test(
 test(
   "Section 6 anti-bombing DOI: ADR 0036 out-of-tx dispatch, timeout->uncertain zero retry, 503 prerequisites, and cap isolation (formAddrCap & formCap do not exhaust addrCap)",
   skipWithoutDatabase(),
-  async () => {
+  async (t) => {
     const dbUrl = process.env["DATABASE_URL"]!;
     const observerConn = createDb(dbUrl);
     let dispatchMode: "send" | "throw_timeout" | "uncertain" = "send";
@@ -972,6 +972,9 @@ test(
       assert.equal(await runWorker(), false);
       assert.equal(dispatchedTo.length, countBeforeSecondRun);
 
+      // Keep the hourly and daily caps in the same UTC windows throughout C and D.
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+
       // C. formAddrCap (2/24h) rejection MUST NOT exhaust global addrCap (3/24h):
       //    Send 2 on formA, hit formAddrCap on 3rd attempt on formA, then 1st attempt on formB MUST still succeed!
       dispatchMode = "send";
@@ -1048,6 +1051,8 @@ test(
         3,
         "formCap rejection on formC must not consume freshEmail global addrCap",
       );
+
+      t.mock.timers.reset();
 
       // E. Stale "sending" lease reclaimed into "uncertain" (never blind-retried)
       const staleSubId = randomUUID();
